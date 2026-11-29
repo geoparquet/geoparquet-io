@@ -5,7 +5,7 @@ import gc
 import os
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import duckdb
@@ -2870,17 +2870,20 @@ class _LinearizedRead:
         self.input_file = input_file
         self.layer = layer
         self.max_angle_deg = DEFAULT_MAX_ANGLE_DEG if max_angle_deg is None else max_angle_deg
-        self._reader = self._open_reader()
-        self.schema = self._reader.schema
-        self.wkb_col = geom_column if geom_column in self.schema.names else _ST_READ_WKB_COLUMN
-        if self.wkb_col not in self.schema.names:
-            raise GeoParquetError(
-                f"keep_wkb read of {input_file} exposes no '{geom_column}' column"
-            )
+        with ExitStack() as resources:
+            self._reader = self._open_reader(resources)
+            resources.callback(self._reader.close)
+            self.schema = self._reader.schema
+            self.wkb_col = geom_column if geom_column in self.schema.names else _ST_READ_WKB_COLUMN
+            if self.wkb_col not in self.schema.names:
+                raise GeoParquetError(
+                    f"keep_wkb read of {input_file} exposes no '{geom_column}' column"
+                )
+            self._resources = resources.pop_all()
         self.linearized = 0
         self.arcs = 0
 
-    def _open_reader(self):
+    def _open_reader(self, resources: ExitStack):
         # A DuckDB streaming result is invalidated by the next statement on its
         # connection, and the caller runs plenty (the batches are inserted into
         # a temp relation as they arrive), so the read gets its own cursor. The
@@ -2892,12 +2895,17 @@ class _LinearizedRead:
         # spatial settings (axis order) would not carry over, but the raw
         # keep_wkb read does not consult them.
         self._cursor = self.con.cursor()
+        resources.callback(self._cursor.close)
         return self._cursor.sql(
             "SELECT * FROM "
             + _build_st_read_expr(
                 self.input_file, self.layer, keep_wkb=True, open_options=self.open_options
             )
         ).to_arrow_reader(batch_size=_LINEARIZE_BATCH_ROWS)
+
+    def close(self):
+        """Release the Arrow reader before closing the cursor that owns it."""
+        self._resources.close()
 
     def batches(self):
         """Yield the source's record batches with curved WKB stroked in place."""
@@ -2968,7 +2976,8 @@ def _read_spatial_linearized(
     read = read or _LinearizedRead(
         con, input_file, layer, geom_column, max_angle_deg, open_options=open_options
     )
-    table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
+    with closing(read):
+        table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
 
     # Round-trip through DuckDB: validates the stroked WKB and yields the same
     # WKB-encoded `geometry` column shape as the normal read path.
@@ -3001,22 +3010,24 @@ def _register_linearized_view(
     read = read or _LinearizedRead(
         con, input_file, layer, geom_column, max_angle_deg, open_options=open_options
     )
-    quoted_wkb = quote_identifier(read.wkb_col)
-    select = (
-        f"SELECT * REPLACE ({geom_from_wkb_sql(quoted_wkb)} AS {quoted_wkb}) "
-        "FROM _gpio_linearized_batch"
-    )
-    con.execute("DROP TABLE IF EXISTS _gpio_linearized")
-
     created = False
-    for batch in read.batches():
-        con.register("_gpio_linearized_batch", pa.Table.from_batches([batch], schema=read.schema))
-        if created:
-            con.execute(f"INSERT INTO _gpio_linearized {select}")
-        else:
-            con.execute(f"CREATE TEMP TABLE _gpio_linearized AS {select}")
-            created = True
-        con.unregister("_gpio_linearized_batch")
+    with closing(read):
+        quoted_wkb = quote_identifier(read.wkb_col)
+        select = (
+            f"SELECT * REPLACE ({geom_from_wkb_sql(quoted_wkb)} AS {quoted_wkb}) "
+            "FROM _gpio_linearized_batch"
+        )
+        con.execute("DROP TABLE IF EXISTS _gpio_linearized")
+        for batch in read.batches():
+            con.register(
+                "_gpio_linearized_batch", pa.Table.from_batches([batch], schema=read.schema)
+            )
+            if created:
+                con.execute(f"INSERT INTO _gpio_linearized {select}")
+            else:
+                con.execute(f"CREATE TEMP TABLE _gpio_linearized AS {select}")
+                created = True
+            con.unregister("_gpio_linearized_batch")
 
     if not created:
         # A source with no batches at all still needs a relation of the right

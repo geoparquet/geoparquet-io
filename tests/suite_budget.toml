@@ -109,7 +109,9 @@
 # +3 (#1149): isolate requested-level retry from housekeeping, pin failed
 # default COPY publication, and count HTTP bytes for cold bounded admin joins.
 # +2: the combined bbox and sort fix asks the batch rule (judged and withheld).
-max_collected = 15069
+# #1462: five fast cases cover both consumers on completion and interruption,
+# plus cleanup if construction rejects the geometry column. Measured: 15073.
+max_collected = 15073
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
