@@ -534,7 +534,7 @@ class TestBuildExtractQuery:
         input_path = str(PLACES_PARQUET)
         result = build_extract_query(input_path, ["id", "name", "geometry"], None, None)
         assert 'SELECT "id", "name", "geometry"' in result
-        assert f"FROM read_parquet('{input_path}')" in result
+        assert f"FROM read_parquet('{input_path}', hive_partitioning=false)" in result
         assert "WHERE" not in result
 
     def test_with_spatial_filter(self):

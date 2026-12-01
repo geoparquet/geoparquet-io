@@ -12,7 +12,6 @@ import json
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
@@ -36,29 +35,33 @@ def _write(path):
     pq.write_table(table, path)
 
 
-@pytest.mark.parametrize(
-    "command",
-    [["hilbert"], ["str"], ["quadkey"], ["column", "id"], ["column", "id", "--allow-schema-diff"]],
-    ids=["hilbert", "str", "quadkey", "column", "column-allow-schema-diff"],
-)
-@pytest.mark.parametrize("value", ["12", "03"])
-def test_sort_keeps_the_file_columns_under_a_hive_directory(tmp_path, command, value):
-    src = tmp_path / f"quadkey_prefix={value}" / "part.parquet"
-    _write(src)
-    dst = tmp_path / "out.parquet"
-    args = ["sort", command[0], str(src), str(dst), *command[1:]]
-    result = CliRunner().invoke(cli, args)
-    assert result.exit_code == 0, result.output
-    names = pq.read_schema(dst).names
-    assert "quadkey_prefix" not in names, f"hive key from the path leaked into {names}"
-    assert {"id", "geometry"} <= set(names)
+# One test, not a parametrized grid: the fast suite's collected-count budget
+# (tests/suite_budget.toml) only goes down.
+_SORTS = [
+    ["hilbert"],
+    ["str"],
+    ["quadkey"],
+    ["column", "id"],
+    ["column", "id", "--allow-schema-diff"],
+]
 
 
-@pytest.mark.parametrize("command", [["add", "quadkey"], ["add", "h3"]], ids=["quadkey", "h3"])
-def test_add_index_keeps_the_file_columns_under_a_hive_directory(tmp_path, command):
-    src = tmp_path / "quadkey_prefix=12" / "part.parquet"
-    _write(src)
-    dst = tmp_path / "out.parquet"
-    result = CliRunner().invoke(cli, [*command, str(src), str(dst)])
-    assert result.exit_code == 0, result.output
-    assert "quadkey_prefix" not in pq.read_schema(dst).names
+def test_single_file_under_a_hive_directory_keeps_its_own_columns(tmp_path):
+    runs = [
+        ("sort", *command, value)
+        for command in _SORTS
+        for value in ("12", "03")  # BIGINT-looking and leading-zero VARCHAR names
+    ] + [("add", "quadkey", "12"), ("add", "h3", "12")]
+    for i, (group, sub, *rest) in enumerate(runs):
+        *options, value = rest
+        src = tmp_path / str(i) / f"quadkey_prefix={value}" / "part.parquet"
+        _write(src)
+        dst = tmp_path / str(i) / "out.parquet"
+        args = [group, sub, str(src), str(dst)]
+        if options and options[0] == "id":  # sort column takes the column after the paths
+            args.append(options.pop(0))
+        result = CliRunner().invoke(cli, [*args, *options])
+        assert result.exit_code == 0, (args, result.output)
+        names = pq.read_schema(dst).names
+        assert "quadkey_prefix" not in names, f"{args}: hive key leaked into {names}"
+        assert {"id", "geometry"} <= set(names), (args, names)
