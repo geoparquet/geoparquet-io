@@ -9,6 +9,7 @@ from geoparquet_io.core.bbox_structure import get_bbox_advice
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
+    file_relation,
     get_duckdb_connection,
     sql_path,
     uses_aws_profile,
@@ -104,8 +105,13 @@ def _file_source(input_path, verbose, allow_schema_diff, *, advise):
             for suggestion in advice["suggestions"]:
                 info(f"Tip: {suggestion}")
     show_remote_read_message(input_path, verbose)
+    # A single file reads as itself, never as a hive partition of its directory.
     source = (
-        sql_path(resolve_file_url(input_path, verbose))
+        (
+            sql_path(resolve_file_url(input_path, verbose))
+            if is_partition_path(input_path)
+            else file_relation(resolve_file_url(input_path, verbose))
+        )
         if allow_schema_diff is None
         else build_read_parquet_expr(
             input_path, allow_schema_diff=allow_schema_diff, verbose=verbose

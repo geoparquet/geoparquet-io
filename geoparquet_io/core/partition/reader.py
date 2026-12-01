@@ -115,9 +115,14 @@ def build_read_parquet_expr(
     # Build options list
     options = []
 
-    # Hive partitioning
+    # Hive partitioning. A single file reads as itself: DuckDB would otherwise
+    # auto-detect a ``key=value`` directory in its path and add the key as a
+    # column whose type it infers from that one name (``12`` BIGINT, ``03``
+    # VARCHAR), so the files of one partitioned dataset disagree on its type.
     if hive_input is True or auto_options.get("hive_partitioning"):
         options.append("hive_partitioning=true")
+    elif not is_partition_path(path):
+        options.append("hive_partitioning=false")
 
     # Union by name for schema differences
     if allow_schema_diff:
