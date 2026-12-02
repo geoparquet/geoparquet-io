@@ -17,6 +17,14 @@ from types import ModuleType
 
 from geoparquet_io.core.exceptions import OptionalDependencyError
 
+__all__ = [
+    "load_module",
+    "require_coarsen",
+    "require_contourrs",
+    "require_fastavro",
+    "require_rasterio",
+]
+
 
 def _require(name: str, purpose: str, extra: str, note: str = "") -> ModuleType:
     try:
@@ -72,4 +80,13 @@ def require_rasterio() -> ModuleType:
         "rasterio",
         "reading raster input in 'gpio process polygonize' and 'gpio process contour'",
         "raster",
+    )
+
+
+def require_fastavro() -> ModuleType:
+    """Return the fastavro module, or explain how to install it."""
+    return _require(
+        "fastavro",
+        "relocating an Iceberg table's paths ('gpio convert iceberg --location')",
+        "iceberg",
     )

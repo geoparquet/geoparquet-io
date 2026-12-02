@@ -131,6 +131,7 @@ geoparquet_io/
 | `geometry_repair.py` | Invalid-geometry repair helpers (issue #506). |
 | `hilbert_order.py` |  |
 | `http_retry.py` | Shared HTTP request utilities with retry logic. |
+| `iceberg.py` | Catalog-free Apache Iceberg output: the version gate and the writer. |
 | `index_ops.py` | Shared drivers for spatial index enrichment and partitioning. |
 | `inspect.py` | Core inspect functionality for GeoParquet files. |
 | `inspect_utils.py` | Utilities for inspecting GeoParquet files. |

@@ -109,7 +109,9 @@
 # +3 (#1149): isolate requested-level retry from housekeeping, pin failed
 # default COPY publication, and count HTTP bytes for cold bounded admin joins.
 # +2: the combined bbox and sort fix asks the batch rule (judged and withheld).
-max_collected = 15069
+# +2 (Iceberg output Task 1): the duckdb < 2.0 version-gate refusal and the
+# real-write fast-lane case (runtime-skipped on a duckdb 1.5.x leg).
+max_collected = 15071
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
