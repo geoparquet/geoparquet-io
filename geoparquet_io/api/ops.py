@@ -3353,22 +3353,32 @@ def convert_to_iceberg(
     complete table with one snapshot into a fresh `output_dir`.
 
     Args:
-        input_path: A GeoParquet file (or glob/directory gpio can read) with
-            a resolvable geometry column
-        output_dir: The table's root directory; created fresh. Must not
-            already exist unless ``overwrite=True``
-        overwrite: Replace an existing ``output_dir`` (default: False)
+        input_path: A single GeoParquet file, or a quoted glob matching
+            several that share a schema (``'dir/*.parquet'``); a bare
+            directory path is not read. Must have a resolvable geometry
+            column
+        output_dir: The table's root directory, local only; created fresh.
+            Must not already exist unless ``overwrite=True``
+        overwrite: Replace an existing ``output_dir`` (default: False). A
+            non-empty directory that is not an Iceberg table is refused
+            even so
         location: If given, rewrite every absolute path the write baked
             into ``output_dir`` (metadata.json, the manifest-list and
             manifest Avro) to point at this URL/path instead -- run once,
             right after the local write, before uploading ``output_dir`` to
-            its real home
+            its real home. Needs the ``iceberg`` extra (fastavro), checked
+            before anything is written or replaced
 
     Raises:
-        GeoParquetError: DuckDB is older than 2.0, ``output_dir`` already
-            exists and ``overwrite`` is not set, ``input_path`` has no
-            resolvable geometry column, or ``input_path`` declares
-            non-planar (geodesic/spherical) edges
+        GeoParquetError: ``output_dir`` is a remote URL, ``input_path`` is
+            ``-``, DuckDB is older than 2.0, ``output_dir`` already exists
+            and ``overwrite`` is not set, ``output_dir`` holds something
+            that is not an Iceberg table, ``input_path`` has no resolvable
+            geometry column, or ``input_path`` declares non-planar
+            (geodesic/spherical) edges. A failure from the underlying COPY
+            is not translated: DuckDB's own exception propagates
+        OptionalDependencyError: ``location`` was given and fastavro is not
+            installed
 
     Example:
         >>> from geoparquet_io.api import ops

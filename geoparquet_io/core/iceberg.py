@@ -35,6 +35,7 @@ from geoparquet_io.core.file_utils import (
     clear_existing_output_dir,
     handle_output_overwrite,
 )
+from geoparquet_io.core.format_writers import _reject_stdin_input
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
     require_geometry_column,
@@ -42,7 +43,7 @@ from geoparquet_io.core.geometry_detection import (
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.memory_limits import scoped_write_memory_limit
 from geoparquet_io.core.optional_deps import require_fastavro
-from geoparquet_io.core.remote import needs_httpfs
+from geoparquet_io.core.remote import is_remote_url, needs_httpfs
 
 __all__ = ["relocate_iceberg_table", "require_iceberg_write_support", "write_iceberg_table"]
 
@@ -101,6 +102,68 @@ def require_iceberg_write_support(con) -> None:
     _load_iceberg_extension(con)
 
 
+def _require_local_output_dir(output_dir: str) -> None:
+    """Refuse a remote OUTPUT_DIR: gpio writes Iceberg tables locally only.
+
+    An Iceberg table is a directory of files whose contents name each other
+    by absolute path, and gpio finishes one in two steps: DuckDB's
+    directory-shaped COPY, then (for ``location``) a read-decode-rewrite pass
+    over the metadata Avro through
+    :func:`~geoparquet_io.core.file_utils.atomic_write`, which has no remote
+    implementation. Neither half is verified against object storage, and a
+    half-written table is indistinguishable from a whole one, so this refuses
+    rather than half-supporting it -- and names the route that does work.
+    """
+    if is_remote_url(output_dir):
+        raise GeoParquetError(
+            f"Iceberg output must be a local directory, not {output_dir}. An "
+            "Iceberg table's files name each other by absolute path, so write "
+            "it locally, rewrite those paths to the URL it will be served "
+            "from with --location, then upload the directory:\n"
+            "  gpio convert iceberg in.parquet table_dir/ --location "
+            f"{output_dir}\n"
+            f"  gpio publish upload table_dir/ {output_dir}"
+        )
+
+
+def _require_replaceable_output_dir(output_dir: str) -> None:
+    """Refuse to delete something at OUTPUT_DIR that is not an Iceberg table.
+
+    :func:`~geoparquet_io.core.file_utils.clear_existing_output_dir`, the
+    deletion owner, is deliberately generic: it removes whatever tree it is
+    given. Recognising this command's own output is this command's job, so
+    the guard lives here, and runs before that call: a mistyped OUTPUT_DIR
+    plus ``--overwrite`` must not ``rmtree`` an unrelated directory, and a
+    plain file there must refuse cleanly rather than surface
+    ``NotADirectoryError`` from the rmtree.
+
+    An *empty* directory is replaceable -- ``mkdir table_dir`` followed by a
+    write is ordinary -- and so is one that holds a ``metadata/*.metadata.json``,
+    which is what an Iceberg table (gpio-written or not) looks like.
+    """
+    path = Path(output_dir)
+    if not path.exists():
+        return
+
+    if not path.is_dir():
+        raise GeoParquetError(
+            f"{output_dir} exists and is not a directory. Iceberg output is a "
+            "directory (data/ + metadata/): point OUTPUT_DIR somewhere else, "
+            "or delete that file yourself."
+        )
+
+    if not any(path.iterdir()):
+        return
+
+    if not any(path.glob("metadata/*.metadata.json")):
+        raise GeoParquetError(
+            f"{output_dir} is not empty and is not an Iceberg table (no "
+            "metadata/*.metadata.json inside), so gpio will not delete it, "
+            "even with --overwrite. Check OUTPUT_DIR, or delete it yourself "
+            "first."
+        )
+
+
 def write_iceberg_table(
     input_path: str,
     output_dir: str,
@@ -116,10 +179,17 @@ def write_iceberg_table(
     parameter is exposed (plan ruling, Task 1 pre-flight).
 
     Refuses before writing -- and, critically, before anything existing at
-    ``output_dir`` is deleted -- when: ``output_dir`` already exists and
-    ``overwrite`` is not set (:func:`~geoparquet_io.core.file_utils.handle_output_overwrite`);
-    this DuckDB is older than 2.0; ``input_path`` has no resolvable geometry
-    column (:func:`~geoparquet_io.core.geometry_detection.require_geometry_column`);
+    ``output_dir`` is deleted -- when: ``output_dir`` is a remote URL
+    (:func:`_require_local_output_dir`); ``input_path`` is ``-`` (there is no
+    stdin-consuming path into DuckDB's COPY); ``location`` is given but
+    ``fastavro`` is not installed, the prerequisite relocation needs
+    (:func:`~geoparquet_io.core.optional_deps.require_fastavro`);
+    ``output_dir`` already exists and ``overwrite`` is not set
+    (:func:`~geoparquet_io.core.file_utils.handle_output_overwrite`);
+    ``output_dir`` holds something that is not an Iceberg table, even with
+    ``overwrite`` set (:func:`_require_replaceable_output_dir`); this DuckDB
+    is older than 2.0; ``input_path`` has no resolvable geometry column
+    (:func:`~geoparquet_io.core.geometry_detection.require_geometry_column`);
     or ``input_path`` declares non-planar (geodesic/spherical) edges, which
     DuckDB cannot write as Iceberg's planar ``geometry`` type
     (:func:`~geoparquet_io.core.geometry_repair.require_planar_export_file`).
@@ -128,14 +198,19 @@ def write_iceberg_table(
     ``overwrite=True`` table that fails one of these gates is left exactly as
     it was, matching ``handle_output_overwrite``'s own contract ("Existing
     outputs remain in place until the writer replaces them on success").
+    ``fastavro`` is part of that list because the alternative is discovering
+    the missing extra after the COPY -- when an ``overwrite=True`` run has
+    already deleted the table it was replacing.
 
     Args:
-        input_path: A GeoParquet file (or glob/directory gpio can read) with
-            a resolvable geometry column.
-        output_dir: The table's root directory; created fresh. Must not
-            already exist unless ``overwrite`` is set, in which case any
-            prior contents are removed -- only once every refusal above has
-            already passed.
+        input_path: A single GeoParquet file, or a QUOTED glob matching
+            several that share a schema (``'dir/*.parquet'``, read through
+            DuckDB as one relation); a bare directory path is not read. Must
+            have a resolvable geometry column.
+        output_dir: The table's root directory, local only; created fresh.
+            Must not already exist unless ``overwrite`` is set, in which case
+            any prior contents are removed -- only once every refusal above
+            has already passed.
         overwrite: Replace an existing ``output_dir``.
         verbose: Passed through to the write's memory-limit scope.
         location: If given, :func:`relocate_iceberg_table` is run against
@@ -145,14 +220,28 @@ def write_iceberg_table(
             once it is uploaded there (e.g. with ``gpio publish upload``).
 
     Raises:
-        GeoParquetError: On any of the refusals above, or a failure from the
-            underlying COPY. ``output_dir`` is untouched in every case.
+        GeoParquetError: On any of the refusals above, with ``output_dir``
+            untouched. A failure from the underlying COPY is **not**
+            translated: DuckDB's own exception propagates to a Python API
+            caller (the CLI's ``error_boundary`` turns it into a clean
+            message), and whatever the COPY left behind at ``output_dir``
+            stays there.
+        OptionalDependencyError: ``location`` was given and ``fastavro`` is
+            not installed -- raised up front, before any side effect.
     """
-    handle_output_overwrite(output_dir, overwrite, input_path)
+    _require_local_output_dir(output_dir)
+    _reject_stdin_input(input_path, "Iceberg", "iceberg", "table_dir/")
+    if location is not None:
+        # Before handle_output_overwrite and the COPY: relocation is the last
+        # step, but its prerequisite is cheap and failing it after the write
+        # (and after an overwrite deletion) is the expensive way to find out.
+        require_fastavro()
 
-    con = get_duckdb_connection(
-        load_httpfs=needs_httpfs(input_path) or needs_httpfs(output_dir),
-    )
+    handle_output_overwrite(output_dir, overwrite, input_path)
+    _require_replaceable_output_dir(output_dir)
+
+    # output_dir is local (refused above), so only the input can need httpfs.
+    con = get_duckdb_connection(load_httpfs=needs_httpfs(input_path))
     try:
         _require_duckdb_v2()
 
@@ -228,12 +317,26 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
     metadata key (``schema``, ``schema-id``, ``partition-spec``,
     ``format-version``, and friends -- everything except the
     ``avro.schema``/``avro.codec`` pair ``fastavro.writer`` regenerates from
-    the ``schema``/``codec`` arguments) and the deflate codec. It does not
-    update ``manifest_length``/``file_size_in_bytes`` inside the
-    manifest-list's own record of each manifest -- unchanged from the
-    pre-relocation byte count, which no reader this was verified against
-    (DuckDB's ``iceberg_scan``) validates, matching the proven research-spike
-    reference this follows.
+    the ``schema``/``codec`` arguments) and the deflate codec.
+
+    The rewrite is two-phase, because re-emitting a manifest changes its
+    size: its records carry the data file's absolute path, so a new root of a
+    different length (or a different deflate result) lands at a different
+    byte count, while the manifest *list*'s record of that manifest still
+    declares ``manifest_length`` from before. A reader is entitled to
+    ranged-read a manifest using exactly that number, and a stale one
+    truncates the read. So every manifest is rewritten first, its new size
+    stat'd, and only then is the manifest list re-emitted -- with both
+    ``manifest_path`` and ``manifest_length`` patched to match what is now on
+    disk. ``file_size_in_bytes`` inside a manifest's ``data_file`` record is
+    left alone: it describes the Parquet data file, which relocation does not
+    touch. A manifest-list entry naming a manifest that is not in this
+    directory keeps its declared length, there being nothing to measure.
+
+    Manifest lists are told from manifests by their Avro writer schema -- a
+    ``manifest_path`` field, i.e. Iceberg's ``manifest_file`` record -- not by
+    DuckDB's ``snap-`` filename convention, which is a convention and not
+    part of the spec.
 
     Args:
         table_dir: The table's root directory (a local path), holding
@@ -294,15 +397,51 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
     # retry of this same call re-processes every Avro file -- including ones
     # a failed attempt already switched to new_root, which is a no-op for
     # each of those (see the docstring).
+    #
+    # Manifests before manifest lists, so each list is patched with sizes
+    # that have already been written. A retry re-stats them, so a crash in
+    # between -- the one window in which a declared length can go stale --
+    # self-heals: the no-op short-circuit above is gated on metadata.json,
+    # which is still naming old_root at that point.
+    manifests: list[Path] = []
+    manifest_lists: list[Path] = []
     for avro_path in sorted(metadata_dir.glob("*.avro")):
+        target = manifest_lists if _is_manifest_list(fastavro, avro_path) else manifests
+        target.append(avro_path)
+
+    manifest_sizes: dict[str, int] = {}
+    for avro_path in manifests:
         _relocate_avro_file(fastavro, avro_path, rewrite)
+        manifest_sizes[avro_path.name] = avro_path.stat().st_size
+
+    for avro_path in manifest_lists:
+        _relocate_avro_file(fastavro, avro_path, rewrite, manifest_sizes=manifest_sizes)
 
     with atomic_write(str(metadata_path), suffix=".json") as staged:
         Path(staged).write_text(json.dumps(rewrite(metadata)), encoding="utf-8")
 
 
+def _is_manifest_list(fastavro: ModuleType, avro_path: Path) -> bool:
+    """Is this Avro file a manifest *list* (Iceberg's ``manifest_file`` records)?
+
+    Decided from the writer schema's own field names -- a ``manifest_path``
+    field is what a manifest-list record has and a manifest entry does not --
+    rather than from DuckDB's ``snap-`` filename prefix, which is a writer
+    convention the Iceberg spec does not mandate. Reads only the Avro header;
+    the records are never decoded here.
+    """
+    with open(avro_path, "rb") as fh:
+        schema = fastavro.reader(fh).writer_schema
+    fields = schema.get("fields", []) if isinstance(schema, dict) else []
+    return any(field.get("name") == "manifest_path" for field in fields)
+
+
 def _relocate_avro_file(
-    fastavro: ModuleType, avro_path: Path, rewrite: Callable[[object], object]
+    fastavro: ModuleType,
+    avro_path: Path,
+    rewrite: Callable[[object], object],
+    *,
+    manifest_sizes: dict[str, int] | None = None,
 ) -> None:
     """Rewrite one manifest/manifest-list Avro file's path fields, atomically.
 
@@ -313,6 +452,11 @@ def _relocate_avro_file(
     no handle on *avro_path* stays open across the replace -- the same
     discipline :func:`~geoparquet_io.core.file_utils.atomic_write` requires
     on Windows.
+
+    *manifest_sizes* is given only for a manifest list, mapping each
+    already-rewritten manifest's file name to its new size on disk: each
+    record's ``manifest_length`` is patched from it, keyed on the file name
+    at the end of its (already rewritten) ``manifest_path``.
     """
     with open(avro_path, "rb") as in_fh:
         reader = fastavro.reader(in_fh)
@@ -325,6 +469,28 @@ def _relocate_avro_file(
         codec = reader.codec
         records = [rewrite(record) for record in reader]
 
+    if manifest_sizes is not None:
+        records = [_with_manifest_length(record, manifest_sizes) for record in records]
+
     with atomic_write(str(avro_path), suffix=".avro") as staged:
         with open(staged, "wb") as out_fh:
             fastavro.writer(out_fh, schema, records, codec=codec, metadata=header_metadata)
+
+
+def _with_manifest_length(record: object, manifest_sizes: dict[str, int]) -> object:
+    """One manifest-list record with ``manifest_length`` set to the manifest's real size.
+
+    Keyed on the file name ending the record's ``manifest_path`` (a URI, so
+    always ``/``-separated). A record naming a manifest that is not in the
+    table's own metadata directory is returned unchanged: there is nothing
+    local to measure, and a wrong length is worse than a stale one.
+    """
+    if not isinstance(record, dict):
+        return record
+    path = record.get("manifest_path")
+    if not isinstance(path, str):
+        return record
+    size = manifest_sizes.get(path.rsplit("/", 1)[-1])
+    if size is None:
+        return record
+    return {**record, "manifest_length": size}

@@ -145,7 +145,19 @@
 # one core-level `write_iceberg_table(..., location=...)` case covering the
 # keyword end to end (ops.convert_to_iceberg's pass-through needs no
 # separate test). Both runtime-skipped on a duckdb 1.5.x leg.
-max_collected = 15095
+# +10 (Iceberg output, final-review fix wave): eight core cases in
+# `tests/test_iceberg.py` -- a remote OUTPUT_DIR refused with and without
+# `location` (2, parametrized), `-` as input refused, a non-empty non-Iceberg
+# OUTPUT_DIR refused even with `overwrite=True` with its contents intact, a
+# plain FILE at OUTPUT_DIR refused cleanly instead of NotADirectoryError,
+# `location` without fastavro refused before any write or deletion, an empty
+# existing OUTPUT_DIR still replaceable with `overwrite=True`, and the
+# manifest-list's `manifest_length` patched to each relocated manifest's new
+# on-disk size -- plus two CLI cases pinning the remote-output and stdin
+# messages. The empty-directory and manifest-length cases need a real
+# written table, so they are runtime-skipped on a duckdb 1.5.x leg; the
+# other eight are refusals and run everywhere.
+max_collected = 15105
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

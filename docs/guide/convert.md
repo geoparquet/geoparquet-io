@@ -362,7 +362,10 @@ reads it straight back.
 
 Every run writes one complete table with a single snapshot into a fresh
 `OUTPUT_DIR`: there is no append and no in-place update, so converting again
-needs `--overwrite` (same refusal as every other gpio write). The source
+needs `--overwrite` (same refusal as every other gpio write). `--overwrite`
+replaces an Iceberg table or an empty directory, and refuses anything else:
+a non-empty `OUTPUT_DIR` with no `metadata/*.metadata.json` inside is not
+gpio's to delete, so a mistyped path cannot cost you a directory. The source
 geometry column becomes a native Iceberg `geometry(<crs>)` schema field, with
 the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
 `geometry(EPSG:5070)`, and so on.
@@ -389,13 +392,18 @@ the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
     ops.convert_to_iceberg('data.parquet', 'table_dir/', overwrite=True)
     ```
 
-DuckDB's writer bakes the write-time directory in as absolute `file://`
-paths, in `metadata.json` and inside the manifest-list and manifest Avro
-files -- so a table copied or uploaded to a new home is unreadable until
-those paths are rewritten to match. `--location URL` does that rewrite in
-place, immediately after the write: run it once the local table is
-finished, then publish `OUTPUT_DIR` to `URL` (e.g. with `gpio publish
-upload`), and it reads back via `iceberg_scan('<url>/metadata/<uuid>.metadata.json')`.
+`OUTPUT_DIR` must be a local directory. DuckDB's writer bakes the write-time
+directory in as absolute `file://` paths, in `metadata.json` and inside the
+manifest-list and manifest Avro files -- so a table copied or uploaded to a
+new home is unreadable until those paths are rewritten to match. `--location
+URL` does that rewrite in place, immediately after the write: run it once the
+local table is finished, then publish `OUTPUT_DIR` to `URL` (e.g. with `gpio
+publish upload`), and it reads back via
+`iceberg_scan('<url>/metadata/<uuid>.metadata.json')`. Writing straight to a
+remote `OUTPUT_DIR` is refused, with that three-step route in the message.
+`--location` rewrites the metadata Avro files, so it needs the `iceberg`
+extra (`pip install 'geoparquet-io[iceberg]'`, for `fastavro`) -- checked
+before anything is written or replaced.
 
 === "CLI"
 

@@ -980,9 +980,12 @@ def convert_iceberg(
     instead of refusing, so this command refuses outright on an older DuckDB
     rather than risk that write.
 
-    OUTPUT_DIR is the table's root directory, created fresh; it must not
-    already exist unless --overwrite is given. There is no append and no
-    in-place update: every run writes one complete table with one snapshot.
+    OUTPUT_DIR is a LOCAL directory -- the table's root, created fresh; it
+    must not already exist unless --overwrite is given, and even then gpio
+    refuses to delete a non-empty directory that is not an Iceberg table.
+    There is no append and no in-place update: every run writes one complete
+    table with one snapshot. To publish to object storage, write locally,
+    rewrite the paths with --location, then upload with gpio publish upload.
 
     \b
     Examples:

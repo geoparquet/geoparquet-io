@@ -97,6 +97,35 @@ def test_refuses_an_existing_output_without_overwrite(places_test_file, tmp_path
     assert sentinel.read_text() == "keep me"
 
 
+def test_refuses_a_remote_output_dir_with_a_clean_message(places_test_file):
+    """A remote OUTPUT_DIR names the supported route instead of half-trying.
+
+    The core refusal is pinned by ``tests/test_iceberg.py::
+    test_refuses_a_remote_output_dir``; this is the message a user actually
+    reads, and that it reaches them as a ``ClickException`` rather than a
+    traceback or a confusing httpfs error from deep inside DuckDB's COPY.
+    """
+    result = CliRunner().invoke(cli, ["convert", "iceberg", places_test_file, "s3://bucket/table"])
+
+    assert result.exit_code != 0
+    assert "Traceback" not in result.output
+    assert "--location" in result.output, result.output
+    assert "upload" in result.output, result.output
+
+
+def test_refuses_stdin_input_with_a_clean_message(tmp_path):
+    """``gpio convert iceberg -`` says what to do instead of leaking a DuckDB catalog error."""
+    output_dir = tmp_path / "table"
+
+    result = CliRunner().invoke(cli, ["convert", "iceberg", "-", str(output_dir)])
+
+    assert result.exit_code != 0
+    assert "Traceback" not in result.output
+    assert "stdin ('-') is not supported" in result.output, result.output
+    assert "gpio extract - tmp.parquet" in result.output
+    assert not output_dir.exists()
+
+
 def test_refuses_duckdb_1_5_with_a_clean_message(places_test_file, tmp_path):
     """On an older DuckDB the version gate fires before anything is written.
 

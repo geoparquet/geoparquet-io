@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import shutil
 import struct
+import sys
 from pathlib import Path
 
 import pyarrow as pa
@@ -29,7 +30,7 @@ from geoparquet_io.core.duckdb_utils import (
     get_duckdb_connection,
     sql_literal,
 )
-from geoparquet_io.core.exceptions import GeoParquetError
+from geoparquet_io.core.exceptions import GeoParquetError, OptionalDependencyError
 from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.geometry_detection import (
     GeometryColumnNotFoundError,
@@ -89,9 +90,14 @@ def test_overwrite_preserves_existing_output_on_refusal(tmp_path):
     in place until the writer replaces them on success"). The version gate
     is the cheapest refusal to force deterministically, so it stands in here
     for "any pre-write refusal".
+
+    The directory is shaped like a real prior table (a
+    ``metadata/*.metadata.json`` inside), so the refusal under test is the
+    version gate and not the non-Iceberg-table guard, which has its own test.
     """
     output_dir = tmp_path / "table"
-    output_dir.mkdir()
+    (output_dir / "metadata").mkdir(parents=True)
+    (output_dir / "metadata" / "v1.metadata.json").write_text("{}", encoding="utf-8")
     sentinel = output_dir / "sentinel.txt"
     sentinel.write_text("keep me")
 
@@ -333,6 +339,130 @@ def test_refuses_existing_table_without_overwrite(tmp_path):
     assert sentinel.read_text() == "keep me"
 
 
+@pytest.mark.parametrize(
+    "location",
+    [None, "https://data.source.coop/acct/repo/table"],
+    ids=["without-location", "with-location"],
+)
+def test_refuses_a_remote_output_dir(location):
+    """A remote OUTPUT_DIR is refused outright, with or without ``location``.
+
+    gpio writes an Iceberg table through DuckDB's directory-shaped COPY and
+    then rewrites the paths inside it with fastavro -- neither of which gpio
+    has verified against object storage, and the relocation step reads and
+    atomically replaces local files. So rather than half-support it, this
+    refuses and names the supported route: write locally, ``--location`` the
+    paths, upload. The refusal is the FIRST thing ``write_iceberg_table``
+    does, so it needs no DuckDB version fake and touches nothing.
+    """
+    with pytest.raises(GeoParquetError, match=r"(?i)local"):
+        write_iceberg_table(str(PLACES_PARQUET), "s3://bucket/table", location=location)
+
+
+def test_refuses_stdin_input(tmp_path):
+    """``-`` is refused with the same actionable message every non-streaming writer gives.
+
+    DuckDB's COPY has no stdin-consuming path here, so without this guard
+    ``-`` reached the engine as an ordinary relative path and came back as a
+    confusing catalog error naming a table called ``-``.
+    """
+    output_dir = tmp_path / "table"
+
+    with pytest.raises(GeoParquetError, match=r"stdin \('-'\) is not supported"):
+        write_iceberg_table("-", str(output_dir))
+
+    assert not output_dir.exists()
+
+
+def test_refuses_a_non_iceberg_output_dir_even_with_overwrite(tmp_path):
+    """``overwrite=True`` must not ``rmtree`` a directory that is not an Iceberg table.
+
+    ``clear_existing_output_dir`` (the deletion owner) is deliberately
+    generic: it removes whatever tree it is pointed at. A mistyped OUTPUT_DIR
+    plus ``--overwrite`` would therefore destroy an unrelated directory, so
+    the recognisability check belongs here, at the one caller that knows what
+    its own output is supposed to look like: a non-empty directory with no
+    ``metadata/*.metadata.json`` inside is not this command's to delete.
+    """
+    output_dir = tmp_path / "my_photos"
+    output_dir.mkdir()
+    (output_dir / "important.txt").write_text("keep me", encoding="utf-8")
+    (output_dir / "nested").mkdir()
+
+    with pytest.raises(GeoParquetError, match=r"(?i)not an iceberg table"):
+        write_iceberg_table(str(PLACES_PARQUET), str(output_dir), overwrite=True)
+
+    assert (output_dir / "important.txt").read_text(encoding="utf-8") == "keep me"
+    assert (output_dir / "nested").is_dir()
+
+
+def test_refuses_a_file_at_the_output_path(tmp_path):
+    """An existing FILE at OUTPUT_DIR refuses cleanly, not with a NotADirectoryError.
+
+    ``shutil.rmtree`` on a file raises ``NotADirectoryError``, which the CLI
+    boundary cannot turn into anything useful.
+    """
+    output_path = tmp_path / "table"
+    output_path.write_text("I am a file, not a table", encoding="utf-8")
+
+    with pytest.raises(GeoParquetError, match=r"(?i)not a directory"):
+        write_iceberg_table(str(PLACES_PARQUET), str(output_path), overwrite=True)
+
+    assert output_path.read_text(encoding="utf-8") == "I am a file, not a table"
+
+
+def test_location_requires_fastavro_before_any_side_effect(tmp_path, monkeypatch):
+    """``location`` needs fastavro, and that is checked BEFORE anything is written or deleted.
+
+    ``relocate_iceberg_table`` calls ``require_fastavro`` as its own first
+    line -- but it only runs *after* the COPY, and after an ``overwrite=True``
+    run has already deleted the prior table. Discovering the missing extra
+    there leaves the user with a freshly written table whose paths still name
+    the local directory and, worse, with their previous table gone. So
+    ``write_iceberg_table`` re-checks the same prerequisite up front.
+
+    ``require_fastavro`` imports on every call, so a poisoned ``sys.modules``
+    entry decides what it sees regardless of what is installed -- the same
+    technique ``tests/test_optional_deps.py`` uses. The gate runs before the
+    DuckDB >= 2.0 check too, so this needs no real Iceberg write.
+    """
+    monkeypatch.setitem(sys.modules, "fastavro", None)
+
+    output_dir = tmp_path / "table"
+    (output_dir / "metadata").mkdir(parents=True)
+    # Shaped like a real prior table, so the non-Iceberg guard is not what fires.
+    (output_dir / "metadata" / "v1.metadata.json").write_text("{}", encoding="utf-8")
+    sentinel = output_dir / "metadata" / "version-hint.text"
+    sentinel.write_text("1", encoding="utf-8")
+
+    with pytest.raises(OptionalDependencyError, match="fastavro"):
+        write_iceberg_table(
+            str(PLACES_PARQUET),
+            str(output_dir),
+            overwrite=True,
+            location="https://data.source.coop/acct/repo/table",
+        )
+
+    assert sentinel.read_text(encoding="utf-8") == "1"  # the prior table survived
+    assert not (output_dir / "data").exists()  # no COPY was attempted
+
+
+@requires_iceberg_v3
+def test_allows_an_empty_existing_output_dir_with_overwrite(tmp_path):
+    """An empty pre-existing directory is harmless: ``overwrite=True`` replaces it.
+
+    The non-Iceberg-table guard keys on *non-empty* contents, so the common
+    ``mkdir table_dir && gpio convert iceberg ... table_dir --overwrite`` is
+    not collateral damage from it.
+    """
+    output_dir = tmp_path / "table"
+    output_dir.mkdir()
+
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir), overwrite=True)
+
+    assert list((output_dir / "data").glob("*.parquet"))
+
+
 @requires_iceberg_v3
 def test_overwrite_replaces_existing_table(tmp_path):
     """``overwrite=True`` on a real, already-written table replaces it with a fresh one.
@@ -466,6 +596,61 @@ def test_relocate_rewrites_all_path_carriers(tmp_path):
         assert new_root in dumped
 
 
+def _assert_manifest_lengths_match_disk(fastavro, table_dir) -> int:
+    """Every manifest-list entry's ``manifest_length`` equals the manifest's real size.
+
+    A reader is entitled to ranged-read a manifest using the byte count the
+    manifest list declares for it (that is what the field is for), so a stale
+    length -- the pre-relocation size of a file the relocation re-emitted at a
+    different size -- truncates the read. Returns the number of entries
+    checked, so a caller can assert it checked anything at all.
+    """
+    metadata_dir = Path(table_dir) / "metadata"
+    checked = 0
+    for list_path in sorted(metadata_dir.glob("snap-*.avro")):
+        with open(list_path, "rb") as fh:
+            records = list(fastavro.reader(fh))
+        for record in records:
+            manifest = metadata_dir / record["manifest_path"].rsplit("/", 1)[-1]
+            assert manifest.exists(), f"{record['manifest_path']} is not in {metadata_dir}"
+            assert record["manifest_length"] == manifest.stat().st_size, (
+                f"{manifest.name}: manifest list says {record['manifest_length']} bytes, "
+                f"on disk it is {manifest.stat().st_size}"
+            )
+            checked += 1
+    return checked
+
+
+@requires_iceberg_v3
+def test_relocate_patches_manifest_length(tmp_path):
+    """Relocation re-emits the manifests at a NEW size, so the manifest list must be repatched.
+
+    The manifest's own records carry the data file's absolute path, so
+    rewriting them to a longer (or shorter) root changes the re-emitted
+    Avro's byte count -- while the manifest *list* still declared the
+    pre-relocation count. The new root here is deliberately much longer than
+    the ``tmp_path`` it replaces, so the size genuinely moves: the assertion
+    bites rather than passing by coincidence.
+    """
+    fastavro = pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+
+    manifests = sorted(p for p in (table_dir / "metadata").glob("*.avro") if "snap-" not in p.name)
+    assert len(manifests) == 1
+    size_before = manifests[0].stat().st_size
+
+    relocate_iceberg_table(
+        str(table_dir),
+        "https://data.source.coop/account/repository/a/deliberately/much/longer/path/table",
+    )
+
+    assert manifests[0].stat().st_size != size_before, (
+        "the manifest's size did not change, so this test could not detect a stale length"
+    )
+    assert _assert_manifest_lengths_match_disk(fastavro, table_dir) >= 1
+
+
 @requires_iceberg_v3
 def test_relocate_preserves_avro_metadata_and_codec(tmp_path):
     """Writer schema, Iceberg header-metadata keys/values, and the deflate codec all survive."""
@@ -578,7 +763,7 @@ def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monke
     function did), the retry would have hit exactly that no-op and silently
     left the table permanently broken.
     """
-    pytest.importorskip("fastavro")
+    fastavro_module = pytest.importorskip("fastavro")
     table_dir = tmp_path / "table"
     moved_dir = tmp_path / "moved"
     write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
@@ -590,11 +775,11 @@ def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monke
     real_relocate_one = iceberg_module._relocate_avro_file
     calls = {"n": 0}
 
-    def flaky(fastavro, avro_path, rewrite):
+    def flaky(fastavro, avro_path, rewrite, **kwargs):
         calls["n"] += 1
         if calls["n"] == 2:
             raise RuntimeError("simulated crash mid-relocation")
-        return real_relocate_one(fastavro, avro_path, rewrite)
+        return real_relocate_one(fastavro, avro_path, rewrite, **kwargs)
 
     monkeypatch.setattr(iceberg_module, "_relocate_avro_file", flaky)
     with pytest.raises(RuntimeError, match="simulated crash"):
@@ -610,6 +795,11 @@ def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monke
 
     metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
     assert metadata["location"] == new_root
+
+    # The crash landed between the manifest rewrite and the manifest-list
+    # patch, the one window in which a length can go stale: the retry must
+    # have re-stat'd the manifests and repatched the list.
+    assert _assert_manifest_lengths_match_disk(fastavro_module, table_dir) >= 1
 
     # Physically publish to where the retried relocation now claims the
     # table lives, then delete the original -- proves the retry finished the
