@@ -3333,6 +3333,7 @@ def convert_to_iceberg(
     output_dir: str | Path,
     *,
     overwrite: bool = False,
+    location: str | None = None,
 ) -> None:
     """
     Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
@@ -3357,6 +3358,11 @@ def convert_to_iceberg(
         output_dir: The table's root directory; created fresh. Must not
             already exist unless ``overwrite=True``
         overwrite: Replace an existing ``output_dir`` (default: False)
+        location: If given, rewrite every absolute path the write baked
+            into ``output_dir`` (metadata.json, the manifest-list and
+            manifest Avro) to point at this URL/path instead -- run once,
+            right after the local write, before uploading ``output_dir`` to
+            its real home
 
     Raises:
         GeoParquetError: DuckDB is older than 2.0, ``output_dir`` already
@@ -3367,5 +3373,11 @@ def convert_to_iceberg(
     Example:
         >>> from geoparquet_io.api import ops
         >>> ops.convert_to_iceberg('data.parquet', 'table_dir/')
+        >>> ops.convert_to_iceberg(
+        ...     'data.parquet', 'table_dir/',
+        ...     location='https://data.source.coop/acct/repo/table',
+        ... )
     """
-    write_iceberg_table(_path_str(input_path), _path_str(output_dir), overwrite=overwrite)
+    write_iceberg_table(
+        _path_str(input_path), _path_str(output_dir), overwrite=overwrite, location=location
+    )

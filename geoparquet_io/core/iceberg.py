@@ -18,6 +18,9 @@ happened, so :func:`require_iceberg_write_support` gates on
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     duckdb_capabilities,
@@ -32,9 +35,10 @@ from geoparquet_io.core.geometry_detection import (
 )
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.memory_limits import scoped_write_memory_limit
+from geoparquet_io.core.optional_deps import require_fastavro
 from geoparquet_io.core.remote import needs_httpfs
 
-__all__ = ["require_iceberg_write_support", "write_iceberg_table"]
+__all__ = ["relocate_iceberg_table", "require_iceberg_write_support", "write_iceberg_table"]
 
 
 def _require_duckdb_v2() -> None:
@@ -97,6 +101,7 @@ def write_iceberg_table(
     *,
     overwrite: bool = False,
     verbose: bool = False,
+    location: str | None = None,
 ) -> None:
     """Write ``input_path`` as a catalog-free, static Apache Iceberg v3 table.
 
@@ -127,6 +132,11 @@ def write_iceberg_table(
             already passed.
         overwrite: Replace an existing ``output_dir``.
         verbose: Passed through to the write's memory-limit scope.
+        location: If given, :func:`relocate_iceberg_table` is run against
+            ``output_dir`` immediately after the write, rewriting every
+            absolute path the write baked in to point at this URL/path
+            instead -- the step that makes a locally written table servable
+            once it is uploaded there (e.g. with ``gpio publish upload``).
 
     Raises:
         GeoParquetError: On any of the refusals above, or a failure from the
@@ -159,3 +169,115 @@ def write_iceberg_table(
             con.execute(copy_sql)
     finally:
         con.close()
+
+    if location is not None:
+        relocate_iceberg_table(output_dir, location)
+
+
+def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
+    """Rewrite every path a DuckDB-written Iceberg table carries, in place.
+
+    DuckDB's Iceberg writer bakes its write-time location in as absolute
+    ``file://`` URIs in several places: ``metadata.json``'s own ``location``
+    field, its ``snapshots[].manifest-list`` entries (and any
+    ``metadata-log`` entries), the manifest-list Avro's ``manifest_path``
+    records, and the manifest Avro's ``data_file.file_path`` records. None of
+    those is relative, and no Iceberg reader rebases them, so a table moved
+    to a new root -- uploaded to object storage, served over static
+    HTTP/HTTPS -- is unreadable until every one of them is rewritten to
+    match. A naive byte-level rewrite cannot reach the Avro files at all:
+    they are deflate-compressed and length-prefixed, so this re-emits them
+    with ``fastavro`` instead.
+
+    The *old* root is read from ``metadata.json``'s own ``location`` field,
+    never guessed from a caller-remembered write-time path -- so this also
+    works against a *copy* of a table whose original directory is already
+    gone. Matching is exact-prefix and segment-aware: a string is rewritten
+    only when it equals the old root or starts with ``f"{old_root}/"``, so
+    relocating ``file:///tmp/x`` to ``https://host/a`` never touches
+    ``file:///tmp/xyz/...`` merely because the former is a string-prefix of
+    the latter. Both ``new_root`` and the ``location`` read from
+    ``metadata.json`` have a trailing slash stripped before comparison, so a
+    caller passing either form gets the same result.
+
+    Calling this twice with the same ``new_root`` is a no-op, not an error:
+    if ``metadata.json``'s ``location`` already equals the (trailing-slash
+    normalized) ``new_root``, the table is returned untouched -- the
+    friendlier half of "no-op or a clean error" for a caller that reruns a
+    publish step.
+
+    Avro re-emission preserves the exact writer schema
+    (``fastavro.reader.writer_schema``), every Iceberg-defined header
+    metadata key (``schema``, ``schema-id``, ``partition-spec``,
+    ``format-version``, and friends -- everything except the
+    ``avro.schema``/``avro.codec`` pair ``fastavro.writer`` regenerates from
+    the ``schema``/``codec`` arguments) and the deflate codec.
+
+    Args:
+        table_dir: The table's root directory (a local path), holding
+            ``metadata/*.metadata.json`` and ``metadata/*.avro``.
+        new_root: The URL or path the table will be served from after this
+            call, e.g. ``https://data.source.coop/acct/repo/table`` or
+            ``file:///abs/new/path``. A trailing slash is accepted and
+            stripped.
+
+    Raises:
+        GeoParquetError: ``table_dir`` does not hold exactly one
+            ``*.metadata.json``, or that file has no ``location`` field to
+            relocate from.
+        OptionalDependencyError: ``fastavro`` is not installed (the
+            ``iceberg`` extra) -- raised by :func:`require_fastavro`.
+    """
+    fastavro = require_fastavro()
+
+    metadata_dir = Path(table_dir) / "metadata"
+    metadata_files = sorted(metadata_dir.glob("*.metadata.json"))
+    if len(metadata_files) != 1:
+        raise GeoParquetError(
+            f"Expected exactly one metadata.json under {metadata_dir}, found "
+            f"{len(metadata_files)}: relocation needs the single current "
+            "metadata file to read the table's existing root from."
+        )
+    metadata_path = metadata_files[0]
+
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    old_root = str(metadata.get("location") or "").rstrip("/")
+    if not old_root:
+        raise GeoParquetError(
+            f"{metadata_path} has no 'location' field: cannot relocate "
+            "without knowing the table's current root."
+        )
+
+    new_root = str(new_root).rstrip("/")
+    if old_root == new_root:
+        return  # already at new_root: a no-op, not an error (rerun-safe)
+
+    def rewrite(value):
+        if isinstance(value, str):
+            if value == old_root:
+                return new_root
+            prefix = f"{old_root}/"
+            if value.startswith(prefix):
+                return new_root + "/" + value[len(prefix) :]
+            return value
+        if isinstance(value, dict):
+            return {key: rewrite(val) for key, val in value.items()}
+        if isinstance(value, list):
+            return [rewrite(val) for val in value]
+        return value
+
+    metadata_path.write_text(json.dumps(rewrite(metadata)), encoding="utf-8")
+
+    for avro_path in sorted(metadata_dir.glob("*.avro")):
+        with open(avro_path, "rb") as in_fh:
+            reader = fastavro.reader(in_fh)
+            schema = reader.writer_schema
+            header_metadata = {
+                key: val
+                for key, val in reader.metadata.items()
+                if key not in ("avro.schema", "avro.codec")
+            }
+            codec = reader.codec
+            records = [rewrite(record) for record in reader]
+        with open(avro_path, "wb") as out_fh:
+            fastavro.writer(out_fh, schema, records, codec=codec, metadata=header_metadata)

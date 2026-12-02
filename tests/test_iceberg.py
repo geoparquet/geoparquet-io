@@ -14,6 +14,7 @@ the COPY and inspecting what came out.
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 from pathlib import Path
 
@@ -21,14 +22,23 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from geoparquet_io.core.duckdb_utils import duckdb_capabilities, get_duckdb_connection
+from geoparquet_io.core.duckdb_utils import (
+    describe_query,
+    duckdb_capabilities,
+    get_duckdb_connection,
+    sql_literal,
+)
 from geoparquet_io.core.exceptions import GeoParquetError
 from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.geometry_detection import (
     GeometryColumnNotFoundError,
     primary_geometry_column,
 )
-from geoparquet_io.core.iceberg import require_iceberg_write_support, write_iceberg_table
+from geoparquet_io.core.iceberg import (
+    relocate_iceberg_table,
+    require_iceberg_write_support,
+    write_iceberg_table,
+)
 from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 from tests.fixtures.multi_geometry import create_multi_geometry_geoparquet
 from tests.test_duckdb_capabilities import pretend_duckdb_version
@@ -70,7 +80,7 @@ def test_refuses_duckdb_1_5(tmp_path):
 def test_overwrite_preserves_existing_output_on_refusal(tmp_path):
     """``overwrite=True`` must not delete an existing table before a refusal fires.
 
-    ``_clear_existing_table_dir`` only runs after every cheaper refusal (the
+    ``clear_existing_output_dir`` (``core/file_utils.py``) only runs after every cheaper refusal (the
     version gate, the geometry-column check, the planar-edges check) has
     already passed. Deleting first and refusing second would silently
     destroy a working table and write nothing in its place -- the exact
@@ -367,3 +377,187 @@ def test_multiple_geometry_columns_all_typed(tmp_path):
     types_by_name = {field["name"]: field["type"] for field in _current_schema_fields(output_dir)}
     assert types_by_name.get("geometry") == "geometry(EPSG:4326)"
     assert types_by_name.get("boundary") == "geometry(EPSG:4326)"
+
+
+# ---------------------------------------------------------------------------
+# relocate_iceberg_table: making a locally written table servable elsewhere.
+# ---------------------------------------------------------------------------
+
+
+def _iceberg_scan_summary(metadata_path) -> tuple[int, str]:
+    """``(row count, the geometry column's DuckDB type string)`` via a fresh ``iceberg_scan``.
+
+    Opens its own connection (cursor on the shared database;
+    ``get_duckdb_connection`` loads spatial once per process either way) and
+    installs/loads the ``iceberg`` extension, matching what
+    ``write_iceberg_table`` does for the write side.
+    """
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        target = sql_literal(str(metadata_path))
+        count = (
+            con.sql(f"SELECT count(*) AS n FROM iceberg_scan({target})")
+            .arrow()
+            .read_all()
+            .to_pydict()["n"][0]
+        )
+        column_types = dict(describe_query(con, f"SELECT * FROM iceberg_scan({target})"))
+        return count, column_types["geometry"]
+    finally:
+        con.close()
+
+
+@requires_iceberg_v3
+def test_relocate_then_read_from_new_path(tmp_path):
+    """A relocated table reads back correctly from its new root after the old one is gone.
+
+    Writes locally, copies the table to a second directory, relocates that
+    *copy's* paths to point at itself, then deletes the original -- the
+    actual "write locally, publish elsewhere" scenario ``--location`` exists
+    for. ``iceberg_scan`` over the new metadata.json must return every row,
+    with the geometry column still typed ``GEOMETRY``.
+    """
+    pytest.importorskip("fastavro")
+    source_dir = tmp_path / "source"
+    moved_dir = tmp_path / "moved"
+
+    write_iceberg_table(str(PLACES_PARQUET), str(source_dir))
+    shutil.copytree(source_dir, moved_dir)
+
+    new_root = f"file://{moved_dir.as_posix()}"
+    relocate_iceberg_table(str(moved_dir), new_root)
+
+    shutil.rmtree(source_dir)  # the old root must be unreachable
+
+    metadata_files = list((moved_dir / "metadata").glob("*.metadata.json"))
+    assert len(metadata_files) == 1
+
+    count, geometry_type = _iceberg_scan_summary(metadata_files[0])
+    assert count == 766
+    assert "GEOMETRY" in geometry_type.upper()
+
+
+@requires_iceberg_v3
+def test_relocate_rewrites_all_path_carriers(tmp_path):
+    """No old-prefix bytes survive in metadata.json or any decoded Avro record."""
+    fastavro = pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+
+    old_root = f"file://{table_dir.as_posix()}"
+    new_root = "https://data.source.coop/acct/repo/table"
+
+    relocate_iceberg_table(str(table_dir), new_root)
+
+    metadata_files = list((table_dir / "metadata").glob("*.metadata.json"))
+    metadata_text = metadata_files[0].read_text(encoding="utf-8")
+    assert old_root not in metadata_text
+    assert new_root in metadata_text
+
+    avro_files = sorted((table_dir / "metadata").glob("*.avro"))
+    assert avro_files
+    for avro_path in avro_files:
+        with open(avro_path, "rb") as fh:
+            records = list(fastavro.reader(fh))
+        dumped = json.dumps(records, default=str)
+        assert old_root not in dumped
+        assert new_root in dumped
+
+
+@requires_iceberg_v3
+def test_relocate_preserves_avro_metadata_and_codec(tmp_path):
+    """Writer schema, Iceberg header-metadata keys/values, and the deflate codec all survive."""
+    fastavro = pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+
+    avro_files = sorted((table_dir / "metadata").glob("*.avro"))
+    assert avro_files
+
+    def read_identity(path):
+        with open(path, "rb") as fh:
+            reader = fastavro.reader(fh)
+            schema = reader.writer_schema
+            metadata = {
+                key: val
+                for key, val in reader.metadata.items()
+                if key not in ("avro.schema", "avro.codec")
+            }
+            codec = reader.codec
+            list(reader)  # drain
+        return schema, metadata, codec
+
+    before = {path.name: read_identity(path) for path in avro_files}
+
+    relocate_iceberg_table(str(table_dir), "https://example.test/relocated/table")
+
+    for path in avro_files:
+        schema, metadata, codec = read_identity(path)
+        before_schema, before_metadata, before_codec = before[path.name]
+        assert schema == before_schema
+        assert metadata == before_metadata
+        assert codec == before_codec == "deflate"
+
+
+def test_relocate_prefix_substring_safety(tmp_path):
+    """A URI that merely *contains* the old root as a substring must not be rewritten.
+
+    Guards the exact-prefix, segment-aware match: relocating
+    ``file:///tmp/x`` must not touch ``file:///tmp/xyz/...`` just because the
+    former is a string-prefix of the latter. Builds its own metadata.json
+    rather than a real Iceberg write, so this runs on every DuckDB version --
+    no ``requires_iceberg_v3`` skip needed.
+    """
+    pytest.importorskip("fastavro")
+    old_root = "file:///tmp/x"
+    new_root = "https://host/a"
+    table_dir = tmp_path / "table"
+    metadata_dir = table_dir / "metadata"
+    metadata_dir.mkdir(parents=True)
+    metadata_path = metadata_dir / "v1.metadata.json"
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "location": old_root,
+                "snapshots": [{"manifest-list": f"{old_root}/metadata/snap.avro"}],
+                # Substring collision, not a path segment: must be left alone.
+                "decoy": f"{old_root}yz/metadata/other.avro",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    relocate_iceberg_table(str(table_dir), new_root)
+
+    rewritten = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert rewritten["location"] == new_root
+    assert rewritten["snapshots"][0]["manifest-list"] == f"{new_root}/metadata/snap.avro"
+    assert rewritten["decoy"] == f"{old_root}yz/metadata/other.avro"
+
+
+@requires_iceberg_v3
+def test_relocate_twice(tmp_path):
+    """Relocating twice to the same destination is a no-op, not a corrupting double-rewrite.
+
+    Covers both the identical-string rerun and a rerun whose ``new_root``
+    merely spells the same destination with a trailing slash -- both must
+    leave the table's metadata.json byte-for-byte unchanged.
+    """
+    pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+
+    new_root = "https://example.test/relocated/table"
+    relocate_iceberg_table(str(table_dir), new_root)
+
+    metadata_files = list((table_dir / "metadata").glob("*.metadata.json"))
+    assert len(metadata_files) == 1
+    after_first = metadata_files[0].read_text(encoding="utf-8")
+    assert json.loads(after_first)["location"] == new_root
+
+    relocate_iceberg_table(str(table_dir), new_root)
+    assert metadata_files[0].read_text(encoding="utf-8") == after_first
+
+    relocate_iceberg_table(str(table_dir), new_root + "/")  # trailing-slash spelling: still a no-op
+    assert metadata_files[0].read_text(encoding="utf-8") == after_first

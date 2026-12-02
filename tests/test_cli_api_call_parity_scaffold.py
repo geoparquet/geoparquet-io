@@ -1718,7 +1718,10 @@ CASES: list[ParityCase] = [
             write_iceberg_table,
             lambda c: ops.convert_to_iceberg(c.convert_input, c.scratch("parity-ops-table")),
         ),
-        normalize={"overwrite": ("overwrite", "overwrite")},
+        normalize={
+            "overwrite": ("overwrite", "overwrite"),
+            "location": ("location", "location"),
+        },
     ),
     ParityCase(
         id="extract bigquery",

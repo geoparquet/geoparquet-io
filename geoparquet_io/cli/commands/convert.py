@@ -951,6 +951,17 @@ def convert_shapefile(
 @click.argument("input_file")
 @click.argument("output_dir")
 @overwrite_option
+@click.option(
+    "--location",
+    default=None,
+    help=(
+        "Rewrite every absolute path the write baked into OUTPUT_DIR "
+        "(metadata.json, the manifest-list and manifest Avro) to point at "
+        "this URL/path instead, e.g. https://data.source.coop/acct/repo/table. "
+        "Run once, right after the local write, before uploading OUTPUT_DIR "
+        "to its real home."
+    ),
+)
 @verbose_option
 @click.pass_context
 def convert_iceberg(
@@ -958,6 +969,7 @@ def convert_iceberg(
     input_file,
     output_dir,
     overwrite,
+    location,
     verbose,
 ):
     """
@@ -983,8 +995,14 @@ def convert_iceberg(
 
       # Replace an existing table directory
       gpio convert iceberg data.parquet table_dir/ --overwrite
+
+      # Rewrite the table's paths to its eventual published URL
+      gpio convert iceberg data.parquet table_dir/ \\
+          --location https://data.source.coop/acct/repo/table
     """
     configure_verbose(verbose)
 
     with activate_remote(ctx):
-        write_iceberg_table(input_file, output_dir, overwrite=overwrite, verbose=verbose)
+        write_iceberg_table(
+            input_file, output_dir, overwrite=overwrite, verbose=verbose, location=location
+        )

@@ -127,7 +127,17 @@
 # refusal every sibling convert/partition command gives; one CLI test pins
 # the message, version-independent (the glob check runs in `make_context`,
 # before `write_iceberg_table` is ever reached).
-max_collected = 15087
+# +6 (Iceberg output Task 4, `--location` relocation): five
+# `relocate_iceberg_table` cases in `tests/test_iceberg.py` (relocate-then-
+# read-from-a-new-path with the original deleted, every path carrier
+# rewritten with none of the old root left behind, Avro writer-schema/
+# header-metadata/codec preservation, exact-prefix segment-aware substring
+# safety -- the one case needing no real write, so it is not runtime-skipped
+# -- and relocate-twice as a no-op including a trailing-slash rerun), plus
+# one CLI test proving `--location` reaches `write_iceberg_table`. All but
+# the substring-safety case are runtime-skipped on a duckdb 1.5.x leg (they
+# need a real written table).
+max_collected = 15093
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

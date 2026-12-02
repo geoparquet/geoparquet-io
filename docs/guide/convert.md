@@ -389,6 +389,32 @@ the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
     ops.convert_to_iceberg('data.parquet', 'table_dir/', overwrite=True)
     ```
 
+DuckDB's writer bakes the write-time directory in as absolute `file://`
+paths, in `metadata.json` and inside the manifest-list and manifest Avro
+files -- so a table copied or uploaded to a new home is unreadable until
+those paths are rewritten to match. `--location URL` does that rewrite in
+place, immediately after the write: run it once the local table is
+finished, then publish `OUTPUT_DIR` to `URL` (e.g. with `gpio publish
+upload`), and it reads back via `iceberg_scan('<url>/metadata/<uuid>.metadata.json')`.
+
+=== "CLI"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
+    gpio convert iceberg data.parquet table_dir/ \
+        --location https://data.source.coop/acct/repo/table
+    ```
+
+=== "Python"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```python
+    ops.convert_to_iceberg(
+        'data.parquet', 'table_dir/',
+        location='https://data.source.coop/acct/repo/table',
+    )
+    ```
+
 !!! tip "Sort first for spatially ordered data files"
     `gpio convert iceberg` writes the input through as a single data file in
     its existing row order. Run `gpio sort hilbert` first so the table's one

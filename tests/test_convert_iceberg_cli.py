@@ -9,6 +9,8 @@ traceback.
 
 from __future__ import annotations
 
+import json
+
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
@@ -26,6 +28,30 @@ def test_writes_a_table(places_test_file, tmp_path):
     assert result.exit_code == 0, result.output
     assert (output_dir / "metadata" / "version-hint.text").exists()
     assert list((output_dir / "data").glob("*.parquet"))
+
+
+@requires_iceberg_v3
+def test_location_relocates_the_written_table(places_test_file, tmp_path):
+    """``--location`` reaches ``write_iceberg_table`` and relocates the fresh table.
+
+    The relocation mechanics themselves (prefix safety, Avro re-emission,
+    no-op rerun) are pinned in ``tests/test_iceberg.py`` against
+    ``relocate_iceberg_table`` directly; this only proves the CLI option is
+    wired through to it.
+    """
+    output_dir = tmp_path / "table"
+    new_root = "https://data.source.coop/acct/repo/table"
+
+    result = CliRunner().invoke(
+        cli,
+        ["convert", "iceberg", places_test_file, str(output_dir), "--location", new_root],
+    )
+
+    assert result.exit_code == 0, result.output
+    metadata_files = list((output_dir / "metadata").glob("*.metadata.json"))
+    assert len(metadata_files) == 1
+    metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
+    assert metadata["location"] == new_root
 
 
 @requires_iceberg_v3

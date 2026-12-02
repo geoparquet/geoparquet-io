@@ -71,7 +71,13 @@ DOCS_ROOT = GUIDE_DIR.parent
 # `tests/test_convert_iceberg_cli.py` and `tests/test_iceberg.py` already pin
 # with a fake and a real DuckDB 2.0.1; the docs harness has no matching
 # version-gated skip.
-MAX_SKIPPED_BLOCKS = 259
+# 259 -> 261: the `--location` CLI/Python pair in convert.md (Iceberg output,
+# Task 4). Same reason as the pair above: both run `gpio convert iceberg`,
+# which needs DuckDB >= 2.0; `tests/test_iceberg.py`'s
+# `test_relocate_then_read_from_new_path` and
+# `test_convert_iceberg_cli.py::test_location_relocates_the_written_table`
+# already run it for real under a pinned DuckDB 2.0.1.
+MAX_SKIPPED_BLOCKS = 261
 MIN_EXECUTED_BLOCKS = 217
 
 #: Looks like a command rather than prose or sample output.

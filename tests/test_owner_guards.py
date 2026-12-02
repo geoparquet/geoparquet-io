@@ -85,7 +85,7 @@ EXPECTED_COUNTS = {
     "G1.retry_status_sets": 2,
     "G1.retry_after": 0,
     "G1.retry_wrappers": 0,
-    "G1.json_dumps": 20,
+    "G1.json_dumps": 21,
     "G1.parquet_metadata": 0,
     "G1.row_group_policy": 1,
     "G1.scheme_test": 0,

@@ -5210,6 +5210,22 @@
        "type": "text"
       },
       {
+       "default": "None",
+       "hidden": false,
+       "is_flag": false,
+       "metavar": null,
+       "multiple": false,
+       "name": "location",
+       "nargs": 1,
+       "opts": [
+        "--location"
+       ],
+       "param_type": "Option",
+       "required": false,
+       "secondary_opts": [],
+       "type": "text"
+      },
+      {
        "default": "<unset>",
        "hidden": false,
        "is_flag": false,
