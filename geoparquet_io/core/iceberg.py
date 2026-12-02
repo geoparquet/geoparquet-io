@@ -18,9 +18,6 @@ happened, so :func:`require_iceberg_write_support` gates on
 
 from __future__ import annotations
 
-import shutil
-from pathlib import Path
-
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     duckdb_capabilities,
@@ -28,14 +25,14 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
 )
 from geoparquet_io.core.exceptions import GeoParquetError
-from geoparquet_io.core.file_utils import handle_output_overwrite
+from geoparquet_io.core.file_utils import clear_existing_output_dir, handle_output_overwrite
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
     require_geometry_column,
 )
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.memory_limits import scoped_write_memory_limit
-from geoparquet_io.core.remote import is_remote_url, needs_httpfs
+from geoparquet_io.core.remote import needs_httpfs
 
 __all__ = ["require_iceberg_write_support", "write_iceberg_table"]
 
@@ -92,26 +89,6 @@ def require_iceberg_write_support(con) -> None:
     """
     _require_duckdb_v2()
     _load_iceberg_extension(con)
-
-
-def _clear_existing_table_dir(output_dir: str, overwrite: bool) -> None:
-    """Remove a pre-existing local Iceberg table directory before a fresh write.
-
-    :func:`~geoparquet_io.core.file_utils.handle_output_overwrite` only
-    validates *permission* to overwrite -- it is file-only, and never deletes
-    anything. DuckDB's iceberg COPY has no append mode and no in-place
-    replace: writing into a directory that already holds a table's
-    ``data/``/``metadata/`` files would leave two snapshots' worth of files
-    behind, with only the newest named by the fresh ``version-hint.text``
-    (plan "Hands-on results": "No append -- a second COPY to the same
-    location errors"). A remote output directory is left alone; gpio has no
-    delete-tree primitive for one.
-    """
-    if is_remote_url(output_dir):
-        return
-    path = Path(output_dir)
-    if overwrite and path.exists():
-        shutil.rmtree(path)
 
 
 def write_iceberg_table(
@@ -172,7 +149,7 @@ def write_iceberg_table(
 
         # Every refusal above has passed: only now is it safe to clear a
         # pre-existing table directory (overwrite=True) before the write.
-        _clear_existing_table_dir(output_dir, overwrite)
+        clear_existing_output_dir(output_dir, overwrite)
 
         copy_sql = (
             f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "

@@ -435,6 +435,35 @@ def handle_output_overwrite(
         raise output_exists_error(output_path, flag)
 
 
+def clear_existing_output_dir(output_path: str, overwrite: bool) -> None:
+    """Remove a pre-existing local output directory for a writer with no resume or in-place replace.
+
+    :func:`handle_output_overwrite` only validates *permission* to
+    overwrite -- it is file-only and never deletes anything; a single-file
+    output is instead replaced by the writer itself, typically through
+    :func:`atomic_write`. A directory-shaped external writer that owns its
+    own tree and has no append or in-place-replace mode (DuckDB's Iceberg
+    COPY is the first caller) needs its target cleared first, or a second
+    write leaves two generations' worth of files behind with only the
+    newest named by whatever manifest the writer re-emits.
+
+    Call this only once every refusal the caller has already passed --
+    ``handle_output_overwrite`` itself, plus anything specific to the
+    writer (a version gate, a missing-geometry or non-planar-input refusal)
+    -- so an ``overwrite=True`` run that ultimately refuses leaves what was
+    there exactly as it was, matching this function's own caller contract
+    and the one ``handle_output_overwrite`` documents above.
+
+    A remote ``output_path`` is left alone: gpio has no delete-tree
+    primitive for one.
+    """
+    if is_remote_url(output_path):
+        return
+    path = Path(output_path)
+    if overwrite and path.exists():
+        shutil.rmtree(path)
+
+
 #: Seconds to wait before each further attempt at an unlink Windows refused.
 _UNLINK_WAITS = (0.1, 0.2, 0.3)
 
