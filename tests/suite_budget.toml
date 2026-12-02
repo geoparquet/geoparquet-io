@@ -111,7 +111,12 @@
 # +2: the combined bbox and sort fix asks the batch rule (judged and withheld).
 # +2 (Iceberg output Task 1): the duckdb < 2.0 version-gate refusal and the
 # real-write fast-lane case (runtime-skipped on a duckdb 1.5.x leg).
-max_collected = 15071
+# +9 (Iceberg output Task 2): manifest-bounds decode, projected-CRS carry,
+# the written data file's own spec-check pass, the spherical-edges and
+# no-geometry refusals, the existing-table-without-overwrite refusal, its
+# overwrite-replaces positive counterpart, and multi-geometry typing -- all
+# runtime-skipped on a duckdb 1.5.x leg except the three pure refusals.
+max_collected = 15080
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
