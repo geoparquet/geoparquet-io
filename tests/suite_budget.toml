@@ -122,7 +122,12 @@
 # refusals (both version-independent), the new "convert iceberg" call-parity
 # case (CLI vs. `ops.convert_to_iceberg`), and the generic per-leaf --help
 # render test picking up the new command.
-max_collected = 15086
+# +1 (Iceberg output Task 3 review fix): `convert iceberg` moved to
+# `cls=SingleFileCommand` so a shell-expanded glob gets the same friendly
+# refusal every sibling convert/partition command gives; one CLI test pins
+# the message, version-independent (the glob check runs in `make_context`,
+# before `write_iceberg_table` is ever reached).
+max_collected = 15087
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

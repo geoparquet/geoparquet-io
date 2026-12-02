@@ -5189,7 +5189,7 @@
      ]
     },
     "iceberg": {
-     "class": "Command",
+     "class": "SingleFileCommand",
      "hidden": false,
      "kind": "command",
      "params": [

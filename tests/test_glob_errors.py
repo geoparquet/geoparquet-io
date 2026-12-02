@@ -147,6 +147,34 @@ class TestSingleFileCommand:
         assert 'gpio extract "path/*.parquet"' in result.output
         assert "gpio partition admin consolidated.parquet" in result.output
 
+    def test_convert_iceberg_shell_expanded_glob_error(self):
+        """Test convert iceberg shows helpful error suggesting gpio extract.
+
+        Directory-output like `partition admin` above: OUTPUT_DIR is the
+        second positional and never ends in `.parquet`, so it does not count
+        toward the >2 threshold and the message still reports exactly the
+        input files. Never reaches `write_iceberg_table` -- the glob check
+        runs in `make_context`, before the command body -- so this needs no
+        DuckDB >= 2.0.
+        """
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "convert",
+                "iceberg",
+                "file1.parquet",
+                "file2.parquet",
+                "file3.parquet",
+                "table_dir",
+            ],
+        )
+        assert result.exit_code != 0
+        assert "Received 3 parquet files" in result.output
+        assert "The 'convert iceberg' command requires a single file" in result.output
+        assert 'gpio extract "path/*.parquet"' in result.output
+        assert "gpio convert iceberg consolidated.parquet" in result.output
+
 
 class TestTwoFilesNotTriggered:
     """Test that 2 parquet files (input + output) don't trigger the error."""

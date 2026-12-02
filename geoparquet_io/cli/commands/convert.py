@@ -947,7 +947,7 @@ def convert_shapefile(
         )
 
 
-@convert.command(name="iceberg")
+@convert.command(name="iceberg", cls=SingleFileCommand)
 @click.argument("input_file")
 @click.argument("output_dir")
 @overwrite_option
