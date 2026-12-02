@@ -137,7 +137,15 @@
 # one CLI test proving `--location` reaches `write_iceberg_table`. All but
 # the substring-safety case are runtime-skipped on a duckdb 1.5.x leg (they
 # need a real written table).
-max_collected = 15093
+# +2 (Iceberg output Task 4 review fix, retry-safety): a mid-relocation
+# failure case that monkeypatches the per-Avro-file helper to raise after
+# the first file, asserts metadata.json still names the old root, then
+# retries the identical call and asserts it completes (the test that
+# exercises the Avro-before-metadata.json ordering and atomic_write), and
+# one core-level `write_iceberg_table(..., location=...)` case covering the
+# keyword end to end (ops.convert_to_iceberg's pass-through needs no
+# separate test). Both runtime-skipped on a duckdb 1.5.x leg.
+max_collected = 15095
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

@@ -22,6 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from geoparquet_io.core import iceberg as iceberg_module
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_capabilities,
@@ -561,3 +562,101 @@ def test_relocate_twice(tmp_path):
 
     relocate_iceberg_table(str(table_dir), new_root + "/")  # trailing-slash spelling: still a no-op
     assert metadata_files[0].read_text(encoding="utf-8") == after_first
+
+
+@requires_iceberg_v3
+def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monkeypatch):
+    """A crash partway through the Avro loop must not leave a half-relocated table.
+
+    ``metadata.json`` is rewritten LAST, after every Avro file has already
+    been atomically replaced -- so when the Avro loop raises partway through,
+    ``metadata.json`` still names the old root. An identical retry of
+    ``relocate_iceberg_table`` must therefore see ``old_root != new_root``
+    and finish the job, rather than short-circuiting into the no-op check
+    over a table where one Avro file still carries the old root. Without the
+    reorder (metadata.json written first, as an earlier version of this
+    function did), the retry would have hit exactly that no-op and silently
+    left the table permanently broken.
+    """
+    pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    moved_dir = tmp_path / "moved"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+    new_root = f"file://{moved_dir.as_posix()}"
+
+    avro_files = sorted((table_dir / "metadata").glob("*.avro"))
+    assert len(avro_files) >= 2  # the manifest and the manifest-list
+
+    real_relocate_one = iceberg_module._relocate_avro_file
+    calls = {"n": 0}
+
+    def flaky(fastavro, avro_path, rewrite):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated crash mid-relocation")
+        return real_relocate_one(fastavro, avro_path, rewrite)
+
+    monkeypatch.setattr(iceberg_module, "_relocate_avro_file", flaky)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        relocate_iceberg_table(str(table_dir), new_root)
+    monkeypatch.undo()  # restore the real per-file helper for the retry below
+
+    metadata_files = list((table_dir / "metadata").glob("*.metadata.json"))
+    assert len(metadata_files) == 1
+    # The failed attempt must not have touched metadata.json at all.
+    assert json.loads(metadata_files[0].read_text(encoding="utf-8"))["location"] != new_root
+
+    relocate_iceberg_table(str(table_dir), new_root)  # the retry: must complete, not no-op
+
+    metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
+    assert metadata["location"] == new_root
+
+    # Physically publish to where the retried relocation now claims the
+    # table lives, then delete the original -- proves the retry finished the
+    # whole job (every Avro file too), not just metadata.json.
+    shutil.copytree(table_dir, moved_dir)
+    shutil.rmtree(table_dir)
+
+    moved_metadata_files = list((moved_dir / "metadata").glob("*.metadata.json"))
+    count, geometry_type = _iceberg_scan_summary(moved_metadata_files[0])
+    assert count == 766
+    assert "GEOMETRY" in geometry_type.upper()
+
+
+@requires_iceberg_v3
+def test_write_iceberg_table_location_relocates_at_write_time(tmp_path):
+    """``write_iceberg_table(..., location=...)`` bakes the eventual URL in at write time.
+
+    The relocation mechanics themselves (prefix safety, Avro re-emission,
+    retry-safety) are pinned by the ``relocate_iceberg_table`` tests above;
+    this is the one core-level proof that the ``location`` keyword actually
+    reaches it in a single ``write_iceberg_table`` call, and that the result
+    reads back correctly once physically published there -- mirroring
+    ``test_relocate_then_read_from_new_path``'s file-move proof, but through
+    this keyword rather than a separate ``relocate_iceberg_table`` call. The
+    CLI test (``test_convert_iceberg_cli.py::
+    test_location_relocates_the_written_table``) only proves ``--location``
+    reaches this same keyword, so this also covers
+    ``ops.convert_to_iceberg``'s thin pass-through without a separate test.
+    """
+    output_dir = tmp_path / "written"
+    published_dir = tmp_path / "published"
+    new_root = f"file://{published_dir.as_posix()}"
+
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir), location=new_root)
+
+    metadata_files = list((output_dir / "metadata").glob("*.metadata.json"))
+    assert len(metadata_files) == 1
+    assert json.loads(metadata_files[0].read_text(encoding="utf-8"))["location"] == new_root
+
+    # Physically publish: copy the written directory's bytes to where its own
+    # metadata now claims to live, then delete the original -- the actual
+    # "write locally, then upload" workflow `location`/`--location` exists for.
+    shutil.copytree(output_dir, published_dir)
+    shutil.rmtree(output_dir)
+
+    published_metadata_files = list((published_dir / "metadata").glob("*.metadata.json"))
+    assert len(published_metadata_files) == 1
+    count, geometry_type = _iceberg_scan_summary(published_metadata_files[0])
+    assert count == 766
+    assert "GEOMETRY" in geometry_type.upper()

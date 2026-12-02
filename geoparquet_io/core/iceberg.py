@@ -19,7 +19,9 @@ happened, so :func:`require_iceberg_write_support` gates on
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
@@ -28,7 +30,11 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
 )
 from geoparquet_io.core.exceptions import GeoParquetError
-from geoparquet_io.core.file_utils import clear_existing_output_dir, handle_output_overwrite
+from geoparquet_io.core.file_utils import (
+    atomic_write,
+    clear_existing_output_dir,
+    handle_output_overwrite,
+)
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
     require_geometry_column,
@@ -204,14 +210,30 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
     if ``metadata.json``'s ``location`` already equals the (trailing-slash
     normalized) ``new_root``, the table is returned untouched -- the
     friendlier half of "no-op or a clean error" for a caller that reruns a
-    publish step.
+    publish step. That same no-op check is also what makes a *partial*
+    failure retry-safe: every Avro file is rewritten (each through
+    :func:`~geoparquet_io.core.file_utils.atomic_write`, so a crash mid-write
+    of any one file leaves that file exactly as it was) **before**
+    ``metadata.json`` -- the file the no-op check reads -- is touched, and
+    ``metadata.json`` itself is rewritten through ``atomic_write`` too. So if
+    this raises partway through the Avro loop, ``metadata.json`` still names
+    the *old* root; an identical retry re-reads that old root (never short-
+    circuits into the no-op) and finishes the job, re-processing every Avro
+    file -- including ones already switched to ``new_root`` by the failed
+    attempt, which is itself a no-op per file (their strings no longer start
+    with ``old_root``).
 
     Avro re-emission preserves the exact writer schema
     (``fastavro.reader.writer_schema``), every Iceberg-defined header
     metadata key (``schema``, ``schema-id``, ``partition-spec``,
     ``format-version``, and friends -- everything except the
     ``avro.schema``/``avro.codec`` pair ``fastavro.writer`` regenerates from
-    the ``schema``/``codec`` arguments) and the deflate codec.
+    the ``schema``/``codec`` arguments) and the deflate codec. It does not
+    update ``manifest_length``/``file_size_in_bytes`` inside the
+    manifest-list's own record of each manifest -- unchanged from the
+    pre-relocation byte count, which no reader this was verified against
+    (DuckDB's ``iceberg_scan``) validates, matching the proven research-spike
+    reference this follows.
 
     Args:
         table_dir: The table's root directory (a local path), holding
@@ -266,18 +288,43 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
             return [rewrite(val) for val in value]
         return value
 
-    metadata_path.write_text(json.dumps(rewrite(metadata)), encoding="utf-8")
-
+    # Avro files first, metadata.json LAST: metadata.json's `location` is the
+    # field the no-op check above reads, so it must be the last thing this
+    # function touches. A crash here leaves it still naming old_root, and a
+    # retry of this same call re-processes every Avro file -- including ones
+    # a failed attempt already switched to new_root, which is a no-op for
+    # each of those (see the docstring).
     for avro_path in sorted(metadata_dir.glob("*.avro")):
-        with open(avro_path, "rb") as in_fh:
-            reader = fastavro.reader(in_fh)
-            schema = reader.writer_schema
-            header_metadata = {
-                key: val
-                for key, val in reader.metadata.items()
-                if key not in ("avro.schema", "avro.codec")
-            }
-            codec = reader.codec
-            records = [rewrite(record) for record in reader]
-        with open(avro_path, "wb") as out_fh:
+        _relocate_avro_file(fastavro, avro_path, rewrite)
+
+    with atomic_write(str(metadata_path), suffix=".json") as staged:
+        Path(staged).write_text(json.dumps(rewrite(metadata)), encoding="utf-8")
+
+
+def _relocate_avro_file(
+    fastavro: ModuleType, avro_path: Path, rewrite: Callable[[object], object]
+) -> None:
+    """Rewrite one manifest/manifest-list Avro file's path fields, atomically.
+
+    Split out of :func:`relocate_iceberg_table` so a test can monkeypatch
+    this one call to simulate a crash after some files and before others,
+    pinning the retry contract described there. Reads and decodes the whole
+    file before opening anything for writing (closing the reader first), so
+    no handle on *avro_path* stays open across the replace -- the same
+    discipline :func:`~geoparquet_io.core.file_utils.atomic_write` requires
+    on Windows.
+    """
+    with open(avro_path, "rb") as in_fh:
+        reader = fastavro.reader(in_fh)
+        schema = reader.writer_schema
+        header_metadata = {
+            key: val
+            for key, val in reader.metadata.items()
+            if key not in ("avro.schema", "avro.codec")
+        }
+        codec = reader.codec
+        records = [rewrite(record) for record in reader]
+
+    with atomic_write(str(avro_path), suffix=".avro") as staged:
+        with open(staged, "wb") as out_fh:
             fastavro.writer(out_fh, schema, records, codec=codec, metadata=header_metadata)
