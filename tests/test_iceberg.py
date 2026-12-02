@@ -55,6 +55,31 @@ def test_refuses_duckdb_1_5(tmp_path):
     assert not output_dir.exists()
 
 
+def test_overwrite_preserves_existing_output_on_refusal(tmp_path):
+    """``overwrite=True`` must not delete an existing table before a refusal fires.
+
+    ``_clear_existing_table_dir`` only runs after every cheaper refusal (the
+    version gate, the geometry-column check, the planar-edges check) has
+    already passed. Deleting first and refusing second would silently
+    destroy a working table and write nothing in its place -- the exact
+    contract ``handle_output_overwrite`` documents ("Existing outputs remain
+    in place until the writer replaces them on success"). The version gate
+    is the cheapest refusal to force deterministically, so it stands in here
+    for "any pre-write refusal".
+    """
+    output_dir = tmp_path / "table"
+    output_dir.mkdir()
+    sentinel = output_dir / "sentinel.txt"
+    sentinel.write_text("keep me")
+
+    with pretend_duckdb_version("1.5.6"):
+        with pytest.raises(GeoParquetError, match=r"(?i)duckdb.*(>=|at least)\s*2\.0"):
+            write_iceberg_table(str(PLACES_PARQUET), str(output_dir), overwrite=True)
+
+    assert sentinel.exists()
+    assert sentinel.read_text() == "keep me"
+
+
 @requires_iceberg_v3
 def test_writes_v3_table_locally(tmp_path):
     """A places fixture becomes a static Iceberg v3 table with typed geometry."""
