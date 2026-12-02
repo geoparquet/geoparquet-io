@@ -69,7 +69,7 @@ geoparquet_io/
 | `gpio add` | a5, admin-divisions, bbox, bbox-metadata, geometry-metrics, h3, kdtree, quadkey, s2, stac-metadata | Commands for enhancing GeoParquet files in various ways |
 | `gpio benchmark` | compare, explain, report, suite | Benchmark GeoParquet performance |
 | `gpio check` | all, bbox, compression, optimization, row-group, spatial, spec, stac | Check GeoParquet files for best practices |
-| `gpio convert` | csv, flatgeobuf, geojson, geopackage, geoparquet, reproject, shapefile | Convert between formats and coordinate systems |
+| `gpio convert` | csv, flatgeobuf, geojson, geopackage, geoparquet, iceberg, reproject, shapefile | Convert between formats and coordinate systems |
 | `gpio extract` | arcgis, bigquery, carto, geoparquet, wfs | Extract data from files and services to GeoParquet |
 | `gpio inspect` | head, layers, meta, stats, summary, tail | Inspect GeoParquet files and show metadata, previews, or statistics |
 | `gpio partition` | a5, admin, h3, kdtree, quadkey, s2, string | Commands for partitioning GeoParquet files |

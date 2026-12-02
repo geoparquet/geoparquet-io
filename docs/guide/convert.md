@@ -108,6 +108,12 @@ Auto-detected from output file extension:
 - **Shapefile** (.shp) - Legacy ESRI format
 - **GeoJSON** (.geojson, .json) - Web-friendly JSON format
 
+Reached by explicit subcommand only, since its output is a directory rather
+than a file with a detectable extension:
+
+- **Apache Iceberg** (`gpio convert iceberg INPUT OUTPUT_DIR`) - Catalog-free
+  Iceberg v3 table, see [Apache Iceberg Output](#apache-iceberg-output)
+
 ## Converting FROM GeoParquet
 
 Convert GeoParquet to other formats with automatic format detection:
@@ -337,6 +343,63 @@ All formats support cloud destinations via upload:
     ```python
     # Upload to cloud
     gpio.upload('local.gpkg', 's3://bucket/output.gpkg')
+    ```
+
+## Apache Iceberg Output
+
+`gpio convert iceberg` writes a GeoParquet file as a catalog-free Apache
+Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`,
+including `metadata/version-hint.text`) that any Iceberg reader can open
+directly -- no catalog service involved. DuckDB's own `iceberg_scan('<dir>')`
+reads it straight back.
+
+!!! warning "Requires DuckDB >= 2.0"
+    `gpio convert iceberg` refuses outright on DuckDB < 2.0. DuckDB 1.5.x
+    silently drops the Iceberg format-version-3 write option and produces a
+    corrupt, spec-invalid table instead of raising, so the version floor is
+    checked and enforced before any write is attempted -- never discovered
+    after the fact.
+
+Every run writes one complete table with a single snapshot into a fresh
+`OUTPUT_DIR`: there is no append and no in-place update, so converting again
+needs `--overwrite` (same refusal as every other gpio write). The source
+geometry column becomes a native Iceberg `geometry(<crs>)` schema field, with
+the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
+`geometry(EPSG:5070)`, and so on.
+
+=== "CLI"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
+    gpio convert iceberg data.parquet table_dir/
+
+    # Replace an existing table directory
+    gpio convert iceberg data.parquet table_dir/ --overwrite
+    ```
+
+=== "Python"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```python
+    from geoparquet_io.api import ops
+
+    ops.convert_to_iceberg('data.parquet', 'table_dir/')
+
+    # Replace an existing table directory
+    ops.convert_to_iceberg('data.parquet', 'table_dir/', overwrite=True)
+    ```
+
+!!! tip "Sort first for spatially ordered data files"
+    `gpio convert iceberg` writes the input through as a single data file in
+    its existing row order. Run `gpio sort hilbert` first so the table's one
+    data file is itself spatially clustered -- the same ordering gpio's own
+    bbox-pruned reads rely on, and the one the Iceberg manifest's geometry
+    bounds describe either way:
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
+    gpio sort hilbert data.parquet sorted.parquet
+    gpio convert iceberg sorted.parquet table_dir/
     ```
 
 ## Multi-Layer Formats

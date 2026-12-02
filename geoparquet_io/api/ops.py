@@ -39,6 +39,7 @@ from geoparquet_io.core.file_utils import scratch_path as _scratch_path
 from geoparquet_io.core.file_utils import unlink_released_file as _unlink_released_file
 from geoparquet_io.core.hilbert_order import hilbert_order_table
 from geoparquet_io.core.http_retry import DEFAULT_TIMEOUT
+from geoparquet_io.core.iceberg import write_iceberg_table
 from geoparquet_io.core.process.aggregate.grid_common import BUCKET_POINT_GEOMETRY
 from geoparquet_io.core.reproject import reproject_table
 from geoparquet_io.core.sort_by_column import sort_by_column_table
@@ -3325,3 +3326,46 @@ def contour(
         max_column=max_column,
         verbose=verbose,
     )
+
+
+def convert_to_iceberg(
+    input_path: str | Path,
+    output_dir: str | Path,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """
+    Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
+
+    Function form of `gpio convert iceberg`. Unlike most of this module, it
+    takes a path rather than a `pyarrow.Table`: Iceberg output is a table
+    *directory* (`data/` + `metadata/`), not a single table a caller could
+    hold in memory, the same reason `sub_partition_by_*` takes a directory
+    instead of a table.
+
+    Requires DuckDB >= 2.0. DuckDB 1.5.x silently drops the Iceberg
+    format-version-3 COPY option and writes a corrupt, spec-invalid table
+    instead of refusing, so this refuses outright on an older DuckDB rather
+    than risk that write.
+
+    There is no append and no in-place update: every call writes one
+    complete table with one snapshot into a fresh `output_dir`.
+
+    Args:
+        input_path: A GeoParquet file (or glob/directory gpio can read) with
+            a resolvable geometry column
+        output_dir: The table's root directory; created fresh. Must not
+            already exist unless ``overwrite=True``
+        overwrite: Replace an existing ``output_dir`` (default: False)
+
+    Raises:
+        GeoParquetError: DuckDB is older than 2.0, ``output_dir`` already
+            exists and ``overwrite`` is not set, ``input_path`` has no
+            resolvable geometry column, or ``input_path`` declares
+            non-planar (geodesic/spherical) edges
+
+    Example:
+        >>> from geoparquet_io.api import ops
+        >>> ops.convert_to_iceberg('data.parquet', 'table_dir/')
+    """
+    write_iceberg_table(_path_str(input_path), _path_str(output_dir), overwrite=overwrite)

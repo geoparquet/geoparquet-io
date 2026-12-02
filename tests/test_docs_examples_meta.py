@@ -65,7 +65,13 @@ DOCS_ROOT = GUIDE_DIR.parent
 # names an AWS profile, an S3-compatible endpoint and a bucket, so it needs
 # cloud credentials; its Python twin is runnable, because building the value is
 # the half of the pair that has no store in it.
-MAX_SKIPPED_BLOCKS = 256
+# 256 -> 259: the "Apache Iceberg Output" CLI/Python pair and the "sort first"
+# tip in convert.md (Iceberg output, Task 3). All three run `gpio convert
+# iceberg`, which refuses outright on DuckDB < 2.0 -- the runtime floor
+# `tests/test_convert_iceberg_cli.py` and `tests/test_iceberg.py` already pin
+# with a fake and a real DuckDB 2.0.1; the docs harness has no matching
+# version-gated skip.
+MAX_SKIPPED_BLOCKS = 259
 MIN_EXECUTED_BLOCKS = 217
 
 #: Looks like a command rather than prose or sample output.

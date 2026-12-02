@@ -116,7 +116,13 @@
 # no-geometry refusals, the existing-table-without-overwrite refusal, its
 # overwrite-replaces positive counterpart, and multi-geometry typing -- all
 # runtime-skipped on a duckdb 1.5.x leg except the three pure refusals.
-max_collected = 15079
+# +7 (Iceberg output Task 3, `gpio convert iceberg` CLI + API): the CLI
+# happy-write and overwrite-replace cases (runtime-skipped on a duckdb 1.5.x
+# leg), the --help DuckDB-floor text, the existing-output and faked-1.5.x
+# refusals (both version-independent), the new "convert iceberg" call-parity
+# case (CLI vs. `ops.convert_to_iceberg`), and the generic per-leaf --help
+# render test picking up the new command.
+max_collected = 15086
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

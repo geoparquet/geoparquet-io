@@ -133,6 +133,7 @@ from geoparquet_io.core.add import quadkey as core_quadkey
 from geoparquet_io.core.add import s2 as core_s2
 from geoparquet_io.core.add import stac_metadata as core_stac_metadata
 from geoparquet_io.core.convert import convert_to_geoparquet
+from geoparquet_io.core.iceberg import write_iceberg_table
 from geoparquet_io.core.partition import admin_hierarchical as core_part_admin
 from geoparquet_io.core.partition import by_a5 as core_part_a5
 from geoparquet_io.core.partition import by_h3 as core_part_h3
@@ -1699,6 +1700,25 @@ CASES: list[ParityCase] = [
             "assume_crs84": ("assume_crs84", "assume_crs84"),
         },
         notes=("Cross-function: the CLI calls the file core, the API the table core.",),
+    ),
+    ParityCase(
+        id="convert iceberg",
+        cli=_cli(
+            "write_iceberg_table",
+            write_iceberg_table,
+            lambda c: ["convert", "iceberg", c.convert_input, c.scratch("parity-cli-table")],
+            module=cli_convert,
+        ),
+        # `convert_to_iceberg` has no `Table` twin: Iceberg output is a table
+        # *directory*, not a single in-memory table (the `sub_partition_by_*`
+        # shape, one command over). Both doors call `write_iceberg_table`
+        # directly on a path -- there is no table-centric core function here.
+        ops=_ops(
+            "write_iceberg_table",
+            write_iceberg_table,
+            lambda c: ops.convert_to_iceberg(c.convert_input, c.scratch("parity-ops-table")),
+        ),
+        normalize={"overwrite": ("overwrite", "overwrite")},
     ),
     ParityCase(
         id="extract bigquery",

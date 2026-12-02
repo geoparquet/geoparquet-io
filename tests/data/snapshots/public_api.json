@@ -33,6 +33,7 @@
     "convert_to_flatgeobuf",
     "convert_to_geojson",
     "convert_to_geopackage",
+    "convert_to_iceberg",
     "convert_to_shapefile",
     "create_overview_file",
     "create_overviews",
@@ -435,6 +436,7 @@
   ],
   "geoparquet_io.core.file_utils": [
     "atomic_write",
+    "clear_existing_output_dir",
     "copy_file",
     "get_all_parquet_files",
     "get_first_parquet_file",

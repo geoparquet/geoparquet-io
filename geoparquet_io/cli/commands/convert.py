@@ -34,6 +34,7 @@ from geoparquet_io.core.file_utils import (
     validate_parquet_extension,
 )
 from geoparquet_io.core.format_writers import EXTENSION_TO_FORMAT, default_output_name
+from geoparquet_io.core.iceberg import write_iceberg_table
 from geoparquet_io.core.logging_config import configure_verbose
 from geoparquet_io.core.reproject import reproject as reproject_core
 
@@ -944,3 +945,46 @@ def convert_shapefile(
             verbose=verbose,
             profile=remote.profile,
         )
+
+
+@convert.command(name="iceberg")
+@click.argument("input_file")
+@click.argument("output_dir")
+@overwrite_option
+@verbose_option
+@click.pass_context
+def convert_iceberg(
+    ctx,
+    input_file,
+    output_dir,
+    overwrite,
+    verbose,
+):
+    """
+    Convert GeoParquet to a catalog-free Apache Iceberg v3 table.
+
+    Requires DuckDB >= 2.0: DuckDB 1.5.x silently drops the Iceberg
+    format-version-3 COPY option and writes a corrupt, spec-invalid table
+    instead of refusing, so this command refuses outright on an older DuckDB
+    rather than risk that write.
+
+    OUTPUT_DIR is the table's root directory, created fresh; it must not
+    already exist unless --overwrite is given. There is no append and no
+    in-place update: every run writes one complete table with one snapshot.
+
+    \b
+    Examples:
+      # Write a fresh Iceberg table
+      gpio convert iceberg data.parquet table_dir/
+
+      # Spatially order the data file first (recommended)
+      gpio sort hilbert data.parquet sorted.parquet
+      gpio convert iceberg sorted.parquet table_dir/
+
+      # Replace an existing table directory
+      gpio convert iceberg data.parquet table_dir/ --overwrite
+    """
+    configure_verbose(verbose)
+
+    with activate_remote(ctx):
+        write_iceberg_table(input_file, output_dir, overwrite=overwrite, verbose=verbose)
