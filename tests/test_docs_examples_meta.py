@@ -77,7 +77,13 @@ DOCS_ROOT = GUIDE_DIR.parent
 # `test_relocate_then_read_from_new_path` and
 # `test_convert_iceberg_cli.py::test_location_relocates_the_written_table`
 # already run it for real under a pinned DuckDB 2.0.1.
-MAX_SKIPPED_BLOCKS = 261
+# 261 -> 262: the "File layout and compression" Python example in convert.md
+# (Iceberg output review). Its CLI twin replaces the old "sort first" tip's
+# single block rather than adding one, so the pair costs one net block; both
+# run `gpio convert iceberg`, which needs DuckDB >= 2.0 for the same reason as
+# every entry above, and `tests/test_iceberg.py` runs the real thing
+# (`test_target_file_size_splits_files_and_keeps_the_input_order`).
+MAX_SKIPPED_BLOCKS = 262
 MIN_EXECUTED_BLOCKS = 217
 
 #: Looks like a command rather than prose or sample output.

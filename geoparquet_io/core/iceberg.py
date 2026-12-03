@@ -23,13 +23,15 @@ from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
+from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     duckdb_capabilities,
     get_duckdb_connection,
+    sql_literal,
     sql_path,
 )
-from geoparquet_io.core.exceptions import GeoParquetError
+from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 from geoparquet_io.core.file_utils import (
     atomic_write,
     guard_input_not_inside_output_dir,
@@ -42,9 +44,11 @@ from geoparquet_io.core.geometry_detection import (
     require_geometry_column,
 )
 from geoparquet_io.core.geometry_repair import require_planar_export_file
+from geoparquet_io.core.logging_config import success, warn
 from geoparquet_io.core.memory_limits import scoped_write_memory_limit
 from geoparquet_io.core.optional_deps import require_fastavro
 from geoparquet_io.core.remote import is_remote_url, needs_httpfs
+from geoparquet_io.core.sizing import format_size, mb_to_bytes
 
 __all__ = ["relocate_iceberg_table", "require_iceberg_write_support", "write_iceberg_table"]
 
@@ -166,6 +170,133 @@ def _require_replaceable_output_dir(output_dir: str) -> None:
         )
 
 
+#: The Iceberg table properties gpio's own write options resolve to, and the
+#: only ones it sets. DuckDB applies a property it knows and silently records
+#: one it does not in ``metadata.json``'s ``properties`` -- no error, no
+#: effect -- so a misspelling here would be invisible except in the bytes.
+#: Verified against duckdb 2.0.1 on 2026-12-03: each of these four changes the
+#: written files, while ``COMPRESSION``, ``ROW_GROUP_SIZE``,
+#: ``ROW_GROUP_SIZE_BYTES``, ``FILE_SIZE_BYTES`` and ``TABLE_PROPERTIES`` --
+#: the spellings every other gpio COPY uses -- are accepted and ignored by
+#: ``FORMAT iceberg``, which is why this writer cannot share them.
+_CODEC_PROPERTY = "write.parquet.compression-codec"
+_CODEC_LEVEL_PROPERTY = "write.parquet.compression-level"
+_ROW_GROUP_BYTES_PROPERTY = "write.parquet.row-group-size-bytes"
+_TARGET_FILE_BYTES_PROPERTY = "write.target-file-size-bytes"
+
+
+def _size_bytes(size_mb: float | None, param_name: str) -> int | None:
+    """One positive size in bytes from a size in MB, or ``None`` when unset."""
+    if size_mb is None:
+        return None
+    if size_mb <= 0:
+        raise InvalidParameterError(param_name, f"must be positive, got {size_mb}")
+    return mb_to_bytes(size_mb)
+
+
+def _write_properties(
+    *,
+    compression: str | None,
+    compression_level: int | None,
+    row_group_size_mb: float | None,
+    target_file_size_mb: float | None,
+) -> dict[str, str]:
+    """The table properties one write sets, resolved through gpio's own owners.
+
+    The codec comes from :func:`~geoparquet_io.core.compression.resolve_codec`,
+    so an Iceberg table gets gpio's default (ZSTD 15) and gpio's validation
+    rather than DuckDB's Iceberg default of SNAPPY -- measured on real data,
+    the difference is a table 1.5x the size of its own source. The sizes are
+    stated in bytes because that is the only unit the Iceberg properties take:
+    there is no row-count equivalent (``write.parquet.row-group-size-rows`` is
+    accepted and ignored), which is why this command offers no
+    ``--row-group-size`` in rows the way every other gpio write command does.
+    """
+    codec = resolve_codec(compression, compression_level, context="write")
+    properties = {_CODEC_PROPERTY: codec.name.lower()}
+    if codec.level is not None and codec.name == "ZSTD":
+        # DuckDB's Iceberg writer takes a level for ZSTD only ("Compression
+        # level is only supported for the ZSTD compression codec"), while
+        # resolve_codec also resolves one for GZIP and BROTLI. Passing theirs
+        # is a hard BinderException, so the level is dropped for them and
+        # those codecs write at DuckDB's own default level.
+        properties[_CODEC_LEVEL_PROPERTY] = str(codec.level)
+    row_group_bytes = _size_bytes(row_group_size_mb, "row_group_size_mb")
+    if row_group_bytes is not None:
+        properties[_ROW_GROUP_BYTES_PROPERTY] = str(row_group_bytes)
+    target_file_bytes = _size_bytes(target_file_size_mb, "target_file_size_mb")
+    if target_file_bytes is not None:
+        properties[_TARGET_FILE_BYTES_PROPERTY] = str(target_file_bytes)
+    return properties
+
+
+def _current_schema_fields(metadata: dict) -> list[dict]:
+    """The fields of the schema ``metadata`` says is current (first one as a fallback)."""
+    schemas = [schema for schema in metadata.get("schemas") or [] if isinstance(schema, dict)]
+    if not schemas:
+        return []
+    current = metadata.get("current-schema-id")
+    chosen = next((s for s in schemas if s.get("schema-id") == current), schemas[0])
+    return [field for field in chosen.get("fields") or [] if isinstance(field, dict)]
+
+
+def _report_written_table(output_dir: str, location: str | None) -> None:
+    """One success line saying what was written, and a warning if nothing is typed as geometry.
+
+    A write with no summary is a write a mistyped ``location`` can go
+    unnoticed in, which is the whole reason this exists: the line names the
+    metadata.json a reader is pointed at, what is inside it, and -- when
+    ``location`` was given -- the root the paths were rewritten to, so the
+    URL is on screen to be checked.
+
+    The numbers are read from the table's own metadata.json (the snapshot
+    summary DuckDB wrote), never recomputed, and anything unreadable degrades
+    to the bare "created" line rather than failing a write that has already
+    succeeded.
+
+    The warning covers the one silent-wrong-output case found in review: a
+    zero-row input writes no data file, and DuckDB then types the geometry
+    column ``binary`` rather than ``geometry(...)``, so the table looks
+    ordinary while having lost the thing that made it spatial.
+    """
+    metadata_files = sorted((Path(output_dir) / "metadata").glob("*.metadata.json"))
+    try:
+        metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
+    except (IndexError, OSError, ValueError):
+        success(f"Created Iceberg v3 table: {output_dir}")
+        return
+
+    snapshots = [snap for snap in metadata.get("snapshots") or [] if isinstance(snap, dict)]
+    summary = (snapshots[-1].get("summary") or {}) if snapshots else {}
+    files = summary.get("total-data-files", "?")
+    written_bytes = summary.get("total-files-size")
+    facts = [
+        f"{summary.get('total-records', '?')} rows",
+        f"{files} data file{'' if files == '1' else 's'}",
+    ]
+    if written_bytes is not None and str(written_bytes).isdigit():
+        facts.append(format_size(int(written_bytes)))
+    geometry_types = sorted(
+        {
+            field["type"]
+            for field in _current_schema_fields(metadata)
+            if isinstance(field.get("type"), str) and field["type"].startswith("geometry(")
+        }
+    )
+    facts.extend(geometry_types)
+    if location is not None:
+        facts.append(f"paths rewritten to {location}")
+    success(f"Created Iceberg v3 table: {metadata_files[0]} ({', '.join(facts)})")
+
+    if not geometry_types:
+        warn(
+            f"{metadata_files[0].name} declares no geometry(...) column: DuckDB "
+            "types geometry as plain binary when it writes no data file, which "
+            "an input with no rows does. The table is readable but no longer "
+            "spatial -- check that the input had rows."
+        )
+
+
 def write_iceberg_table(
     input_path: str,
     output_dir: str,
@@ -173,6 +304,10 @@ def write_iceberg_table(
     overwrite: bool = False,
     verbose: bool = False,
     location: str | None = None,
+    compression: str | None = None,
+    compression_level: int | None = None,
+    row_group_size_mb: float | None = None,
+    target_file_size_mb: float | None = None,
 ) -> None:
     """Write ``input_path`` as a catalog-free, static Apache Iceberg v3 table.
 
@@ -222,6 +357,19 @@ def write_iceberg_table(
             has already passed.
         overwrite: Replace an existing ``output_dir``.
         verbose: Passed through to the write's memory-limit scope.
+        compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
+            LZ4, SNAPPY, UNCOMPRESSED); ``None`` writes gpio's default, ZSTD,
+            *not* DuckDB's Iceberg default of SNAPPY.
+        compression_level: Codec level; ``None`` takes the codec's gpio
+            default (ZSTD 15).
+        row_group_size_mb: Target row-group size in MB. ``None`` leaves
+            DuckDB's own default, which on a table written as one file is one
+            row group holding everything -- nothing a reader can prune. There
+            is no row-count form: the Iceberg property takes bytes only.
+        target_file_size_mb: Target size per data file in MB, which is what
+            splits the table into several. ``None`` writes one data file, so
+            the manifest holds one bounds entry for the whole table and a
+            spatial sort of the input buys no file-level pruning.
         location: If given, :func:`relocate_iceberg_table` is run against
             ``output_dir`` immediately after the write, rewriting every
             absolute path the write baked in to point at this URL/path
@@ -237,10 +385,23 @@ def write_iceberg_table(
             stays there.
         OptionalDependencyError: ``location`` was given and ``fastavro`` is
             not installed -- raised up front, before any side effect.
+        InvalidParameterError: An unknown codec or an out-of-range level
+            (:func:`~geoparquet_io.core.compression.resolve_codec`), or a
+            non-positive size.
     """
     _require_local_output_dir(output_dir)
     _reject_stdin_input(input_path, "Iceberg", "iceberg", "table_dir/")
     guard_input_not_inside_output_dir(input_path, output_dir)
+    # Resolved here, with the other refusals, rather than beside the COPY: a
+    # misspelled codec or a zero size is the cheapest thing to refuse, and
+    # refusing it after an overwrite had moved the previous table aside would
+    # be the one gratuitous risk in that path.
+    properties = _write_properties(
+        compression=compression,
+        compression_level=compression_level,
+        row_group_size_mb=row_group_size_mb,
+        target_file_size_mb=target_file_size_mb,
+    )
     if location is not None:
         # Before handle_output_overwrite and the COPY: relocation is the last
         # step, but its prerequisite is cheap and failing it after the write
@@ -262,9 +423,12 @@ def write_iceberg_table(
 
         _load_iceberg_extension(con)
 
+        property_clause = "".join(
+            f', "{key}" {sql_literal(value)}' for key, value in properties.items()
+        )
         copy_sql = (
             f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "
-            '(FORMAT iceberg, "format-version" 3)'
+            f'(FORMAT iceberg, "format-version" 3{property_clause})'
         )
         # Every refusal above has passed: only now is a pre-existing table
         # directory (overwrite=True) moved aside -- and it is only deleted
@@ -277,6 +441,8 @@ def write_iceberg_table(
 
     if location is not None:
         relocate_iceberg_table(output_dir, location)
+
+    _report_written_table(output_dir, location)
 
 
 def relocate_iceberg_table(table_dir: str, new_root: str) -> None:

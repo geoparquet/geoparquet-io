@@ -3334,6 +3334,10 @@ def convert_to_iceberg(
     *,
     overwrite: bool = False,
     location: str | None = None,
+    compression: str | None = None,
+    compression_level: int | None = None,
+    row_group_size_mb: float | None = None,
+    target_file_size_mb: float | None = None,
 ) -> None:
     """
     Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
@@ -3368,6 +3372,19 @@ def convert_to_iceberg(
             right after the local write, before uploading ``output_dir`` to
             its real home. Needs the ``iceberg`` extra (fastavro), checked
             before anything is written or replaced
+        compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
+            LZ4, SNAPPY, UNCOMPRESSED). None writes gpio's default, ZSTD --
+            not DuckDB's Iceberg default of SNAPPY
+        compression_level: Codec level; None takes the codec's gpio default
+            (ZSTD 15)
+        row_group_size_mb: Target row-group size in MB inside each data
+            file. None leaves DuckDB's own default, which on a single-file
+            table is one row group holding every row. There is no row-count
+            form: the Iceberg property takes bytes only
+        target_file_size_mb: Target size per data file in MB, which is what
+            splits the table into several. None writes one data file, so the
+            manifest holds one bounds entry for the whole table and a
+            spatial sort of the input buys no file-level pruning
 
     Raises:
         GeoParquetError: ``output_dir`` is a remote URL, ``input_path`` is
@@ -3389,5 +3406,12 @@ def convert_to_iceberg(
         ... )
     """
     write_iceberg_table(
-        _path_str(input_path), _path_str(output_dir), overwrite=overwrite, location=location
+        _path_str(input_path),
+        _path_str(output_dir),
+        overwrite=overwrite,
+        location=location,
+        compression=compression,
+        compression_level=compression_level,
+        row_group_size_mb=row_group_size_mb,
+        target_file_size_mb=target_file_size_mb,
     )

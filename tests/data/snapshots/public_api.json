@@ -113,6 +113,7 @@
     "check_fix_options",
     "check_partition_options",
     "check_profile_option",
+    "cli_size_mb",
     "column_list_option",
     "column_name_option",
     "compression_options",

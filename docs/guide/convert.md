@@ -423,18 +423,66 @@ before anything is written or replaced.
     )
     ```
 
-!!! tip "Sort first for spatially ordered data files"
-    `gpio convert iceberg` writes the input through as a single data file in
-    its existing row order. Run `gpio sort hilbert` first so the table's one
-    data file is itself spatially clustered -- the same ordering gpio's own
-    bbox-pruned reads rely on, and the one the Iceberg manifest's geometry
-    bounds describe either way:
+### File layout and compression
+
+By default DuckDB's Iceberg writer puts the whole input in **one data file
+with one row group**, SNAPPY-compressed. gpio overrides the codec to its own
+default (ZSTD, `--compression`/`--compression-level` as everywhere else), but
+leaves the layout to you, because the layout is what a reader prunes on:
+
+| Option | What it changes | Default |
+|---|---|---|
+| `--compression`, `--compression-level` | The data files' Parquet codec | ZSTD 15 (DuckDB's Iceberg default is SNAPPY, typically 1.5x the bytes) |
+| `--row-group-size-mb` | Row groups inside each data file | DuckDB's own: one row group holding every row |
+| `--target-file-size-mb` | How many data files the table has | one file |
+
+Sizes take the usual gpio size strings (`'8MB'`, `'512'` = MB, `'1GiB'`).
+There is no `--row-group-size` in rows here: the Iceberg table property this
+writes takes bytes only, and the rows-based spelling is accepted and ignored
+by the writer. A level is only passed on for ZSTD, the one codec DuckDB's
+Iceberg writer accepts one for.
+
+!!! tip "Sort first, then split -- one without the other buys nothing"
+    A spatial sort only pays off once the table has more than one data file
+    and more than one row group. With the defaults, the manifest holds a
+    single geometry-bounds entry covering the entire table and the file holds
+    a single row group, so an Iceberg reader filtering by area has nothing to
+    skip however well-ordered the rows are. Sort, then split:
 
     <!-- doctest: skip="requires DuckDB >= 2.0" -->
     ```bash
     gpio sort hilbert data.parquet sorted.parquet
-    gpio convert iceberg sorted.parquet table_dir/
+    gpio convert iceberg sorted.parquet table_dir/ \
+        --target-file-size-mb 128MB --row-group-size-mb 8MB
     ```
+
+    The COPY keeps the input's row order across the split, so each data file
+    then declares its own narrow bounds in the manifest -- that is the
+    file-level pruning. Without the sort, every file's bounds cover the whole
+    extent and only the row-group statistics help.
+
+=== "Python"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```python
+    ops.convert_to_iceberg(
+        'sorted.parquet', 'table_dir/',
+        compression='zstd',
+        target_file_size_mb=128,
+        row_group_size_mb=8,
+    )
+    ```
+
+gpio records every option it applies in the table's own `properties` block in
+`metadata.json`, so a later Iceberg writer appending to the table inherits
+them.
+
+A covering `bbox` struct column in the source is carried through as an
+ordinary struct column, beside the native `geometry` field. It is redundant
+for area pruning -- the manifest carries per-file geometry bounds and the
+Parquet footer carries per-row-group ones -- but it is still a column of the
+input's data, and `gpio convert iceberg` does not silently drop columns. Drop
+it before converting if you do not want it in the table.
 
 ## Multi-Layer Formats
 

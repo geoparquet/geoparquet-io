@@ -171,7 +171,17 @@
 # +1 (Iceberg output, relocation review): a `--location` nested under the
 # table's own current root refused -- version-independent, it builds its own
 # metadata.json rather than needing a real Iceberg write.
-max_collected = 15123
+# +17 (Iceberg output, write-layout review): a default run's codec and
+# recorded properties, four parametrized codec spellings (one of them the
+# levelled GZIP whose level DuckDB's Iceberg writer refuses), row groups
+# split inside one file, data files split with per-file bounds that prove the
+# COPY kept the input's order, four parametrized bad-option refusals (codec,
+# level, zero and negative sizes -- version-independent, and asserted to
+# leave an existing table alone), a zero-row input warning that the written
+# table is no longer spatial, plus four CLI cases: the three options reaching
+# the written files, an unparsable size as a usage error, the new success
+# line, and `--help` keeping each example paragraph verbatim.
+max_collected = 15140
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

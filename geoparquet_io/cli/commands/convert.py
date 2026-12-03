@@ -13,6 +13,8 @@ from geoparquet_io.cli._shared import activate_remote, init_group_context, prepa
 from geoparquet_io.cli.decorators import (
     SingleFileCommand,
     any_extension_option,
+    cli_size_mb,
+    compression_options,
     geoparquet_version_option,
     linearize_curves_options,
     output_format_options,
@@ -962,6 +964,28 @@ def convert_shapefile(
         "to its real home."
     ),
 )
+@compression_options
+@click.option(
+    "--row-group-size-mb",
+    default=None,
+    help=(
+        "Target row group size inside each data file (e.g. '4MB', '512', "
+        "'1GB'). The Iceberg property takes bytes, so there is no "
+        "--row-group-size in rows here. Default: DuckDB's own, which for a "
+        "single-file table is ONE row group holding every row -- nothing a "
+        "reader can prune"
+    ),
+)
+@click.option(
+    "--target-file-size-mb",
+    default=None,
+    help=(
+        "Target size per data file (e.g. '128MB', '512'), which is what "
+        "splits the table into several files. Default: one data file, so the "
+        "manifest carries one bounds entry for the whole table and a spatial "
+        "sort of the input buys no file-level pruning"
+    ),
+)
 @verbose_option
 @click.pass_context
 def convert_iceberg(
@@ -970,6 +994,10 @@ def convert_iceberg(
     output_dir,
     overwrite,
     location,
+    compression,
+    compression_level,
+    row_group_size_mb,
+    target_file_size_mb,
     verbose,
 ):
     """
@@ -987,18 +1015,26 @@ def convert_iceberg(
     table with one snapshot. To publish to object storage, write locally,
     rewrite the paths with --location, then upload with gpio publish upload.
 
+    By default the table is ONE data file with ONE row group: a reader has
+    nothing to prune on, so --target-file-size-mb (and, inside each file,
+    --row-group-size-mb) is what makes a spatially sorted input pay off.
+
     \b
     Examples:
       # Write a fresh Iceberg table
       gpio convert iceberg data.parquet table_dir/
 
-      # Spatially order the data file first (recommended)
+    \b
+      # Spatially order first, then split into prunable files and row groups
       gpio sort hilbert data.parquet sorted.parquet
-      gpio convert iceberg sorted.parquet table_dir/
+      gpio convert iceberg sorted.parquet table_dir/ \\
+          --target-file-size-mb 128MB --row-group-size-mb 8MB
 
+    \b
       # Replace an existing table directory
       gpio convert iceberg data.parquet table_dir/ --overwrite
 
+    \b
       # Rewrite the table's paths to its eventual published URL
       gpio convert iceberg data.parquet table_dir/ \\
           --location https://data.source.coop/acct/repo/table
@@ -1007,5 +1043,13 @@ def convert_iceberg(
 
     with activate_remote(ctx):
         write_iceberg_table(
-            input_file, output_dir, overwrite=overwrite, verbose=verbose, location=location
+            input_file,
+            output_dir,
+            overwrite=overwrite,
+            verbose=verbose,
+            location=location,
+            compression=compression,
+            compression_level=compression_level,
+            row_group_size_mb=cli_size_mb(row_group_size_mb, label="row group size"),
+            target_file_size_mb=cli_size_mb(target_file_size_mb, label="target file size"),
         )

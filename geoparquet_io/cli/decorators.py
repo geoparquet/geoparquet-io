@@ -70,6 +70,31 @@ class ErrorBoundaryGroup(click.Group):
             return super().invoke(ctx)
 
 
+def cli_size_mb(value: str | None, *, label: str) -> float | None:
+    """A size option's value in MB, or ``None`` when it was not given.
+
+    The one place a CLI size string becomes the MB float the cores take;
+    :func:`parse_row_group_options` resolves ``--row-group-size-mb`` through
+    it, and a command with a size option of its own (``gpio convert
+    iceberg``'s ``--target-file-size-mb``) calls it directly rather than
+    re-deriving the parse. *label* names the option in the usage error in the
+    caller's own words -- "row group size" reads better than the flag does.
+
+    Raises:
+        click.UsageError: *value* is not a size (``'4.5gb'``, ``'512'`` and
+            ``'1GiB'`` all are).
+    """
+    if not value:
+        return None
+
+    from geoparquet_io.core.sizing import bytes_to_mb, parse_size_string
+
+    try:
+        return bytes_to_mb(parse_size_string(value))
+    except ValueError as e:
+        raise click.UsageError(f"Invalid {label}: {error_text(e)}") from e
+
+
 def parse_row_group_options(
     row_group_size: int | None,
     row_group_size_mb: str | None,
@@ -96,15 +121,7 @@ def parse_row_group_options(
         ("--row-group-size", row_group_size), ("--row-group-size-mb", row_group_size_mb)
     )
 
-    if not row_group_size_mb:
-        return None
-
-    from geoparquet_io.core.sizing import bytes_to_mb, parse_size_string
-
-    try:
-        return bytes_to_mb(parse_size_string(row_group_size_mb))
-    except ValueError as e:
-        raise click.UsageError(f"Invalid row group size: {error_text(e)}") from e
+    return cli_size_mb(row_group_size_mb, label="row group size")
 
 
 # ``--approx``'s default. ``gpio add kdtree`` and ``gpio partition kdtree`` both

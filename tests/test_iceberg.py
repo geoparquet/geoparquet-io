@@ -30,7 +30,11 @@ from geoparquet_io.core.duckdb_utils import (
     get_duckdb_connection,
     sql_literal,
 )
-from geoparquet_io.core.exceptions import GeoParquetError, OptionalDependencyError
+from geoparquet_io.core.exceptions import (
+    GeoParquetError,
+    InvalidParameterError,
+    OptionalDependencyError,
+)
 from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.geometry_detection import (
     GeometryColumnNotFoundError,
@@ -48,6 +52,7 @@ from tests.test_duckdb_capabilities import pretend_duckdb_version
 TEST_DATA_DIR = Path(__file__).parent / "data"
 PLACES_PARQUET = TEST_DATA_DIR / "places_test.parquet"
 PROJECTED_5070_PARQUET = TEST_DATA_DIR / "fields_pgo_5070_snappy.parquet"
+UNSORTED_PARQUET = TEST_DATA_DIR / "unsorted.parquet"
 
 #: Runtime capability skip (not a hard fail): the CI matrix also runs a
 #: duckdb 1.5.x leg, where a real Iceberg v3 write cannot happen at all.
@@ -974,3 +979,217 @@ def test_relocate_refuses_a_new_root_inside_the_old_one(tmp_path):
         relocate_iceberg_table(str(table_dir), f"{old_root}/published")
 
     assert metadata_path.read_text(encoding="utf-8") == original
+
+
+# ---------------------------------------------------------------------------
+# What the data files look like: the write options DuckDB's Iceberg COPY only
+# accepts as Iceberg table properties.
+# ---------------------------------------------------------------------------
+
+
+def _data_file_facts(output_dir) -> tuple[list[Path], int, set[str]]:
+    """``(data files, total row groups, codecs seen)`` for a written table."""
+    data_files = sorted((Path(output_dir) / "data").glob("*.parquet"))
+    row_groups = 0
+    codecs: set[str] = set()
+    for path in data_files:
+        metadata = pq.read_metadata(str(path))
+        row_groups += metadata.num_row_groups
+        for group in range(metadata.num_row_groups):
+            row_group = metadata.row_group(group)
+            codecs.update(
+                row_group.column(column).compression for column in range(row_group.num_columns)
+            )
+    return data_files, row_groups, codecs
+
+
+def _table_properties(output_dir) -> dict:
+    """The ``properties`` block the write recorded in metadata.json."""
+    metadata_files = list((Path(output_dir) / "metadata").glob("*.metadata.json"))
+    assert len(metadata_files) == 1
+    return json.loads(metadata_files[0].read_text(encoding="utf-8")).get("properties", {})
+
+
+@requires_iceberg_v3
+def test_default_compression_is_gpios_zstd_not_duckdbs_snappy(tmp_path):
+    """An unset ``compression`` writes gpio's default codec, not the writer's.
+
+    DuckDB's Iceberg COPY defaults to SNAPPY, so a table came out 1.5-2x the
+    size of the zstd GeoParquet it was converted from (measured on real data:
+    22.7 MB of parcels -> 33.9 MB). ``resolve_codec`` is the codec owner, so
+    this write resolves through it like every other gpio write and lands on
+    ZSTD 15 -- and records both in the table's own properties, where an
+    Iceberg writer appending later will read them.
+    """
+    output_dir = tmp_path / "table"
+
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
+
+    _, _, codecs = _data_file_facts(output_dir)
+    assert codecs == {"ZSTD"}
+    properties = _table_properties(output_dir)
+    assert properties["write.parquet.compression-codec"] == "zstd"
+    assert properties["write.parquet.compression-level"] == "15"
+
+
+@requires_iceberg_v3
+@pytest.mark.parametrize(
+    ("compression", "expected"),
+    [("snappy", "SNAPPY"), ("gzip", "GZIP"), ("lz4", "LZ4"), ("none", "UNCOMPRESSED")],
+)
+def test_compression_is_honoured(tmp_path, compression, expected):
+    """Every spelling gpio accepts reaches the data file as that codec.
+
+    ``none`` is gpio's alias for UNCOMPRESSED, so this also pins that the
+    alias is canonicalised before it becomes an Iceberg property value --
+    DuckDB rejects a codec name it does not know, so a stale alias would be a
+    hard failure rather than a silent one. GZIP covers the levelled codec
+    whose level DuckDB's Iceberg writer refuses: gpio resolves one (6) and
+    must not pass it on, or this write is a BinderException.
+    """
+    output_dir = tmp_path / "table"
+
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir), compression=compression)
+
+    _, _, codecs = _data_file_facts(output_dir)
+    assert codecs == {expected}
+
+
+@requires_iceberg_v3
+def test_row_group_size_splits_row_groups(tmp_path):
+    """``row_group_size_mb`` cuts the one all-encompassing row group into many.
+
+    Without it the default write is a single row group holding every row --
+    measured on real data as one 39 MB group -- so a reader's row-group
+    statistics select everything or nothing.
+    """
+    output_dir = tmp_path / "unsplit"
+    write_iceberg_table(str(UNSORTED_PARQUET), str(output_dir))
+    _, default_groups, _ = _data_file_facts(output_dir)
+    assert default_groups == 1
+
+    split_dir = tmp_path / "split"
+    write_iceberg_table(str(UNSORTED_PARQUET), str(split_dir), row_group_size_mb=0.01)
+
+    files, groups, _ = _data_file_facts(split_dir)
+    assert len(files) == 1  # row groups split; the file does not
+    assert groups > 1
+    assert _table_properties(split_dir)["write.parquet.row-group-size-bytes"] == "10000"
+
+
+@requires_iceberg_v3
+def test_target_file_size_splits_files_and_keeps_the_input_order(tmp_path):
+    """``target_file_size_mb`` makes several data files, each with its own tight bounds.
+
+    This is what makes a spatially sorted input pay off: one data file means
+    one manifest bounds entry covering the whole table, which no reader can
+    prune. The input here is already ordered along x, so if the COPY keeps
+    that order (it is parallel by default), every file's x-range is disjoint
+    from every other's -- the file-level pruning the docs' "sort first" tip
+    promises. An interleaved write would give each file the full extent.
+    """
+    pytest.importorskip("fastavro")
+    input_path = tmp_path / "ordered.parquet"
+    _write_points_ordered_along_x(input_path, count=4000)
+
+    output_dir = tmp_path / "table"
+    write_iceberg_table(str(input_path), str(output_dir), target_file_size_mb=0.02)
+
+    files, _, _ = _data_file_facts(output_dir)
+    assert len(files) > 1
+    assert _table_properties(output_dir)["write.target-file-size-bytes"] == "20000"
+
+    field_id = _geometry_field_ids(output_dir)["geometry"]
+    ranges = sorted(_per_file_x_ranges(output_dir, field_id))
+    for (_, earlier_max), (later_min, _) in zip(ranges, ranges[1:], strict=False):
+        assert earlier_max <= later_min, f"file x-ranges overlap: {ranges}"
+
+
+def _write_points_ordered_along_x(path, *, count: int) -> None:
+    """A GeoParquet file of points whose x ascends with the row number."""
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute(f"""
+            COPY (
+              SELECT i AS id, repeat(md5(i::VARCHAR), 8) AS padding, ST_Point(i, 0) AS geometry
+              FROM range({count}) t(i)
+              ORDER BY i
+            ) TO '{Path(path).as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
+
+
+def _per_file_x_ranges(output_dir, field_id: int) -> list[tuple[float, float]]:
+    """``(xmin, xmax)`` from each data file's own manifest entry."""
+    fastavro = pytest.importorskip("fastavro")
+    metadata_dir = Path(output_dir) / "metadata"
+    manifests = [path for path in metadata_dir.glob("*.avro") if not path.name.startswith("snap-")]
+    ranges = []
+    for manifest in manifests:
+        with open(manifest, "rb") as fh:
+            records = list(fastavro.reader(fh))
+        for record in records:
+            data_file = record["data_file"]
+            lower = next(e["value"] for e in data_file["lower_bounds"] if e["key"] == field_id)
+            upper = next(e["value"] for e in data_file["upper_bounds"] if e["key"] == field_id)
+            ranges.append(
+                (struct.unpack("<2d", lower[:16])[0], struct.unpack("<2d", upper[:16])[0])
+            )
+    return ranges
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"compression": "nosuchcodec"}, r"(?i)codec"),
+        ({"compression": "zstd", "compression_level": 99}, r"(?i)level"),
+        ({"row_group_size_mb": 0}, r"row_group_size_mb.*must be positive"),
+        ({"target_file_size_mb": -1}, r"target_file_size_mb.*must be positive"),
+    ],
+    ids=["bad-codec", "bad-level", "zero-row-group", "negative-file-size"],
+)
+def test_refuses_bad_write_options_before_touching_the_output(tmp_path, kwargs, match):
+    """A bad codec, level or size is refused up front, with the output untouched.
+
+    These resolve with the other refusals rather than beside the COPY, so an
+    ``overwrite=True`` run cannot move the previous table aside and only then
+    discover the typo. The directory here is shaped like a real prior table,
+    so what is asserted is that it survives. Version-independent: none of
+    this reaches DuckDB.
+    """
+    output_dir = tmp_path / "table"
+    (output_dir / "metadata").mkdir(parents=True)
+    (output_dir / "metadata" / "v1.metadata.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(InvalidParameterError, match=match):
+        write_iceberg_table(str(PLACES_PARQUET), str(output_dir), overwrite=True, **kwargs)
+
+    assert (output_dir / "metadata" / "v1.metadata.json").exists()
+    assert not (output_dir / "data").exists()
+
+
+@requires_iceberg_v3
+def test_an_input_with_no_rows_warns_that_the_table_is_not_spatial(tmp_path, caplog):
+    """A zero-row input writes no data file, and DuckDB then types geometry as binary.
+
+    The write "succeeds" and the table reads back with zero rows, so nothing
+    else would tell the user the geometry type is gone. gpio cannot make
+    DuckDB type an empty column, but it can refuse to be silent about it.
+    """
+    input_path = tmp_path / "empty.parquet"
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute(
+            f"COPY (SELECT 1 AS id, ST_Point(1, 1) AS geometry WHERE false) "
+            f"TO '{input_path.as_posix()}' (FORMAT PARQUET)"
+        )
+    finally:
+        con.close()
+
+    output_dir = tmp_path / "table"
+    with caplog.at_level("WARNING"):
+        write_iceberg_table(str(input_path), str(output_dir))
+
+    assert not list((output_dir / "data").glob("*.parquet"))
+    assert "no longer spatial" in caplog.text
