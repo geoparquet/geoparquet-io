@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from geoparquet_io.core import iceberg as iceberg_module
+from geoparquet_io.core.compression import ICEBERG_ZSTD_LEVEL
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_capabilities,
@@ -1018,8 +1019,8 @@ def test_default_compression_is_gpios_zstd_not_duckdbs_snappy(tmp_path):
     size of the zstd GeoParquet it was converted from (measured on real data:
     22.7 MB of parcels -> 33.9 MB). ``resolve_codec`` is the codec owner, so
     this write resolves through it like every other gpio write and lands on
-    ZSTD 15 -- and records both in the table's own properties, where an
-    Iceberg writer appending later will read them.
+    ZSTD at this command's own level -- and records both in the table's own
+    properties, where an Iceberg writer appending later will read them.
     """
     output_dir = tmp_path / "table"
 
@@ -1029,7 +1030,10 @@ def test_default_compression_is_gpios_zstd_not_duckdbs_snappy(tmp_path):
     assert codecs == {"ZSTD"}
     properties = _table_properties(output_dir)
     assert properties["write.parquet.compression-codec"] == "zstd"
-    assert properties["write.parquet.compression-level"] == "15"
+    # The level is the compression owner's own for this context, not the
+    # global 15: this command's wall clock is entirely its write, and 15 cost
+    # 3.2x the time for 1.2% fewer bytes on a 552 MB table (measured).
+    assert properties["write.parquet.compression-level"] == str(ICEBERG_ZSTD_LEVEL)
 
 
 @requires_iceberg_v3
@@ -1193,3 +1197,314 @@ def test_an_input_with_no_rows_warns_that_the_table_is_not_spatial(tmp_path, cap
 
     assert not list((output_dir / "data").glob("*.parquet"))
     assert "no longer spatial" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# The parts that are pure file and string work: covered without a real
+# Iceberg write, so they hold on the duckdb 1.5.x CI leg too -- where every
+# test above that writes a table is runtime-skipped.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {},
+            {
+                "write.parquet.compression-codec": "zstd",
+                "write.parquet.compression-level": str(ICEBERG_ZSTD_LEVEL),
+            },
+        ),
+        (
+            {"compression": "none"},
+            {"write.parquet.compression-codec": "uncompressed"},
+        ),
+        (
+            {"compression": "gzip"},
+            {"write.parquet.compression-codec": "gzip"},
+        ),
+        (
+            {"compression": "snappy", "row_group_size_mb": 8, "target_file_size_mb": 128},
+            {
+                "write.parquet.compression-codec": "snappy",
+                "write.parquet.row-group-size-bytes": "8000000",
+                "write.target-file-size-bytes": "128000000",
+            },
+        ),
+    ],
+    ids=["default", "uncompressed", "gzip-level-dropped", "sizes"],
+)
+def test_write_properties_map_options_to_iceberg_properties(kwargs, expected):
+    """The option-to-property mapping, asserted directly.
+
+    This is the layer where a mistake is invisible: DuckDB applies a property
+    it knows and silently records one it does not, so a misspelled key writes
+    a table that merely ignores the request. GZIP is here because
+    ``resolve_codec`` resolves a level (6) for it that DuckDB's Iceberg
+    writer refuses outright -- the level must be dropped for every codec but
+    ZSTD.
+    """
+    defaults = {
+        "compression": None,
+        "compression_level": None,
+        "row_group_size_mb": None,
+        "target_file_size_mb": None,
+    }
+    assert iceberg_module._write_properties(**{**defaults, **kwargs}) == expected
+
+
+def _write_metadata_json(table_dir, metadata: dict) -> Path:
+    """A ``metadata/v1.metadata.json`` holding *metadata*, and its path."""
+    metadata_dir = Path(table_dir) / "metadata"
+    metadata_dir.mkdir(parents=True, exist_ok=True)
+    path = metadata_dir / "v1.metadata.json"
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    return path
+
+
+def test_report_reads_the_facts_from_the_tables_own_metadata(tmp_path, caplog):
+    """The success line's numbers come from metadata.json, not from a recount."""
+    table_dir = tmp_path / "table"
+    _write_metadata_json(
+        table_dir,
+        {
+            "current-schema-id": 1,
+            "schemas": [
+                {"schema-id": 0, "fields": [{"name": "geometry", "type": "binary"}]},
+                {"schema-id": 1, "fields": [{"name": "geometry", "type": "geometry(EPSG:5070)"}]},
+            ],
+            "snapshots": [
+                {"summary": {"total-records": "9", "total-data-files": "1"}},
+                {
+                    "summary": {
+                        "total-records": "1445",
+                        "total-data-files": "4",
+                        "total-files-size": "97350",
+                    }
+                },
+            ],
+        },
+    )
+
+    with caplog.at_level("INFO"):
+        iceberg_module._report_written_table(str(table_dir), "https://example.test/x")
+
+    assert "1445 rows" in caplog.text
+    assert "4 data files" in caplog.text
+    assert "97.35 KB" in caplog.text
+    # The CURRENT schema, not the first one, and not the superseded snapshot.
+    assert "geometry(EPSG:5070)" in caplog.text
+    assert "9 rows" not in caplog.text
+    assert "paths rewritten to https://example.test/x" in caplog.text
+
+
+def test_report_warns_when_the_written_schema_has_no_geometry(tmp_path, caplog):
+    """A table whose geometry came out as plain binary must not pass silently."""
+    table_dir = tmp_path / "table"
+    _write_metadata_json(
+        table_dir,
+        {"schemas": [{"schema-id": 0, "fields": [{"name": "geometry", "type": "binary"}]}]},
+    )
+
+    with caplog.at_level("INFO"):
+        iceberg_module._report_written_table(str(table_dir), None)
+
+    assert "0 rows" not in caplog.text  # no snapshot at all: "? rows", not a made-up zero
+    assert "? rows" in caplog.text
+    assert "no longer spatial" in caplog.text
+
+
+def test_report_degrades_instead_of_failing_a_finished_write(tmp_path, caplog):
+    """Unreadable metadata must not turn a successful write into an exception."""
+    table_dir = tmp_path / "table"
+    (table_dir / "metadata").mkdir(parents=True)
+
+    with caplog.at_level("INFO"):
+        iceberg_module._report_written_table(str(table_dir), None)
+
+    assert str(table_dir) in caplog.text
+
+
+def test_an_unloadable_iceberg_extension_is_a_clear_error(monkeypatch):
+    """A failed INSTALL/LOAD names the extension rather than leaking DuckDB's text alone."""
+
+    def refuse(con, name):
+        raise RuntimeError(f"no network for {name}")
+
+    monkeypatch.setattr(iceberg_module, "_install_and_load_extension", refuse)
+
+    with pytest.raises(GeoParquetError, match=r"(?i)'iceberg' extension"):
+        iceberg_module._load_iceberg_extension(object())
+
+
+def test_an_empty_existing_output_dir_passes_the_replaceable_guard(tmp_path):
+    """An empty directory is replaceable, so the refusal that fires is a later one.
+
+    ``mkdir table_dir && gpio convert iceberg ... table_dir --overwrite`` is
+    ordinary, and the non-Iceberg-table guard keys on *non-empty* contents.
+    Proving that version-independently means letting a cheaper refusal fire
+    after it: the input here has no geometry column.
+    """
+    input_path = tmp_path / "no_geometry.parquet"
+    pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), str(input_path))
+    output_dir = tmp_path / "table"
+    output_dir.mkdir()
+
+    with pretend_duckdb_version("2.0.0"):
+        with pytest.raises(GeometryColumnNotFoundError):
+            write_iceberg_table(str(input_path), str(output_dir), overwrite=True)
+
+    assert output_dir.exists()
+
+
+#: The two Avro record shapes relocation cares about, reduced to the fields it
+#: reads: a manifest entry carries ``data_file.file_path``, a manifest-list
+#: entry carries ``manifest_path`` + ``manifest_length`` (which is also how
+#: ``_is_manifest_list`` tells them apart). The real DuckDB-written schemas
+#: have a hundred more fields; the tests above relocate those for real on a
+#: DuckDB 2.0 leg, and these keep the same code honest everywhere else.
+_MANIFEST_SCHEMA = {
+    "type": "record",
+    "name": "manifest_entry",
+    "fields": [
+        {"name": "status", "type": "int"},
+        {
+            "name": "data_file",
+            "type": {
+                "type": "record",
+                "name": "data_file",
+                "fields": [
+                    {"name": "file_path", "type": "string"},
+                    {"name": "file_size_in_bytes", "type": "long"},
+                ],
+            },
+        },
+    ],
+}
+
+_MANIFEST_LIST_SCHEMA = {
+    "type": "record",
+    "name": "manifest_file",
+    "fields": [
+        {"name": "manifest_path", "type": "string"},
+        {"name": "manifest_length", "type": "long"},
+    ],
+}
+
+
+def _build_table_without_duckdb(table_dir, old_root: str) -> dict[str, Path]:
+    """A minimal Iceberg table directory, written with fastavro alone."""
+    fastavro = pytest.importorskip("fastavro")
+    metadata_dir = Path(table_dir) / "metadata"
+    metadata_dir.mkdir(parents=True)
+
+    manifest_path = metadata_dir / "abc-m0.avro"
+    with open(manifest_path, "wb") as fh:
+        fastavro.writer(
+            fh,
+            _MANIFEST_SCHEMA,
+            [
+                {
+                    "status": 1,
+                    "data_file": {
+                        "file_path": f"{old_root}/data/part-0.parquet",
+                        "file_size_in_bytes": 12345,
+                    },
+                }
+            ],
+            codec="deflate",
+            metadata={"format-version": "2", "schema": '{"fields": []}'},
+        )
+
+    list_path = metadata_dir / "snap-1-abc.avro"
+    with open(list_path, "wb") as fh:
+        fastavro.writer(
+            fh,
+            _MANIFEST_LIST_SCHEMA,
+            [
+                {"manifest_path": f"{old_root}/metadata/abc-m0.avro", "manifest_length": 1},
+                # A manifest that is not in this directory: nothing to measure.
+                {"manifest_path": "file:///elsewhere/other-m0.avro", "manifest_length": 777},
+            ],
+            codec="deflate",
+            metadata={"format-version": "2"},
+        )
+
+    metadata_path = _write_metadata_json(
+        table_dir,
+        {
+            "location": old_root,
+            "snapshots": [{"manifest-list": f"{old_root}/metadata/snap-1-abc.avro"}],
+            "metadata-log": [{"metadata-file": f"{old_root}/metadata/v0.metadata.json"}],
+        },
+    )
+    return {"manifest": manifest_path, "list": list_path, "metadata": metadata_path}
+
+
+def test_relocation_rewrites_a_hand_built_table_end_to_end(tmp_path):
+    """Every path carrier rewritten, every length repatched, every Avro identity kept.
+
+    The same assertions the DuckDB-written tests make, against a table built
+    with fastavro alone -- so the Avro re-emission, the manifest-vs-list
+    discrimination and the ``manifest_length`` repatch are covered on a
+    DuckDB 1.5.x leg too, where a real Iceberg v3 write cannot happen.
+    """
+    fastavro = pytest.importorskip("fastavro")
+    old_root = "file:///old/table"
+    new_root = "https://data.source.coop/account/repository/a/much/longer/path/table"
+    table_dir = tmp_path / "table"
+    paths = _build_table_without_duckdb(table_dir, old_root)
+
+    relocate_iceberg_table(str(table_dir), f"{new_root}/")  # trailing slash is stripped
+
+    metadata = json.loads(paths["metadata"].read_text(encoding="utf-8"))
+    assert metadata["location"] == new_root
+    assert metadata["snapshots"][0]["manifest-list"] == f"{new_root}/metadata/snap-1-abc.avro"
+    assert metadata["metadata-log"][0]["metadata-file"] == f"{new_root}/metadata/v0.metadata.json"
+
+    with open(paths["manifest"], "rb") as fh:
+        reader = fastavro.reader(fh)
+        assert reader.codec == "deflate"
+        assert reader.metadata["format-version"] == "2"
+        assert reader.metadata["schema"] == '{"fields": []}'
+        assert reader.writer_schema["name"] == "manifest_entry"
+        entries = list(reader)
+    assert entries[0]["data_file"]["file_path"] == f"{new_root}/data/part-0.parquet"
+    # The data file itself was not touched, so its size must not be "fixed".
+    assert entries[0]["data_file"]["file_size_in_bytes"] == 12345
+
+    with open(paths["list"], "rb") as fh:
+        list_entries = list(fastavro.reader(fh))
+    assert list_entries[0]["manifest_path"] == f"{new_root}/metadata/abc-m0.avro"
+    assert list_entries[0]["manifest_length"] == paths["manifest"].stat().st_size
+    assert list_entries[0]["manifest_length"] != 1  # the stale declared length is gone
+    # A manifest outside this directory keeps its declared length untouched.
+    assert list_entries[1]["manifest_path"] == "file:///elsewhere/other-m0.avro"
+    assert list_entries[1]["manifest_length"] == 777
+
+
+def test_relocation_refuses_a_table_without_a_single_metadata_json(tmp_path):
+    """Zero or several ``*.metadata.json`` is a refusal, not a guess."""
+    pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    (table_dir / "metadata").mkdir(parents=True)
+
+    with pytest.raises(GeoParquetError, match=r"(?i)exactly one metadata.json"):
+        relocate_iceberg_table(str(table_dir), "https://example.test/x")
+
+    _write_metadata_json(table_dir, {"location": "file:///old"})
+    (table_dir / "metadata" / "v2.metadata.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(GeoParquetError, match=r"(?i)exactly one metadata.json"):
+        relocate_iceberg_table(str(table_dir), "https://example.test/x")
+
+
+def test_relocation_refuses_a_metadata_json_with_no_location(tmp_path):
+    """Without a ``location`` there is no old root to rewrite from."""
+    pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    _write_metadata_json(table_dir, {"format-version": 3})
+
+    with pytest.raises(GeoParquetError, match=r"(?i)no 'location' field"):
+        relocate_iceberg_table(str(table_dir), "https://example.test/x")
