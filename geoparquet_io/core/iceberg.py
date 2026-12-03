@@ -322,6 +322,15 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
     attempt, which is itself a no-op per file (their strings no longer start
     with ``old_root``).
 
+    That per-file no-op holds only because the two roots cannot overlap: a
+    ``new_root`` *inside* ``old_root`` (``file:///t/table`` ->
+    ``file:///t/table/published``) leaves every rewritten path still starting
+    with ``old_root/``, so a retry would prefix it a second time
+    (``.../published/published/data/...``) and then commit that, since
+    ``metadata.json``'s ``location`` now matches and every later call
+    short-circuits. There is no rewrite rule that is both correct for a fresh
+    run and idempotent for that shape, so it is refused outright instead.
+
     Avro re-emission preserves the exact writer schema
     (``fastavro.reader.writer_schema``), every Iceberg-defined header
     metadata key (``schema``, ``schema-id``, ``partition-spec``,
@@ -358,8 +367,9 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
 
     Raises:
         GeoParquetError: ``table_dir`` does not hold exactly one
-            ``*.metadata.json``, or that file has no ``location`` field to
-            relocate from.
+            ``*.metadata.json``, that file has no ``location`` field to
+            relocate from, or ``new_root`` lies inside the root that file
+            names (see above).
         OptionalDependencyError: ``fastavro`` is not installed (the
             ``iceberg`` extra) -- raised by :func:`require_fastavro`.
     """
@@ -386,6 +396,16 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
     new_root = str(new_root).rstrip("/")
     if old_root == new_root:
         return  # already at new_root: a no-op, not an error (rerun-safe)
+
+    if new_root.startswith(f"{old_root}/"):
+        raise GeoParquetError(
+            f"Cannot relocate {table_dir} to {new_root}: that root is inside "
+            f"the table's current one ({old_root}). Rewritten paths would "
+            "still start with the old root, so a retry after a partial "
+            "failure would prefix them a second time and commit a table "
+            "naming data files that do not exist. Relocate to a root outside "
+            "the current one, or copy the table there and relocate the copy."
+        )
 
     def rewrite(value):
         if isinstance(value, str):

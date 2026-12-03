@@ -949,3 +949,28 @@ def test_a_failed_copy_leaves_the_previous_table_in_place(tmp_path, monkeypatch)
     assert after == before
     # No staging directory left beside the restored table either.
     assert not list(tmp_path.glob(".gpio-stage-*"))
+
+
+def test_relocate_refuses_a_new_root_inside_the_old_one(tmp_path):
+    """A ``new_root`` under ``old_root/`` is refused: no rewrite rule is safe for it.
+
+    Rewritten paths would still start with ``old_root/``, so a retry after a
+    partial failure prefixes them a second time
+    (``.../published/published/data/...``) and then commits that, because
+    ``metadata.json``'s ``location`` matches ``new_root`` from then on and
+    every later call short-circuits into the no-op. Builds its own
+    metadata.json, so it runs on every DuckDB version.
+    """
+    pytest.importorskip("fastavro")
+    old_root = "file:///tmp/table"
+    table_dir = tmp_path / "table"
+    metadata_dir = table_dir / "metadata"
+    metadata_dir.mkdir(parents=True)
+    metadata_path = metadata_dir / "v1.metadata.json"
+    original = json.dumps({"location": old_root})
+    metadata_path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(GeoParquetError, match=r"(?i)inside the table's current one"):
+        relocate_iceberg_table(str(table_dir), f"{old_root}/published")
+
+    assert metadata_path.read_text(encoding="utf-8") == original

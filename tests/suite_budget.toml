@@ -168,7 +168,10 @@
 # non-matches). The file_utils cases are pure filesystem work, so they also
 # cover both primitives on the duckdb 1.5.x coverage leg, where no real
 # Iceberg write can run.
-max_collected = 15122
+# +1 (Iceberg output, relocation review): a `--location` nested under the
+# table's own current root refused -- version-independent, it builds its own
+# metadata.json rather than needing a real Iceberg write.
+max_collected = 15123
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
