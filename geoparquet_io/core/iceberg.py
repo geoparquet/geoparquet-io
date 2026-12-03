@@ -32,8 +32,9 @@ from geoparquet_io.core.duckdb_utils import (
 from geoparquet_io.core.exceptions import GeoParquetError
 from geoparquet_io.core.file_utils import (
     atomic_write,
-    clear_existing_output_dir,
+    guard_input_not_inside_output_dir,
     handle_output_overwrite,
+    replacing_output_dir,
 )
 from geoparquet_io.core.format_writers import _reject_stdin_input
 from geoparquet_io.core.geometry_detection import (
@@ -129,10 +130,11 @@ def _require_local_output_dir(output_dir: str) -> None:
 def _require_replaceable_output_dir(output_dir: str) -> None:
     """Refuse to delete something at OUTPUT_DIR that is not an Iceberg table.
 
-    :func:`~geoparquet_io.core.file_utils.clear_existing_output_dir`, the
-    deletion owner, is deliberately generic: it removes whatever tree it is
-    given. Recognising this command's own output is this command's job, so
-    the guard lives here, and runs before that call: a mistyped OUTPUT_DIR
+    :func:`~geoparquet_io.core.file_utils.replacing_output_dir`, the
+    replacement owner, is deliberately generic: it moves aside whatever tree
+    it is given and deletes it on success. Recognising this command's own
+    output is this command's job, so the guard lives here, and runs before
+    that scope is entered: a mistyped OUTPUT_DIR
     plus ``--overwrite`` must not ``rmtree`` an unrelated directory, and a
     plain file there must refuse cleanly rather than surface
     ``NotADirectoryError`` from the rmtree.
@@ -181,7 +183,10 @@ def write_iceberg_table(
     Refuses before writing -- and, critically, before anything existing at
     ``output_dir`` is deleted -- when: ``output_dir`` is a remote URL
     (:func:`_require_local_output_dir`); ``input_path`` is ``-`` (there is no
-    stdin-consuming path into DuckDB's COPY); ``location`` is given but
+    stdin-consuming path into DuckDB's COPY); ``input_path`` lies inside
+    ``output_dir``, whose whole tree is replaced
+    (:func:`~geoparquet_io.core.file_utils.guard_input_not_inside_output_dir`);
+    ``location`` is given but
     ``fastavro`` is not installed, the prerequisite relocation needs
     (:func:`~geoparquet_io.core.optional_deps.require_fastavro`);
     ``output_dir`` already exists and ``overwrite`` is not set
@@ -194,13 +199,17 @@ def write_iceberg_table(
     DuckDB cannot write as Iceberg's planar ``geometry`` type
     (:func:`~geoparquet_io.core.geometry_repair.require_planar_export_file`).
     Every one of those is checked -- and the ``iceberg`` extension is
-    loaded -- before an existing ``output_dir`` is ever removed: an
-    ``overwrite=True`` table that fails one of these gates is left exactly as
-    it was, matching ``handle_output_overwrite``'s own contract ("Existing
-    outputs remain in place until the writer replaces them on success").
-    ``fastavro`` is part of that list because the alternative is discovering
-    the missing extra after the COPY -- when an ``overwrite=True`` run has
-    already deleted the table it was replacing.
+    loaded -- before an existing ``output_dir`` is touched at all, and the
+    COPY itself runs inside
+    :func:`~geoparquet_io.core.file_utils.replacing_output_dir`, which keeps
+    the previous tree until the COPY has succeeded and puts it back if it has
+    not. So an ``overwrite=True`` table is left exactly as it was whether the
+    run refuses up front or the write fails halfway, matching
+    ``handle_output_overwrite``'s own contract ("Existing outputs remain in
+    place until the writer replaces them on success"). ``fastavro`` is part
+    of the up-front list anyway, because the alternative is discovering the
+    missing extra after a successful COPY -- past the point where the
+    previous table could be restored without discarding the new one.
 
     Args:
         input_path: A single GeoParquet file, or a QUOTED glob matching
@@ -231,6 +240,7 @@ def write_iceberg_table(
     """
     _require_local_output_dir(output_dir)
     _reject_stdin_input(input_path, "Iceberg", "iceberg", "table_dir/")
+    guard_input_not_inside_output_dir(input_path, output_dir)
     if location is not None:
         # Before handle_output_overwrite and the COPY: relocation is the last
         # step, but its prerequisite is cheap and failing it after the write
@@ -252,16 +262,16 @@ def write_iceberg_table(
 
         _load_iceberg_extension(con)
 
-        # Every refusal above has passed: only now is it safe to clear a
-        # pre-existing table directory (overwrite=True) before the write.
-        clear_existing_output_dir(output_dir, overwrite)
-
         copy_sql = (
             f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "
             '(FORMAT iceberg, "format-version" 3)'
         )
-        with scoped_write_memory_limit(con, None, verbose):
-            con.execute(copy_sql)
+        # Every refusal above has passed: only now is a pre-existing table
+        # directory (overwrite=True) moved aside -- and it is only deleted
+        # once the COPY inside this scope has succeeded.
+        with replacing_output_dir(output_dir, overwrite):
+            with scoped_write_memory_limit(con, None, verbose):
+                con.execute(copy_sql)
     finally:
         con.close()
 

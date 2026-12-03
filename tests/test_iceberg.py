@@ -82,7 +82,7 @@ def test_refuses_duckdb_1_5(tmp_path):
 def test_overwrite_preserves_existing_output_on_refusal(tmp_path):
     """``overwrite=True`` must not delete an existing table before a refusal fires.
 
-    ``clear_existing_output_dir`` (``core/file_utils.py``) only runs after every cheaper refusal (the
+    ``replacing_output_dir`` (``core/file_utils.py``) is only entered after every cheaper refusal (the
     version gate, the geometry-column check, the planar-edges check) has
     already passed. Deleting first and refusing second would silently
     destroy a working table and write nothing in its place -- the exact
@@ -377,8 +377,9 @@ def test_refuses_stdin_input(tmp_path):
 def test_refuses_a_non_iceberg_output_dir_even_with_overwrite(tmp_path):
     """``overwrite=True`` must not ``rmtree`` a directory that is not an Iceberg table.
 
-    ``clear_existing_output_dir`` (the deletion owner) is deliberately
-    generic: it removes whatever tree it is pointed at. A mistyped OUTPUT_DIR
+    ``replacing_output_dir`` (the replacement owner) is deliberately
+    generic: it moves aside whatever tree it is pointed at and deletes it on
+    success. A mistyped OUTPUT_DIR
     plus ``--overwrite`` would therefore destroy an unrelated directory, so
     the recognisability check belongs here, at the one caller that knows what
     its own output is supposed to look like: a non-empty directory with no
@@ -850,3 +851,101 @@ def test_write_iceberg_table_location_relocates_at_write_time(tmp_path):
     count, geometry_type = _iceberg_scan_summary(published_metadata_files[0])
     assert count == 766
     assert "GEOMETRY" in geometry_type.upper()
+
+
+# ---------------------------------------------------------------------------
+# Data-loss refusals: an input the output would destroy, and an output the
+# write must not destroy before it has succeeded.
+# ---------------------------------------------------------------------------
+
+
+@requires_iceberg_v3
+def test_refuses_an_input_inside_the_output_dir(tmp_path):
+    """An input living inside OUTPUT_DIR is refused instead of being deleted with it.
+
+    ``handle_output_overwrite``'s equality check only catches an input that
+    *is* the output. An input *inside* it passed, and the whole tree was then
+    replaced -- taking the COPY's own source with it, so the write failed
+    with a "no files found" IO error and the user was left with neither the
+    input nor a table. Re-converting a table's own data file
+    (``gpio convert iceberg tbl/data/part.parquet tbl/ --overwrite``) is all
+    it took.
+    """
+    table_dir = tmp_path / "tbl"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+    data_file = next((table_dir / "data").glob("*.parquet"))
+
+    with pytest.raises(GeoParquetError, match=r"(?i)inside the output directory"):
+        write_iceberg_table(str(data_file), str(table_dir), overwrite=True)
+
+    assert data_file.exists()
+    assert list((table_dir / "metadata").glob("*.metadata.json"))
+
+
+def test_refuses_a_glob_input_inside_the_output_dir(tmp_path):
+    """The same refusal for a glob, checked from the pattern rather than its matches.
+
+    A quoted glob is read as one relation, so its matches are as destroyable
+    as a single file -- and the guard must fire even when the pattern matches
+    nothing yet, because what makes the run destructive is where the pattern
+    points, not what is there now. Needs no real write.
+    """
+    table_dir = tmp_path / "tbl"
+    (table_dir / "data").mkdir(parents=True)
+
+    with pytest.raises(GeoParquetError, match=r"(?i)inside the output directory"):
+        write_iceberg_table(f"{table_dir / 'data'}/*.parquet", str(table_dir), overwrite=True)
+
+
+@requires_iceberg_v3
+def test_a_failed_copy_leaves_the_previous_table_in_place(tmp_path, monkeypatch):
+    """When the COPY fails, ``overwrite=True`` must restore the table it was replacing.
+
+    Deleting first and writing second made any COPY failure -- a full disk, a
+    cancelled run, an unsupported type -- destroy a working table and leave
+    nothing behind, the exact contract ``handle_output_overwrite`` documents
+    against. The COPY now runs inside ``replacing_output_dir``, which renames
+    the previous tree aside and renames it back on failure.
+    """
+    table_dir = tmp_path / "tbl"
+    write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
+    before = {
+        path.relative_to(table_dir).as_posix(): path.read_bytes()
+        for path in sorted(table_dir.rglob("*"))
+        if path.is_file()
+    }
+    assert before
+
+    real_connection = iceberg_module.get_duckdb_connection
+
+    class FailingCopy:
+        """A connection whose COPY fails and whose every other call is real."""
+
+        def __init__(self, con):
+            self._con = con
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.lstrip().upper().startswith("COPY"):
+                raise RuntimeError("simulated COPY failure")
+            return self._con.execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(
+        iceberg_module,
+        "get_duckdb_connection",
+        lambda *args, **kwargs: FailingCopy(real_connection(*args, **kwargs)),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated COPY failure"):
+        write_iceberg_table(str(PLACES_PARQUET), str(table_dir), overwrite=True)
+
+    after = {
+        path.relative_to(table_dir).as_posix(): path.read_bytes()
+        for path in sorted(table_dir.rglob("*"))
+        if path.is_file()
+    }
+    assert after == before
+    # No staging directory left beside the restored table either.
+    assert not list(tmp_path.glob(".gpio-stage-*"))

@@ -157,7 +157,18 @@
 # messages. The empty-directory and manifest-length cases need a real
 # written table, so they are runtime-skipped on a duckdb 1.5.x leg; the
 # other eight are refusals and run everywhere.
-max_collected = 15105
+# +17 (Iceberg output, data-loss review): three `tests/test_iceberg.py`
+# cases -- an input file inside OUTPUT_DIR refused instead of deleted with
+# it, the same refusal for a glob pointing inside (version-independent), and
+# a failed COPY restoring the table `overwrite=True` was replacing -- plus
+# fourteen `tests/test_file_utils.py` unit cases for the two primitives they
+# rest on: `replacing_output_dir` (success deletes the old tree, failure
+# restores it, two pass-through shapes, a remote output) and
+# `guard_input_not_inside_output_dir` (three refusals, six parametrized
+# non-matches). The file_utils cases are pure filesystem work, so they also
+# cover both primitives on the duckdb 1.5.x coverage leg, where no real
+# Iceberg write can run.
+max_collected = 15122
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

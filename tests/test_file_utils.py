@@ -22,11 +22,13 @@ from geoparquet_io.core.file_utils import (
     _get_file_cache_key,
     get_all_parquet_files,
     get_first_parquet_file,
+    guard_input_not_inside_output_dir,
     guard_output_not_read_as_input,
     handle_output_overwrite,
     has_glob_pattern,
     is_partition_path,
     is_same_file_path,
+    replacing_output_dir,
     resolve_partition_path,
     validate_output_path,
     validate_parquet_extension,
@@ -1182,3 +1184,108 @@ class TestFileUtilsIntegration:
         # Single existing file returns list with that file
         if os.path.exists(places_test_file):
             assert files == [places_test_file]
+
+
+class TestReplacingOutputDir:
+    """The directory-output replacement scope: old tree kept until success."""
+
+    def test_a_successful_block_deletes_the_previous_tree(self, tmp_path):
+        """On success the old contents are gone and no staging directory is left."""
+        output = tmp_path / "table"
+        (output / "metadata").mkdir(parents=True)
+        (output / "metadata" / "old.json").write_text("old", encoding="utf-8")
+
+        with replacing_output_dir(str(output), True):
+            assert not output.exists()  # the writer gets a clear path
+            (output / "data").mkdir(parents=True)
+            (output / "data" / "new.parquet").write_text("new", encoding="utf-8")
+
+        assert (output / "data" / "new.parquet").read_text(encoding="utf-8") == "new"
+        assert not (output / "metadata").exists()
+        assert not list(tmp_path.glob(".gpio-stage-*"))
+
+    def test_a_failing_block_restores_the_previous_tree(self, tmp_path):
+        """A raising block leaves the output exactly as it was, partial work dropped."""
+        output = tmp_path / "table"
+        (output / "metadata").mkdir(parents=True)
+        (output / "metadata" / "old.json").write_text("old", encoding="utf-8")
+
+        with pytest.raises(RuntimeError, match="writer failed"):
+            with replacing_output_dir(str(output), True):
+                (output / "data").mkdir(parents=True)
+                (output / "data" / "half.parquet").write_text("half", encoding="utf-8")
+                raise RuntimeError("writer failed")
+
+        assert (output / "metadata" / "old.json").read_text(encoding="utf-8") == "old"
+        assert not (output / "data").exists()
+        assert not list(tmp_path.glob(".gpio-stage-*"))
+
+    @pytest.mark.parametrize(
+        ("overwrite", "exists"),
+        [(False, True), (True, False)],
+        ids=["without-overwrite", "nothing-there"],
+    )
+    def test_nothing_to_replace_is_a_plain_pass_through(self, tmp_path, overwrite, exists):
+        """Without permission to overwrite, or with nothing there, the scope touches nothing."""
+        output = tmp_path / "table"
+        if exists:
+            output.mkdir()
+            (output / "keep.txt").write_text("keep", encoding="utf-8")
+
+        with replacing_output_dir(str(output), overwrite):
+            pass
+
+        assert output.exists() is exists
+        assert not list(tmp_path.glob(".gpio-stage-*"))
+
+    def test_a_remote_output_is_left_alone(self, tmp_path):
+        """gpio has no delete-tree primitive for object storage, so the scope is inert."""
+        with replacing_output_dir("s3://bucket/table", True):
+            pass
+        assert not list(tmp_path.glob(".gpio-stage-*"))
+
+
+class TestGuardInputNotInsideOutputDir:
+    """The mirror guard: an input the directory output's replacement would destroy."""
+
+    def test_an_input_inside_the_output_dir_is_refused(self, tmp_path):
+        output = tmp_path / "table"
+        nested = output / "data" / "part.parquet"
+        nested.parent.mkdir(parents=True)
+        nested.write_text("data", encoding="utf-8")
+
+        with pytest.raises(GeoParquetError, match="inside the output directory"):
+            guard_input_not_inside_output_dir(str(nested), str(output))
+
+    def test_a_glob_pointing_inside_is_refused_even_with_no_matches(self, tmp_path):
+        output = tmp_path / "table"
+        output.mkdir()
+
+        with pytest.raises(GeoParquetError, match="inside the output directory"):
+            guard_input_not_inside_output_dir(f"{output}/data/*.parquet", str(output))
+
+    def test_the_input_being_the_output_dir_is_refused(self, tmp_path):
+        output = tmp_path / "table"
+        output.mkdir()
+
+        with pytest.raises(GeoParquetError, match="inside the output directory"):
+            guard_input_not_inside_output_dir(str(output), str(output))
+
+    @pytest.mark.parametrize(
+        ("input_path", "output_dir"),
+        [
+            ("in.parquet", "table"),
+            ("outside/part.parquet", "table"),
+            ("tablet/part.parquet", "table"),  # prefix, not a path segment
+            ("-", "table"),
+            ("s3://bucket/in.parquet", "table"),
+            ("in.parquet", "s3://bucket/table"),
+        ],
+        ids=["sibling", "other-dir", "name-prefix", "stdin", "remote-input", "remote-output"],
+    )
+    def test_an_input_outside_the_output_dir_passes(self, tmp_path, input_path, output_dir):
+        """Only a real containment refuses: a shared name prefix, stdin and remote do not."""
+        guard_input_not_inside_output_dir(
+            input_path if "://" in input_path or input_path == "-" else str(tmp_path / input_path),
+            output_dir if "://" in output_dir else str(tmp_path / output_dir),
+        )
