@@ -426,9 +426,10 @@ before anything is written or replaced.
 ### File layout and compression
 
 By default DuckDB's Iceberg writer puts the whole input in **one data file
-with one row group**, SNAPPY-compressed. gpio overrides the codec to its own
-default (ZSTD, `--compression`/`--compression-level` as everywhere else), but
-leaves the layout to you, because the layout is what a reader prunes on:
+with one row group**, SNAPPY-compressed. gpio overrides the codec to ZSTD
+(`--compression`/`--compression-level`, spelled as everywhere else, at the
+level this path measured for itself), but leaves the layout to you, because
+the layout is what a reader prunes on:
 
 | Option | What it changes | Default |
 |---|---|---|

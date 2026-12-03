@@ -416,16 +416,22 @@ def write_iceberg_table(
         compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
             LZ4, SNAPPY, UNCOMPRESSED); ``None`` writes gpio's default, ZSTD,
             *not* DuckDB's Iceberg default of SNAPPY.
-        compression_level: Codec level; ``None`` takes the codec's gpio
-            default (ZSTD 15).
-        row_group_size_mb: Target row-group size in MB. ``None`` leaves
-            DuckDB's own default, which on a table written as one file is one
-            row group holding everything -- nothing a reader can prune. There
-            is no row-count form: the Iceberg property takes bytes only.
-        target_file_size_mb: Target size per data file in MB, which is what
-            splits the table into several. ``None`` writes one data file, so
-            the manifest holds one bounds entry for the whole table and a
-            spatial sort of the input buys no file-level pruning.
+        compression_level: Codec level; ``None`` takes this path's own
+            default, :data:`~geoparquet_io.core.compression.ICEBERG_ZSTD_LEVEL`
+            for ZSTD (9, not the global 15 -- see that constant).
+        row_group_size_mb: APPROXIMATE target row-group size in MB, measured
+            by DuckDB against the rows it holds rather than the bytes it
+            writes: the groups on disk land well under it, and a row is never
+            split, so very large rows overshoot (numbers in
+            ``docs/guide/convert.md``). ``None`` leaves DuckDB's own default,
+            which on a table written as one file is one row group holding
+            everything -- nothing a reader can prune. There is no row-count
+            form: the Iceberg property takes bytes only.
+        target_file_size_mb: APPROXIMATE target size per data file in MB,
+            which is what splits the table into several; approximate for the
+            same reason as ``row_group_size_mb``. ``None`` writes one data
+            file, so the manifest holds one bounds entry for the whole table
+            and a spatial sort of the input buys no file-level pruning.
         location: If given, :func:`relocate_iceberg_table` is run against
             ``output_dir`` immediately after the write, rewriting every
             absolute path the write baked in to point at this URL/path

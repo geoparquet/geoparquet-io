@@ -3375,15 +3375,20 @@ def convert_to_iceberg(
         compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
             LZ4, SNAPPY, UNCOMPRESSED). None writes gpio's default, ZSTD --
             not DuckDB's Iceberg default of SNAPPY
-        compression_level: Codec level; None takes the codec's gpio default
-            (ZSTD 15)
-        row_group_size_mb: Target row-group size in MB inside each data
-            file. None leaves DuckDB's own default, which on a single-file
-            table is one row group holding every row. There is no row-count
-            form: the Iceberg property takes bytes only
-        target_file_size_mb: Target size per data file in MB, which is what
-            splits the table into several. None writes one data file, so the
-            manifest holds one bounds entry for the whole table and a
+        compression_level: Codec level; None takes this path's own default,
+            `compression.ICEBERG_ZSTD_LEVEL` for ZSTD (9, not the global 15:
+            this command's wall clock is entirely its write)
+        row_group_size_mb: APPROXIMATE target row-group size in MB inside
+            each data file, measured by DuckDB against the rows it holds
+            rather than the bytes it writes -- the groups on disk land well
+            under it, and a row is never split, so very large rows overshoot.
+            None leaves DuckDB's own default, which on a single-file table is
+            one row group holding every row. There is no row-count form: the
+            Iceberg property takes bytes only
+        target_file_size_mb: APPROXIMATE target size per data file in MB,
+            which is what splits the table into several; approximate for the
+            same reason as `row_group_size_mb`. None writes one data file, so
+            the manifest holds one bounds entry for the whole table and a
             spatial sort of the input buys no file-level pruning
 
     Raises:
