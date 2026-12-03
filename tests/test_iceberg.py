@@ -1550,3 +1550,70 @@ def test_warns_when_duckdb_could_not_carry_the_input_crs(tmp_path, caplog, fixtu
         assert "EPSG:5070" in caplog.text
     else:
         assert "declared CRS is not" not in caplog.text
+
+
+def test_require_iceberg_write_support_checks_the_version_then_the_extension(monkeypatch):
+    """The combined gate runs both halves, in that order.
+
+    ``test_refuses_duckdb_1_5`` pins the version half by never reaching the
+    second. The extension load is stubbed here rather than really installed,
+    so this needs neither DuckDB 2.0 nor the network.
+    """
+    loaded = []
+    monkeypatch.setattr(
+        iceberg_module, "_install_and_load_extension", lambda con, name: loaded.append(name)
+    )
+
+    with pretend_duckdb_version("2.0.0"):
+        require_iceberg_write_support(object())
+
+    assert loaded == ["iceberg"]
+
+
+def test_report_handles_metadata_with_no_schemas_at_all(tmp_path, caplog):
+    """A metadata.json with no ``schemas`` key still reports, and still warns."""
+    table_dir = tmp_path / "table"
+    _write_metadata_json(table_dir, {"format-version": 3})
+
+    with caplog.at_level("INFO"):
+        types = iceberg_module._report_written_table(str(table_dir), None)
+
+    assert types == []
+    assert "no longer spatial" in caplog.text
+
+
+def test_relocating_a_hand_built_table_twice_is_a_no_op(tmp_path):
+    """The rerun short-circuit, without needing a real written table.
+
+    ``metadata.json``'s ``location`` is what the check reads, so once it
+    equals the (trailing-slash normalized) new root every later call returns
+    untouched -- which is also what makes a partial failure retry-safe.
+    """
+    pytest.importorskip("fastavro")
+    table_dir = tmp_path / "table"
+    paths = _build_table_without_duckdb(table_dir, "file:///old/table")
+    new_root = "https://example.test/pub/table"
+
+    relocate_iceberg_table(str(table_dir), new_root)
+    after_first = paths["metadata"].read_bytes()
+    manifest_after_first = paths["manifest"].read_bytes()
+
+    relocate_iceberg_table(str(table_dir), new_root)
+    relocate_iceberg_table(str(table_dir), f"{new_root}/")
+
+    assert paths["metadata"].read_bytes() == after_first
+    assert paths["manifest"].read_bytes() == manifest_after_first
+
+
+@pytest.mark.parametrize(
+    "record",
+    ["not a record", {"manifest_length": 1}, {"manifest_path": 7, "manifest_length": 1}],
+    ids=["not-a-dict", "no-manifest-path", "manifest-path-is-not-a-string"],
+)
+def test_manifest_length_patch_leaves_a_record_it_cannot_key_on(record):
+    """A record the patch cannot read is returned unchanged, not guessed at.
+
+    A wrong length is worse than a stale one: a reader ranged-reading a
+    manifest by it would truncate the read.
+    """
+    assert iceberg_module._with_manifest_length(record, {"abc-m0.avro": 42}) == record

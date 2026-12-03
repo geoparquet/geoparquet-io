@@ -210,7 +210,14 @@
 # DuckDB's Iceberg writer cannot carry -- the `srid:<n>` and `projjson:<key>`
 # forms it silently replaces with OGC:CRS84, plus the inline-PROJJSON and
 # plain-CRS84 controls that must not warn.
-max_collected = 15157
+# +6 (Iceberg output, second coverage wave): the last changed lines the
+# duckdb 1.5.x coverage leg could reach and did not, which left the 90%
+# diff-coverage gate at 89% -- the combined version-then-extension gate with
+# the install stubbed, a metadata.json with no `schemas` key, a hand-built
+# table relocated twice (the rerun short-circuit, previously only covered by
+# a case needing a real write), and three parametrized `_with_manifest_length`
+# records it cannot key on. What is left uncovered there is the COPY itself.
+max_collected = 15163
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
