@@ -969,8 +969,10 @@ def convert_shapefile(
     "--row-group-size-mb",
     default=None,
     help=(
-        "Target row group size inside each data file (e.g. '4MB', '512', "
-        "'1GB'). The Iceberg property takes bytes, so there is no "
+        "Approximate target row group size inside each data file (e.g. '4MB', "
+        "'512', '1GB'), measured by DuckDB BEFORE compression -- a compressed "
+        "group lands 2-11x under it, and a row is never split, so very large "
+        "rows overshoot. The Iceberg property takes bytes, so there is no "
         "--row-group-size in rows here. Default: DuckDB's own, which for a "
         "single-file table is ONE row group holding every row -- nothing a "
         "reader can prune"
@@ -980,23 +982,24 @@ def convert_shapefile(
     "--target-file-size-mb",
     default=None,
     help=(
-        "Target size per data file (e.g. '128MB', '512'), which is what "
-        "splits the table into several files. Default: one data file, so the "
-        "manifest carries one bounds entry for the whole table and a spatial "
-        "sort of the input buys no file-level pruning"
+        "Approximate target size per data file (e.g. '128MB', '512'), which "
+        "is what splits the table into several files. Approximate for the "
+        "same reason as --row-group-size-mb: it is measured before "
+        "compression and a row group is never split. Default: one data file, "
+        "so the manifest carries one bounds entry for the whole table and a "
+        "spatial sort of the input buys no file-level pruning"
     ),
 )
 @verbose_option
 @click.pass_context
+@pack_write_options
 def convert_iceberg(
     ctx,
     input_file,
     output_dir,
     overwrite,
     location,
-    compression,
-    compression_level,
-    row_group_size_mb,
+    write,
     target_file_size_mb,
     verbose,
 ):
@@ -1048,8 +1051,14 @@ def convert_iceberg(
             overwrite=overwrite,
             verbose=verbose,
             location=location,
-            compression=compression,
-            compression_level=compression_level,
-            row_group_size_mb=cli_size_mb(row_group_size_mb, label="row group size"),
+            # `write` is this command's three write flags, packed by
+            # `pack_write_options` like every other write leaf's -- but only
+            # three of them: an Iceberg table is written by DuckDB's own COPY,
+            # not through gpio's write funnel, so there is nothing here for
+            # the output version, the write strategy, a row-group ROW count or
+            # `--write-memory` to mean, and none of those is offered.
+            compression=write.compression,
+            compression_level=write.compression_level,
+            row_group_size_mb=write.row_group_size_mb,
             target_file_size_mb=cli_size_mb(target_file_size_mb, label="target file size"),
         )

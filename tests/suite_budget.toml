@@ -206,7 +206,11 @@
 # `iceberg` extension load, an empty existing OUTPUT_DIR passing the
 # replaceable guard, a hand-built (fastavro-only) table relocated end to end
 # with its manifest_length repatched, and two relocation refusals.
-max_collected = 15153
+# +4 (Iceberg output, CRS review): four parametrized cases for an input CRS
+# DuckDB's Iceberg writer cannot carry -- the `srid:<n>` and `projjson:<key>`
+# forms it silently replaces with OGC:CRS84, plus the inline-PROJJSON and
+# plain-CRS84 controls that must not warn.
+max_collected = 15157
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

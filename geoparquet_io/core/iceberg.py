@@ -24,6 +24,7 @@ from pathlib import Path
 from types import ModuleType
 
 from geoparquet_io.core.compression import resolve_codec
+from geoparquet_io.core.crs_utils import crs_equal, crs_of
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     duckdb_capabilities,
@@ -204,15 +205,18 @@ def _write_properties(
     """The table properties one write sets, resolved through gpio's own owners.
 
     The codec comes from :func:`~geoparquet_io.core.compression.resolve_codec`,
-    so an Iceberg table gets gpio's default (ZSTD 15) and gpio's validation
-    rather than DuckDB's Iceberg default of SNAPPY -- measured on real data,
-    the difference is a table 1.5x the size of its own source. The sizes are
+    so an Iceberg table gets ZSTD and gpio's validation rather than DuckDB's
+    Iceberg default of SNAPPY -- measured on real data, the difference is a
+    table 1.5x the size of its own source. The level comes from that owner's
+    ``"iceberg"`` context (:data:`~geoparquet_io.core.compression.ICEBERG_ZSTD_LEVEL`,
+    9 rather than the global 15): this command's wall clock is entirely its
+    write, so 15 cost 3.2x the time for 1.2% fewer bytes. The sizes are
     stated in bytes because that is the only unit the Iceberg properties take:
     there is no row-count equivalent (``write.parquet.row-group-size-rows`` is
     accepted and ignored), which is why this command offers no
     ``--row-group-size`` in rows the way every other gpio write command does.
     """
-    codec = resolve_codec(compression, compression_level, context="write")
+    codec = resolve_codec(compression, compression_level, context="iceberg")
     properties = {_CODEC_PROPERTY: codec.name.lower()}
     if codec.level is not None and codec.name == "ZSTD":
         # DuckDB's Iceberg writer takes a level for ZSTD only ("Compression
@@ -240,7 +244,7 @@ def _current_schema_fields(metadata: dict) -> list[dict]:
     return [field for field in chosen.get("fields") or [] if isinstance(field, dict)]
 
 
-def _report_written_table(output_dir: str, location: str | None) -> None:
+def _report_written_table(output_dir: str, location: str | None) -> list[str]:
     """One success line saying what was written, and a warning if nothing is typed as geometry.
 
     A write with no summary is a write a mistyped ``location`` can go
@@ -264,7 +268,7 @@ def _report_written_table(output_dir: str, location: str | None) -> None:
         metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
     except (IndexError, OSError, ValueError):
         success(f"Created Iceberg v3 table: {output_dir}")
-        return
+        return []
 
     snapshots = [snap for snap in metadata.get("snapshots") or [] if isinstance(snap, dict)]
     summary = (snapshots[-1].get("summary") or {}) if snapshots else {}
@@ -295,6 +299,57 @@ def _report_written_table(output_dir: str, location: str | None) -> None:
             "an input with no rows does. The table is readable but no longer "
             "spatial -- check that the input had rows."
         )
+    return geometry_types
+
+
+#: The type string DuckDB writes for Iceberg's default CRS -- and the one it
+#: falls back to for an input CRS it cannot turn into an authority code.
+_CRS84_GEOMETRY_TYPE = "geometry(OGC:CRS84)"
+
+
+def _warn_if_the_crs_was_not_carried(
+    input_path: str, geometry_column: str, geometry_types: list[str]
+) -> None:
+    """Warn when the written table declares OGC:CRS84 over data that is not in it.
+
+    DuckDB resolves an *inline* PROJJSON geometry CRS to its authority code
+    (``geometry(EPSG:5070)``), but a Parquet geometry CRS written in either
+    indirect form -- ``srid:5070``, or ``projjson:<key>`` naming a key in the
+    file's own footer metadata -- falls back to Iceberg's default
+    ``OGC:CRS84`` with no error (verified against duckdb 2.0.1, 2026-12-03,
+    with ``tests/data/crs-srid.parquet`` and ``tests/data/crs-projjson.parquet``,
+    both of which gpio itself reads as EPSG:5070). The coordinates are
+    unchanged, so nothing downstream notices: the table simply claims lon/lat
+    WGS84 over projected metres, and every reader doing geography on it is
+    wrong.
+
+    gpio cannot make DuckDB's writer read those forms, but it knows the real
+    answer -- ``crs_of`` is the CRS owner and resolves all three forms -- so
+    it says so, and names the one-command fix: ``gpio convert geoparquet``
+    rewrites the CRS inline, after which this write carries it (measured).
+    A refusal was considered instead; see the review notes on the pull
+    request.
+    """
+    if not geometry_types or any(kind != _CRS84_GEOMETRY_TYPE for kind in geometry_types):
+        return
+    crs = crs_of(input_path, geometry_column=geometry_column, quiet=True)
+    if crs is None or crs_equal(crs, "OGC:CRS84"):
+        return
+
+    identifier = crs.get("id") if isinstance(crs, dict) else None
+    if isinstance(identifier, dict) and identifier.get("authority") and identifier.get("code"):
+        label = f"{identifier['authority']}:{identifier['code']}"
+    else:
+        label = str(crs)[:80]
+    warn(
+        f"The table declares {_CRS84_GEOMETRY_TYPE}, but {input_path}'s "
+        f"geometry is in {label}. DuckDB's Iceberg writer only resolves an "
+        "inline PROJJSON CRS; an 'srid:<n>' or 'projjson:<key>' one falls "
+        "back to Iceberg's OGC:CRS84 default. The coordinates are correct and "
+        "the declared CRS is not. To carry it through, rewrite the CRS first:\n"
+        "  gpio convert geoparquet <input> rewritten.parquet\n"
+        "then convert rewritten.parquet instead."
+    )
 
 
 def write_iceberg_table(
@@ -442,7 +497,8 @@ def write_iceberg_table(
     if location is not None:
         relocate_iceberg_table(output_dir, location)
 
-    _report_written_table(output_dir, location)
+    geometry_types = _report_written_table(output_dir, location)
+    _warn_if_the_crs_was_not_carried(input_path, geometry_column, geometry_types)
 
 
 def relocate_iceberg_table(table_dir: str, new_root: str) -> None:

@@ -1508,3 +1508,44 @@ def test_relocation_refuses_a_metadata_json_with_no_location(tmp_path):
 
     with pytest.raises(GeoParquetError, match=r"(?i)no 'location' field"):
         relocate_iceberg_table(str(table_dir), "https://example.test/x")
+
+
+@requires_iceberg_v3
+@pytest.mark.parametrize(
+    ("fixture", "warns"),
+    [
+        ("crs-srid.parquet", True),
+        ("crs-projjson.parquet", True),
+        ("fields_pgo_5070_snappy.parquet", False),
+        ("places_test.parquet", False),
+    ],
+    ids=["srid-form", "projjson-reference-form", "inline-projjson", "crs84"],
+)
+def test_warns_when_duckdb_could_not_carry_the_input_crs(tmp_path, caplog, fixture, warns):
+    """A table declaring OGC:CRS84 over projected data must not pass silently.
+
+    DuckDB resolves an inline PROJJSON geometry CRS to its authority code,
+    but a Parquet geometry CRS written as ``srid:<n>`` or
+    ``projjson:<key>`` falls back to Iceberg's ``OGC:CRS84`` default with no
+    error -- so the coordinates stay in EPSG:5070 metres while the table
+    claims lon/lat WGS84. gpio reads all three forms as EPSG:5070
+    (``crs_of``), so it can see the disagreement and say so. The last two
+    cases are the control: the same CRS written inline is carried through,
+    and an ordinary CRS84 file must not be warned about at all.
+    """
+    output_dir = tmp_path / "table"
+
+    with caplog.at_level("WARNING"):
+        write_iceberg_table(str(TEST_DATA_DIR / fixture), str(output_dir))
+
+    declared = {
+        field["type"]
+        for field in _current_schema_fields(output_dir)
+        if isinstance(field.get("type"), str) and field["type"].startswith("geometry(")
+    }
+    if warns:
+        assert declared == {"geometry(OGC:CRS84)"}  # what makes the warning necessary
+        assert "declared CRS is not" in caplog.text
+        assert "EPSG:5070" in caplog.text
+    else:
+        assert "declared CRS is not" not in caplog.text

@@ -432,7 +432,7 @@ leaves the layout to you, because the layout is what a reader prunes on:
 
 | Option | What it changes | Default |
 |---|---|---|
-| `--compression`, `--compression-level` | The data files' Parquet codec | ZSTD 15 (DuckDB's Iceberg default is SNAPPY, typically 1.5x the bytes) |
+| `--compression`, `--compression-level` | The data files' Parquet codec | ZSTD level 9 (DuckDB's Iceberg default is SNAPPY, typically 1.5x the bytes; gpio's global ZSTD 15 cost 3.2x the write time here for 1.2% fewer bytes, so this path resolves 9) |
 | `--row-group-size-mb` | Row groups inside each data file | DuckDB's own: one row group holding every row |
 | `--target-file-size-mb` | How many data files the table has | one file |
 
@@ -441,6 +441,18 @@ There is no `--row-group-size` in rows here: the Iceberg table property this
 writes takes bytes only, and the rows-based spelling is accepted and ignored
 by the writer. A level is only passed on for ZSTD, the one codec DuckDB's
 Iceberg writer accepts one for.
+
+!!! warning "Both sizes are approximate, and not in written bytes"
+    DuckDB compares them against the rows it is holding, not against the
+    bytes it then writes, and not even against the Parquet *uncompressed*
+    size: a 4 MB row-group target measured 24.6 MB uncompressed and 17.9 MB
+    on disk on one table, while an 8 MB target gave 0.73 MB row groups on a
+    58M-row point table. Across ten real tables the compressed row groups
+    came out between 2x and 11x *under* the number given, and a single row is
+    never split, so a table whose rows are themselves megabytes (45 rows of
+    ~12 MB geometry each) *overshoots* it instead. Treat both as knobs to
+    turn and then measure (`gpio check row-group` on a data file), not as
+    sizes to specify.
 
 !!! tip "Sort first, then split -- one without the other buys nothing"
     A spatial sort only pays off once the table has more than one data file
@@ -460,6 +472,14 @@ Iceberg writer accepts one for.
     then declares its own narrow bounds in the manifest -- that is the
     file-level pruning. Without the sort, every file's bounds cover the whole
     extent and only the row-group statistics help.
+
+    How much it buys depends on the geometries. Measured on ten real tables
+    (sum of the per-file bounding-box areas over the area of their union,
+    where 1.0 would be a perfect partition): 1.10 and 1.37 on two, 2.2-2.6 on
+    three, and 6.4 on 520k dense California block polygons in ten files.
+    Large or elongated geometries keep the file boxes overlapping however
+    well the rows are ordered, so this is a real improvement over one
+    whole-table box, not a clean spatial index.
 
 === "Python"
 
