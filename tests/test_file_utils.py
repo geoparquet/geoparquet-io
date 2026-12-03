@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+from geoparquet_io.core import file_utils as file_utils_module
 from geoparquet_io.core.exceptions import (
     FileNotFoundGeoParquetError,
     GeoParquetError,
@@ -1289,3 +1290,43 @@ class TestGuardInputNotInsideOutputDir:
             input_path if "://" in input_path or input_path == "-" else str(tmp_path / input_path),
             output_dir if "://" in output_dir else str(tmp_path / output_dir),
         )
+
+
+class TestReplacingOutputDirRestoreFailure:
+    """The one failure this scope must not have: losing the only copy."""
+
+    def test_a_failed_restore_keeps_the_previous_tree_and_says_where(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """If the rename back fails, the staged tree is kept, not swept up after it.
+
+        The cleanup used to run in a ``finally``, so a restore that raised
+        (a lock on the path, a permission change mid-run) was followed by
+        deleting the staging directory -- which at that moment held the only
+        copy of the output. Now the stage is only removed once the tree has
+        left it.
+        """
+        output = tmp_path / "table"
+        output.mkdir()
+        (output / "old.json").write_text("old", encoding="utf-8")
+
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the restore
+                raise OSError("cannot rename back")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(file_utils_module.os, "replace", flaky_replace)
+
+        with caplog.at_level("WARNING"):
+            with pytest.raises(RuntimeError, match="writer failed"):
+                with replacing_output_dir(str(output), True):
+                    raise RuntimeError("writer failed")
+
+        stages = list(tmp_path.glob(".gpio-stage-*"))
+        assert len(stages) == 1
+        assert (stages[0] / "table" / "old.json").read_text(encoding="utf-8") == "old"
+        assert "Could not restore" in caplog.text

@@ -23,7 +23,7 @@ from geoparquet_io.core.exceptions import (
     GeoParquetError,
     InvalidParameterError,
 )
-from geoparquet_io.core.logging_config import debug
+from geoparquet_io.core.logging_config import debug, warn
 from geoparquet_io.core.remote import (
     canonical_store_url,
     is_account_first_azure_url,
@@ -512,10 +512,18 @@ def replacing_output_dir(output_path: str, overwrite: bool) -> Iterator[None]:
     (a version gate, a missing-geometry or non-planar-input refusal) -- so a
     refusal never costs even the rename.
 
+    The staging directory is removed only once it is empty of that previous
+    tree: a restore that itself fails leaves the tree inside it and says
+    where, rather than taking the cleanup down with it. Deleting a stage that
+    still holds the only copy of an output is the one failure this function
+    must not have.
+
     A remote ``output_path`` is left alone: gpio has no delete-tree
     primitive for one.
     """
-    final = Path(output_path)
+    # Resolved, so `.name` is a real directory name: `'.'` or a trailing
+    # slash would otherwise make the staged path the staging directory itself.
+    final = Path(output_path).resolve()
     if is_remote_url(output_path) or not overwrite or not final.exists():
         yield
         return
@@ -530,11 +538,18 @@ def replacing_output_dir(output_path: str, overwrite: bool) -> Iterator[None]:
         # put back what was there before this call touched anything.
         if final.exists():
             shutil.rmtree(final, ignore_errors=True)
-        with contextlib.suppress(OSError):
+        try:
             os.replace(previous, final)
+        except OSError as restore_failure:
+            warn(
+                f"Could not restore the previous {final} after a failed "
+                f"write ({restore_failure}). It is intact at {previous} -- "
+                "move it back by hand."
+            )
+        else:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         raise
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 #: Seconds to wait before each further attempt at an unlink Windows refused.

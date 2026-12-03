@@ -181,7 +181,22 @@
 # table is no longer spatial, plus four CLI cases: the three options reaching
 # the written files, an unparsable size as a usage error, the new success
 # line, and `--help` keeping each example paragraph verbatim.
-max_collected = 15140
+# +17 (Iceberg output, review coverage wave): the parts of this feature that
+# are pure file and string work, tested without a real Iceberg write so they
+# hold on the duckdb 1.5.x legs too -- where every case that writes a table
+# is runtime-skipped and the coverage leg therefore measured the whole write
+# path as uncovered (the diff-coverage gate's 90% was missed at 60%). Four
+# parametrized `_write_properties` mappings, three `_report_written_table`
+# cases (the facts, the no-geometry warning, the degraded fallback), a
+# failed `iceberg` extension load, an empty existing OUTPUT_DIR passing the
+# replaceable guard, a hand-built (fastavro-only) table relocated end to end
+# with its manifest_length repatched, two relocation refusals, plus four
+# parametrized CRS-carry cases and one file_utils case for a restore that
+# itself fails.
+# +1 (Iceberg output, review): a `replacing_output_dir` case where the
+# restore itself fails -- the cleanup used to run in a `finally`, so it then
+# deleted the staging directory that held the only copy of the output.
+max_collected = 15141
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
