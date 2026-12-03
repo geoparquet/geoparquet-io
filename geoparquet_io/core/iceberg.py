@@ -272,10 +272,11 @@ def _report_written_table(output_dir: str, location: str | None) -> list[str]:
 
     snapshots = [snap for snap in metadata.get("snapshots") or [] if isinstance(snap, dict)]
     summary = (snapshots[-1].get("summary") or {}) if snapshots else {}
+    rows = summary.get("total-records", "?")
     files = summary.get("total-data-files", "?")
     written_bytes = summary.get("total-files-size")
     facts = [
-        f"{summary.get('total-records', '?')} rows",
+        f"{rows} row{'' if rows == '1' else 's'}",
         f"{files} data file{'' if files == '1' else 's'}",
     ]
     if written_bytes is not None and str(written_bytes).isdigit():

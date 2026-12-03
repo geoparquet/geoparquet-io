@@ -1312,6 +1312,7 @@ def test_report_warns_when_the_written_schema_has_no_geometry(tmp_path, caplog):
 
     assert "0 rows" not in caplog.text  # no snapshot at all: "? rows", not a made-up zero
     assert "? rows" in caplog.text
+    assert "? data files" in caplog.text
     assert "no longer spatial" in caplog.text
 
 
