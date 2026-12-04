@@ -1,4 +1,4 @@
-"""A single file under a ``key=value`` directory is one file, not a hive partition.
+"""A single file under a ``key=value`` directory, local or remote, is one file, not a hive partition.
 
 DuckDB auto-detects hive partitioning from a path. Reading a single file at
 ``.../quadkey_prefix=12/part.parquet`` without ``hive_partitioning=false`` adds a
@@ -15,6 +15,8 @@ import pyarrow.parquet as pq
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
+from geoparquet_io.core.index_ops import _index_from_clause
+from geoparquet_io.core.partition.reader import build_read_parquet_expr
 
 _POINT = bytes.fromhex("0101000000000000000000F03F0000000000000040")  # POINT(1 2)
 
@@ -65,3 +67,24 @@ def test_single_file_under_a_hive_directory_keeps_its_own_columns(tmp_path):
         names = pq.read_schema(dst).names
         assert "quadkey_prefix" not in names, f"{args}: hive key leaked into {names}"
         assert {"id", "geometry"} <= set(names), (args, names)
+
+    # A folder named after the index column itself: the sort must compute the
+    # quadkeys, not find a ``quadkey`` the folder name made up and then miss it.
+    src = tmp_path / "own" / "quadkey=12" / "part.parquet"
+    _write(src)
+    dst = tmp_path / "own" / "out.parquet"
+    result = CliRunner().invoke(cli, ["sort", "quadkey", str(src), str(dst)])
+    assert result.exit_code == 0, result.output
+    quadkeys = pq.read_table(dst).column("quadkey").to_pylist()
+    assert quadkeys and all(len(q) > 2 for q in quadkeys), quadkeys
+
+    # A remote object cannot be stat'd: one named *.parquet under a key=value
+    # segment is still one file. Directories and globs keep hive detection.
+    for url in (
+        "s3://b/d/quadkey_prefix=12/part.parquet",
+        "https://h/d/quadkey_prefix=12/part.parquet?X-Amz-Signature=a",
+    ):
+        assert "hive_partitioning=false" in build_read_parquet_expr(url), url
+        assert "hive_partitioning=false" in _index_from_clause(url, False, None), url
+    assert "hive_partitioning=false" not in build_read_parquet_expr("s3://b/d/quadkey_prefix=12/")
+    assert "hive_partitioning=false" not in build_read_parquet_expr("s3://b/d/*/*.parquet")

@@ -81,6 +81,25 @@ def is_partition_path(path: str) -> bool:
     )
 
 
+def is_single_parquet_file(path: str) -> bool:
+    """Whether *path* names one Parquet file, which a read takes as itself.
+
+    A local path is one file when :func:`is_partition_path` says it is not a
+    dataset. A remote URL cannot be stat'd, and :func:`is_partition_path`
+    classes one under a ``key=value`` segment as a partition, so a URL whose
+    object name ends in ``.parquet`` and holds no glob is one file too. Either
+    way DuckDB must read it with ``hive_partitioning=false``, or it adds the
+    directory's key as a column typed from that one name (``12`` BIGINT,
+    ``03`` VARCHAR).
+    """
+    if not is_partition_path(path):
+        return True
+    if not is_remote_url(path):
+        return False
+    name = http_url_path(path)
+    return not _has_glob_characters(name) and name.rsplit("/", 1)[-1].endswith(".parquet")
+
+
 def resolve_partition_path(path: str, hive_partitioning: bool | None = None) -> tuple[str, dict]:
     options = {}
     resolved = path

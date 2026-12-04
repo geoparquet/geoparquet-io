@@ -19,6 +19,7 @@ from geoparquet_io.core.file_utils import (
     atomic_write,
     handle_output_overwrite,
     is_partition_path,
+    is_single_parquet_file,
     resolve_file_url,
     unlink_released_file,
 )
@@ -108,9 +109,9 @@ def _file_source(input_path, verbose, allow_schema_diff, *, advise):
     # A single file reads as itself, never as a hive partition of its directory.
     source = (
         (
-            sql_path(resolve_file_url(input_path, verbose))
-            if is_partition_path(input_path)
-            else file_relation(resolve_file_url(input_path, verbose))
+            file_relation(resolve_file_url(input_path, verbose))
+            if is_single_parquet_file(input_path)
+            else sql_path(resolve_file_url(input_path, verbose))
         )
         if allow_schema_diff is None
         else build_read_parquet_expr(

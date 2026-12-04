@@ -445,6 +445,7 @@
     "http_url_path",
     "is_partition_path",
     "is_same_file_path",
+    "is_single_parquet_file",
     "output_exists_error",
     "output_is_kept",
     "remote_in_place_error",

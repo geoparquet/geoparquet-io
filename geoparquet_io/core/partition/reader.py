@@ -14,6 +14,7 @@ from geoparquet_io.core.file_utils import (
     get_first_parquet_file,
     has_glob_pattern,
     is_partition_path,
+    is_single_parquet_file,
     resolve_file_url,
     resolve_partition_path,
 )
@@ -71,7 +72,7 @@ def resolve_read_path(
     Raises:
         GeoParquetError: When a local directory or glob holds no parquet files.
     """
-    if not is_partition_path(path):
+    if is_single_parquet_file(path):
         return path, {}
 
     require_parquet_files(path)
@@ -121,7 +122,7 @@ def build_read_parquet_expr(
     # VARCHAR), so the files of one partitioned dataset disagree on its type.
     if hive_input is True or auto_options.get("hive_partitioning"):
         options.append("hive_partitioning=true")
-    elif not is_partition_path(path):
+    elif is_single_parquet_file(path):
         options.append("hive_partitioning=false")
 
     # Union by name for schema differences

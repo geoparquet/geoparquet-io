@@ -37,7 +37,7 @@ from geoparquet_io.core.edges import is_nonplanar, representative_point_sql
 from geoparquet_io.core.exceptions import InvalidParameterError, PartitionError
 from geoparquet_io.core.file_utils import (
     handle_output_overwrite,
-    is_partition_path,
+    is_single_parquet_file,
     resolve_file_url,
     scratch_path,
     unlink_released_file,
@@ -408,14 +408,14 @@ def _index_from_clause(path: str, allow_schema_diff: bool, hive_input: bool | No
     auto-add step is the FIRST read of a directory, so a setting that only
     reached the sort afterwards would arrive one read too late (#867).
 
-    A single file reads as itself (``hive_partitioning=false``): a bare path
+    A single file, local or remote, reads as itself (``hive_partitioning=false``): a bare path
     literal lets DuckDB auto-detect a ``key=value`` directory in it and add the
     key as a column typed from that one name (``12`` BIGINT, ``03`` VARCHAR).
     """
     options = []
     if hive_input:
         options.append("hive_partitioning=true")
-    elif not is_partition_path(path):
+    elif is_single_parquet_file(path):
         options.append("hive_partitioning=false")
     if allow_schema_diff:
         options.append("union_by_name=true")
@@ -449,7 +449,7 @@ def ensure_index_column(
                 _index_from_clause(
                     resolve_file_url(input_parquet, verbose=False), allow_schema_diff, hive_input
                 )
-                if allow_schema_diff or hive_input
+                if allow_schema_diff or hive_input or is_single_parquet_file(input_parquet)
                 else None
             ),
         )
