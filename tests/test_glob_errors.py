@@ -147,6 +147,43 @@ class TestSingleFileCommand:
         assert 'gpio extract "path/*.parquet"' in result.output
         assert "gpio partition admin consolidated.parquet" in result.output
 
+    def test_convert_iceberg_shell_expanded_glob_error(self):
+        """Test convert iceberg tells the user to QUOTE the glob, not to consolidate.
+
+        This command reads a quoted glob natively (DuckDB reads the matches as
+        one relation), and both its docstring and the guide advertise that --
+        so the advice has to be the glob-supporting branch's. It was declared
+        `cls=SingleFileCommand`, whose branch says "requires a single file ...
+        first consolidate using gpio extract", sending the user away from an
+        input that works.
+
+        Directory-output like `partition admin` above: OUTPUT_DIR is the
+        second positional and never ends in `.parquet`, so it does not count
+        toward the >2 threshold and the message still reports exactly the
+        input files. Never reaches `write_iceberg_table` -- the glob check
+        runs in `make_context`, before the command body -- so this needs no
+        DuckDB >= 2.0.
+        """
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "convert",
+                "iceberg",
+                "file1.parquet",
+                "file2.parquet",
+                "file3.parquet",
+                "table_dir",
+            ],
+        )
+        assert result.exit_code != 0
+        assert "Received 3 parquet files" in result.output
+        assert "Use quotes to pass the pattern to gpio" in result.output
+        assert 'gpio convert iceberg "path/*.parquet"' in result.output
+        # The advice this command must NOT give: its input can be a glob.
+        assert "requires a single file" not in result.output
+        assert "consolidated.parquet" not in result.output
+
 
 class TestTwoFilesNotTriggered:
     """Test that 2 parquet files (input + output) don't trigger the error."""

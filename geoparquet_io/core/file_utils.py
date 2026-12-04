@@ -23,7 +23,7 @@ from geoparquet_io.core.exceptions import (
     GeoParquetError,
     InvalidParameterError,
 )
-from geoparquet_io.core.logging_config import debug
+from geoparquet_io.core.logging_config import debug, warn
 from geoparquet_io.core.remote import (
     canonical_store_url,
     is_account_first_azure_url,
@@ -433,6 +433,122 @@ def handle_output_overwrite(
 
     if not overwrite:
         raise output_exists_error(output_path, flag)
+
+
+def guard_input_not_inside_output_dir(input_path: str | None, output_dir: str | None) -> None:
+    """Refuse an input that lives inside a DIRECTORY output about to be replaced.
+
+    The mirror of :func:`guard_output_not_read_as_input`, for a writer whose
+    output is a whole tree it owns and replaces wholesale
+    (:func:`replacing_output_dir`). :func:`handle_output_overwrite`'s
+    equality check only catches an input that *is* the output; an input
+    *inside* it passes, and moving that directory out of the way then takes
+    the writer's own source with it -- so the write fails and both the input
+    and the output are gone. A single rmtree destroying the only copy of the
+    data is the worst outcome either of these guards exists to prevent, so
+    it is refused up front rather than detected afterwards.
+
+    A glob input is checked as written as well as expanded: every file the
+    pattern can match lies under the pattern's own literal parents, which
+    catches it even when the glob currently matches nothing.
+
+    Args:
+        input_path: The RAW input path the user gave (file, directory or glob)
+        output_dir: The directory output the command is about to replace
+
+    Raises:
+        GeoParquetError: When the input lies inside (or is) the output directory.
+    """
+    if not input_path or not output_dir or "-" in (input_path, output_dir):
+        return
+    if is_remote_url(input_path) or is_remote_url(output_dir):
+        return
+
+    output_resolved = Path(output_dir).resolve()
+    candidates = [input_path]
+    if has_glob_pattern(input_path):
+        candidates.extend(glob_matches(input_path))
+    for candidate in candidates:
+        resolved = Path(candidate).resolve()
+        if resolved == output_resolved or output_resolved in resolved.parents:
+            raise GeoParquetError(
+                f"Input '{input_path}' is inside the output directory '{output_dir}'.\n\n"
+                "That directory is replaced as a whole, so writing there would "
+                "delete the input before it could be read -- leaving neither the "
+                "input nor an output.\n\n"
+                "Write the output somewhere else, outside the input."
+            )
+
+
+@contextlib.contextmanager
+def replacing_output_dir(output_path: str, overwrite: bool) -> Iterator[None]:
+    """Clear a directory output for a writer with no resume, keeping the old tree until success.
+
+    :func:`handle_output_overwrite` only validates *permission* to
+    overwrite -- it is file-only and never deletes anything; a single-file
+    output is instead replaced by the writer itself, typically through
+    :func:`atomic_write`. A directory-shaped external writer that owns its
+    own tree and has no append or in-place-replace mode (DuckDB's Iceberg
+    COPY is the first caller) needs its target cleared first, or a second
+    write leaves two generations' worth of files behind with only the
+    newest named by whatever manifest the writer re-emits.
+
+    So the existing tree is *moved* into a fresh ``.gpio-stage-*`` directory
+    beside it -- the same filesystem, so it is one rename -- and only
+    deleted once the block has succeeded. If the block raises (a
+    ``KeyboardInterrupt`` included), whatever the writer managed to create
+    is removed and the previous tree is renamed back, so an output that
+    could not be replaced is left exactly as it was: the contract
+    :func:`handle_output_overwrite` documents ("Existing outputs remain in
+    place until the writer replaces them on success"). Only the block's own
+    work is covered -- a caller doing something *after* it (rewriting the
+    written tree's internals, uploading it) is past the point where the
+    previous tree could be restored without discarding the new one, and owns
+    that step's own recovery.
+
+    Enter this only once every refusal the caller has already passed --
+    ``handle_output_overwrite`` itself, plus anything specific to the writer
+    (a version gate, a missing-geometry or non-planar-input refusal) -- so a
+    refusal never costs even the rename.
+
+    The staging directory is removed only once it is empty of that previous
+    tree: a restore that itself fails leaves the tree inside it and says
+    where, rather than taking the cleanup down with it. Deleting a stage that
+    still holds the only copy of an output is the one failure this function
+    must not have.
+
+    A remote ``output_path`` is left alone: gpio has no delete-tree
+    primitive for one.
+    """
+    # Resolved, so `.name` is a real directory name: `'.'` or a trailing
+    # slash would otherwise make the staged path the staging directory itself.
+    final = Path(output_path).resolve()
+    if is_remote_url(output_path) or not overwrite or not final.exists():
+        yield
+        return
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=final.parent))
+    previous = stage_dir / final.name
+    os.replace(final, previous)
+    try:
+        yield
+    except BaseException:
+        # Whatever the failed writer left is not the output: drop it, then
+        # put back what was there before this call touched anything.
+        if final.exists():
+            shutil.rmtree(final, ignore_errors=True)
+        try:
+            os.replace(previous, final)
+        except OSError as restore_failure:
+            warn(
+                f"Could not restore the previous {final} after a failed "
+                f"write ({restore_failure}). It is intact at {previous} -- "
+                "move it back by hand."
+            )
+        else:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 #: Seconds to wait before each further attempt at an unlink Windows refused.

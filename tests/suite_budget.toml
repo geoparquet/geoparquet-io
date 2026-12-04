@@ -109,7 +109,135 @@
 # +3 (#1149): isolate requested-level retry from housekeeping, pin failed
 # default COPY publication, and count HTTP bytes for cold bounded admin joins.
 # +2: the combined bbox and sort fix asks the batch rule (judged and withheld).
-max_collected = 15069
+# +2 (Iceberg output Task 1): the duckdb < 2.0 version-gate refusal and the
+# real-write fast-lane case (runtime-skipped on a duckdb 1.5.x leg).
+# +8 (Iceberg output Task 2): manifest-bounds decode, projected-CRS carry,
+# the written data file's own spec-check pass, the spherical-edges and
+# no-geometry refusals, the existing-table-without-overwrite refusal, its
+# overwrite-replaces positive counterpart, and multi-geometry typing -- all
+# runtime-skipped on a duckdb 1.5.x leg except the three pure refusals.
+# +7 (Iceberg output Task 3, `gpio convert iceberg` CLI + API): the CLI
+# happy-write and overwrite-replace cases (runtime-skipped on a duckdb 1.5.x
+# leg), the --help DuckDB-floor text, the existing-output and faked-1.5.x
+# refusals (both version-independent), the new "convert iceberg" call-parity
+# case (CLI vs. `ops.convert_to_iceberg`), and the generic per-leaf --help
+# render test picking up the new command.
+# +1 (Iceberg output Task 3 review fix): `convert iceberg` moved to
+# `cls=SingleFileCommand` so a shell-expanded glob gets the same friendly
+# refusal every sibling convert/partition command gives; one CLI test pins
+# the message, version-independent (the glob check runs in `make_context`,
+# before `write_iceberg_table` is ever reached).
+# +6 (Iceberg output Task 4, `--location` relocation): five
+# `relocate_iceberg_table` cases in `tests/test_iceberg.py` (relocate-then-
+# read-from-a-new-path with the original deleted, every path carrier
+# rewritten with none of the old root left behind, Avro writer-schema/
+# header-metadata/codec preservation, exact-prefix segment-aware substring
+# safety -- the one case needing no real write, so it is not runtime-skipped
+# -- and relocate-twice as a no-op including a trailing-slash rerun), plus
+# one CLI test proving `--location` reaches `write_iceberg_table`. All but
+# the substring-safety case are runtime-skipped on a duckdb 1.5.x leg (they
+# need a real written table).
+# +2 (Iceberg output Task 4 review fix, retry-safety): a mid-relocation
+# failure case that monkeypatches the per-Avro-file helper to raise after
+# the first file, asserts metadata.json still names the old root, then
+# retries the identical call and asserts it completes (the test that
+# exercises the Avro-before-metadata.json ordering and atomic_write), and
+# one core-level `write_iceberg_table(..., location=...)` case covering the
+# keyword end to end (ops.convert_to_iceberg's pass-through needs no
+# separate test). Both runtime-skipped on a duckdb 1.5.x leg.
+# +10 (Iceberg output, final-review fix wave): eight core cases in
+# `tests/test_iceberg.py` -- a remote OUTPUT_DIR refused with and without
+# `location` (2, parametrized), `-` as input refused, a non-empty non-Iceberg
+# OUTPUT_DIR refused even with `overwrite=True` with its contents intact, a
+# plain FILE at OUTPUT_DIR refused cleanly instead of NotADirectoryError,
+# `location` without fastavro refused before any write or deletion, an empty
+# existing OUTPUT_DIR still replaceable with `overwrite=True`, and the
+# manifest-list's `manifest_length` patched to each relocated manifest's new
+# on-disk size -- plus two CLI cases pinning the remote-output and stdin
+# messages. The empty-directory and manifest-length cases need a real
+# written table, so they are runtime-skipped on a duckdb 1.5.x leg; the
+# other eight are refusals and run everywhere.
+# +17 (Iceberg output, data-loss review): three `tests/test_iceberg.py`
+# cases -- an input file inside OUTPUT_DIR refused instead of deleted with
+# it, the same refusal for a glob pointing inside (version-independent), and
+# a failed COPY restoring the table `overwrite=True` was replacing -- plus
+# fourteen `tests/test_file_utils.py` unit cases for the two primitives they
+# rest on: `replacing_output_dir` (success deletes the old tree, failure
+# restores it, two pass-through shapes, a remote output) and
+# `guard_input_not_inside_output_dir` (three refusals, six parametrized
+# non-matches). The file_utils cases are pure filesystem work, so they also
+# cover both primitives on the duckdb 1.5.x coverage leg, where no real
+# Iceberg write can run.
+# +1 (Iceberg output, relocation review): a `--location` nested under the
+# table's own current root refused -- version-independent, it builds its own
+# metadata.json rather than needing a real Iceberg write.
+# +17 (Iceberg output, write-layout review): a default run's codec and
+# recorded properties, four parametrized codec spellings (one of them the
+# levelled GZIP whose level DuckDB's Iceberg writer refuses), row groups
+# split inside one file, data files split with per-file bounds that prove the
+# COPY kept the input's order, four parametrized bad-option refusals (codec,
+# level, zero and negative sizes -- version-independent, and asserted to
+# leave an existing table alone), a zero-row input warning that the written
+# table is no longer spatial, plus four CLI cases: the three options reaching
+# the written files, an unparsable size as a usage error, the new success
+# line, and `--help` keeping each example paragraph verbatim.
+# +17 (Iceberg output, review coverage wave): the parts of this feature that
+# are pure file and string work, tested without a real Iceberg write so they
+# hold on the duckdb 1.5.x legs too -- where every case that writes a table
+# is runtime-skipped and the coverage leg therefore measured the whole write
+# path as uncovered (the diff-coverage gate's 90% was missed at 60%). Four
+# parametrized `_write_properties` mappings, three `_report_written_table`
+# cases (the facts, the no-geometry warning, the degraded fallback), a
+# failed `iceberg` extension load, an empty existing OUTPUT_DIR passing the
+# replaceable guard, a hand-built (fastavro-only) table relocated end to end
+# with its manifest_length repatched, two relocation refusals, plus four
+# parametrized CRS-carry cases and one file_utils case for a restore that
+# itself fails.
+# +1 (Iceberg output, review): a `replacing_output_dir` case where the
+# restore itself fails -- the cleanup used to run in a `finally`, so it then
+# deleted the staging directory that held the only copy of the output.
+# +12 (Iceberg output, review coverage wave): the parts of this feature that
+# are pure file and string work, tested without a real Iceberg write so they
+# hold on the duckdb 1.5.x legs too -- where every case that writes a table
+# is runtime-skipped and the coverage leg therefore measured the whole write
+# path as uncovered, failing the 90% diff-coverage gate at 60%. Four
+# parametrized `_write_properties` mappings, three `_report_written_table`
+# cases (the facts, the no-geometry warning, the degraded fallback), a failed
+# `iceberg` extension load, an empty existing OUTPUT_DIR passing the
+# replaceable guard, a hand-built (fastavro-only) table relocated end to end
+# with its manifest_length repatched, and two relocation refusals.
+# +4 (Iceberg output, CRS review): four parametrized cases for an input CRS
+# DuckDB's Iceberg writer cannot carry -- the `srid:<n>` and `projjson:<key>`
+# forms it silently replaces with OGC:CRS84, plus the inline-PROJJSON and
+# plain-CRS84 controls that must pass.
+# +1 (Iceberg output, CRS refusal): that disagreement is now a refusal, not a
+# warning, so the four cases above assert a raise and a removed table; the
+# extra case is the one thing a warning never had to promise -- that an
+# `--overwrite` caller whose input hits it keeps the table they already had,
+# byte for byte, because the check raises from inside `replacing_output_dir`.
+# +6 (Iceberg output, second coverage wave): the last changed lines the
+# duckdb 1.5.x coverage leg could reach and did not, which left the 90%
+# diff-coverage gate at 89% -- the combined version-then-extension gate with
+# the install stubbed, a metadata.json with no `schemas` key, a hand-built
+# table relocated twice (the rerun short-circuit, previously only covered by
+# a case needing a real write), and three parametrized `_with_manifest_length`
+# records it cannot key on. What is left uncovered there is the COPY itself.
+# +14 (Iceberg output, review wave): each is a refusal or a report the review
+# reproduced against duckdb 2.0.1 and found missing. A directory/partition
+# input (DuckDB answered it with a Catalog Error and a 40-frame traceback);
+# five relative/empty `--location` forms plus four absolute controls and one
+# up-front check, for the value that wrote a table no reader could open and
+# reported "Created"; two for the CRS guard reading the *primary* column's
+# declared type rather than "every column", which a secondary column in
+# another CRS used to switch off; and one for the zero-row write that
+# reported "? rows, ? data files".
+# +4 (Iceberg output, --location on Windows): `Path.is_absolute()` follows the
+# running platform, so the absolute-location refusal called `/srv/data/table`
+# relative on Windows and failed all three legs. --location is baked into the
+# metadata for another machine's reader, so it is absolute under POSIX *or*
+# Windows rules: three parametrized cases pin that directly, and a Windows
+# drive path joins the absolute-shape controls.
+max_collected = 15182
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

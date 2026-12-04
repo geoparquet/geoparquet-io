@@ -39,6 +39,7 @@ from geoparquet_io.core.file_utils import scratch_path as _scratch_path
 from geoparquet_io.core.file_utils import unlink_released_file as _unlink_released_file
 from geoparquet_io.core.hilbert_order import hilbert_order_table
 from geoparquet_io.core.http_retry import DEFAULT_TIMEOUT
+from geoparquet_io.core.iceberg import write_iceberg_table
 from geoparquet_io.core.process.aggregate.grid_common import BUCKET_POINT_GEOMETRY
 from geoparquet_io.core.reproject import reproject_table
 from geoparquet_io.core.sort_by_column import sort_by_column_table
@@ -3324,4 +3325,106 @@ def contour(
         min_column=min_column,
         max_column=max_column,
         verbose=verbose,
+    )
+
+
+def convert_to_iceberg(
+    input_path: str | Path,
+    output_dir: str | Path,
+    *,
+    overwrite: bool = False,
+    verbose: bool = False,
+    location: str | None = None,
+    compression: str | None = None,
+    compression_level: int | None = None,
+    row_group_size_mb: float | None = None,
+    target_file_size_mb: float | None = None,
+) -> None:
+    """
+    Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
+
+    Function form of `gpio convert iceberg`. Unlike most of this module, it
+    takes a path rather than a `pyarrow.Table`: Iceberg output is a table
+    *directory* (`data/` + `metadata/`), not a single table a caller could
+    hold in memory, the same reason `sub_partition_by_*` takes a directory
+    instead of a table.
+
+    Requires DuckDB >= 2.0. DuckDB 1.5.x silently drops the Iceberg
+    format-version-3 COPY option and writes a corrupt, spec-invalid table
+    instead of refusing, so this refuses outright on an older DuckDB rather
+    than risk that write.
+
+    There is no append and no in-place update: every call writes one
+    complete table with one snapshot into a fresh `output_dir`.
+
+    Args:
+        input_path: A single GeoParquet file, or a quoted glob matching
+            several that share a schema (``'dir/*.parquet'``); a bare
+            directory path is not read. Must have a resolvable geometry
+            column
+        output_dir: The table's root directory, local only; created fresh.
+            Must not already exist unless ``overwrite=True``
+        overwrite: Replace an existing ``output_dir`` (default: False). A
+            non-empty directory that is not an Iceberg table is refused
+            even so
+        verbose: Log the write's memory-limit decisions, as the CLI's
+            ``--verbose`` does (default: False)
+        location: If given, rewrite every absolute path the write baked
+            into ``output_dir`` (metadata.json, the manifest-list and
+            manifest Avro) to point at this URL/path instead -- run once,
+            right after the local write, before uploading ``output_dir`` to
+            its real home. Needs the ``iceberg`` extra (fastavro), checked
+            before anything is written or replaced
+        compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
+            LZ4, SNAPPY, UNCOMPRESSED). None writes gpio's default, ZSTD --
+            not DuckDB's Iceberg default of SNAPPY
+        compression_level: Codec level; None takes this path's own default,
+            `compression.ICEBERG_ZSTD_LEVEL` for ZSTD (9, not the global 15:
+            this command's wall clock is entirely its write)
+        row_group_size_mb: APPROXIMATE target row-group size in MB inside
+            each data file, measured by DuckDB against the rows it holds
+            rather than the bytes it writes -- the groups on disk land well
+            under it, and a row is never split, so very large rows overshoot.
+            None leaves DuckDB's own default, which on a single-file table is
+            one row group holding every row. There is no row-count form: the
+            Iceberg property takes bytes only
+        target_file_size_mb: APPROXIMATE target size per data file in MB,
+            which is what splits the table into several; approximate for the
+            same reason as `row_group_size_mb`. None writes one data file, so
+            the manifest holds one bounds entry for the whole table and a
+            spatial sort of the input buys no file-level pruning
+
+    Raises:
+        GeoParquetError: ``output_dir`` is a remote URL, ``input_path`` is
+            ``-`` or a directory/partition, ``location`` is not an absolute
+            URL or path, DuckDB is older than 2.0, ``output_dir`` already
+            exists and ``overwrite`` is not set, ``output_dir`` holds
+            something that is not an Iceberg table, ``input_path`` has no
+            resolvable geometry column, ``input_path`` declares non-planar
+            (geodesic/spherical) edges, or its geometry CRS is in a form
+            DuckDB's Iceberg writer cannot carry (``srid:<n>`` /
+            ``projjson:<key>``), which would declare OGC:CRS84 over other
+            coordinates. A failure from the underlying COPY is not
+            translated: DuckDB's own exception propagates
+        OptionalDependencyError: ``location`` was given and fastavro is not
+            installed
+
+    Example:
+        >>> from geoparquet_io.api import ops
+        >>> ops.convert_to_iceberg('data.parquet', 'table_dir/')
+        >>> ops.convert_to_iceberg(
+        ...     'data.parquet', 'table_dir/',
+        ...     location='https://data.source.coop/acct/repo/table',
+        ... )
+    """
+    write_iceberg_table(
+        _path_str(input_path),
+        _path_str(output_dir),
+        overwrite=overwrite,
+        verbose=verbose,
+        location=location,
+        compression=compression,
+        compression_level=compression_level,
+        row_group_size_mb=row_group_size_mb,
+        target_file_size_mb=target_file_size_mb,
     )

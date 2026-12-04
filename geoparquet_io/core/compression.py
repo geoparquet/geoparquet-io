@@ -85,8 +85,30 @@ DUCKDB_COPY_FIXED_LEVELS = {"GZIP": 6, "BROTLI": 11}
 #: ``gpio process`` defaults, where they differ from :data:`COMPRESSION_RANGES`.
 _PROCESS_DEFAULTS = {"ZSTD": PROCESS_ZSTD_LEVEL}
 
-WriteContext = Literal["write", "process", "pmtiles-chunk"]
-_CONTEXTS = ("write", "process", "pmtiles-chunk")
+#: What ``gpio convert iceberg`` resolves an unset *ZSTD* level to, for the
+#: same measured reason as :data:`PROCESS_ZSTD_LEVEL` and deliberately the
+#: same number: there is one justified ZSTD level for a path whose wall clock
+#: *is* its write, and this is it.
+#:
+#: That command has no computation of its own at all -- DuckDB's Iceberg COPY
+#: is the whole operation -- so the share is 100%, more than the 67-90% that
+#: bought ``process`` its level. Measured on a 552 MB, 45-row table of ~12 MB
+#: geometries (duckdb 2.0.1, 2026-12-03): level 15 writes it in 80.6 s at
+#: 553.6 MB, level 9 in 25.2 s at 560.2 MB -- 3.2x faster for 1.2% more
+#: bytes. Level 3 (8.1 s, 578.9 MB) and level 1 (5.0 s, 610.5 MB) give the
+#: size away for files people host and pay egress on, the same trade
+#: ``process`` measured and refused.
+#:
+#: This is the exception to the sentence above ("every other write path keeps
+#: 15, the DuckDB COPY paths included"): that ruling was about the COPY paths
+#: that write a GeoParquet file through gpio's funnel, where an unset level
+#: is one decision among many a user is making about one file. An Iceberg
+#: table is a bulk publish step, and 15 made it 16x slower than the SNAPPY it
+#: replaced.
+ICEBERG_ZSTD_LEVEL = PROCESS_ZSTD_LEVEL
+
+WriteContext = Literal["write", "process", "pmtiles-chunk", "iceberg"]
+_CONTEXTS = ("write", "process", "pmtiles-chunk", "iceberg")
 
 
 def _invalid_codec(name) -> InvalidParameterError:
@@ -207,7 +229,10 @@ def _default_level(codec: str, context: WriteContext) -> int | None:
     if context == "pmtiles-chunk" and codec == "ZSTD":
         # Transient chunks are read once by tippecanoe.
         return 3
-    if context == "process":
+    if context in ("process", "iceberg"):
+        # One table: ICEBERG_ZSTD_LEVEL *is* PROCESS_ZSTD_LEVEL, for the
+        # reasons each constant records. They share a branch so the two
+        # cannot drift apart silently; split it if one of them moves.
         return _PROCESS_DEFAULTS.get(codec, COMPRESSION_RANGES[codec][2])
     return COMPRESSION_RANGES[codec][2]
 
@@ -228,7 +253,9 @@ def resolve_codec(
             (and, with ``verbose``, reported) for codecs that take none.
         context: ``"write"`` for every ordinary write (ZSTD 15), ``"process"``
             for the ``gpio process`` commands (ZSTD :data:`PROCESS_ZSTD_LEVEL`),
-            or ``"pmtiles-chunk"`` for transient tippecanoe input (ZSTD 3).
+            ``"iceberg"`` for ``gpio convert iceberg`` (ZSTD
+            :data:`ICEBERG_ZSTD_LEVEL`), or ``"pmtiles-chunk"`` for transient
+            tippecanoe input (ZSTD 3).
         verbose: Report a level given to a codec that takes none.
 
     Raises:

@@ -85,7 +85,7 @@ EXPECTED_COUNTS = {
     "G1.retry_status_sets": 2,
     "G1.retry_after": 0,
     "G1.retry_wrappers": 0,
-    "G1.json_dumps": 20,
+    "G1.json_dumps": 21,
     "G1.parquet_metadata": 0,
     "G1.row_group_policy": 1,
     "G1.scheme_test": 0,
@@ -105,7 +105,7 @@ EXPECTED_COUNTS = {
     "G3.pylint": 13,
     "G13.options": 11,
     "G13.bbox_parsers": 0,
-    "G4.whitelist": 152,
+    "G4.whitelist": 155,  # +1: ICEBERG_ZSTD_LEVEL, public constant with no in-module reader
     "G4.tests_whitelist": 90,
 }
 
