@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import shutil
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import ModuleType
 from urllib.parse import urlparse
 
@@ -114,6 +114,20 @@ def require_iceberg_write_support(con) -> None:
     _load_iceberg_extension(con)
 
 
+def _is_absolute_anywhere(text: str) -> bool:
+    """Is *text* an absolute path under POSIX **or** Windows rules?
+
+    Both flavours, deliberately, because this path is not one gpio opens: it
+    is baked into the table's metadata for some other machine's reader to
+    resolve. ``/srv/data/table`` is a perfectly good location to publish from
+    a Windows box when the table will be served from Linux, and
+    ``Path.is_absolute()`` -- which follows whichever platform happens to be
+    running -- calls it relative there. That is what failed all three Windows
+    legs the first time this refusal shipped.
+    """
+    return PurePosixPath(text).is_absolute() or PureWindowsPath(text).is_absolute()
+
+
 def _require_absolute_location(location: str) -> None:
     """Refuse a ``location`` that is not an absolute URL or an absolute path.
 
@@ -132,7 +146,7 @@ def _require_absolute_location(location: str) -> None:
     an absolute filesystem path.
     """
     text = (location or "").strip()
-    if urlparse(text).scheme or (text and Path(text).is_absolute()):
+    if urlparse(text).scheme or _is_absolute_anywhere(text):
         return
     raise GeoParquetError(
         f"--location must be an absolute URL or an absolute path, got {location!r}. "

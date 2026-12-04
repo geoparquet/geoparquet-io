@@ -1720,8 +1720,14 @@ def test_a_bad_location_is_refused_before_anything_is_written(tmp_path):
 
 @pytest.mark.parametrize(
     "location",
-    ["https://host/a/table", "s3://bucket/table", "file:///tmp/t", "/abs/path/table"],
-    ids=["https", "s3", "file-uri", "absolute-path"],
+    [
+        "https://host/a/table",
+        "s3://bucket/table",
+        "file:///tmp/t",
+        "/abs/path/table",
+        "C:/data/table",
+    ],
+    ids=["https", "s3", "file-uri", "posix-absolute-path", "windows-absolute-path"],
 )
 def test_an_absolute_location_passes_the_shape_check(tmp_path, location):
     """The control: the forms a reader can resolve are not refused for their shape.
@@ -1822,3 +1828,22 @@ def test_report_says_plainly_that_a_table_has_no_rows(tmp_path, caplog):
 
     assert "?" not in caplog.text
     assert "no rows" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["/srv/data/table", "C:/data/table", "C:\\data\\table"],
+    ids=["posix-rooted", "windows-drive-slash", "windows-drive-backslash"],
+)
+def test_an_absolute_location_is_absolute_on_every_platform(location):
+    """Both flavours' rules, not the running platform's.
+
+    ``--location`` is not a path gpio opens: it is baked into the table's
+    metadata for another machine's reader to resolve, so ``/srv/data/table``
+    is a fine location to publish from Windows (where the table may be served
+    from Linux) and a drive path is fine from POSIX. ``Path.is_absolute()``
+    follows whichever platform is running and called the first of those
+    relative -- which failed all three Windows legs when this refusal first
+    shipped.
+    """
+    assert iceberg_module._is_absolute_anywhere(location)

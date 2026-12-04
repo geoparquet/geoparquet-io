@@ -231,7 +231,13 @@
 # declared type rather than "every column", which a secondary column in
 # another CRS used to switch off; and one for the zero-row write that
 # reported "? rows, ? data files".
-max_collected = 15178
+# +4 (Iceberg output, --location on Windows): `Path.is_absolute()` follows the
+# running platform, so the absolute-location refusal called `/srv/data/table`
+# relative on Windows and failed all three legs. --location is baked into the
+# metadata for another machine's reader, so it is absolute under POSIX *or*
+# Windows rules: three parametrized cases pin that directly, and a Windows
+# drive path joins the absolute-shape controls.
+max_collected = 15182
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
