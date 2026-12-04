@@ -370,6 +370,23 @@ geometry column becomes a native Iceberg `geometry(<crs>)` schema field, with
 the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
 `geometry(EPSG:5070)`, and so on.
 
+!!! warning "An `srid:<n>` or `projjson:<key>` input CRS is refused"
+    DuckDB's Iceberg writer resolves an **inline** PROJJSON geometry CRS to
+    its authority code, but a Parquet geometry CRS written in either indirect
+    form -- `srid:5070`, or `projjson:<key>` naming a key in the file's own
+    footer metadata -- it reads as Iceberg's `OGC:CRS84` default, with no
+    error. The coordinates would be written unchanged, so the table would
+    claim lon/lat WGS84 over projected metres and no reader could tell.
+
+    gpio reads all three forms, so it sees the disagreement and **refuses the
+    write** rather than warning about it, removing the table it had already
+    written (and restoring the previous one, under `--overwrite`). The
+    workaround is one command: `gpio convert geoparquet <input>
+    rewritten.parquet` rewrites the CRS inline, and converting
+    `rewritten.parquet` instead carries it through. The refusal message says
+    exactly that, and `gpio inspect meta <input>` shows which form a file
+    uses.
+
 === "CLI"
 
     <!-- doctest: skip="requires DuckDB >= 2.0" -->
@@ -404,6 +421,17 @@ remote `OUTPUT_DIR` is refused, with that three-step route in the message.
 `--location` rewrites the metadata Avro files, so it needs the `iceberg`
 extra (`pip install 'geoparquet-io[iceberg]'`, for `fastavro`) -- checked
 before anything is written or replaced.
+
+It must be an **absolute** URL or path: Iceberg paths are never rebased by a
+reader, so a relative one (`--location table_dir`) would be resolved against
+whatever directory the reader happens to run in, and the table would not
+open. A relative value is refused before the write, not written and reported
+as a success.
+
+`INPUT` must be a single file or a **quoted** glob; a bare directory or a
+partition tree is refused, with `gpio extract` named as the way to
+consolidate one first. An input with no rows writes a valid but empty table
+(no snapshot, no data file), and says so.
 
 === "CLI"
 
@@ -462,9 +490,12 @@ Iceberg writer accepts one for.
     a single row group, so an Iceberg reader filtering by area has nothing to
     skip however well-ordered the rows are. Sort, then split:
 
-    <!-- doctest: skip="requires DuckDB >= 2.0" -->
     ```bash
     gpio sort hilbert data.parquet sorted.parquet
+    ```
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
     gpio convert iceberg sorted.parquet table_dir/ \
         --target-file-size-mb 128MB --row-group-size-mb 8MB
     ```

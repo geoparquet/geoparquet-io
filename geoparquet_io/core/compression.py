@@ -107,10 +107,6 @@ _PROCESS_DEFAULTS = {"ZSTD": PROCESS_ZSTD_LEVEL}
 #: replaced.
 ICEBERG_ZSTD_LEVEL = PROCESS_ZSTD_LEVEL
 
-#: ``gpio convert iceberg`` defaults, where they differ from
-#: :data:`COMPRESSION_RANGES`.
-_ICEBERG_DEFAULTS = {"ZSTD": ICEBERG_ZSTD_LEVEL}
-
 WriteContext = Literal["write", "process", "pmtiles-chunk", "iceberg"]
 _CONTEXTS = ("write", "process", "pmtiles-chunk", "iceberg")
 
@@ -233,10 +229,11 @@ def _default_level(codec: str, context: WriteContext) -> int | None:
     if context == "pmtiles-chunk" and codec == "ZSTD":
         # Transient chunks are read once by tippecanoe.
         return 3
-    if context == "process":
+    if context in ("process", "iceberg"):
+        # One table: ICEBERG_ZSTD_LEVEL *is* PROCESS_ZSTD_LEVEL, for the
+        # reasons each constant records. They share a branch so the two
+        # cannot drift apart silently; split it if one of them moves.
         return _PROCESS_DEFAULTS.get(codec, COMPRESSION_RANGES[codec][2])
-    if context == "iceberg":
-        return _ICEBERG_DEFAULTS.get(codec, COMPRESSION_RANGES[codec][2])
     return COMPRESSION_RANGES[codec][2]
 
 

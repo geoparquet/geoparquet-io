@@ -291,6 +291,19 @@ def process_compression_options(func):
     return _add_compression_options(func, _compression_level_help("process"))
 
 
+def iceberg_compression_options(func):
+    """``compression_options`` for ``gpio convert iceberg``.
+
+    Identical options; the help names this path's own ZSTD default
+    (:data:`~geoparquet_io.core.compression.ICEBERG_ZSTD_LEVEL`) rather than
+    the global 15, for the reason that constant records -- an Iceberg table is
+    a bulk publish step whose wall clock is entirely its write. Same job as
+    :func:`process_compression_options`: keep ``--help`` honest about a
+    default the core already resolves.
+    """
+    return _add_compression_options(func, _compression_level_help("iceberg"))
+
+
 # Help text for --row-group-size. One string, because there is now one rule.
 #
 # It used to have two branches: the ``gpio sort`` family named

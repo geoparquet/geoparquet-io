@@ -209,7 +209,12 @@
 # +4 (Iceberg output, CRS review): four parametrized cases for an input CRS
 # DuckDB's Iceberg writer cannot carry -- the `srid:<n>` and `projjson:<key>`
 # forms it silently replaces with OGC:CRS84, plus the inline-PROJJSON and
-# plain-CRS84 controls that must not warn.
+# plain-CRS84 controls that must pass.
+# +1 (Iceberg output, CRS refusal): that disagreement is now a refusal, not a
+# warning, so the four cases above assert a raise and a removed table; the
+# extra case is the one thing a warning never had to promise -- that an
+# `--overwrite` caller whose input hits it keeps the table they already had,
+# byte for byte, because the check raises from inside `replacing_output_dir`.
 # +6 (Iceberg output, second coverage wave): the last changed lines the
 # duckdb 1.5.x coverage leg could reach and did not, which left the 90%
 # diff-coverage gate at 89% -- the combined version-then-extension gate with
@@ -217,7 +222,16 @@
 # table relocated twice (the rerun short-circuit, previously only covered by
 # a case needing a real write), and three parametrized `_with_manifest_length`
 # records it cannot key on. What is left uncovered there is the COPY itself.
-max_collected = 15163
+# +14 (Iceberg output, review wave): each is a refusal or a report the review
+# reproduced against duckdb 2.0.1 and found missing. A directory/partition
+# input (DuckDB answered it with a Catalog Error and a 40-frame traceback);
+# five relative/empty `--location` forms plus four absolute controls and one
+# up-front check, for the value that wrote a table no reader could open and
+# reported "Created"; two for the CRS guard reading the *primary* column's
+# declared type rather than "every column", which a secondary column in
+# another CRS used to switch off; and one for the zero-row write that
+# reported "? rows, ? data files".
+max_collected = 15178
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

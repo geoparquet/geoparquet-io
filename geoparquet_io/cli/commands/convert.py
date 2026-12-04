@@ -11,11 +11,12 @@ import click
 
 from geoparquet_io.cli._shared import activate_remote, init_group_context, prepare_output
 from geoparquet_io.cli.decorators import (
+    ParquetInputCommand,
     SingleFileCommand,
     any_extension_option,
     cli_size_mb,
-    compression_options,
     geoparquet_version_option,
+    iceberg_compression_options,
     linearize_curves_options,
     output_format_options,
     overwrite_option,
@@ -949,7 +950,12 @@ def convert_shapefile(
         )
 
 
-@convert.command(name="iceberg", cls=SingleFileCommand)
+# ParquetInputCommand, not SingleFileCommand: this command DOES read a quoted
+# glob (DuckDB reads the matches as one relation), so a shell-expanded glob
+# must get the "use quotes to pass the pattern to gpio" advice rather than
+# SingleFileCommand's "consolidate with gpio extract first", which would send
+# a user away from an input that works.
+@convert.command(name="iceberg", cls=ParquetInputCommand)
 @click.argument("input_file")
 @click.argument("output_dir")
 @overwrite_option
@@ -964,7 +970,7 @@ def convert_shapefile(
         "to its real home."
     ),
 )
-@compression_options
+@iceberg_compression_options
 @click.option(
     "--row-group-size-mb",
     default=None,

@@ -19,16 +19,20 @@ happened, so :func:`require_iceberg_write_support` gates on
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+from urllib.parse import urlparse
 
+from geoparquet_io.core.column_selection import find_column
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import crs_equal, crs_of
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     duckdb_capabilities,
     get_duckdb_connection,
+    quote_identifier,
     sql_literal,
     sql_path,
 )
@@ -37,6 +41,7 @@ from geoparquet_io.core.file_utils import (
     atomic_write,
     guard_input_not_inside_output_dir,
     handle_output_overwrite,
+    has_glob_pattern,
     replacing_output_dir,
 )
 from geoparquet_io.core.format_writers import _reject_stdin_input
@@ -48,6 +53,7 @@ from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import success, warn
 from geoparquet_io.core.memory_limits import scoped_write_memory_limit
 from geoparquet_io.core.optional_deps import require_fastavro
+from geoparquet_io.core.partition.reader import require_single_file
 from geoparquet_io.core.remote import is_remote_url, needs_httpfs
 from geoparquet_io.core.sizing import format_size, mb_to_bytes
 
@@ -106,6 +112,35 @@ def require_iceberg_write_support(con) -> None:
     """
     _require_duckdb_v2()
     _load_iceberg_extension(con)
+
+
+def _require_absolute_location(location: str) -> None:
+    """Refuse a ``location`` that is not an absolute URL or an absolute path.
+
+    ``location``'s whole job is to produce the paths a *remote* reader
+    resolves, and nothing rebases an Iceberg path: a relative one is written
+    into metadata.json verbatim and resolved against whatever directory the
+    reader happens to be in. Given ``--location table_dir``, the write
+    succeeded, reported "Created", and left a table whose manifest list
+    ``iceberg_scan`` could not open -- the value echoed back in the success
+    line as if it had been understood. An empty or blank one is worse still:
+    every path becomes root-absolute (``/metadata/...``).
+
+    So the shape is checked rather than the destination: a scheme (``://``)
+    makes it a URL -- which this cannot and must not try to reach, since the
+    table is uploaded there *after* the rewrite -- and otherwise it has to be
+    an absolute filesystem path.
+    """
+    text = (location or "").strip()
+    if urlparse(text).scheme or (text and Path(text).is_absolute()):
+        return
+    raise GeoParquetError(
+        f"--location must be an absolute URL or an absolute path, got {location!r}. "
+        "Iceberg paths are never rebased by a reader, so a relative one would "
+        "be resolved against whatever directory the reader runs in and the "
+        "table would not open. Give the root the table will be served from, "
+        "e.g. https://data.source.coop/account/repo/table/ or /srv/data/table."
+    )
 
 
 def _require_local_output_dir(output_dir: str) -> None:
@@ -244,7 +279,58 @@ def _current_schema_fields(metadata: dict) -> list[dict]:
     return [field for field in chosen.get("fields") or [] if isinstance(field, dict)]
 
 
-def _report_written_table(output_dir: str, location: str | None) -> list[str]:
+def _read_table_metadata(output_dir: str) -> tuple[Path, dict] | None:
+    """The written table's single current metadata.json, as ``(path, parsed)``.
+
+    ``None`` when there is no metadata file or it will not parse. Both
+    callers run *after* a COPY that has already succeeded, so neither treats
+    an unreadable metadata.json as a reason to fail the write: the reporter
+    degrades to its bare line, and the CRS check cannot see a disagreement it
+    has no schema to read.
+    """
+    metadata_files = sorted((Path(output_dir) / "metadata").glob("*.metadata.json"))
+    try:
+        return metadata_files[0], json.loads(metadata_files[0].read_text(encoding="utf-8"))
+    except (IndexError, OSError, ValueError):
+        return None
+
+
+def _declared_geometry_types(metadata: dict) -> list[str]:
+    """The ``geometry(<crs>)`` type strings ``metadata``'s current schema declares."""
+    return sorted(
+        {
+            field["type"]
+            for field in _current_schema_fields(metadata)
+            if isinstance(field.get("type"), str) and field["type"].startswith("geometry(")
+        }
+    )
+
+
+def _declared_type_of(metadata: dict, geometry_column: str) -> str | None:
+    """The ``geometry(<crs>)`` type ``metadata``'s current schema gives one column.
+
+    ``None`` when that column is not typed as geometry there. A table with
+    several geometry columns is why this exists rather than a set of every
+    declared type: the CRS the caller compares against is the *primary*
+    column's, so the type it is compared with has to be that column's too.
+    A name the schema does not carry at all falls back to the one type every
+    geometry field shares, and to ``None`` when they disagree -- there is then
+    no field this can honestly claim is the primary's.
+    """
+    geometry_fields = [
+        field
+        for field in _current_schema_fields(metadata)
+        if isinstance(field.get("type"), str) and field["type"].startswith("geometry(")
+    ]
+    names = [str(field.get("name")) for field in geometry_fields]
+    match = find_column(geometry_column, names, option_name="geometry column")
+    if match is not None:
+        return str(geometry_fields[names.index(match)]["type"])
+    distinct = {str(field["type"]) for field in geometry_fields}
+    return distinct.pop() if len(distinct) == 1 else None
+
+
+def _report_written_table(output_dir: str, location: str | None) -> None:
     """One success line saying what was written, and a warning if nothing is typed as geometry.
 
     A write with no summary is a write a mistyped ``location`` can go
@@ -258,20 +344,34 @@ def _report_written_table(output_dir: str, location: str | None) -> list[str]:
     to the bare "created" line rather than failing a write that has already
     succeeded.
 
-    The warning covers the one silent-wrong-output case found in review: a
-    zero-row input writes no data file, and DuckDB then types the geometry
-    column ``binary`` rather than ``geometry(...)``, so the table looks
-    ordinary while having lost the thing that made it spatial.
+    The warning covers the one case a success line can otherwise hide: an
+    input with no rows, which DuckDB writes as a table with no snapshot and
+    no data file at all. (An earlier version of this warned instead that such
+    a write types the geometry column ``binary``; measured against duckdb
+    2.0.1 it does not -- the schema still declares ``geometry(...)`` -- so
+    that guard could never fire and the emptiness is what is worth saying.)
     """
-    metadata_files = sorted((Path(output_dir) / "metadata").glob("*.metadata.json"))
-    try:
-        metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
-    except (IndexError, OSError, ValueError):
+    read = _read_table_metadata(output_dir)
+    if read is None:
         success(f"Created Iceberg v3 table: {output_dir}")
-        return []
+        return
+    metadata_path, metadata = read
 
     snapshots = [snap for snap in metadata.get("snapshots") or [] if isinstance(snap, dict)]
-    summary = (snapshots[-1].get("summary") or {}) if snapshots else {}
+    if not snapshots:
+        # No snapshot at all is the zero-row write: DuckDB's COPY then emits
+        # metadata/ only -- no data file, no Avro -- so the summary the facts
+        # below come from is absent rather than zero, and reporting it as
+        # "? rows, ? data files" said nothing about the one thing that
+        # happened. The table is valid and readable; it is just empty.
+        success(f"Created Iceberg v3 table: {metadata_path} (no rows, no data files)")
+        warn(
+            f"{metadata_path.name} holds no snapshot: the input had no rows, so "
+            "the table is empty. It is a valid Iceberg table and reads back as "
+            "zero rows -- check that the input was the file you meant."
+        )
+        return
+    summary = snapshots[-1].get("summary") or {}
     rows = summary.get("total-records", "?")
     files = summary.get("total-data-files", "?")
     written_bytes = summary.get("total-files-size")
@@ -281,26 +381,11 @@ def _report_written_table(output_dir: str, location: str | None) -> list[str]:
     ]
     if written_bytes is not None and str(written_bytes).isdigit():
         facts.append(format_size(int(written_bytes)))
-    geometry_types = sorted(
-        {
-            field["type"]
-            for field in _current_schema_fields(metadata)
-            if isinstance(field.get("type"), str) and field["type"].startswith("geometry(")
-        }
-    )
+    geometry_types = _declared_geometry_types(metadata)
     facts.extend(geometry_types)
     if location is not None:
         facts.append(f"paths rewritten to {location}")
-    success(f"Created Iceberg v3 table: {metadata_files[0]} ({', '.join(facts)})")
-
-    if not geometry_types:
-        warn(
-            f"{metadata_files[0].name} declares no geometry(...) column: DuckDB "
-            "types geometry as plain binary when it writes no data file, which "
-            "an input with no rows does. The table is readable but no longer "
-            "spatial -- check that the input had rows."
-        )
-    return geometry_types
+    success(f"Created Iceberg v3 table: {metadata_path} ({', '.join(facts)})")
 
 
 #: The type string DuckDB writes for Iceberg's default CRS -- and the one it
@@ -308,10 +393,8 @@ def _report_written_table(output_dir: str, location: str | None) -> list[str]:
 _CRS84_GEOMETRY_TYPE = "geometry(OGC:CRS84)"
 
 
-def _warn_if_the_crs_was_not_carried(
-    input_path: str, geometry_column: str, geometry_types: list[str]
-) -> None:
-    """Warn when the written table declares OGC:CRS84 over data that is not in it.
+def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_dir: str) -> None:
+    """Refuse a written table that declares OGC:CRS84 over data in another CRS.
 
     DuckDB resolves an *inline* PROJJSON geometry CRS to its authority code
     (``geometry(EPSG:5070)``), but a Parquet geometry CRS written in either
@@ -326,12 +409,29 @@ def _warn_if_the_crs_was_not_carried(
 
     gpio cannot make DuckDB's writer read those forms, but it knows the real
     answer -- ``crs_of`` is the CRS owner and resolves all three forms -- so
-    it says so, and names the one-command fix: ``gpio convert geoparquet``
-    rewrites the CRS inline, after which this write carries it (measured).
-    A refusal was considered instead; see the review notes on the pull
-    request.
+    it refuses rather than warns. A table whose declared CRS contradicts its
+    own coordinates is wrong in the one way a reader cannot detect, and a
+    warning on stderr is not a guard against publishing it; the error names
+    the one-command fix instead (``gpio convert geoparquet`` rewrites the CRS
+    inline, after which this write carries it -- measured).
+
+    The oracle is the table DuckDB actually wrote, not a prediction of what
+    it would write, which is why this runs after the COPY rather than with
+    the up-front refusals: the comparison is then exact and carries no risk
+    of refusing a write DuckDB would have got right. To keep that from
+    costing the caller anything, it is called from inside
+    :func:`~geoparquet_io.core.file_utils.replacing_output_dir` -- raising
+    there restores an ``overwrite`` caller's previous table -- and it removes
+    the table it is refusing, so no run of this command ever leaves one
+    behind. The removal needs DuckDB's connection already closed: Windows
+    will not unlink a data file a connection still holds open (#1008).
+
+    A table declaring no ``geometry(...)`` column at all is left to
+    :func:`_report_written_table`'s own warning: that is the zero-row case,
+    where there is no geometry typing to disagree with.
     """
-    if not geometry_types or any(kind != _CRS84_GEOMETRY_TYPE for kind in geometry_types):
+    read = _read_table_metadata(output_dir)
+    if read is None or _declared_type_of(read[1], geometry_column) != _CRS84_GEOMETRY_TYPE:
         return
     crs = crs_of(input_path, geometry_column=geometry_column, quiet=True)
     if crs is None or crs_equal(crs, "OGC:CRS84"):
@@ -342,12 +442,14 @@ def _warn_if_the_crs_was_not_carried(
         label = f"{identifier['authority']}:{identifier['code']}"
     else:
         label = str(crs)[:80]
-    warn(
-        f"The table declares {_CRS84_GEOMETRY_TYPE}, but {input_path}'s "
-        f"geometry is in {label}. DuckDB's Iceberg writer only resolves an "
-        "inline PROJJSON CRS; an 'srid:<n>' or 'projjson:<key>' one falls "
-        "back to Iceberg's OGC:CRS84 default. The coordinates are correct and "
-        "the declared CRS is not. To carry it through, rewrite the CRS first:\n"
+    shutil.rmtree(output_dir, ignore_errors=True)
+    raise GeoParquetError(
+        f"Refusing to write {output_dir}: the table would declare "
+        f"{_CRS84_GEOMETRY_TYPE}, but {input_path}'s geometry is in {label}. "
+        "DuckDB's Iceberg writer only resolves an inline PROJJSON CRS; an "
+        "'srid:<n>' or 'projjson:<key>' one falls back to Iceberg's "
+        "OGC:CRS84 default, which would leave the coordinates correct and "
+        "the declared CRS wrong. Rewrite the CRS inline first:\n"
         "  gpio convert geoparquet <input> rewritten.parquet\n"
         "then convert rewritten.parquet instead."
     )
@@ -389,6 +491,18 @@ def write_iceberg_table(
     or ``input_path`` declares non-planar (geodesic/spherical) edges, which
     DuckDB cannot write as Iceberg's planar ``geometry`` type
     (:func:`~geoparquet_io.core.geometry_repair.require_planar_export_file`).
+
+    One refusal cannot be made up front, because its oracle is the table
+    DuckDB actually wrote: an input whose geometry CRS is written in an
+    indirect Parquet form (``srid:<n>`` or ``projjson:<key>``) is read by
+    DuckDB's Iceberg writer as Iceberg's ``OGC:CRS84`` default, producing a
+    table that declares lon/lat WGS84 over, say, EPSG:5070 metres.
+    :func:`_require_the_crs_was_carried` compares what was written against
+    what ``crs_of`` reads from the input and refuses the mismatch -- from
+    *inside* ``replacing_output_dir`` and after removing the table it is
+    refusing, so an ``overwrite`` caller still gets their previous table
+    back and no run leaves a wrong table behind. The error names the fix
+    (rewrite the CRS inline with ``gpio convert geoparquet`` first).
     Every one of those is checked -- and the ``iceberg`` extension is
     loaded -- before an existing ``output_dir`` is touched at all, and the
     COPY itself runs inside
@@ -440,7 +554,9 @@ def write_iceberg_table(
 
     Raises:
         GeoParquetError: On any of the refusals above, with ``output_dir``
-            untouched. A failure from the underlying COPY is **not**
+            untouched -- including the post-COPY CRS refusal, which removes
+            the table it wrote and restores the previous one.
+            A failure from the underlying COPY is **not**
             translated: DuckDB's own exception propagates to a Python API
             caller (the CLI's ``error_boundary`` turns it into a clean
             message), and whatever the COPY left behind at ``output_dir``
@@ -453,6 +569,15 @@ def write_iceberg_table(
     """
     _require_local_output_dir(output_dir)
     _reject_stdin_input(input_path, "Iceberg", "iceberg", "table_dir/")
+    # A directory (a partition tree, or any bare directory) is not something
+    # DuckDB's COPY can read: `SELECT * FROM '<dir>'` is a Catalog Error whose
+    # "Did you mean pg_am?" suggestion reached the user as a traceback. Every
+    # other single-file command refuses it by name through this. Only for a
+    # non-glob input, though: `is_partition_path` counts a glob as partitioned
+    # too, and a quoted glob is a documented input here (DuckDB reads it as one
+    # relation), so it must not be refused as a partition.
+    if not has_glob_pattern(input_path):
+        require_single_file(input_path, "convert iceberg")
     guard_input_not_inside_output_dir(input_path, output_dir)
     # Resolved here, with the other refusals, rather than beside the COPY: a
     # misspelled codec or a zero size is the cheapest thing to refuse, and
@@ -466,9 +591,13 @@ def write_iceberg_table(
     )
     if location is not None:
         # Before handle_output_overwrite and the COPY: relocation is the last
-        # step, but its prerequisite is cheap and failing it after the write
-        # (and after an overwrite deletion) is the expensive way to find out.
+        # step, but its prerequisites are cheap and failing either after the
+        # write (and after an overwrite deletion) is the expensive way to find
+        # out. The shape check is repeated inside relocate_iceberg_table, for
+        # the Python API door into it; here it is what keeps a mistyped
+        # --location from costing a whole write.
         require_fastavro()
+        _require_absolute_location(location)
 
     handle_output_overwrite(output_dir, overwrite, input_path)
     _require_replaceable_output_dir(output_dir)
@@ -486,7 +615,7 @@ def write_iceberg_table(
         _load_iceberg_extension(con)
 
         property_clause = "".join(
-            f', "{key}" {sql_literal(value)}' for key, value in properties.items()
+            f", {quote_identifier(key)} {sql_literal(value)}" for key, value in properties.items()
         )
         copy_sql = (
             f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "
@@ -496,16 +625,30 @@ def write_iceberg_table(
         # directory (overwrite=True) moved aside -- and it is only deleted
         # once the COPY inside this scope has succeeded.
         with replacing_output_dir(output_dir, overwrite):
-            with scoped_write_memory_limit(con, None, verbose):
-                con.execute(copy_sql)
+            try:
+                with scoped_write_memory_limit(con, None, verbose):
+                    con.execute(copy_sql)
+            finally:
+                # Closed here, inside the scope, because everything that can
+                # unlink or rename what the COPY wrote happens next: the CRS
+                # check below (which removes the table it refuses) and, on a
+                # failed COPY, replacing_output_dir's own rollback. Windows
+                # refuses to unlink a file a connection still holds open
+                # (#1008), which would strand the previous table in the
+                # staging directory. Closing a cursor twice is a no-op, so
+                # the outer `finally` stays the one guaranteed close.
+                con.close()
+            # Inside the block on purpose: this is the last thing that can
+            # refuse, and raising here is what puts an overwrite caller's
+            # previous table back.
+            _require_the_crs_was_carried(input_path, geometry_column, output_dir)
     finally:
         con.close()
 
     if location is not None:
         relocate_iceberg_table(output_dir, location)
 
-    geometry_types = _report_written_table(output_dir, location)
-    _warn_if_the_crs_was_not_carried(input_path, geometry_column, geometry_types)
+    _report_written_table(output_dir, location)
 
 
 def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
@@ -603,6 +746,7 @@ def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
             ``iceberg`` extra) -- raised by :func:`require_fastavro`.
     """
     fastavro = require_fastavro()
+    _require_absolute_location(new_root)
 
     metadata_dir = Path(table_dir) / "metadata"
     metadata_files = sorted(metadata_dir.glob("*.metadata.json"))

@@ -1174,12 +1174,13 @@ def test_refuses_bad_write_options_before_touching_the_output(tmp_path, kwargs, 
 
 
 @requires_iceberg_v3
-def test_an_input_with_no_rows_warns_that_the_table_is_not_spatial(tmp_path, caplog):
-    """A zero-row input writes no data file, and DuckDB then types geometry as binary.
+def test_an_input_with_no_rows_warns_that_the_table_is_empty(tmp_path, caplog):
+    """A zero-row input writes no data file and no snapshot at all.
 
     The write "succeeds" and the table reads back with zero rows, so nothing
-    else would tell the user the geometry type is gone. gpio cannot make
-    DuckDB type an empty column, but it can refuse to be silent about it.
+    else would tell the user they published an empty table. (It does *not*
+    lose its geometry typing, as this once claimed: duckdb 2.0.1 still
+    declares ``geometry(...)`` in the schema. The emptiness is the finding.)
     """
     input_path = tmp_path / "empty.parquet"
     con = get_duckdb_connection(load_spatial=True)
@@ -1196,7 +1197,8 @@ def test_an_input_with_no_rows_warns_that_the_table_is_not_spatial(tmp_path, cap
         write_iceberg_table(str(input_path), str(output_dir))
 
     assert not list((output_dir / "data").glob("*.parquet"))
-    assert "no longer spatial" in caplog.text
+    assert "the input had no rows" in caplog.text
+    assert "? rows" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1299,21 +1301,28 @@ def test_report_reads_the_facts_from_the_tables_own_metadata(tmp_path, caplog):
     assert "paths rewritten to https://example.test/x" in caplog.text
 
 
-def test_report_warns_when_the_written_schema_has_no_geometry(tmp_path, caplog):
-    """A table whose geometry came out as plain binary must not pass silently."""
+def test_report_names_no_geometry_type_when_the_schema_declares_none(tmp_path, caplog):
+    """A field typed plain ``binary`` contributes no geometry fact to the line.
+
+    The facts are whatever the schema actually declares, so a table with a
+    snapshot but no ``geometry(...)`` field reports its counts and simply
+    says nothing about a CRS -- rather than inventing one or failing.
+    """
     table_dir = tmp_path / "table"
     _write_metadata_json(
         table_dir,
-        {"schemas": [{"schema-id": 0, "fields": [{"name": "geometry", "type": "binary"}]}]},
+        {
+            "schemas": [{"schema-id": 0, "fields": [{"name": "geometry", "type": "binary"}]}],
+            "snapshots": [{"summary": {"total-records": "12", "total-data-files": "1"}}],
+        },
     )
 
     with caplog.at_level("INFO"):
         iceberg_module._report_written_table(str(table_dir), None)
 
-    assert "0 rows" not in caplog.text  # no snapshot at all: "? rows", not a made-up zero
-    assert "? rows" in caplog.text
-    assert "? data files" in caplog.text
-    assert "no longer spatial" in caplog.text
+    assert "12 rows" in caplog.text
+    assert "1 data file" in caplog.text
+    assert "geometry(" not in caplog.text
 
 
 def test_report_degrades_instead_of_failing_a_finished_write(tmp_path, caplog):
@@ -1513,7 +1522,7 @@ def test_relocation_refuses_a_metadata_json_with_no_location(tmp_path):
 
 @requires_iceberg_v3
 @pytest.mark.parametrize(
-    ("fixture", "warns"),
+    ("fixture", "refuses"),
     [
         ("crs-srid.parquet", True),
         ("crs-projjson.parquet", True),
@@ -1522,34 +1531,67 @@ def test_relocation_refuses_a_metadata_json_with_no_location(tmp_path):
     ],
     ids=["srid-form", "projjson-reference-form", "inline-projjson", "crs84"],
 )
-def test_warns_when_duckdb_could_not_carry_the_input_crs(tmp_path, caplog, fixture, warns):
-    """A table declaring OGC:CRS84 over projected data must not pass silently.
+def test_refuses_when_duckdb_could_not_carry_the_input_crs(tmp_path, fixture, refuses):
+    """A table declaring OGC:CRS84 over projected data is refused, not warned about.
 
     DuckDB resolves an inline PROJJSON geometry CRS to its authority code,
-    but a Parquet geometry CRS written as ``srid:<n>`` or
-    ``projjson:<key>`` falls back to Iceberg's ``OGC:CRS84`` default with no
-    error -- so the coordinates stay in EPSG:5070 metres while the table
-    claims lon/lat WGS84. gpio reads all three forms as EPSG:5070
-    (``crs_of``), so it can see the disagreement and say so. The last two
-    cases are the control: the same CRS written inline is carried through,
-    and an ordinary CRS84 file must not be warned about at all.
+    but a Parquet geometry CRS written as ``srid:<n>`` or ``projjson:<key>``
+    falls back to Iceberg's ``OGC:CRS84`` default with no error -- so the
+    coordinates stay in EPSG:5070 metres while the table claims lon/lat
+    WGS84. gpio reads all three forms as EPSG:5070 (``crs_of``), so it can
+    see the disagreement; a table that wrong is not something to hand back
+    with a warning on stderr, so the write is refused and the half-written
+    table removed. The error has to name the workaround, because the input
+    is not wrong -- only unreadable to DuckDB's Iceberg writer.
+
+    The last two cases are the control: the same CRS written inline is
+    carried through, and an ordinary CRS84 file is written untouched.
     """
     output_dir = tmp_path / "table"
 
-    with caplog.at_level("WARNING"):
+    if not refuses:
+        write_iceberg_table(str(TEST_DATA_DIR / fixture), str(output_dir))
+        assert (output_dir / "metadata").is_dir()
+        return
+
+    with pytest.raises(GeoParquetError) as caught:
         write_iceberg_table(str(TEST_DATA_DIR / fixture), str(output_dir))
 
-    declared = {
-        field["type"]
-        for field in _current_schema_fields(output_dir)
-        if isinstance(field.get("type"), str) and field["type"].startswith("geometry(")
-    }
-    if warns:
-        assert declared == {"geometry(OGC:CRS84)"}  # what makes the warning necessary
-        assert "declared CRS is not" in caplog.text
-        assert "EPSG:5070" in caplog.text
-    else:
-        assert "declared CRS is not" not in caplog.text
+    message = str(caught.value)
+    assert "geometry(OGC:CRS84)" in message
+    assert "EPSG:5070" in message
+    assert "gpio convert geoparquet" in message  # the workaround, named
+    # The COPY had already succeeded when this was found: the table it wrote
+    # declares a CRS the data is not in, so it must not be left on disk.
+    assert not output_dir.exists()
+
+
+@requires_iceberg_v3
+def test_crs_refusal_leaves_an_overwritten_table_exactly_as_it_was(tmp_path):
+    """The refusal costs an ``--overwrite`` caller nothing.
+
+    The check runs inside ``replacing_output_dir``, so the previous table is
+    still staged aside when it fires: raising puts it back. A caller who
+    re-ran a publish with a bad-CRS input keeps the table they had.
+    """
+    output_dir = tmp_path / "table"
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
+    before = sorted(p.relative_to(output_dir).as_posix() for p in output_dir.rglob("*"))
+    metadata_before = (sorted((output_dir / "metadata").glob("*.metadata.json"))[0]).read_text(
+        encoding="utf-8"
+    )
+
+    with pytest.raises(GeoParquetError, match=r"geometry\(OGC:CRS84\)"):
+        write_iceberg_table(
+            str(TEST_DATA_DIR / "crs-srid.parquet"), str(output_dir), overwrite=True
+        )
+
+    after = sorted(p.relative_to(output_dir).as_posix() for p in output_dir.rglob("*"))
+    assert after == before
+    assert (
+        (sorted((output_dir / "metadata").glob("*.metadata.json"))[0]).read_text(encoding="utf-8")
+        == metadata_before
+    )
 
 
 def test_require_iceberg_write_support_checks_the_version_then_the_extension(monkeypatch):
@@ -1571,15 +1613,22 @@ def test_require_iceberg_write_support_checks_the_version_then_the_extension(mon
 
 
 def test_report_handles_metadata_with_no_schemas_at_all(tmp_path, caplog):
-    """A metadata.json with no ``schemas`` key still reports, and still warns."""
+    """A metadata.json with no ``schemas`` key still reports its counts."""
     table_dir = tmp_path / "table"
-    _write_metadata_json(table_dir, {"format-version": 3})
+    _write_metadata_json(
+        table_dir,
+        {
+            "format-version": 3,
+            "snapshots": [{"summary": {"total-records": "5", "total-data-files": "2"}}],
+        },
+    )
 
     with caplog.at_level("INFO"):
-        types = iceberg_module._report_written_table(str(table_dir), None)
+        iceberg_module._report_written_table(str(table_dir), None)
 
-    assert types == []
-    assert "no longer spatial" in caplog.text
+    assert "5 rows" in caplog.text
+    assert "2 data files" in caplog.text
+    assert iceberg_module._declared_geometry_types({"format-version": 3}) == []
 
 
 def test_relocating_a_hand_built_table_twice_is_a_no_op(tmp_path):
@@ -1617,3 +1666,159 @@ def test_manifest_length_patch_leaves_a_record_it_cannot_key_on(record):
     manifest by it would truncate the read.
     """
     assert iceberg_module._with_manifest_length(record, {"abc-m0.avro": 42}) == record
+
+
+# --- Review-wave fixes (findings reproduced against duckdb 2.0.1) ---
+
+
+def test_refuses_a_partitioned_or_directory_input(tmp_path):
+    """A directory input is refused by name, not left to DuckDB's CatalogException.
+
+    ``COPY (SELECT * FROM '<dir>')`` is a Catalog Error DuckDB raises with a
+    "Did you mean pg_am?" suggestion, which reached the user as a 40-frame
+    traceback: ``cli_error_for`` does not claim ``CatalogException``, so the
+    error boundary re-raised it. Every sibling single-file command refuses a
+    partition up front through ``require_single_file``; this one now does too,
+    before the version gate so the message is the same on DuckDB 1.5.x.
+    """
+    partition_dir = tmp_path / "country_partition"
+    (partition_dir / "country=US").mkdir(parents=True)
+    (partition_dir / "country=US" / "part-0.parquet").write_bytes(b"PAR1")
+
+    with pytest.raises(GeoParquetError, match=r"(?i)partitioned input"):
+        write_iceberg_table(str(partition_dir), str(tmp_path / "table"))
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["table_dir", "", "   ", "./published", "metadata/x"],
+    ids=["bare-relative", "empty", "blank", "dot-relative", "nested-relative"],
+)
+def test_refuses_a_location_that_is_not_an_absolute_url_or_path(tmp_path, location):
+    """A relative ``--location`` wrote a table no reader can open, and said "Created".
+
+    The rewritten ``metadata.json`` carried ``"location": "table_dir"`` and a
+    relative ``manifest-list``, so ``iceberg_scan`` failed with "Cannot open
+    file" while the command had already exited 0 -- echoing the bad value back
+    as confirmation. ``--location`` exists to produce paths a *remote* reader
+    resolves, so only an absolute URL or an absolute path can be one.
+    """
+    with pytest.raises(GeoParquetError, match=r"(?i)absolute URL or"):
+        relocate_iceberg_table(str(tmp_path / "table"), location)
+
+
+@requires_iceberg_v3
+def test_a_bad_location_is_refused_before_anything_is_written(tmp_path):
+    """And it is refused up front, so a bad ``--location`` costs no write at all."""
+    output_dir = tmp_path / "table"
+
+    with pytest.raises(GeoParquetError, match=r"(?i)absolute URL or"):
+        write_iceberg_table(str(PLACES_PARQUET), str(output_dir), location="table_dir")
+
+    assert not output_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["https://host/a/table", "s3://bucket/table", "file:///tmp/t", "/abs/path/table"],
+    ids=["https", "s3", "file-uri", "absolute-path"],
+)
+def test_an_absolute_location_passes_the_shape_check(tmp_path, location):
+    """The control: the forms a reader can resolve are not refused for their shape.
+
+    They fail later, on the missing metadata.json, which is what proves the
+    shape check let them through.
+    """
+    with pytest.raises(GeoParquetError, match=r"(?i)expected exactly one metadata"):
+        relocate_iceberg_table(str(tmp_path / "table"), location)
+
+
+def test_the_crs_check_reads_the_primary_columns_own_declared_type(tmp_path):
+    """The guard asks about the primary geometry column, not "every column".
+
+    It used to return as soon as *any* ``geometry(...)`` field differed from
+    ``geometry(OGC:CRS84)``, while the CRS it compares against is the
+    primary's. On a multi-geometry input whose primary CRS is in an indirect
+    form (so DuckDB writes it as OGC:CRS84) and whose secondary column
+    resolves to some other authority code, that disagreement made the whole
+    refusal return quietly -- publishing exactly the table it exists to stop.
+    """
+    table_dir = tmp_path / "table"
+    _write_metadata_json(
+        table_dir,
+        {
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "schema-id": 0,
+                    "fields": [
+                        {"name": "geometry", "type": "geometry(OGC:CRS84)"},
+                        {"name": "centroid", "type": "geometry(EPSG:4326)"},
+                    ],
+                }
+            ],
+        },
+    )
+
+    with pytest.raises(GeoParquetError, match=r"EPSG:5070"):
+        iceberg_module._require_the_crs_was_carried(
+            str(TEST_DATA_DIR / "crs-srid.parquet"), "geometry", str(table_dir)
+        )
+
+
+def test_the_crs_check_passes_when_the_primary_carried_its_crs(tmp_path):
+    """And the mirror case: the primary carried EPSG:5070, so there is nothing wrong.
+
+    A secondary column left on the OGC:CRS84 default is not this check's
+    business -- the primary is the one whose CRS was compared.
+    """
+    table_dir = tmp_path / "table"
+    _write_metadata_json(
+        table_dir,
+        {
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "schema-id": 0,
+                    "fields": [
+                        {"name": "geometry", "type": "geometry(EPSG:5070)"},
+                        {"name": "centroid", "type": "geometry(OGC:CRS84)"},
+                    ],
+                }
+            ],
+        },
+    )
+
+    iceberg_module._require_the_crs_was_carried(
+        str(TEST_DATA_DIR / "crs-srid.parquet"), "geometry", str(table_dir)
+    )
+    assert table_dir.exists()  # nothing removed
+
+
+def test_report_says_plainly_that_a_table_has_no_rows(tmp_path, caplog):
+    """A zero-row write reported "? rows, ? data files"; it now says what happened.
+
+    DuckDB writes no snapshot at all for an empty input -- ``"snapshots": []``
+    and no ``current-snapshot-id`` -- so the summary the facts come from is
+    missing, not zero. The old warning here claimed DuckDB types geometry as
+    plain ``binary`` in that case; verified against duckdb 2.0.1, it does not
+    (the schema still declares ``geometry(...)``), so that guard could never
+    fire. The empty table is what is worth saying.
+    """
+    table_dir = tmp_path / "table"
+    _write_metadata_json(
+        table_dir,
+        {
+            "current-schema-id": 0,
+            "schemas": [
+                {"schema-id": 0, "fields": [{"name": "geometry", "type": "geometry(OGC:CRS84)"}]}
+            ],
+            "snapshots": [],
+        },
+    )
+
+    with caplog.at_level("INFO"):
+        iceberg_module._report_written_table(str(table_dir), None)
+
+    assert "?" not in caplog.text
+    assert "no rows" in caplog.text

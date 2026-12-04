@@ -105,7 +105,7 @@ EXPECTED_COUNTS = {
     "G3.pylint": 13,
     "G13.options": 11,
     "G13.bbox_parsers": 0,
-    "G4.whitelist": 154,
+    "G4.whitelist": 155,  # +1: ICEBERG_ZSTD_LEVEL, public constant with no in-module reader
     "G4.tests_whitelist": 90,
 }
 

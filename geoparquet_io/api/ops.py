@@ -3333,6 +3333,7 @@ def convert_to_iceberg(
     output_dir: str | Path,
     *,
     overwrite: bool = False,
+    verbose: bool = False,
     location: str | None = None,
     compression: str | None = None,
     compression_level: int | None = None,
@@ -3366,6 +3367,8 @@ def convert_to_iceberg(
         overwrite: Replace an existing ``output_dir`` (default: False). A
             non-empty directory that is not an Iceberg table is refused
             even so
+        verbose: Log the write's memory-limit decisions, as the CLI's
+            ``--verbose`` does (default: False)
         location: If given, rewrite every absolute path the write baked
             into ``output_dir`` (metadata.json, the manifest-list and
             manifest Avro) to point at this URL/path instead -- run once,
@@ -3393,12 +3396,16 @@ def convert_to_iceberg(
 
     Raises:
         GeoParquetError: ``output_dir`` is a remote URL, ``input_path`` is
-            ``-``, DuckDB is older than 2.0, ``output_dir`` already exists
-            and ``overwrite`` is not set, ``output_dir`` holds something
-            that is not an Iceberg table, ``input_path`` has no resolvable
-            geometry column, or ``input_path`` declares non-planar
-            (geodesic/spherical) edges. A failure from the underlying COPY
-            is not translated: DuckDB's own exception propagates
+            ``-`` or a directory/partition, ``location`` is not an absolute
+            URL or path, DuckDB is older than 2.0, ``output_dir`` already
+            exists and ``overwrite`` is not set, ``output_dir`` holds
+            something that is not an Iceberg table, ``input_path`` has no
+            resolvable geometry column, ``input_path`` declares non-planar
+            (geodesic/spherical) edges, or its geometry CRS is in a form
+            DuckDB's Iceberg writer cannot carry (``srid:<n>`` /
+            ``projjson:<key>``), which would declare OGC:CRS84 over other
+            coordinates. A failure from the underlying COPY is not
+            translated: DuckDB's own exception propagates
         OptionalDependencyError: ``location`` was given and fastavro is not
             installed
 
@@ -3414,6 +3421,7 @@ def convert_to_iceberg(
         _path_str(input_path),
         _path_str(output_dir),
         overwrite=overwrite,
+        verbose=verbose,
         location=location,
         compression=compression,
         compression_level=compression_level,

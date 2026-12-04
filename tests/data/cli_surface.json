@@ -5189,7 +5189,7 @@
      ]
     },
     "iceberg": {
-     "class": "SingleFileCommand",
+     "class": "ParquetInputCommand",
      "hidden": false,
      "kind": "command",
      "params": [

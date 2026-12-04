@@ -470,15 +470,14 @@ def guard_input_not_inside_output_dir(input_path: str | None, output_dir: str | 
         candidates.extend(glob_matches(input_path))
     for candidate in candidates:
         resolved = Path(candidate).resolve()
-        if resolved != output_resolved and output_resolved not in resolved.parents:
-            continue
-        raise GeoParquetError(
-            f"Input '{input_path}' is inside the output directory '{output_dir}'.\n\n"
-            "That directory is replaced as a whole, so writing there would "
-            "delete the input before it could be read -- leaving neither the "
-            "input nor an output.\n\n"
-            "Write the output somewhere else, outside the input."
-        )
+        if resolved == output_resolved or output_resolved in resolved.parents:
+            raise GeoParquetError(
+                f"Input '{input_path}' is inside the output directory '{output_dir}'.\n\n"
+                "That directory is replaced as a whole, so writing there would "
+                "delete the input before it could be read -- leaving neither the "
+                "input nor an output.\n\n"
+                "Write the output somewhere else, outside the input."
+            )
 
 
 @contextlib.contextmanager

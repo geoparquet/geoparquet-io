@@ -122,6 +122,7 @@
     "geoparquet_version_option",
     "grid_aggregate_options",
     "handle_directory_sub_partition",
+    "iceberg_compression_options",
     "limit_option",
     "linearize_curves_options",
     "metric_nodata_option",
