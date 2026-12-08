@@ -985,3 +985,90 @@ class TestDirectCopyRegressions:
                 assert seen == [limit]
         finally:
             con.close()
+
+
+class TestStatsPassMemoryLimit:
+    """The post-write stats scan ran on a hardcoded 256MB, ignoring --write-memory (#1486).
+
+    ``gpio sort hilbert`` on a ~120 MB county-polygon file sorted fine, then the
+    stats query OOMed: the scan opened its own connection at 256MB while a
+    higher --write-memory changed nothing, because the stats pass never read
+    that value.
+    """
+
+    @staticmethod
+    def _wkb_file(path, rows: int = 2000) -> str:
+        """A WKB geometry file with no footer stats, so stats must scan it."""
+        import struct
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        def pt(x: float, y: float) -> bytes:
+            return struct.pack("<BI2d", 1, 1, x, y)
+
+        table = pa.table(
+            {
+                "id": list(range(rows)),
+                "geometry": [pt((i % 500) * 0.001, (i % 499) * 0.001) for i in range(rows)],
+            }
+        )
+        pq.write_table(table, path)
+        return path
+
+    @staticmethod
+    def _spy_bounded_connection(monkeypatch, seen):
+        """Record the memory_limit each scoped_bounded_connection call receives."""
+        from contextlib import contextmanager
+
+        real = memory_limits.scoped_bounded_connection
+
+        @contextmanager
+        def recording(*args, **kwargs):
+            seen.append(kwargs.get("memory_limit"))
+            with real(*args, **kwargs) as con:
+                yield con
+
+        monkeypatch.setattr(memory_limits, "scoped_bounded_connection", recording)
+
+    def test_stats_scan_takes_the_callers_memory_limit(self, tmp_path, monkeypatch):
+        """geometry_stats_of passes the caller's limit to its bounded scan."""
+        from geoparquet_io.core.geo_metadata import geometry_stats_of
+
+        seen: list = []
+        self._spy_bounded_connection(monkeypatch, seen)
+        path = self._wkb_file(str(tmp_path / "data.parquet"))
+
+        stats = geometry_stats_of(path, "geometry", memory_limit="517MB")
+
+        assert stats.bbox is not None
+        assert seen == ["517MB"]
+
+    def test_stats_scan_without_a_caller_limit_uses_the_default(self, tmp_path, monkeypatch):
+        """Without a caller limit the scan takes the ceiling default, not 256MB."""
+        from geoparquet_io.core.geo_metadata import geometry_stats_of
+
+        seen: list = []
+        self._spy_bounded_connection(monkeypatch, seen)
+        path = self._wkb_file(str(tmp_path / "data.parquet"))
+
+        stats = geometry_stats_of(path, "geometry")
+
+        assert stats.bbox is not None
+        assert seen == [None]
+
+    def test_post_write_stats_pass_uses_write_memory(self, tmp_path, con, monkeypatch):
+        """A write's --write-memory reaches the stats scan of its own output (#1486)."""
+        seen: list = []
+        self._spy_bounded_connection(monkeypatch, seen)
+        query = _points_parquet(con, str(tmp_path / "src.parquet"))
+        write_parquet_with_metadata(
+            con,
+            f"SELECT *, geometry AS boundary FROM ({query})",
+            str(tmp_path / "out.parquet"),
+            geoparquet_version="1.1",
+            memory_limit="517MB",
+        )
+        assert seen, "no bounded stats scan ran on the written file"
+        assert "256MB" not in seen
+        assert "517MB" in seen

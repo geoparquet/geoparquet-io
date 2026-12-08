@@ -287,8 +287,10 @@ def test_wrapped_footer_bounds_fall_back_to_cartesian_scan(tmp_path, monkeypatch
 
 
 def test_file_scan_bounds_working_memory_at_the_owner(tmp_path, monkeypatch):
+    import duckdb
+
     import geoparquet_io.core.geo_metadata as owner
-    from geoparquet_io.core.memory_limits import parse_size_string
+    from geoparquet_io.core.memory_limits import default_memory_limit
 
     original = owner._query_stats
     observed = []
@@ -306,9 +308,18 @@ def test_file_scan_bounds_working_memory_at_the_owner(tmp_path, monkeypatch):
     assert geometry_types_of(path, "geometry") == ["Point"]
     assert bounds_of(path, "geometry") == [1, 2, 3, 4]
     assert observed
+    # No caller limit: the scan takes the ceiling-based default, the same rule
+    # as every other DuckDB operation. The hardcoded 256MB OOMed the scan on
+    # large files (#1486). Compare through DuckDB's own display, which rounds
+    # a size to one decimal.
+    default = default_memory_limit()
+    probe = duckdb.connect()
+    probe.execute(f"SET memory_limit='{default}'")
+    (expected_limit,) = probe.execute("SELECT current_setting('memory_limit')").fetchone()
+    probe.close()
     for threads, limit, preserve_order in observed:
-        assert threads == 1
-        assert parse_size_string(limit) <= 256 * 1024 * 1024
+        assert limit == expected_limit
+        assert threads >= 1
         assert not preserve_order
 
     # The batched path shares the same empty, NULL, EMPTY and non-finite policy.
