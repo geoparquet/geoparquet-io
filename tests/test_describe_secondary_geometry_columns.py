@@ -62,9 +62,9 @@ def _scans(monkeypatch) -> Counter:
         monkeypatch.setattr(duckdb_kv, name, counting(getattr(duckdb_kv, name)))
     original = derive_geo_from_file._file_stats_many
 
-    def batch(path, columns):
+    def batch(path, columns, **kwargs):
         seen.update(columns.keys())
-        return original(path, columns)
+        return original(path, columns, **kwargs)
 
     monkeypatch.setattr(derive_geo_from_file, "_file_stats_many", batch)
     return seen

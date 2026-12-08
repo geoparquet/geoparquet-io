@@ -290,6 +290,7 @@ def test_file_scan_bounds_working_memory_at_the_owner(tmp_path, monkeypatch):
     import duckdb
 
     import geoparquet_io.core.geo_metadata as owner
+    from geoparquet_io.core.duckdb_utils import fetch_one
     from geoparquet_io.core.memory_limits import default_memory_limit
 
     original = owner._query_stats
@@ -314,8 +315,9 @@ def test_file_scan_bounds_working_memory_at_the_owner(tmp_path, monkeypatch):
     # a size to one decimal.
     default = default_memory_limit()
     probe = duckdb.connect()
-    probe.execute(f"SET memory_limit='{default}'")
-    (expected_limit,) = probe.execute("SELECT current_setting('memory_limit')").fetchone()
+    if default is not None:
+        probe.execute(f"SET memory_limit='{default}'")
+    (expected_limit,) = fetch_one(probe.execute("SELECT current_setting('memory_limit')"))
     probe.close()
     for threads, limit, preserve_order in observed:
         assert limit == expected_limit
