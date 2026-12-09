@@ -428,6 +428,15 @@ whatever directory the reader happens to run in, and the table would not
 open. A relative value is refused before the write, not written and reported
 as a success.
 
+Iceberg has no unsigned integer type. A `uint64` column (DuckDB `UBIGINT`),
+top-level or nested, is written as `decimal(20, 0)`, which holds every uint64
+value exactly and is what Spark reads a Parquet `UINT_64` as; the run names
+the columns it changed. The smaller unsigned types widen to `int` and `long`.
+A column type with no Iceberg equivalent at all -- `INTERVAL`, `JSON`,
+`TIME WITH TIME ZONE`, a nanosecond `TIME` -- is refused with the columns
+named, and nothing is written; drop them first with `gpio extract
+--exclude-cols`.
+
 `INPUT` must be a single file or a **quoted** glob; a bare directory or a
 partition tree is refused, with `gpio extract` named as the way to
 consolidate one first. An input with no rows writes a valid but empty table
