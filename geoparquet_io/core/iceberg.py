@@ -570,31 +570,6 @@ def _columns_phrase(columns: list[str]) -> str:
     return f"columns {', '.join(columns)} hold"
 
 
-def _name_the_metadata_for_hint_readers(output_dir: str) -> None:
-    """Rename the one ``<uuid>.metadata.json`` to ``v1.metadata.json`` and write ``1`` to the hint.
-
-    DuckDB writes the UUID into ``metadata/version-hint.text``. A reader that
-    follows the hint by the Hadoop convention (Iceberg Java's HadoopTables,
-    icebird) reads it as a version number N and opens ``vN.metadata.json``, so
-    it could not open the table by its folder. DuckDB opens ``v1`` by folder
-    too. Iceberg metadata never names its own file, so the rename is the
-    whole change. A table without exactly one metadata.json is left alone.
-    Both files are published through
-    :func:`~geoparquet_io.core.file_utils.atomic_write`, the staging owner.
-    """
-    metadata_dir = Path(output_dir) / "metadata"
-    metadata_files = sorted(metadata_dir.glob("*.metadata.json"))
-    if len(metadata_files) != 1:
-        return
-    source, target = metadata_files[0], metadata_dir / "v1.metadata.json"
-    if source != target:
-        with atomic_write(str(target), suffix=".json") as staged:
-            Path(staged).write_bytes(source.read_bytes())
-        source.unlink()
-    with atomic_write(str(metadata_dir / "version-hint.text"), suffix=".text") as staged:
-        Path(staged).write_text("1", encoding="utf-8")
-
-
 def write_iceberg_table(
     input_path: str,
     output_dir: str,
@@ -785,7 +760,6 @@ def write_iceberg_table(
                 # staging directory. Closing a cursor twice is a no-op, so
                 # the outer `finally` stays the one guaranteed close.
                 con.close()
-            _name_the_metadata_for_hint_readers(output_dir)
             # Inside the block on purpose: this is the last thing that can
             # refuse, and raising here is what puts an overwrite caller's
             # previous table back.
