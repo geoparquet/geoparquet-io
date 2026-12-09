@@ -2762,6 +2762,7 @@ def _stats(
     bbox_column: str | None,
     need_bbox: bool,
     verbose: bool,
+    memory_limit: str | None = None,
 ) -> GeometryStats:
     import pyarrow as pa
 
@@ -2783,6 +2784,7 @@ def _stats(
                 bbox_column=bbox_column,
                 need_bbox=need_bbox,
                 verbose=verbose,
+                memory_limit=memory_limit,
             )
         finally:
             con.close()
@@ -2802,6 +2804,7 @@ def _stats(
         bbox_column=bbox_column,
         need_bbox=need_bbox,
         verbose=verbose,
+        memory_limit=memory_limit,
     )
 
 
@@ -2860,7 +2863,9 @@ def _file_footer_stats(
     return row_group_geometry_stats(chunks, geographic=geographic)
 
 
-def _file_stats(path, geometry_column: str | None, **kwargs) -> GeometryStats:
+def _file_stats(
+    path, geometry_column: str | None, *, memory_limit: str | None = None, **kwargs
+) -> GeometryStats:
     from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion, sql_path
     from geoparquet_io.core.file_utils import resolve_file_url
     from geoparquet_io.core.geometry_detection import primary_geometry_column
@@ -2879,20 +2884,27 @@ def _file_stats(path, geometry_column: str | None, **kwargs) -> GeometryStats:
         # An incomplete or wrapped covering cannot establish Cartesian bounds.
         # Measure the geometry rather than filtering inverted covering rows out.
         kwargs["bbox_column"] = None
-    # This aggregate retains only distinct types and four bounds. A small
-    # analysis budget also caps parallel decompression buffers on large hosts.
-    with scoped_bounded_connection(memory_limit="256MB", load_httpfs=needs_httpfs(path)) as con:
+    # This aggregate retains only distinct types and four bounds. It runs under
+    # the caller's memory limit, or the ceiling-based default when none was
+    # given: a hardcoded budget OOMed the scan on large files (#1486).
+    with scoped_bounded_connection(
+        memory_limit=memory_limit, load_httpfs=needs_httpfs(path)
+    ) as con:
         # Inspect stored WKB through the guarded geometry reader, including malformed values.
         disable_geoparquet_conversion(con)
         query = f"SELECT * FROM read_parquet({sql_path(resolve_file_url(path, verbose=False))})"
         return _stats(QuerySource(con, query), geometry_column, **kwargs)
 
 
-def _file_stats_many(path: str, columns: dict[str, bool]) -> dict[str, GeometryStats]:
+def _file_stats_many(
+    path: str, columns: dict[str, bool], *, memory_limit: str | None = None
+) -> dict[str, GeometryStats]:
     """Footer facts first, then one bounded scan for all incomplete columns.
 
     Values say whether Cartesian bounds are safe; False requests types only.
     Spherical footer bounds are handled by the completed-file owner first.
+    ``memory_limit`` bounds the scan (``--write-memory``); without one the
+    ceiling-based default applies.
     """
     from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion, sql_path
     from geoparquet_io.core.file_utils import resolve_file_url
@@ -2908,7 +2920,9 @@ def _file_stats_many(path: str, columns: dict[str, bool]) -> dict[str, GeometryS
         else:
             result[name] = footer if need_bbox else GeometryStats(None, footer.geometry_types)
     if pending:
-        with scoped_bounded_connection(memory_limit="256MB", load_httpfs=needs_httpfs(path)) as con:
+        with scoped_bounded_connection(
+            memory_limit=memory_limit, load_httpfs=needs_httpfs(path)
+        ) as con:
             disable_geoparquet_conversion(con)
             query = f"SELECT * FROM read_parquet({sql_path(resolve_file_url(path, verbose=False))})"
             result.update(_query_stats_many(con, query, pending))
@@ -2922,6 +2936,7 @@ def geometry_stats_of(
     antimeridian: bool = False,
     bbox_column: str | None = None,
     verbose: bool = False,
+    memory_limit: str | None = None,
 ) -> GeometryStats:
     """The ``bbox`` and ``geometry_types`` of ``geometry_column`` in ``source``, in one scan.
 
@@ -2932,6 +2947,8 @@ def geometry_stats_of(
     geometry policy is the one in the section comment above: NULL and EMPTY
     are skipped, nothing measurable is ``GeometryStats(None, [])``, and an
     infinite coordinate raises :class:`~geoparquet_io.core.exceptions.GeometryError`.
+    ``memory_limit`` bounds a file scan's DuckDB connection (``--write-memory``);
+    without one the ceiling-based default applies.
 
     ``bbox_column`` measures a bbox covering's struct (its ``xmin``..``ymax``
     fields) instead of the geometry: the fast path for a file that has one.
@@ -2951,6 +2968,7 @@ def geometry_stats_of(
         bbox_column=bbox_column,
         need_bbox=True,
         verbose=verbose,
+        memory_limit=memory_limit,
     )
 
 

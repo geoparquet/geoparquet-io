@@ -555,6 +555,7 @@ def _ensure_v2_geo_metadata(
     primary_column: str | None = None,
     defer: bool = False,
     refresh_stats: bool = False,
+    memory_limit: str | None = None,
 ) -> dict | None:
     """Attach GeoParquet 2.0 geo metadata if the writer omitted it (#589).
 
@@ -584,7 +585,10 @@ def _ensure_v2_geo_metadata(
     pending block then, ``None`` otherwise.
     """
     geo_meta = derive_v2_geo_metadata(
-        output_path, primary_column=primary_column, refresh_stats=refresh_stats
+        output_path,
+        primary_column=primary_column,
+        refresh_stats=refresh_stats,
+        memory_limit=memory_limit,
     )
     if geo_meta is None:
         return None
@@ -739,6 +743,7 @@ def _plain_copy_to(
             primary_column=geometry_column,
             defer=defer_v2_geo_repair,
             refresh_stats=carry_geo_metadata is not None,
+            memory_limit=memory_limit,
         )
 
     return pending_v2_geo
@@ -1385,6 +1390,7 @@ def _write_strategy_output(strategy, kwargs: dict) -> dict | None:
             crs=kwargs["input_crs"],
             geometry_info=kwargs["geometry_info"],
         ),
+        memory_limit=kwargs.get("memory_limit"),
     )
 
 
