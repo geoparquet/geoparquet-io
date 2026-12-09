@@ -348,10 +348,12 @@ All formats support cloud destinations via upload:
 ## Apache Iceberg Output
 
 `gpio convert iceberg` writes a GeoParquet file as a catalog-free Apache
-Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`,
-including `metadata/version-hint.text`) that any Iceberg reader can open
-directly -- no catalog service involved. DuckDB's own `iceberg_scan('<dir>')`
-reads it straight back.
+Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`) that
+any Iceberg reader can open directly -- no catalog service involved. The
+metadata file is `metadata/v1.metadata.json`, and `metadata/version-hint.text`
+holds `1`: the Hadoop table convention, so a reader that follows the hint
+(DuckDB's `iceberg_scan('<dir>')`, Iceberg Java's `HadoopTables`, icebird)
+opens the table by its folder alone.
 
 !!! warning "Requires DuckDB >= 2.0"
     `gpio convert iceberg` refuses outright on DuckDB < 2.0. DuckDB 1.5.x
@@ -416,7 +418,7 @@ new home is unreadable until those paths are rewritten to match. `--location
 URL` does that rewrite in place, immediately after the write: run it once the
 local table is finished, then publish `OUTPUT_DIR` to `URL` (e.g. with `gpio
 publish upload`), and it reads back via
-`iceberg_scan('<url>/metadata/<uuid>.metadata.json')`. Writing straight to a
+`iceberg_scan('<url>/metadata/v1.metadata.json')`. Writing straight to a
 remote `OUTPUT_DIR` is refused, with that three-step route in the message.
 `--location` rewrites the metadata Avro files, so it needs the `iceberg`
 extra (`pip install 'geoparquet-io[iceberg]'`, for `fastavro`) -- checked
@@ -427,6 +429,15 @@ reader, so a relative one (`--location table_dir`) would be resolved against
 whatever directory the reader happens to run in, and the table would not
 open. A relative value is refused before the write, not written and reported
 as a success.
+
+Iceberg has no unsigned integer type. A `uint64` column (DuckDB `UBIGINT`),
+top-level or nested, is written as `decimal(20, 0)`, which holds every uint64
+value exactly and is what Spark reads a Parquet `UINT_64` as; the run names
+the columns it changed. The smaller unsigned types widen to `int` and `long`.
+A column type with no Iceberg equivalent at all -- `INTERVAL`, `JSON`,
+`TIME WITH TIME ZONE`, a nanosecond `TIME` -- is refused with the columns
+named, and nothing is written; drop them first with `gpio extract
+--exclude-cols`.
 
 `INPUT` must be a single file or a **quoted** glob; a bare directory or a
 partition tree is refused, with `gpio extract` named as the way to

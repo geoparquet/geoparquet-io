@@ -237,7 +237,14 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +11 (Iceberg output, column types and the version hint): a uint64 column,
+# top-level and nested, written as an exact decimal(20, 0) instead of DuckDB's
+# raw "UBIGINT is not a valid Iceberg Type"; another type with no Iceberg
+# equivalent refused with the columns named; a table that opens from its
+# version-hint.text (DuckDB wrote a UUID there, which Hadoop-convention readers
+# cannot follow). Eight of them are pure string and file cases that also run on
+# the duckdb 1.5.x leg: six type rewrites, the column match, the hint rename.
+max_collected = 15193
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
