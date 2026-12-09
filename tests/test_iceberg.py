@@ -133,6 +133,26 @@ def test_writes_v3_table_locally(tmp_path):
     assert len(data_files) >= 1
 
 
+@requires_iceberg_v3
+def test_the_table_opens_from_its_version_hint(tmp_path):
+    """``version-hint.text`` holds ``1`` and names ``v1.metadata.json``.
+
+    That is the Hadoop convention every hint reader follows (Iceberg Java's
+    HadoopTables, icebird): read the hint as a version number N, open
+    ``vN.metadata.json``. DuckDB writes a UUID there instead, so those readers
+    could not open the table by its folder. DuckDB still opens it by folder.
+    """
+    output_dir = tmp_path / "table"
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
+
+    metadata_dir = output_dir / "metadata"
+    assert (metadata_dir / "version-hint.text").read_text(encoding="utf-8") == "1"
+    assert [p.name for p in metadata_dir.glob("*.metadata.json")] == ["v1.metadata.json"]
+    count, geometry_type = _iceberg_scan_summary(output_dir)
+    assert count == pq.ParquetFile(PLACES_PARQUET).metadata.num_rows
+    assert geometry_type.startswith("GEOMETRY")
+
+
 # ---------------------------------------------------------------------------
 # Manifest-reading helpers (test-only: production code never decodes Avro)
 # ---------------------------------------------------------------------------
@@ -1828,6 +1848,37 @@ def test_report_says_plainly_that_a_table_has_no_rows(tmp_path, caplog):
 
     assert "?" not in caplog.text
     assert "no rows" in caplog.text
+
+
+def test_the_version_hint_naming_on_a_hand_built_table(tmp_path):
+    """DuckDB's ``<uuid>.metadata.json`` becomes ``v1.metadata.json``, and the hint ``1``.
+
+    The file's content is not touched: Iceberg metadata never names its own
+    file. A second call changes nothing, and so does a call on a table with two
+    metadata files, whose hint already names its current one.
+    """
+    metadata_dir = tmp_path / "table" / "metadata"
+    metadata_dir.mkdir(parents=True)
+    uuid = "0e96ce14-ec5a-4e4d-9276-795409e791bc"
+    (metadata_dir / f"{uuid}.metadata.json").write_text('{"format-version": 3}', encoding="utf-8")
+    (metadata_dir / "version-hint.text").write_text(uuid, encoding="utf-8")
+
+    for _ in range(2):
+        iceberg_module._name_the_metadata_for_hint_readers(str(tmp_path / "table"))
+        assert sorted(p.name for p in metadata_dir.iterdir()) == [
+            "v1.metadata.json",
+            "version-hint.text",
+        ]
+        assert (metadata_dir / "version-hint.text").read_text(encoding="utf-8") == "1"
+        assert (metadata_dir / "v1.metadata.json").read_text(encoding="utf-8") == (
+            '{"format-version": 3}'
+        )
+
+    (metadata_dir / "v2.metadata.json").write_text("{}", encoding="utf-8")
+    (metadata_dir / "version-hint.text").write_text("2", encoding="utf-8")
+    iceberg_module._name_the_metadata_for_hint_readers(str(tmp_path / "table"))
+    assert (metadata_dir / "version-hint.text").read_text(encoding="utf-8") == "2"
+    assert (metadata_dir / "v2.metadata.json").exists()
 
 
 @pytest.mark.parametrize(
