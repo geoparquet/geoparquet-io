@@ -297,7 +297,10 @@ class TestBuildTippecanoeCommand:
         assert "-P" in cmd
         assert "--simplify-only-low-zooms" in cmd
         assert "--no-simplification-of-shared-nodes" in cmd
-        assert "--no-tile-size-limit" in cmd
+        # tippecanoe's own 500 kB tile cap stays on, so drop-densest has a
+        # limit to drop against on dense data (#1497).
+        assert "--no-tile-size-limit" not in cmd
+        assert not any(arg.startswith("--maximum-tile-bytes") for arg in cmd)
         assert "--drop-densest-as-needed" in cmd
 
     def test_simplify_only_low_zooms_toggle_off(self):
@@ -332,8 +335,8 @@ class TestBuildTippecanoeCommand:
 
         assert "--no-simplification-of-shared-nodes" not in cmd
 
-    def test_tile_size_limit_toggle_off(self):
-        """--no-tile-size-limit is omitted when the size limit is re-enabled."""
+    def test_no_tile_size_limit_opt_in(self):
+        """--no-tile-size-limit is passed only when asked for."""
         from geoparquet_io.core.pmtiles import _build_tippecanoe_command
 
         cmd = _build_tippecanoe_command(
@@ -343,10 +346,11 @@ class TestBuildTippecanoeCommand:
             max_zoom=None,
             verbose=False,
             attribution=None,
-            no_tile_size_limit=False,
+            no_tile_size_limit=True,
         )
 
-        assert "--no-tile-size-limit" not in cmd
+        assert "--no-tile-size-limit" in cmd
+        assert "--drop-densest-as-needed" in cmd
 
     def test_drop_densest_toggle_off(self):
         """--drop-densest-as-needed is omitted when disabled."""
@@ -762,7 +766,7 @@ class TestPMTilesCreateCLIFlags:
         kwargs = mock_create.call_args.kwargs
         assert kwargs["simplify_only_low_zooms"] is True
         assert kwargs["no_simplification_of_shared_nodes"] is True
-        assert kwargs["no_tile_size_limit"] is True
+        assert kwargs["no_tile_size_limit"] is False
         assert kwargs["drop_densest_as_needed"] is True
         assert kwargs["maximum_tile_bytes"] is None
         assert kwargs["force"] is False
@@ -772,7 +776,7 @@ class TestPMTilesCreateCLIFlags:
             [
                 "--no-simplify-only-low-zooms",
                 "--simplification-of-shared-nodes",
-                "--tile-size-limit",
+                "--no-tile-size-limit",
                 "--no-drop-densest-as-needed",
             ]
         )
@@ -781,8 +785,34 @@ class TestPMTilesCreateCLIFlags:
         kwargs = mock_create.call_args.kwargs
         assert kwargs["simplify_only_low_zooms"] is False
         assert kwargs["no_simplification_of_shared_nodes"] is False
-        assert kwargs["no_tile_size_limit"] is False
+        assert kwargs["no_tile_size_limit"] is True
         assert kwargs["drop_densest_as_needed"] is False
+
+    def test_python_entry_points_keep_the_cap_by_default(self):
+        """The core function, gpio.ops and Table share the CLI's default (#1497)."""
+        import inspect
+
+        from geoparquet_io.api import ops
+        from geoparquet_io.api.table import Table
+        from geoparquet_io.core.pmtiles import (
+            _build_tippecanoe_command,
+            create_pmtiles_from_geoparquet,
+        )
+
+        for func in (
+            _build_tippecanoe_command,
+            create_pmtiles_from_geoparquet,
+            ops.create_pmtiles,
+            Table.create_pmtiles,
+        ):
+            default = inspect.signature(func).parameters["no_tile_size_limit"].default
+            assert default is False, func.__qualname__
+
+    def test_tile_size_limit_flag_keeps_the_cap(self):
+        result, mock_create = self._invoke(["--tile-size-limit"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_create.call_args.kwargs["no_tile_size_limit"] is False
 
     def test_maximum_tile_bytes_thread_through(self):
         result, mock_create = self._invoke(["--maximum-tile-bytes", "500000"])
