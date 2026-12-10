@@ -237,7 +237,9 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +1 (#1489): a zero-row, zero-chunk table through bbox_struct_array and
+# Table.add_bbox, which aborted the process inside Arrow instead of raising.
+max_collected = 15183
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

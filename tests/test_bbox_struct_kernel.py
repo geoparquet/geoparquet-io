@@ -63,6 +63,22 @@ def test_unreadable_bytes_are_a_null_box():
     assert _arrow([_point_wkb(1, 2), b"\x01\x02"])[1] is None
 
 
+def test_zero_chunk_table_gets_an_empty_box_column():
+    """A zero-row table with zero chunks (#1489) used to abort the process in Arrow."""
+    import geoparquet_io as gpio
+
+    schema = pa.schema([("id", pa.int64()), ("g", pa.binary())])
+    empty = pa.Table.from_batches([], schema=schema)
+    assert empty.column("g").num_chunks == 0
+    boxes = bbox_struct_array(empty, "g", bbox_struct_type())
+    assert len(boxes) == 0
+    assert boxes.type == bbox_struct_type()
+
+    with_bbox = gpio.Table(empty.rename_columns(["id", "geometry"])).add_bbox()
+    assert with_bbox.num_rows == 0
+    assert "bbox" in with_bbox.column_names
+
+
 def test_arrow_kernel_raises_on_an_infinite_coordinate():
     with pytest.raises(GeometryError, match="non-finite"):
         _arrow([_point_wkb(1, 2), _point_wkb(float("inf"), 0)])
