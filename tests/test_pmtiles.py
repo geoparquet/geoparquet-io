@@ -386,6 +386,42 @@ class TestBuildTippecanoeCommand:
         assert "--maximum-tile-bytes=500000" in cmd
         assert "--no-tile-size-limit" not in cmd
 
+    def test_drop_rate_passed_only_when_set(self):
+        """#1471: --drop-rate is tippecanoe's default (absent) unless asked for."""
+        from geoparquet_io.core.pmtiles import _build_tippecanoe_command
+
+        def drop_rate_args(**kwargs):
+            cmd = _build_tippecanoe_command(
+                output_path="output.pmtiles",
+                layer="test_layer",
+                min_zoom=None,
+                max_zoom=None,
+                verbose=False,
+                attribution=None,
+                **kwargs,
+            )
+            return [arg for arg in cmd if arg.startswith("--drop-rate")]
+
+        assert drop_rate_args() == []
+        assert drop_rate_args(drop_rate="g") == ["--drop-rate=g"]
+        assert drop_rate_args(drop_rate=1.5) == ["--drop-rate=1.5"]
+        assert drop_rate_args(drop_rate="2") == ["--drop-rate=2"]
+        assert drop_rate_args(drop_rate=0) == ["--drop-rate=0"]
+
+    def test_drop_rate_rejected_before_any_work(self, tmp_path):
+        """A drop rate tippecanoe can't read is a usage error, raised before
+        the output check or the tippecanoe probe."""
+        from geoparquet_io.core.exceptions import InvalidParameterError
+        from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
+
+        for bad in ("fast", "", -1, float("nan"), float("inf"), True):
+            with pytest.raises(InvalidParameterError, match="drop_rate"):
+                create_pmtiles_from_geoparquet(
+                    str(tmp_path / "in.parquet"),
+                    str(tmp_path / "out.pmtiles"),
+                    drop_rate=bad,
+                )
+
     def test_force_omitted_by_default(self):
         """--force is not passed unless requested."""
         from geoparquet_io.core.pmtiles import _build_tippecanoe_command
@@ -538,6 +574,49 @@ class TestPMTilesIntegration:
 
         assert output_file.exists()
         assert output_file.stat().st_size > 0
+
+    @skip_windows
+    @pytest.mark.skipif(not has_gpio(), reason="gpio not installed")
+    @pytest.mark.skipif(not shutil.which("tippecanoe-decode"), reason="tippecanoe not installed")
+    @pytest.mark.slow
+    def test_drop_rate_g_keeps_a_small_point_layer_whole(self, tmp_path):
+        """#1471: ten points over a few km keep 1 at z10 by default, all 10 with "g"."""
+        import json
+        import subprocess
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import shapely
+
+        from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
+
+        points = [shapely.Point(-90.2 + 0.002 * i, 38.6 + 0.005 * i) for i in range(10)]
+        geo = {
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
+        }
+        table = pa.table(
+            {"id": list(range(10)), "geometry": pa.array(shapely.to_wkb(points), pa.binary())}
+        ).replace_schema_metadata({b"geo": json.dumps(geo).encode()})
+        source = tmp_path / "points.parquet"
+        pq.write_table(table, source)
+
+        def features_at_z10(drop_rate):
+            output = tmp_path / f"points-{drop_rate}.pmtiles"
+            create_pmtiles_from_geoparquet(
+                str(source), str(output), min_zoom=0, max_zoom=15, drop_rate=drop_rate
+            )
+            decoded = subprocess.run(
+                ["tippecanoe-decode", "-Z10", "-z10", str(output)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            return decoded.count('"type": "Feature"')
+
+        assert features_at_z10(None) < 10
+        assert features_at_z10("g") == 10
 
     @skip_windows
     @pytest.mark.skipif(not has_gpio(), reason="gpio not installed")
@@ -765,6 +844,7 @@ class TestPMTilesCreateCLIFlags:
         assert kwargs["no_tile_size_limit"] is True
         assert kwargs["drop_densest_as_needed"] is True
         assert kwargs["maximum_tile_bytes"] is None
+        assert kwargs["drop_rate"] is None
         assert kwargs["force"] is False
 
     def test_toggles_off_thread_through(self):
@@ -789,6 +869,12 @@ class TestPMTilesCreateCLIFlags:
 
         assert result.exit_code == 0, result.output
         assert mock_create.call_args.kwargs["maximum_tile_bytes"] == 500000
+
+    def test_drop_rate_thread_through(self):
+        result, mock_create = self._invoke(["--drop-rate", "g"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_create.call_args.kwargs["drop_rate"] == "g"
 
     def test_force_thread_through(self):
         result, mock_create = self._invoke(["--force"])
