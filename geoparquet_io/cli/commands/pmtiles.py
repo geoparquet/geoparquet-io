@@ -108,6 +108,15 @@ def pmtiles(ctx):
     default=None,
     help="Explicit per-tile byte cap (--maximum-tile-bytes); takes precedence over --no-tile-size-limit",
 )
+@click.option(
+    "--drop-rate",
+    default=None,
+    help=(
+        "tippecanoe --drop-rate: how fast points thin out below the maximum zoom "
+        "(tippecanoe's default 2.5), or 'g' to keep at most 50,000 features in "
+        "the densest tile so small point layers keep every point"
+    ),
+)
 @overwrite_option(
     flag="--force",
     short="-f",
@@ -144,6 +153,7 @@ def pmtiles_create(
     no_tile_size_limit,
     drop_densest_as_needed,
     maximum_tile_bytes,
+    drop_rate,
     force,
     repair_geometry,
     temporary_directory,
@@ -167,6 +177,8 @@ def pmtiles_create(
         gpio pmtiles create data.parquet tiles.pmtiles --layer-by-column owner
 
         gpio pmtiles create dense.parquet tiles.pmtiles --tile-size-limit --max-zoom 14
+
+        gpio pmtiles create data.parquet tiles.pmtiles --drop-rate g
 
         gpio pmtiles create data.parquet tiles.pmtiles --force
     """
@@ -193,6 +205,7 @@ def pmtiles_create(
             no_tile_size_limit=no_tile_size_limit,
             drop_densest_as_needed=drop_densest_as_needed,
             maximum_tile_bytes=maximum_tile_bytes,
+            drop_rate=drop_rate,
             force=force,
             repair_geometry=repair_geometry,
             temporary_directory=temporary_directory,

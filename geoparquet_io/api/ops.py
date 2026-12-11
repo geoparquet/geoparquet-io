@@ -2972,6 +2972,7 @@ def create_pmtiles(
     no_tile_size_limit: bool = True,
     drop_densest_as_needed: bool = True,
     maximum_tile_bytes: int | None = None,
+    drop_rate: float | str | None = None,
     force: bool = False,
     repair_geometry: bool = True,
     temporary_directory: str | Path | None = None,
@@ -3007,6 +3008,10 @@ def create_pmtiles(
             Only takes effect when there is a tile size limit to drop against.
         maximum_tile_bytes: Set an explicit per-tile byte cap via
             --maximum-tile-bytes. Takes precedence over no_tile_size_limit.
+        drop_rate: Pass --drop-rate: a number (tippecanoe's default is 2.5),
+            or ``"g"`` to let tippecanoe pick a rate that keeps at most 50,000
+            features in the densest tile, so a small point layer keeps every
+            point below the maximum zoom (#1471).
         force: Pass --force to overwrite the output file if it already exists.
         chunks: Split the input into an ``NxM`` grid of chunks, tile each and
             tile-join them, bounding tippecanoe's scratch by the chunk (#1116).
@@ -3058,6 +3063,7 @@ def create_pmtiles(
         no_tile_size_limit=no_tile_size_limit,
         drop_densest_as_needed=drop_densest_as_needed,
         maximum_tile_bytes=maximum_tile_bytes,
+        drop_rate=drop_rate,
         force=force,
         repair_geometry=repair_geometry,
         temporary_directory=temporary_directory,
