@@ -166,32 +166,33 @@ The command handles the entire pipeline internally (reprojection â†’ filtering â
 
 #### Tuning tile generation (dense data)
 
-By default `gpio pmtiles create` runs tippecanoe with `--no-tile-size-limit` and `--drop-densest-as-needed`. This is a max-fidelity setting: nothing is dropped, so tiles can grow without bound. `--drop-densest-as-needed` only drops features to bring a tile back **under the size limit**, so while the limit is off it never fires.
+By default `gpio pmtiles create` keeps tippecanoe's own tile size cap (500 kB per compressed tile) and passes `--drop-densest-as-needed`, so on dense data tippecanoe drops the densest features in a tile until it fits. A browser map then fetches tiles of a few hundred kilobytes rather than several megabytes. Small or sparse layers never reach the cap, so nothing is dropped from them.
 
 It also passes `--simplify-only-low-zooms` and `--no-simplification-of-shared-nodes`, which keeps the edges that neighbouring polygons share aligned after simplification. Each default has an opposite flag that turns it off: `--no-simplify-only-low-zooms`, `--simplification-of-shared-nodes`, and so on.
 
-For national- or global-overview maps over dense data, re-enable the size limit so feature dropping actually happens. Each flag is individually toggleable; the defaults reproduce the historical behavior.
+To keep every feature at every zoom, pass `--no-tile-size-limit`. That was the default before #1497; on dense layers it can produce tiles of 4 to 12 MB at low and middle zooms. To pick a different cap, set `--maximum-tile-bytes`.
 
-!!! warning "`--no-tile-size-limit` defeats `--drop-densest-as-needed`"
-    These two ship on by default and interact: with no size limit, there is nothing for drop-densest to drop against. Pass `--tile-size-limit` (or set an explicit `--maximum-tile-bytes`) to make dropping take effect.
+!!! warning "`--no-drop-densest-as-needed` with the size limit on"
+    `--drop-densest-as-needed` is what brings an oversized tile back under the cap. If you turn it off and keep the size limit, tippecanoe can stop with an error on dense data. Pair it with `--no-tile-size-limit`, or with another tippecanoe strategy.
 
 === "CLI"
 
     <!-- doctest: needs-tippecanoe, menu -->
     ```bash
-    # Re-enable tippecanoe's size limit so drop-densest actually drops
-    gpio pmtiles create dense.parquet tiles.pmtiles \
-      --tile-size-limit \
+    # Keep every feature at every zoom (tiles can grow large)
+    gpio pmtiles create data.parquet tiles.pmtiles \
+      --no-tile-size-limit \
       --max-zoom 14
 
     # Or set an explicit per-tile byte cap (takes precedence over
     # --no-tile-size-limit)
     gpio pmtiles create dense.parquet tiles.pmtiles \
-      --maximum-tile-bytes 500000
+      --maximum-tile-bytes 250000
 
     # Disable individual production-quality flags
     gpio pmtiles create data.parquet tiles.pmtiles \
       --no-simplify-only-low-zooms \
+      --no-tile-size-limit \
       --no-drop-densest-as-needed
 
     # Overwrite an existing output file
@@ -204,11 +205,11 @@ For national- or global-overview maps over dense data, re-enable the size limit 
     ```python
     from geoparquet_io.api import ops
 
-    # Re-enable tippecanoe's size limit so drop-densest actually drops
+    # Keep every feature at every zoom (tiles can grow large)
     ops.create_pmtiles(
-        input_path="dense.parquet",
+        input_path="data.parquet",
         output_path="tiles.pmtiles",
-        no_tile_size_limit=False,
+        no_tile_size_limit=True,
         max_zoom=14,
     )
 
@@ -217,7 +218,7 @@ For national- or global-overview maps over dense data, re-enable the size limit 
     ops.create_pmtiles(
         input_path="dense.parquet",
         output_path="tiles.pmtiles",
-        maximum_tile_bytes=500000,
+        maximum_tile_bytes=250000,
     )
     ```
 

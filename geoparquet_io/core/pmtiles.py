@@ -240,7 +240,7 @@ def _build_tippecanoe_command(
     layer_by_column: str | None = None,
     simplify_only_low_zooms: bool = True,
     no_simplification_of_shared_nodes: bool = True,
-    no_tile_size_limit: bool = True,
+    no_tile_size_limit: bool = False,
     drop_densest_as_needed: bool = True,
     maximum_tile_bytes: int | None = None,
     force: bool = False,
@@ -249,7 +249,9 @@ def _build_tippecanoe_command(
     """Build the tippecanoe command with production-quality settings.
 
     The four production-quality tippecanoe flags are individually
-    toggleable; their defaults reproduce the historical behaviour. When
+    toggleable. Tiles keep tippecanoe's own size cap (500 kB) by default, so
+    ``--drop-densest-as-needed`` thins dense tiles instead of letting them
+    grow to several megabytes (#1497). When
     ``maximum_tile_bytes`` is set it takes precedence over
     ``no_tile_size_limit`` — the two are contradictory, and an explicit
     cap is what gives ``--drop-densest-as-needed`` a limit to drop
@@ -614,7 +616,7 @@ def create_pmtiles_from_geoparquet(
     layer_by_column: str | None = None,
     simplify_only_low_zooms: bool = True,
     no_simplification_of_shared_nodes: bool = True,
-    no_tile_size_limit: bool = True,
+    no_tile_size_limit: bool = False,
     drop_densest_as_needed: bool = True,
     maximum_tile_bytes: int | None = None,
     force: bool = False,
@@ -649,11 +651,13 @@ def create_pmtiles_from_geoparquet(
         simplify_only_low_zooms: Pass --simplify-only-low-zooms (default: True)
         no_simplification_of_shared_nodes: Pass --no-simplification-of-shared-nodes (default: True)
         no_tile_size_limit: Pass --no-tile-size-limit, removing the tile size
-            cap (default: True). Set False to respect tippecanoe's size limit so
-            that drop_densest_as_needed actually drops features on dense data.
+            cap (default: False, so tiles keep tippecanoe's 500 kB cap). Set
+            True to keep every feature at every zoom, at the cost of tiles that
+            can grow to several megabytes on dense data.
         drop_densest_as_needed: Pass --drop-densest-as-needed (default: True).
-            Only drops features to bring a tile back under the size limit, so it
-            has no effect while no_tile_size_limit is True.
+            Drops features to bring a tile back under the size limit, so it
+            has no effect while no_tile_size_limit is True. With the size limit
+            on and this off, tippecanoe can fail on dense data.
         maximum_tile_bytes: Set an explicit per-tile byte cap via
             --maximum-tile-bytes. Takes precedence over no_tile_size_limit.
         force: Pass --force to overwrite the output file if it already exists.

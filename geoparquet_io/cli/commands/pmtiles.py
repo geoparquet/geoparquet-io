@@ -88,12 +88,13 @@ def pmtiles(ctx):
 )
 @click.option(
     "--no-tile-size-limit/--tile-size-limit",
-    default=True,
+    default=False,
     show_default=True,
     help=(
-        "Remove the tile size cap (--no-tile-size-limit). Use --tile-size-limit "
-        "to keep tippecanoe's limit so --drop-densest-as-needed actually drops "
-        "features on dense data."
+        "Keep tippecanoe's 500 kB tile size cap (--tile-size-limit, the default) "
+        "so --drop-densest-as-needed thins dense tiles. Use --no-tile-size-limit "
+        "to keep every feature at every zoom, at the cost of multi-megabyte tiles "
+        "on dense data."
     ),
 )
 @click.option(
@@ -166,7 +167,7 @@ def pmtiles_create(
 
         gpio pmtiles create data.parquet tiles.pmtiles --layer-by-column owner
 
-        gpio pmtiles create dense.parquet tiles.pmtiles --tile-size-limit --max-zoom 14
+        gpio pmtiles create small.parquet tiles.pmtiles --no-tile-size-limit
 
         gpio pmtiles create data.parquet tiles.pmtiles --force
     """
