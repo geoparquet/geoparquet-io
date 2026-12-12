@@ -68,6 +68,8 @@ from geoparquet_io.core.duckdb_metadata import (
 )
 from geoparquet_io.core.duckdb_utils import (
     _get_query_columns,
+    describe_query,
+    duckdb_type_is_geometry,
     get_duckdb_connection,
     sql_path,
     uses_aws_profile,
@@ -831,6 +833,8 @@ def _resolve_geometry_info(
     input_file: str | None,
     output_columns: list[str] | None,
     verbose: bool,
+    *,
+    fast_path_types: dict[str, str] | None = None,
 ) -> tuple[dict | None, list[str] | None]:
     """``geometry_info`` with every OTHER geometry column of this write described.
 
@@ -860,9 +864,23 @@ def _resolve_geometry_info(
     """
     if not geometry_column:
         return geometry_info, output_columns
-    if output_columns is None:
-        output_columns = _probe_output_columns(con, query, verbose, "derive secondary geometry")
-    if output_columns is None:
+    if fast_path_types is None:
+        if output_columns is None:
+            output_columns = _probe_output_columns(con, query, verbose, "derive secondary geometry")
+        candidates = output_columns
+    else:
+        # DuckDB writes its own geo block on this path, but a native type with
+        # only an EPSG id binds as bare GEOMETRY (#1459). Only undeclared bare
+        # secondaries need a footer read, an HTTP round trip for remote inputs.
+        if not input_file:
+            return geometry_info, output_columns
+        known = resolve_geometry_columns(geometry_column, geometry_info)
+        candidates = [
+            name
+            for name, type_ in fast_path_types.items()
+            if name not in known and duckdb_type_is_geometry(type_, allow_crs=False)
+        ]
+    if not candidates:
         return geometry_info, output_columns
     native_types = (
         None if input_file else native_geometry_types_from_query(con, query, verbose=verbose)
@@ -870,7 +888,7 @@ def _resolve_geometry_info(
     derived = derive_secondary_geometry_info(
         input_file,
         geometry_column,
-        output_columns=output_columns,
+        output_columns=candidates,
         verbose=verbose,
         native_types=native_types,
     )
@@ -1670,21 +1688,27 @@ def write_parquet_with_metadata(
         if carried_geo_needs_rewrite:
             rewrite_needed = True
 
-    # Which OTHER geometry columns does this write carry? Asked only where the
-    # answer is used -- the rewrite, and a fast path that carries the input's own
-    # block -- since it may read the input's footer again (an HTTP round trip
-    # for a remote input). A fast path with no block to carry lets DuckDB
-    # generate its own, and DuckDB's V2 block already describes every geometry
-    # column in the file, with its real `geometry_types`.
-    if rewrite_needed or carried_geo_block is not None:
-        geometry_info, output_columns = _resolve_geometry_info(
-            con, query, geometry_info, geometry_column, input_file, output_columns, verbose
-        )
+    # Reuse the native-output schema probe to decide whether DuckDB needs
+    # help preserving a secondary CRS even when it writes its own metadata.
+    fast_path_types = None
+    if not rewrite_needed and carried_geo_block is None:
+        fast_path_types = dict(describe_query(con, query))
+    geometry_info, output_columns = _resolve_geometry_info(
+        con,
+        query,
+        geometry_info,
+        geometry_column,
+        input_file,
+        output_columns,
+        verbose,
+        fast_path_types=fast_path_types,
+    )
     query = _query_with_native_geometry(
         con,
         query,
         resolve_geometry_columns(geometry_column, geometry_info),
         native_output=effective_version in NATIVE_GEOMETRY_VERSIONS,
+        types=fast_path_types,
     )
     if carried_geo_block is not None:
         # The carried block REPLACES DuckDB's generated one, which does describe
