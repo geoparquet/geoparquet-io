@@ -9,6 +9,14 @@ The `gpio convert geojson` command supports two modes:
 1. **Streaming Mode** (default): Outputs newline-delimited GeoJSON (GeoJSONSeq) to stdout, designed for piping to tools like tippecanoe
 2. **File Mode**: Writes a standard GeoJSON FeatureCollection to a file
 
+### Non-finite numbers
+
+GeoJSON cannot represent `NaN`, `Infinity` or `-Infinity` as numbers.
+Both modes write these floating-point property values as `null`, including
+inside lists, structs and map values. Strings such as `"NaN"` are unchanged.
+If `--id-field` selects a non-finite number, the feature keeps the property
+as `null` but omits the top-level `id`, just as for a missing ID.
+
 ### Non-planar edges
 
 GeoJSON defines straight Cartesian segments, so the same coordinates cannot
