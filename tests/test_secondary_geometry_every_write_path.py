@@ -58,7 +58,7 @@ def _run_cli(*args) -> None:
     assert result.exit_code == 0, result.output
 
 
-def _two_native_geometries(path):
+def _two_native_geometries(path, *, centroid_crs=None):
     """``geometry`` EPSG:5070 + ``centroid`` EPSG:3857, native types, no ``geo`` key."""
     import geoarrow.pyarrow as ga
 
@@ -73,7 +73,7 @@ def _two_native_geometries(path):
         rows,
         {
             "geometry": (2, ga.wkb().with_crs(projjson(5070))),
-            "centroid": (3, ga.wkb().with_crs(projjson(3857))),
+            "centroid": (3, ga.wkb().with_crs(centroid_crs or projjson(3857))),
         },
     )
 
@@ -340,16 +340,13 @@ class TestTheTwoPointZeroFastPath:
         assert "centroid" in geo["columns"], "the fast path leaves the secondary undescribed"
         assert geo["columns"]["centroid"]["crs"]["id"] == EPSG_3857
 
-    def test_a_fast_path_with_no_block_to_carry_derives_nothing(self, native_pair, tmp_path):
-        """The derivation can re-read the input's footer -- an HTTP round trip for a
-        remote input -- so it is not asked when DuckDB writes its own block, whose
-        answer would only be discarded. DuckDB's V2 block describes every geometry
-        column in the file by itself.
-        """
+    def test_fast_path_looks_up_only_undeclared_bare_secondaries(self, native_pair, tmp_path):
+        """Only a bare GEOMETRY with no declaration needs a second footer read (#1459)."""
         from unittest import mock
 
         from geoparquet_io.core import write_funnels
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
+        from tests.native_geo_probes import geo_block_crs_id, logical_crs_id, spec_failures
 
         plain_v2 = tmp_path / "plain_v2.parquet"
         con = get_duckdb_connection(load_spatial=True)
@@ -370,9 +367,24 @@ class TestTheTwoPointZeroFastPath:
             wraps=write_funnels.derive_secondary_geometry_info,
         ) as derive:
             _run_cli("extract", "geoparquet", plain_v2, output, "--geoparquet-version", "2.0")
+            _run_cli("extract", "geoparquet", native_pair, tmp_path / "typed.parquet")
 
         assert derive.call_count == 0
         assert "centroid" in _geo(output)["columns"]
+
+        # Without a geo key DuckDB sees the id-only EPSG:3857 as bare GEOMETRY.
+        # It would write the same metres back as lon/lat in both CRS carriers.
+        source = _two_native_geometries(
+            tmp_path / "id_only.parquet", centroid_crs={"id": EPSG_3857}
+        )
+        assert logical_crs_id(source, "centroid") == EPSG_3857
+        for command in (("convert", "geoparquet"), ("sort", "hilbert"), ("extract", "geoparquet")):
+            out = tmp_path / f"{command[0]}.parquet"
+            _run_cli(*command, source, out, "--geoparquet-version", "2.0")
+            assert geo_block_crs_id(out, "centroid") == EPSG_3857
+            assert logical_crs_id(out, "centroid") == EPSG_3857
+            assert geo_block_crs_id(out) == logical_crs_id(out) == EPSG_5070
+            assert not spec_failures(out)
 
 
 # ---------------------------------------------------------------------------
