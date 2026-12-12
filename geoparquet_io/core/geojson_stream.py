@@ -25,7 +25,7 @@ import contextlib
 import hashlib
 import io
 import sys
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, cast
 
 from geoparquet_io.core.column_selection import same_column
 from geoparquet_io.core.geometry_detection import (
@@ -153,26 +153,62 @@ def _is_geometry_or_bbox(column: str, geometry_column: str) -> bool:
     return same_column(column, geometry_column) or same_column(column, "bbox")
 
 
-def _get_property_columns(
+def _finite_property(expr: str, dtype: duckdb.sqltypes.DuckDBPyType) -> str | None:
+    """SQL replacing non-finite numbers with NULL, or None if nothing needs changing."""
+    if dtype.id in ("float", "double"):
+        return f"CASE WHEN isfinite({expr}) THEN {expr} END"
+    if dtype.id in ("list", "array", "map"):
+        # Map keys become JSON strings; only values can contain bare numbers.
+        is_map = dtype.id == "map"
+        child = dict(dtype.children)["value" if is_map else "child"]
+        item = _finite_property("v", cast("duckdb.sqltypes.DuckDBPyType", child))
+        if item:
+            values = f"map_values({expr})" if is_map else expr
+            clean = f"list_transform({values}, lambda v: {item})"
+            return f"map(map_keys({expr}), {clean})" if is_map else clean
+    if dtype.id == "struct":
+        # A Parquet ROW or UNION can have an empty field name. Read by
+        # position and emit the original keys, including the empty string.
+        fields: list[str] = []
+        changed = False
+        for index, (name, field_type) in enumerate(dtype.children, start=1):
+            field = f"struct_extract_at({expr}, {index})"
+            value = _finite_property(field, cast("duckdb.sqltypes.DuckDBPyType", field_type))
+            changed |= value is not None
+            fields.extend((sql_literal(name), value or field))
+        if changed:
+            # Keep a NULL struct distinct from an object whose members are all NULL.
+            return f"CASE WHEN {expr} IS NOT NULL THEN json_object({', '.join(fields)}) END"
+    return None
+
+
+def _property_source(
     con: duckdb.DuckDBPyConnection,
     source_ref: str,
     geometry_column: str,
-) -> list[str]:
+    id_field: str | None = None,
+) -> tuple[str, list[str]]:
+    """Select properties and normalize them before either writer or id promotion (#1369).
+
+    Both DuckDB serializers emit bare NaN and infinities, invalid JSON. Work
+    on typed values so strings like "NaN" stay intact. Use the bound types:
+    DuckDB 1.x cannot parse its own type names for anonymous structs.
     """
-    Get list of property columns (all columns except geometry and bbox).
-
-    Args:
-        con: DuckDB connection
-        source_ref: Table reference for SQL query
-        geometry_column: Name of geometry column to exclude
-
-    Returns:
-        List of column names to include as properties
-    """
-    columns = [name for name, _ in describe_query(con, f"SELECT * FROM {source_ref}")]
-
-    # Exclude geometry column and bbox
-    return [col for col in columns if not _is_geometry_or_bbox(col, geometry_column)]
+    relation = con.sql(f"SELECT * FROM {source_ref}")
+    properties = []
+    replacements = []
+    for name, dtype in zip(relation.columns, relation.types, strict=True):
+        if not _is_geometry_or_bbox(name, geometry_column):
+            properties.append(name)
+        elif not (id_field and same_column(name, id_field)):
+            continue
+        quoted = quote_identifier(name)
+        value = _finite_property(quoted, dtype)
+        if value:
+            replacements.append(f"{value} AS {quoted}")
+    if replacements:
+        source_ref = f"(SELECT * REPLACE ({', '.join(replacements)}) FROM {source_ref})"
+    return source_ref, properties
 
 
 def _reprojected_source_ref(source_ref: str, quoted_geom: str, source_crs: str) -> str:
@@ -764,14 +800,13 @@ def convert_to_geojson_stream(
         if not keep_crs and not needs_reproject:
             _refuse_extent_outside_lonlat(input_path, geometry_column)
 
-        # Get property columns
-        property_columns = _get_property_columns(con, source_ref, geometry_column)
-        debug(f"Property columns: {', '.join(property_columns)}")
-
         # A WKB column DuckDB does not read as GEOMETRY -- a file with no `geo`
         # key, such as the one DuckDB writes for zero rows -- is decoded once,
         # here, so the repair and serialization chain below sees GEOMETRY (#1359).
         source_ref = create_geometry_view(con, source_ref, geometry_column, "__gpio_geojson_source")
+
+        source_ref, property_columns = _property_source(con, source_ref, geometry_column, id_field)
+        debug(f"Property columns: {', '.join(property_columns)}")
 
         count = _maybe_native_feature_collection(
             con,

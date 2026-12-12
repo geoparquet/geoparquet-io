@@ -237,7 +237,10 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +2 (#1369): strict JSON across the GeoJSON file and sequence writers on
+# real Parquet floats, plus a regression for anonymous ROW/UNION fields
+# and a non-finite bbox column explicitly promoted to a feature id.
+max_collected = 15184
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
