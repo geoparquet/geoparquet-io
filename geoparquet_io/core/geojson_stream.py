@@ -169,7 +169,7 @@ def _finite_property(expr: str, dtype: duckdb.sqltypes.DuckDBPyType) -> str | No
     if dtype.id == "struct":
         # A Parquet ROW or UNION can have an empty field name. Read by
         # position and emit the original keys, including the empty string.
-        fields = []
+        fields: list[str] = []
         changed = False
         for index, (name, field_type) in enumerate(dtype.children, start=1):
             field = f"struct_extract_at({expr}, {index})"

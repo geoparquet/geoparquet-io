@@ -116,6 +116,7 @@ def test_nonfinite_properties_are_null(tmp_path, capsys):
         SELECT 'NaN'::FLOAT AS "nan""value", '-Infinity'::DOUBLE AS id,
                'Infinity'::DOUBLE AS pos, 'NaN' AS label, 1.25::DOUBLE AS finite,
                {'a.b': [NULL, 'NaN'::DOUBLE, 2.5]} AS nested,
+               {'labels': ['NaN', 'Infinity', '-Infinity', NULL]} AS metadata,
                MAP(['k'], ['Infinity'::FLOAT]) AS vals,
                NULL::STRUCT(x DOUBLE) AS missing, ST_Point(1, 2) AS geometry
         """,
@@ -131,6 +132,7 @@ def test_nonfinite_properties_are_null(tmp_path, capsys):
         "label": "NaN",
         "finite": 1.25,
         "nested": {"a.b": [None, None, 2.5]},
+        "metadata": {"labels": ["NaN", "Infinity", "-Infinity", None]},
         "vals": {"k": None},
         "missing": None,
     }
