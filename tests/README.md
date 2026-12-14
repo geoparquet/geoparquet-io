@@ -93,9 +93,9 @@ The CI floor is `[tool.coverage.report] fail_under` in `pyproject.toml`, two poi
 
 The test suite is automatically run on every commit via GitHub Actions (`.github/workflows/tests.yml`).
 
-The CI runs tests on:
-- Multiple operating systems (Ubuntu, macOS, Windows)
-- Multiple Python versions (3.11, 3.12, 3.13)
+On a pull request, the fast tests run on Ubuntu (Python 3.11 and 3.13) and
+Windows (3.13), and on 3.12 in the DuckDB 2.0 job. After merge and nightly,
+macOS (3.13) joins them.
 
 ## Adding New Tests
 
