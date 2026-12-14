@@ -2887,7 +2887,7 @@ class Table:
         layer_by_column: str | None = None,
         simplify_only_low_zooms: bool = True,
         no_simplification_of_shared_nodes: bool = True,
-        no_tile_size_limit: bool = True,
+        no_tile_size_limit: bool = False,
         drop_densest_as_needed: bool = True,
         maximum_tile_bytes: int | None = None,
         force: bool = False,
