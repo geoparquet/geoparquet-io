@@ -29,8 +29,8 @@ from geoparquet_io.core.geojson_stream import (
     WGS84_CRS,
     _build_feature_query,
     _encodes_utf8,
-    _get_property_columns,
     _needs_reprojection,
+    _property_source,
     convert_to_geojson,
     convert_to_geojson_stream,
 )
@@ -117,14 +117,14 @@ class TestGetPropertyColumns:
 
     def test_excludes_geometry_column(self, mock_duckdb_connection):
         """Test that geometry column is excluded from properties."""
-        cols = _get_property_columns(mock_duckdb_connection, "test_data", "geometry")
+        _, cols = _property_source(mock_duckdb_connection, "test_data", "geometry")
         assert "geometry" not in cols
         assert "id" in cols
         assert "name" in cols
 
     def test_excludes_bbox_column(self, mock_duckdb_connection):
         """Test that bbox column is excluded by default."""
-        cols = _get_property_columns(mock_duckdb_connection, "test_data", "geometry")
+        _, cols = _property_source(mock_duckdb_connection, "test_data", "geometry")
         assert "bbox" not in cols
 
 
