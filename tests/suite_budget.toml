@@ -237,7 +237,9 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +3 (#1471): pmtiles create --drop-rate: the flag reaches tippecanoe only
+# when set, a bad value is refused before any work, and the CLI threads it.
+max_collected = 15185
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
@@ -296,6 +298,7 @@ slow_mark_sites = [
   "test_partition_admin_vecorel.py::TestVecorelPartitionEndToEnd",
   "test_pipe_integration.py::<module>",
   "test_pmtiles.py::TestPMTilesIntegration.test_basic_creation",
+  "test_pmtiles.py::TestPMTilesIntegration.test_drop_rate_g_keeps_a_small_point_layer_whole",
   "test_pmtiles.py::TestPMTilesIntegration.test_layer_by_column",
   "test_pmtiles.py::TestPMTilesIntegration.test_with_filters",
   "test_pmtiles.py::TestPMTilesIntegration.test_with_zoom_levels",

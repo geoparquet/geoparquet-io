@@ -2890,6 +2890,7 @@ class Table:
         no_tile_size_limit: bool = True,
         drop_densest_as_needed: bool = True,
         maximum_tile_bytes: int | None = None,
+        drop_rate: float | str | None = None,
         force: bool = False,
         repair_geometry: bool = True,
         temporary_directory: str | None = None,

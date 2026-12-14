@@ -1349,6 +1349,7 @@ CASES: list[ParityCase] = [
             "layer_by_column": ("layer_by_column", "layer_by_column"),
             "repair_geometry": ("repair_geometry", "repair_geometry"),
             "maximum_tile_bytes": ("maximum_tile_bytes", "maximum_tile_bytes"),
+            "drop_rate": ("drop_rate", "drop_rate"),
             "simplify_only_low_zooms": ("simplify_only_low_zooms", "simplify_only_low_zooms"),
             "no_simplification_of_shared_nodes": (
                 "no_simplification_of_shared_nodes",

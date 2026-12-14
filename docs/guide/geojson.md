@@ -221,6 +221,23 @@ For national- or global-overview maps over dense data, re-enable the size limit 
     )
     ```
 
+#### Keeping every point in small point layers (`--drop-rate`)
+
+Below the maximum zoom, tippecanoe thins point layers at its default drop rate of 2.5: each zoom level out keeps about 1 point in 2.5, even when every tile is small. A layer of a few dozen points then shows only a fraction of them at city scale. `--no-tile-size-limit` and `--drop-densest-as-needed` don't change this, because they act on tile size.
+
+`--drop-rate` passes tippecanoe's `--drop-rate`: a number, or `g` to let tippecanoe pick a rate that keeps at most 50,000 features in the densest tile. With `g` a small layer keeps every point, and a dense one still thins. On a dense layer, pair it with a byte cap (`--maximum-tile-bytes`).
+
+<!-- doctest: needs-tippecanoe, menu -->
+```bash
+# Keep every point of a small layer at every zoom
+gpio pmtiles create data.parquet tiles.pmtiles --drop-rate g
+
+# A dense point layer: guessed drop rate plus a 500 kB tile cap
+gpio pmtiles create dense.parquet tiles.pmtiles --drop-rate g --maximum-tile-bytes 500000
+```
+
+In Python, pass `drop_rate="g"` (or a number) to `ops.create_pmtiles` or `Table.create_pmtiles`.
+
 #### Chunking very large inputs (`--chunks`)
 
 `--temporary-directory` puts the scratch somewhere it fits. `--chunks` stops it

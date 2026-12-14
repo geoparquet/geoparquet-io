@@ -11299,6 +11299,22 @@
        "type": "boolean"
       },
       {
+       "default": "None",
+       "hidden": false,
+       "is_flag": false,
+       "metavar": null,
+       "multiple": false,
+       "name": "drop_rate",
+       "nargs": 1,
+       "opts": [
+        "--drop-rate"
+       ],
+       "param_type": "Option",
+       "required": false,
+       "secondary_opts": [],
+       "type": "text"
+      },
+      {
        "default": "False",
        "hidden": false,
        "is_flag": true,

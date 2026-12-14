@@ -230,6 +230,32 @@ def _add_layer_info(geojson_stream: IO[str], layer_by_column: str) -> Iterator[s
         yield json.dumps(feature, separators=(",", ":")) + "\n"
 
 
+def _drop_rate_argument(drop_rate: float | str) -> str:
+    """``drop_rate`` as tippecanoe's ``--drop-rate`` value: a number >= 0, or ``g``.
+
+    ``g`` asks tippecanoe to guess a rate that keeps at most 50,000 features in
+    the densest tile. A number is accepted as a number or as its text (the CLI
+    passes text).
+
+    Raises:
+        InvalidParameterError: If ``drop_rate`` is neither ``g`` nor a finite
+            number >= 0.
+    """
+    import math
+
+    if isinstance(drop_rate, str) and drop_rate.strip() == "g":
+        return "g"
+    try:
+        rate = float(drop_rate)
+    except (TypeError, ValueError):
+        rate = math.nan
+    if isinstance(drop_rate, bool) or not math.isfinite(rate) or rate < 0:
+        raise InvalidParameterError(
+            "drop_rate", f"expected a number >= 0 or 'g', got {drop_rate!r}"
+        )
+    return format(rate, "g")
+
+
 def _build_tippecanoe_command(
     output_path: str,
     layer: str | None,
@@ -243,6 +269,7 @@ def _build_tippecanoe_command(
     no_tile_size_limit: bool = True,
     drop_densest_as_needed: bool = True,
     maximum_tile_bytes: int | None = None,
+    drop_rate: float | str | None = None,
     force: bool = False,
     temporary_directory: str | None = None,
 ) -> list[str]:
@@ -254,6 +281,9 @@ def _build_tippecanoe_command(
     ``no_tile_size_limit`` — the two are contradictory, and an explicit
     cap is what gives ``--drop-densest-as-needed`` a limit to drop
     features against.
+
+    ``drop_rate`` becomes ``--drop-rate`` (a number, or ``g`` to let
+    tippecanoe guess); unset, tippecanoe's own 2.5 applies (#1471).
 
     ``temporary_directory`` becomes tippecanoe's ``-t``; callers resolve it
     with :func:`resolve_scratch_directory` first (tippecanoe ignores
@@ -298,6 +328,9 @@ def _build_tippecanoe_command(
 
     if drop_densest_as_needed:
         cmd.append("--drop-densest-as-needed")
+
+    if drop_rate is not None:
+        cmd.append(f"--drop-rate={_drop_rate_argument(drop_rate)}")
 
     if force:
         cmd.append("--force")
@@ -617,6 +650,7 @@ def create_pmtiles_from_geoparquet(
     no_tile_size_limit: bool = True,
     drop_densest_as_needed: bool = True,
     maximum_tile_bytes: int | None = None,
+    drop_rate: float | str | None = None,
     force: bool = False,
     repair_geometry: bool = True,
     temporary_directory: str | None = None,
@@ -656,6 +690,10 @@ def create_pmtiles_from_geoparquet(
             has no effect while no_tile_size_limit is True.
         maximum_tile_bytes: Set an explicit per-tile byte cap via
             --maximum-tile-bytes. Takes precedence over no_tile_size_limit.
+        drop_rate: Pass --drop-rate: how fast points are dropped at zoom levels
+            below the base zoom (tippecanoe's default 2.5 when unset), or ``"g"``
+            to let tippecanoe pick a rate that keeps at most 50,000 features in
+            the densest tile. Small point layers keep every point with ``"g"``.
         force: Pass --force to overwrite the output file if it already exists.
         chunks: Tile an ``NxM`` grid of disjoint chunks and tile-join them,
             bounding tippecanoe's scratch by the chunk rather than the dataset
@@ -669,8 +707,9 @@ def create_pmtiles_from_geoparquet(
             temp directory (``TMPDIR``). Several times the input in size.
 
     Raises:
-        InvalidParameterError: If include_cols carries a blank entry or
-            temporary_directory is not a writable directory
+        InvalidParameterError: If include_cols carries a blank entry,
+            temporary_directory is not a writable directory, or drop_rate is
+            neither a number >= 0 nor "g"
         TippecanoeNotFoundError: If tippecanoe is not in PATH
         ValueError: If paths contain shell metacharacters or the user supplied an invalid layer_by_column
         RuntimeError: If any subprocess fails
@@ -694,6 +733,8 @@ def create_pmtiles_from_geoparquet(
     # (#980). Checked here, with the other usage errors and before the
     # tippecanoe probe, so a bad option is not reported as a missing binary.
     cols = split_column_list(include_cols, "--include-cols")
+    if drop_rate is not None:
+        _drop_rate_argument(drop_rate)
     scratch = resolve_scratch_directory(temporary_directory)
     # tippecanoe (or tile-join, for --chunks) replaces the archive itself on
     # --force; refused here, before any tiling work, when the flag is absent.
@@ -733,6 +774,7 @@ def create_pmtiles_from_geoparquet(
                 "no_tile_size_limit": no_tile_size_limit,
                 "drop_densest_as_needed": drop_densest_as_needed,
                 "maximum_tile_bytes": maximum_tile_bytes,
+                "drop_rate": drop_rate,
                 "repair_geometry": repair_geometry,
                 "temporary_directory": scratch,
             },
@@ -772,6 +814,7 @@ def create_pmtiles_from_geoparquet(
         no_tile_size_limit=no_tile_size_limit,
         drop_densest_as_needed=drop_densest_as_needed,
         maximum_tile_bytes=maximum_tile_bytes,
+        drop_rate=drop_rate,
         force=force,
         temporary_directory=scratch,
     )
