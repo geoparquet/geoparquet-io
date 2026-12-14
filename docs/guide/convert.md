@@ -660,6 +660,11 @@ GeoParquet files can have multiple geometry columns (e.g., `geometry` for point 
       knows, or a `type` that is not a PROJJSON CRS type — **fails the
       conversion** with an error naming the file and the CRS
 
+    For native Parquet input without a `geo` key, this repair also applies to
+    secondary geometry columns. When writing GeoParquet 2.0, `convert`,
+    `sort` and `extract` put the recovered CRS in both the column's logical
+    type and the `geo` metadata without changing the coordinates.
+
     The result is either a valid file or a clear error, never a file that
     `gpio check spec` would reject. Fix such a CRS in the source data, or
     re-export it from a tool that writes valid PROJJSON.
