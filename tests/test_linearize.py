@@ -2,6 +2,7 @@
 
 import math
 import struct
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pyarrow as pa
@@ -836,7 +837,9 @@ class TestStreamingLinearizedRead:
         read.schema = batches[0].schema if batches else pa.schema([("id", pa.int64())])
         read.linearized = 0
         read.arcs = 0
-        read._reader = iter(batches)
+        read._reader = pa.RecordBatchReader.from_batches(read.schema, batches)
+        read._resources = ExitStack()
+        read._resources.callback(read._reader.close)
         return read
 
     def test_real_read_is_split_into_batches(self, monkeypatch):
@@ -854,10 +857,11 @@ class TestStreamingLinearizedRead:
         if not LINEAR_GPKG.exists():
             pytest.skip("buildings_test.gpkg not available")
         monkeypatch.setattr(convert_mod, "_LINEARIZE_BATCH_ROWS", 10)
-        con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
-
-        read = _LinearizedRead(con, str(LINEAR_GPKG), None, "geometry")
-        sizes = [batch.num_rows for batch in read.batches()]
+        with (
+            get_duckdb_connection(load_spatial=True, load_httpfs=False) as con,
+            closing(_LinearizedRead(con, str(LINEAR_GPKG), None, "geometry")) as read,
+        ):
+            sizes = [batch.num_rows for batch in read.batches()]
 
         assert len(sizes) > 1, f"reader was not batched: {sizes}"
         assert max(sizes) <= 10
@@ -868,9 +872,9 @@ class TestStreamingLinearizedRead:
 
         con = duckdb.connect()
         for wkb_type in (pa.binary(), pa.large_binary()):
-            read = self._read(con, [self._curved_batch(wkb_type=wkb_type)])
-            out = next(read.batches())
-            assert out.schema.field("geom").type == wkb_type
+            with closing(self._read(con, [self._curved_batch(wkb_type=wkb_type)])) as read:
+                out = next(read.batches())
+                assert out.schema.field("geom").type == wkb_type
 
     def test_multi_batch_source_lands_in_one_relation(self):
         """Every batch must reach the registered relation, not just the first."""

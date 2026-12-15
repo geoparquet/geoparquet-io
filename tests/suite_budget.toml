@@ -237,7 +237,9 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +5 (#1462): cover reader cleanup on completion, interruption, and
+# constructor failure. Measured after merging current main: 15187.
+max_collected = 15187
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
