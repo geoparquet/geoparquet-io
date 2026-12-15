@@ -108,6 +108,12 @@ Auto-detected from output file extension:
 - **Shapefile** (.shp) - Legacy ESRI format
 - **GeoJSON** (.geojson, .json) - Web-friendly JSON format
 
+Reached by explicit subcommand only, since its output is a directory rather
+than a file with a detectable extension:
+
+- **Apache Iceberg** (`gpio convert iceberg INPUT OUTPUT_DIR`) - Catalog-free
+  Iceberg v3 table, see [Apache Iceberg Output](#apache-iceberg-output)
+
 ## Converting FROM GeoParquet
 
 Convert GeoParquet to other formats with automatic format detection:
@@ -338,6 +344,197 @@ All formats support cloud destinations via upload:
     # Upload to cloud
     gpio.upload('local.gpkg', 's3://bucket/output.gpkg')
     ```
+
+## Apache Iceberg Output
+
+`gpio convert iceberg` writes a GeoParquet file as a catalog-free Apache
+Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`,
+including `metadata/version-hint.text`) that any Iceberg reader can open
+directly -- no catalog service involved. DuckDB's own `iceberg_scan('<dir>')`
+reads it straight back.
+
+!!! warning "Requires DuckDB >= 2.0"
+    `gpio convert iceberg` refuses outright on DuckDB < 2.0. DuckDB 1.5.x
+    silently drops the Iceberg format-version-3 write option and produces a
+    corrupt, spec-invalid table instead of raising, so the version floor is
+    checked and enforced before any write is attempted -- never discovered
+    after the fact.
+
+Every run writes one complete table with a single snapshot into a fresh
+`OUTPUT_DIR`: there is no append and no in-place update, so converting again
+needs `--overwrite` (same refusal as every other gpio write). `--overwrite`
+replaces an Iceberg table or an empty directory, and refuses anything else:
+a non-empty `OUTPUT_DIR` with no `metadata/*.metadata.json` inside is not
+gpio's to delete, so a mistyped path cannot cost you a directory. The source
+geometry column becomes a native Iceberg `geometry(<crs>)` schema field, with
+the source CRS carried through exactly -- `geometry(OGC:CRS84)`,
+`geometry(EPSG:5070)`, and so on.
+
+!!! warning "An `srid:<n>` or `projjson:<key>` input CRS is refused"
+    DuckDB's Iceberg writer resolves an **inline** PROJJSON geometry CRS to
+    its authority code, but a Parquet geometry CRS written in either indirect
+    form -- `srid:5070`, or `projjson:<key>` naming a key in the file's own
+    footer metadata -- it reads as Iceberg's `OGC:CRS84` default, with no
+    error. The coordinates would be written unchanged, so the table would
+    claim lon/lat WGS84 over projected metres and no reader could tell.
+
+    gpio reads all three forms, so it sees the disagreement and **refuses the
+    write** rather than warning about it, removing the table it had already
+    written (and restoring the previous one, under `--overwrite`). The
+    workaround is one command: `gpio convert geoparquet <input>
+    rewritten.parquet` rewrites the CRS inline, and converting
+    `rewritten.parquet` instead carries it through. The refusal message says
+    exactly that, and `gpio inspect meta <input>` shows which form a file
+    uses.
+
+=== "CLI"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
+    gpio convert iceberg data.parquet table_dir/
+
+    # Replace an existing table directory
+    gpio convert iceberg data.parquet table_dir/ --overwrite
+    ```
+
+=== "Python"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```python
+    from geoparquet_io.api import ops
+
+    ops.convert_to_iceberg('data.parquet', 'table_dir/')
+
+    # Replace an existing table directory
+    ops.convert_to_iceberg('data.parquet', 'table_dir/', overwrite=True)
+    ```
+
+`OUTPUT_DIR` must be a local directory. DuckDB's writer bakes the write-time
+directory in as absolute `file://` paths, in `metadata.json` and inside the
+manifest-list and manifest Avro files -- so a table copied or uploaded to a
+new home is unreadable until those paths are rewritten to match. `--location
+URL` does that rewrite in place, immediately after the write: run it once the
+local table is finished, then publish `OUTPUT_DIR` to `URL` (e.g. with `gpio
+publish upload`), and it reads back via
+`iceberg_scan('<url>/metadata/<uuid>.metadata.json')`. Writing straight to a
+remote `OUTPUT_DIR` is refused, with that three-step route in the message.
+`--location` rewrites the metadata Avro files, so it needs the `iceberg`
+extra (`pip install 'geoparquet-io[iceberg]'`, for `fastavro`) -- checked
+before anything is written or replaced.
+
+It must be an **absolute** URL or path: Iceberg paths are never rebased by a
+reader, so a relative one (`--location table_dir`) would be resolved against
+whatever directory the reader happens to run in, and the table would not
+open. A relative value is refused before the write, not written and reported
+as a success.
+
+`INPUT` must be a single file or a **quoted** glob; a bare directory or a
+partition tree is refused, with `gpio extract` named as the way to
+consolidate one first. An input with no rows writes a valid but empty table
+(no snapshot, no data file), and says so.
+
+=== "CLI"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
+    gpio convert iceberg data.parquet table_dir/ \
+        --location https://data.source.coop/acct/repo/table
+    ```
+
+=== "Python"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```python
+    ops.convert_to_iceberg(
+        'data.parquet', 'table_dir/',
+        location='https://data.source.coop/acct/repo/table',
+    )
+    ```
+
+### File layout and compression
+
+By default DuckDB's Iceberg writer puts the whole input in **one data file
+with one row group**, SNAPPY-compressed. gpio overrides the codec to ZSTD
+(`--compression`/`--compression-level`, spelled as everywhere else, at the
+level this path measured for itself), but leaves the layout to you, because
+the layout is what a reader prunes on:
+
+| Option | What it changes | Default |
+|---|---|---|
+| `--compression`, `--compression-level` | The data files' Parquet codec | ZSTD level 9 (DuckDB's Iceberg default is SNAPPY, typically 1.5x the bytes; gpio's global ZSTD 15 cost 3.2x the write time here for 1.2% fewer bytes, so this path resolves 9) |
+| `--row-group-size-mb` | Row groups inside each data file | DuckDB's own: one row group holding every row |
+| `--target-file-size-mb` | How many data files the table has | one file |
+
+Sizes take the usual gpio size strings (`'8MB'`, `'512'` = MB, `'1GiB'`).
+There is no `--row-group-size` in rows here: the Iceberg table property this
+writes takes bytes only, and the rows-based spelling is accepted and ignored
+by the writer. A level is only passed on for ZSTD, the one codec DuckDB's
+Iceberg writer accepts one for.
+
+!!! warning "Both sizes are approximate, and not in written bytes"
+    DuckDB compares them against the rows it is holding, not against the
+    bytes it then writes, and not even against the Parquet *uncompressed*
+    size: a 4 MB row-group target measured 24.6 MB uncompressed and 17.9 MB
+    on disk on one table, while an 8 MB target gave 0.73 MB row groups on a
+    58M-row point table. Across ten real tables the compressed row groups
+    came out between 2x and 11x *under* the number given, and a single row is
+    never split, so a table whose rows are themselves megabytes (45 rows of
+    ~12 MB geometry each) *overshoots* it instead. Treat both as knobs to
+    turn and then measure (`gpio check row-group` on a data file), not as
+    sizes to specify.
+
+!!! tip "Sort first, then split -- one without the other buys nothing"
+    A spatial sort only pays off once the table has more than one data file
+    and more than one row group. With the defaults, the manifest holds a
+    single geometry-bounds entry covering the entire table and the file holds
+    a single row group, so an Iceberg reader filtering by area has nothing to
+    skip however well-ordered the rows are. Sort, then split:
+
+    ```bash
+    gpio sort hilbert data.parquet sorted.parquet
+    ```
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```bash
+    gpio convert iceberg sorted.parquet table_dir/ \
+        --target-file-size-mb 128MB --row-group-size-mb 8MB
+    ```
+
+    The COPY keeps the input's row order across the split, so each data file
+    then declares its own narrow bounds in the manifest -- that is the
+    file-level pruning. Without the sort, every file's bounds cover the whole
+    extent and only the row-group statistics help.
+
+    How much it buys depends on the geometries. Measured on ten real tables
+    (sum of the per-file bounding-box areas over the area of their union,
+    where 1.0 would be a perfect partition): 1.10 and 1.37 on two, 2.2-2.6 on
+    three, and 6.4 on 520k dense California block polygons in ten files.
+    Large or elongated geometries keep the file boxes overlapping however
+    well the rows are ordered, so this is a real improvement over one
+    whole-table box, not a clean spatial index.
+
+=== "Python"
+
+    <!-- doctest: skip="requires DuckDB >= 2.0" -->
+    ```python
+    ops.convert_to_iceberg(
+        'sorted.parquet', 'table_dir/',
+        compression='zstd',
+        target_file_size_mb=128,
+        row_group_size_mb=8,
+    )
+    ```
+
+gpio records every option it applies in the table's own `properties` block in
+`metadata.json`, so a later Iceberg writer appending to the table inherits
+them.
+
+A covering `bbox` struct column in the source is carried through as an
+ordinary struct column, beside the native `geometry` field. It is redundant
+for area pruning -- the manifest carries per-file geometry bounds and the
+Parquet footer carries per-row-group ones -- but it is still a column of the
+input's data, and `gpio convert iceberg` does not silently drop columns. Drop
+it before converting if you do not want it in the table.
 
 ## Multi-Layer Formats
 

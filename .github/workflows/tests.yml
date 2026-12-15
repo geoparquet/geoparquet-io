@@ -11,8 +11,10 @@ on:
     - cron: '15 2 * * *'  # Run slow tests nightly at 2:15 AM UTC
   workflow_dispatch:  # Allow manual triggering from Actions UI
 
+# A new push to a pull request cancels its old run. Every other run gets a
+# group of its own, so a second merge to main cannot cancel the first one's.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -170,17 +172,27 @@ jobs:
       # actually survives the excludes below, and that nobody re-derives it.
       COVERAGE_JOB: >-
         ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' }}
+      # uv follows a .python-version file over `uv python install`; this keeps
+      # each cell on its own interpreter, and the step after install checks it.
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
+      # A pull request runs three cells: the 3.11 floor with coverage, 3.13,
+      # and Windows, whose failures differ from Linux. macOS 3.13 joins after
+      # merge and nightly. In the 30 days to 2026-12-14 no macOS cell failed
+      # unless every cell failed, and macOS runners queue longest. 3.12 runs on
+      # every pull request in test-duckdb-2. A job-level `if:` cannot read
+      # `matrix`, so the list is picked by event here; tests/_ci_matrix.py
+      # expands this form for tests/test_ci_wiring.py.
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ['3.11', '3.12', '3.13']
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.13"}]' || '[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.13"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Full history ONLY for the coverage leg, which runs diff-cover; the
-          # other nine cloned the entire history for nothing.
+          # other cells cloned the entire history for nothing.
           # Written inverted on purpose: `cond && 0 || 1` always yields 1
           # because 0 is falsy in GitHub expressions, so the depth-1 branch
           # has to be the truthy one.
@@ -199,13 +211,20 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
+      - name: Check the interpreter matches the cell
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        run: |
+          uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
       - name: Pre-install DuckDB extensions
         shell: bash
         run: |
           # DuckDB extension downloads (extensions.duckdb.org) occasionally fail
           # with a transient network error, which broke otherwise-green builds.
           # Retry with backoff before giving up.
-          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
+          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
               echo "DuckDB extensions installed (attempt $attempt)."
@@ -231,7 +250,7 @@ jobs:
         shell: bash
         env:
           # Only the COVERAGE_JOB leg consumes coverage (Codecov upload and the
-          # diff-cover gate below). The other nine matrix jobs instrumented
+          # diff-cover gate below). The other matrix jobs instrumented
           # every line and every spawned subprocess, then threw the result away.
           #
           # On the speed claim, precisely: the 39-49% figure quoted in
@@ -239,7 +258,7 @@ jobs:
           # start-up and collection dominate. It does not describe these jobs.
           # Total CI matrix wall time did NOT measurably improve — 5926s before
           # vs 5980s after, n=1, well inside run-to-run noise. The reason to do
-          # this is that instrumenting nine jobs to discard the result is waste
+          # this is that instrumenting cells that discard the result is waste
           # and obscures where the gate lives, not a matrix speedup.
           #
           # The reporting job passes the coverage flags explicitly because
@@ -331,7 +350,11 @@ jobs:
           # own path (#1347); prewarming through require_community_extension
           # exercises that flow under the same retry, and the CI canary test
           # (tests/test_extension_probe_offline.py) then asserts a5 is usable.
-          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL h3 FROM community'); from geoparquet_io.core.duckdb_utils import require_community_extension; require_community_extension('a5')"
+          # iceberg (Iceberg output, Task 3) needs no such routing: plain
+          # 'INSTALL iceberg' resolves from the default repository on 1.5 and
+          # 2.0 alike -- only gpio's own format-version-3 COPY write is
+          # duckdb-2.0-only, which tests/test_iceberg.py's version gate covers.
+          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); from geoparquet_io.core.duckdb_utils import require_community_extension; require_community_extension('a5')"
           for attempt in 1 2 3 4 5; do
             if uv run --no-sync python -c "$install"; then
               echo "DuckDB extensions installed (attempt $attempt)."
@@ -380,10 +403,10 @@ jobs:
     # slow-tests -- which does NOT run on pull requests. The large majority of the
     # documented commands were therefore verified only after merge (#896).
     #
-    # One runner, not the ten of the fast matrix: these assert that a documented
+    # One runner, not every cell of the fast matrix: these assert that a documented
     # command still works, which is not per-interpreter behaviour. All docs
     # examples carry slow now; this PR job provides Linux coverage, and the
-    # slow matrix provides Windows and macOS coverage after merge.
+    # slow matrix provides Windows coverage after merge and macOS nightly.
     #
     # A gate through `all-checks` (#1367). #894 was this lane reading as flaky;
     # its network blocks are excluded here, but the ~234 that execute all spawn
@@ -421,7 +444,7 @@ jobs:
         run: |
           # Same transient-failure retry as the fast matrix: extensions.duckdb.org
           # occasionally drops a request and breaks an otherwise-green build.
-          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
+          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
               echo "DuckDB extensions installed (attempt $attempt)."
@@ -468,10 +491,15 @@ jobs:
       contents: read
       # OIDC for the Codecov upload, same as the test job above.
       id-token: write
+    env:
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
+      # macOS runs the slow suite nightly and on dispatch; a push to main and a
+      # labelled pull request run Linux and Windows.
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: >-
+          ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
         python-version: ['3.11']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -502,13 +530,20 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
+      - name: Check the interpreter matches the cell
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        run: |
+          uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
       - name: Pre-install DuckDB extensions
         shell: bash
         run: |
           # DuckDB extension downloads (extensions.duckdb.org) occasionally fail
           # with a transient network error, which broke otherwise-green builds.
           # Retry with backoff before giving up.
-          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
+          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
               echo "DuckDB extensions installed (attempt $attempt)."
@@ -627,7 +662,7 @@ jobs:
           # DuckDB extension downloads (extensions.duckdb.org) occasionally fail
           # with a transient network error, which broke otherwise-green builds.
           # Retry with backoff before giving up.
-          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
+          install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
               echo "DuckDB extensions installed (attempt $attempt)."

@@ -118,6 +118,11 @@ path = "geoparquet_io/core/geojson_stream.py"
 count = 3
 reason = "permanent: metadata serialization, not a report: GeoJSON output (the data, not a report)"
 [[G1.json_dumps]]
+path = "geoparquet_io/core/iceberg.py"
+name = "relocate_iceberg_table"
+count = 1
+reason = "permanent: metadata serialization, not a report: rewritten Iceberg metadata.json"
+[[G1.json_dumps]]
 path = "geoparquet_io/core/metadata_utils.py"
 count = 2
 reason = "permanent: metadata serialization, not a report: PROJJSON/covering pretty-printed inside the human meta view"

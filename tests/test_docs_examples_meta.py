@@ -65,7 +65,25 @@ DOCS_ROOT = GUIDE_DIR.parent
 # names an AWS profile, an S3-compatible endpoint and a bucket, so it needs
 # cloud credentials; its Python twin is runnable, because building the value is
 # the half of the pair that has no store in it.
-MAX_SKIPPED_BLOCKS = 256
+# 256 -> 259: the "Apache Iceberg Output" CLI/Python pair and the "sort first"
+# tip in convert.md (Iceberg output, Task 3). All three run `gpio convert
+# iceberg`, which refuses outright on DuckDB < 2.0 -- the runtime floor
+# `tests/test_convert_iceberg_cli.py` and `tests/test_iceberg.py` already pin
+# with a fake and a real DuckDB 2.0.1; the docs harness has no matching
+# version-gated skip.
+# 259 -> 261: the `--location` CLI/Python pair in convert.md (Iceberg output,
+# Task 4). Same reason as the pair above: both run `gpio convert iceberg`,
+# which needs DuckDB >= 2.0; `tests/test_iceberg.py`'s
+# `test_relocate_then_read_from_new_path` and
+# `test_convert_iceberg_cli.py::test_location_relocates_the_written_table`
+# already run it for real under a pinned DuckDB 2.0.1.
+# 261 -> 262: the "File layout and compression" Python example in convert.md
+# (Iceberg output review). Its CLI twin replaces the old "sort first" tip's
+# single block rather than adding one, so the pair costs one net block; both
+# run `gpio convert iceberg`, which needs DuckDB >= 2.0 for the same reason as
+# every entry above, and `tests/test_iceberg.py` runs the real thing
+# (`test_target_file_size_splits_files_and_keeps_the_input_order`).
+MAX_SKIPPED_BLOCKS = 262
 MIN_EXECUTED_BLOCKS = 217
 
 #: Looks like a command rather than prose or sample output.

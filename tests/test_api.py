@@ -792,6 +792,7 @@ OPS_CORE_PATCH_SITE_LEAKS: frozenset[str] = frozenset(
         "sort_by_column_table",
         "sort_by_quadkey_table",
         "str_order_table",
+        "write_iceberg_table",
     }
 )
 
@@ -843,6 +844,9 @@ OPS_ONLY_SURFACE: dict[str, str] = {
     "convert_to_geojson": "`Table.to_geojson` <-> `ops.convert_to_geojson`, differently "
     "spelled twin",
     "convert_to_geopackage": "`Table.write(format=...)` is the method-side spelling",
+    "convert_to_iceberg": "acts on a directory on disk, not a table -- the "
+    "`sub_partition_by_*` shape, one command over: Iceberg output is a table "
+    "*directory* (`data/` + `metadata/`), not a single in-memory table",
     "convert_to_shapefile": "`Table.write(format=...)` is the method-side spelling",
     "create_overview_file": "file in, one levelled overview GeoParquet out: the whole "
     "point is the on-disk row-group layout the format requires, which a table "

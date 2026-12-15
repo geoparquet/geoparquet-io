@@ -11,9 +11,12 @@ import click
 
 from geoparquet_io.cli._shared import activate_remote, init_group_context, prepare_output
 from geoparquet_io.cli.decorators import (
+    ParquetInputCommand,
     SingleFileCommand,
     any_extension_option,
+    cli_size_mb,
     geoparquet_version_option,
+    iceberg_compression_options,
     linearize_curves_options,
     output_format_options,
     overwrite_option,
@@ -34,6 +37,7 @@ from geoparquet_io.core.file_utils import (
     validate_parquet_extension,
 )
 from geoparquet_io.core.format_writers import EXTENSION_TO_FORMAT, default_output_name
+from geoparquet_io.core.iceberg import write_iceberg_table
 from geoparquet_io.core.logging_config import configure_verbose
 from geoparquet_io.core.reproject import reproject as reproject_core
 
@@ -943,4 +947,124 @@ def convert_shapefile(
             encoding=encoding,
             verbose=verbose,
             profile=remote.profile,
+        )
+
+
+# ParquetInputCommand, not SingleFileCommand: this command DOES read a quoted
+# glob (DuckDB reads the matches as one relation), so a shell-expanded glob
+# must get the "use quotes to pass the pattern to gpio" advice rather than
+# SingleFileCommand's "consolidate with gpio extract first", which would send
+# a user away from an input that works.
+@convert.command(name="iceberg", cls=ParquetInputCommand)
+@click.argument("input_file")
+@click.argument("output_dir")
+@overwrite_option
+@click.option(
+    "--location",
+    default=None,
+    help=(
+        "Rewrite every absolute path the write baked into OUTPUT_DIR "
+        "(metadata.json, the manifest-list and manifest Avro) to point at "
+        "this URL/path instead, e.g. https://data.source.coop/acct/repo/table. "
+        "Run once, right after the local write, before uploading OUTPUT_DIR "
+        "to its real home."
+    ),
+)
+@iceberg_compression_options
+@click.option(
+    "--row-group-size-mb",
+    default=None,
+    help=(
+        "Approximate target row group size inside each data file (e.g. '4MB', "
+        "'512', '1GB'), measured by DuckDB BEFORE compression -- a compressed "
+        "group lands 2-11x under it, and a row is never split, so very large "
+        "rows overshoot. The Iceberg property takes bytes, so there is no "
+        "--row-group-size in rows here. Default: DuckDB's own, which for a "
+        "single-file table is ONE row group holding every row -- nothing a "
+        "reader can prune"
+    ),
+)
+@click.option(
+    "--target-file-size-mb",
+    default=None,
+    help=(
+        "Approximate target size per data file (e.g. '128MB', '512'), which "
+        "is what splits the table into several files. Approximate for the "
+        "same reason as --row-group-size-mb: it is measured before "
+        "compression and a row group is never split. Default: one data file, "
+        "so the manifest carries one bounds entry for the whole table and a "
+        "spatial sort of the input buys no file-level pruning"
+    ),
+)
+@verbose_option
+@click.pass_context
+@pack_write_options
+def convert_iceberg(
+    ctx,
+    input_file,
+    output_dir,
+    overwrite,
+    location,
+    write,
+    target_file_size_mb,
+    verbose,
+):
+    """
+    Convert GeoParquet to a catalog-free Apache Iceberg v3 table.
+
+    Requires DuckDB >= 2.0: DuckDB 1.5.x silently drops the Iceberg
+    format-version-3 COPY option and writes a corrupt, spec-invalid table
+    instead of refusing, so this command refuses outright on an older DuckDB
+    rather than risk that write.
+
+    OUTPUT_DIR is a LOCAL directory -- the table's root, created fresh; it
+    must not already exist unless --overwrite is given, and even then gpio
+    refuses to delete a non-empty directory that is not an Iceberg table.
+    There is no append and no in-place update: every run writes one complete
+    table with one snapshot. To publish to object storage, write locally,
+    rewrite the paths with --location, then upload with gpio publish upload.
+
+    By default the table is ONE data file with ONE row group: a reader has
+    nothing to prune on, so --target-file-size-mb (and, inside each file,
+    --row-group-size-mb) is what makes a spatially sorted input pay off.
+
+    \b
+    Examples:
+      # Write a fresh Iceberg table
+      gpio convert iceberg data.parquet table_dir/
+
+    \b
+      # Spatially order first, then split into prunable files and row groups
+      gpio sort hilbert data.parquet sorted.parquet
+      gpio convert iceberg sorted.parquet table_dir/ \\
+          --target-file-size-mb 128MB --row-group-size-mb 8MB
+
+    \b
+      # Replace an existing table directory
+      gpio convert iceberg data.parquet table_dir/ --overwrite
+
+    \b
+      # Rewrite the table's paths to its eventual published URL
+      gpio convert iceberg data.parquet table_dir/ \\
+          --location https://data.source.coop/acct/repo/table
+    """
+    configure_verbose(verbose)
+
+    with activate_remote(ctx):
+        write_iceberg_table(
+            input_file,
+            output_dir,
+            overwrite=overwrite,
+            verbose=verbose,
+            location=location,
+            # `write` is this command's three write flags, packed by
+            # `pack_write_options` like every other write leaf's -- but only
+            # three of them: an Iceberg table is written by DuckDB's own COPY,
+            # not through gpio's write funnel, so there is nothing here for
+            # the output version, the write strategy, a row-group ROW count or
+            # `--write-memory` to mean, and none of those is offered.
+            compression=write.compression,
+            compression_level=write.compression_level,
+            row_group_size_mb=write.row_group_size_mb,
+            target_file_size_mb=cli_size_mb(target_file_size_mb, label="target file size"),
         )

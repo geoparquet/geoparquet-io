@@ -13,7 +13,6 @@ required check green. The decision therefore lives in ONE job-level env flag,
 and these tests keep it that way.
 """
 
-import itertools
 import re
 import tomllib
 from pathlib import Path
@@ -21,6 +20,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+from tests._ci_matrix import EVENTS, cells
 
 PROJECT_ROOT = Path(__file__).parent.parent
 
@@ -62,18 +63,6 @@ def coverage_expression(test_job: dict[str, Any]) -> str:
     return job_env[COVERAGE_FLAG]
 
 
-def _matrix_combinations(matrix: dict[str, Any]) -> list[dict[str, str]]:
-    """Expand a matrix into its combinations, applying `exclude`."""
-    dimensions = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
-    combos = [
-        dict(zip(dimensions, values, strict=True))
-        for values in itertools.product(*dimensions.values())
-    ]
-    for excluded in matrix.get("exclude", []):
-        combos = [c for c in combos if not all(c.get(k) == v for k, v in excluded.items())]
-    return combos
-
-
 def _selected_combination(expression: str) -> dict[str, str]:
     """Parse `matrix.<key> == '<value>'` pairs out of the coverage expression."""
     pairs = re.findall(r"matrix\.([A-Za-z0-9_-]+)\s*==\s*'([^']*)'", expression)
@@ -103,50 +92,40 @@ def _step_by_name(job: dict[str, Any], fragment: str) -> dict[str, Any]:
 class TestCoverageLegIsSingleSourced:
     """The coverage decision is made once and consumed four times."""
 
-    def test_flag_selects_exactly_one_combination(
+    def test_flag_selects_one_cell_scheduled_on_every_event(
         self, test_job: dict[str, Any], coverage_expression: str
     ):
-        """The flag must pin every matrix dimension, i.e. name one combination."""
-        matrix = test_job["strategy"]["matrix"]
-        dimensions = {k for k in matrix if k not in ("include", "exclude")}
+        """The flag must pin every matrix key and name a cell that always runs."""
         selected = _selected_combination(coverage_expression)
+        for event in EVENTS:
+            scheduled = cells(test_job, event)
+            keys = {key for cell in scheduled for key in cell}
+            assert set(selected) == keys, (
+                f"{COVERAGE_FLAG} constrains {sorted(selected)} but the {event} "
+                f"cells carry keys {sorted(keys)}. Leaving one unconstrained would "
+                "enable coverage on several legs at once (duplicate Codecov uploads, "
+                "duplicate diff-cover runs); over-constraining names a nonexistent key."
+            )
+            assert selected in scheduled, (
+                f"{COVERAGE_FLAG} points at {selected}, which is not one of the "
+                f"{len(scheduled)} cells this matrix schedules on {event} "
+                f"({scheduled}). No job would measure coverage, so the coverage floor "
+                "and the 90% diff-cover gate would both vanish with all checks green."
+            )
 
-        assert set(selected) == dimensions, (
-            f"{COVERAGE_FLAG} constrains {sorted(selected)} but the matrix has "
-            f"dimensions {sorted(dimensions)}. Leaving one unconstrained would "
-            "enable coverage on several legs at once (duplicate Codecov uploads, "
-            "duplicate diff-cover runs); over-constraining names a nonexistent key."
-        )
+    def test_cells_carry_only_os_and_python_version(self, test_job: dict[str, Any]):
+        """A matrix key beyond these two would rename the generated job.
 
-    def test_selected_combination_survives_the_excludes(
-        self, test_job: dict[str, Any], coverage_expression: str
-    ):
-        """The named combination must actually be scheduled as a job."""
-        matrix = test_job["strategy"]["matrix"]
-        combos = _matrix_combinations(matrix)
-        selected = _selected_combination(coverage_expression)
-
-        assert selected in combos, (
-            f"{COVERAGE_FLAG} points at {selected}, which is not one of the "
-            f"{len(combos)} combinations this matrix actually schedules "
-            f"({combos}). No job would measure coverage, so the coverage floor and "
-            "the 90% diff-cover gate would both vanish with all checks green."
-        )
-
-    def test_matrix_has_no_include_entries(self, test_job: dict[str, Any]):
-        """`include:` is banned here: it renames the generated job.
-
-        A key contributed by `include` is appended to the auto-generated job
-        name, so `test (ubuntu-latest, 3.11)` would be reported as
-        `test (ubuntu-latest, 3.11, true)` and the required status check would
-        never arrive. That is why the coverage flag is a job-level `env`.
+        GitHub appends every matrix value to the default job name, so a
+        `coverage: true` key would report `test (ubuntu-latest, 3.11, true)`.
+        That is why the coverage flag is a job-level `env`.
         """
-        matrix = test_job["strategy"]["matrix"]
-        assert "include" not in matrix, (
-            "The `test` matrix must not use `include:`. An include-contributed "
-            "key is appended to the default job name, which changes the required "
-            "status-check context. Use the job-level env flag instead."
-        )
+        for event in EVENTS:
+            for cell in cells(test_job, event):
+                assert set(cell) == {"os", "python-version"}, (
+                    f"`test` cell {cell} on {event} must carry exactly `os` and "
+                    "`python-version`; use the job-level env flag for anything else."
+                )
 
     def test_checkout_depth_uses_the_flag(self, test_job: dict[str, Any]):
         """Full history is fetched only for the diff-cover leg."""

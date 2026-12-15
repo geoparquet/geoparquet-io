@@ -170,3 +170,6 @@ duckdb_param  # unused variable (geoparquet_io/core/geo_metadata.py:66) -- dynam
 rewrite_metadata  # unused variable (geoparquet_io/core/geo_metadata.py:68) -- dynamic: TypedDict registry key read by string lookup in write_strategies.base
 
 _axis_overlap_share  # unused function (geoparquet_io/core/check_spatial_order.py:644) -- dynamic: the scalar reference form of the vectorized axis overlap, cross-checked by tests/test_check_spatial_pushdown.py
+convert_to_iceberg  # unused function (geoparquet_io/api/ops.py:3331) -- dynamic: public Python API (docs/api/python-api.md)
+convert_iceberg  # unused function (geoparquet_io/cli/commands/convert.py:956) -- dynamic: Click command, registered by its decorator
+ICEBERG_ZSTD_LEVEL  # unused variable (geoparquet_io/core/compression.py:108) -- dynamic: public constant, named by this path's --help and docs and asserted by tests/test_iceberg.py
