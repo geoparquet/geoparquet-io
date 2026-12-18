@@ -28,6 +28,7 @@ from geoparquet_io.core.compression import ICEBERG_ZSTD_LEVEL
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_capabilities,
+    fetch_one,
     get_duckdb_connection,
     sql_literal,
 )
@@ -1201,6 +1202,161 @@ def test_an_input_with_no_rows_warns_that_the_table_is_empty(tmp_path, caplog):
     assert "? rows" not in caplog.text
 
 
+_UINT64_MAX = 2**64 - 1
+
+
+@requires_iceberg_v3
+def test_a_uint64_column_is_written_as_an_exact_decimal(tmp_path, caplog):
+    """Iceberg has no unsigned type, so a uint64 becomes ``decimal(20, 0)``, value for value.
+
+    DuckDB's Iceberg writer refuses UBIGINT ("Column type UBIGINT is not a
+    valid Iceberg Type"), top-level or nested. DECIMAL(20,0) holds every value
+    from 0 to 2^64-1, and it is the type Spark reads a Parquet UINT_64 as. A
+    struct field named ``UBIGINT`` must stay a name, and a quoted field name
+    with an escaped quote must reach DuckDB's CAST unchanged.
+    """
+    input_path = tmp_path / "uint64.parquet"
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute(f"""
+            COPY (
+              SELECT * FROM (VALUES
+                (0::UBIGINT, {{'UBIGINT': 0::UBIGINT, 'a"b': 0::UBIGINT}}, [0::UBIGINT],
+                 MAP {{0::UBIGINT: 0::UBIGINT}}, ST_Point(1, 1)),
+                ({_UINT64_MAX}::UBIGINT,
+                 {{'UBIGINT': {_UINT64_MAX}::UBIGINT, 'a"b': {_UINT64_MAX}::UBIGINT}},
+                 [{_UINT64_MAX}::UBIGINT], MAP {{{_UINT64_MAX}::UBIGINT: {_UINT64_MAX}::UBIGINT}},
+                 ST_Point(3, 3))
+              ) t(h3, nested, ids, by_id, geometry)
+            ) TO '{input_path.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
+
+    output_dir = tmp_path / "table"
+    with caplog.at_level("INFO"):
+        write_iceberg_table(str(input_path), str(output_dir))
+
+    types = {field["name"]: field["type"] for field in _current_schema_fields(output_dir)}
+    assert types["h3"] == "decimal(20, 0)"
+    assert {f["name"]: f["type"] for f in types["nested"]["fields"]} == {
+        "UBIGINT": "decimal(20, 0)",
+        'a"b': "decimal(20, 0)",
+    }
+    assert types["ids"]["element"] == "decimal(20, 0)"
+    assert (types["by_id"]["key"], types["by_id"]["value"]) == ("decimal(20, 0)",) * 2
+
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        rows = con.execute(
+            'SELECT h3::VARCHAR, nested.UBIGINT::VARCHAR, nested."a""b"::VARCHAR, '
+            "ids[1]::VARCHAR, map_values(by_id)[1]::VARCHAR "
+            f"FROM iceberg_scan({sql_literal(str(output_dir))}) ORDER BY h3"
+        ).fetchall()
+    finally:
+        con.close()
+    assert rows == [("0",) * 5, (str(_UINT64_MAX),) * 5]
+    assert "columns h3, nested, ids, by_id hold uint64" in caplog.text
+
+
+@requires_iceberg_v3
+def test_a_uint64_column_can_be_written_as_an_exact_string(tmp_path, caplog):
+    """``uint64_as="string"`` writes each uint64 as its decimal digits, nested ones included.
+
+    A reader that maps a decimal to a float (icebird returns a JS number) rounds
+    an id above 2^53. Every reader reads a string exactly.
+    """
+    input_path = tmp_path / "uint64.parquet"
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute(f"""
+            COPY (
+              SELECT {_UINT64_MAX}::UBIGINT AS a5, {{'id': {_UINT64_MAX}::UBIGINT}} AS nested,
+                     ST_Point(1, 1) AS geometry
+            ) TO '{input_path.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
+
+    output_dir = tmp_path / "table"
+    with caplog.at_level("INFO"):
+        write_iceberg_table(str(input_path), str(output_dir), uint64_as="string")
+
+    types = {field["name"]: field["type"] for field in _current_schema_fields(output_dir)}
+    assert types["a5"] == "string"
+    assert types["nested"]["fields"][0]["type"] == "string"
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        row = fetch_one(
+            con.execute(f"SELECT a5, nested.id FROM iceberg_scan({sql_literal(str(output_dir))})")
+        )
+    finally:
+        con.close()
+    assert row == (str(_UINT64_MAX), str(_UINT64_MAX))
+    assert "Wrote uint64 values as string: columns a5, nested hold uint64" in caplog.text
+
+
+def test_an_unknown_uint64_target_is_refused_before_anything_is_written(tmp_path):
+    """Only ``decimal`` and ``string`` are accepted, checked before the version gate."""
+    output_dir = tmp_path / "table"
+    with pytest.raises(InvalidParameterError, match=r"uint64_as.*'decimal' or 'string'"):
+        write_iceberg_table(str(PLACES_PARQUET), str(output_dir), uint64_as="long")
+    assert not output_dir.exists()
+
+
+def _write_interval_input(input_path) -> None:
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute(
+            "COPY (SELECT 1 AS id, INTERVAL 3 DAY AS wait_time, ST_Point(1, 1) AS geometry) "
+            f"TO '{input_path.as_posix()}' (FORMAT PARQUET)"
+        )
+    finally:
+        con.close()
+
+
+def test_a_type_iceberg_cannot_hold_is_refused_by_column_name(tmp_path):
+    """A column type with no Iceberg equivalent is refused with the column named.
+
+    DuckDB's own error names the type only ("Column type INTERVAL is not a
+    valid Iceberg Type."), so in a wide table the user cannot tell which
+    column to drop. DuckDB 1.5 raises the same error before it writes, so
+    this runs on every leg behind the version gate.
+    """
+    input_path = tmp_path / "interval.parquet"
+    _write_interval_input(input_path)
+
+    output_dir = tmp_path / "table"
+    with pretend_duckdb_version("2.0.0"), pytest.raises(GeoParquetError) as caught:
+        write_iceberg_table(str(input_path), str(output_dir))
+
+    message = str(caught.value)
+    assert "column wait_time holds INTERVAL" in message
+    assert "--exclude-cols wait_time" in message  # the way out, named
+    assert not output_dir.exists()
+
+
+@requires_iceberg_v3
+def test_a_refused_type_keeps_the_previous_table(tmp_path):
+    """Under ``overwrite``, the refusal keeps the previous table byte for byte."""
+    input_path = tmp_path / "interval.parquet"
+    _write_interval_input(input_path)
+    output_dir = tmp_path / "table"
+
+    write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
+    before = {
+        p.relative_to(output_dir): p.read_bytes() for p in output_dir.rglob("*") if p.is_file()
+    }
+    with pytest.raises(GeoParquetError, match="wait_time"):
+        write_iceberg_table(str(input_path), str(output_dir), overwrite=True)
+    after = {
+        p.relative_to(output_dir): p.read_bytes() for p in output_dir.rglob("*") if p.is_file()
+    }
+    assert after == before
+
+
 # ---------------------------------------------------------------------------
 # The parts that are pure file and string work: covered without a real
 # Iceberg write, so they hold on the duckdb 1.5.x CI leg too -- where every
@@ -1847,3 +2003,98 @@ def test_an_absolute_location_is_absolute_on_every_platform(location):
     shipped.
     """
     assert iceberg_module._is_absolute_anywhere(location)
+
+
+@pytest.mark.parametrize(
+    ("duckdb_type", "expected"),
+    [
+        ("UBIGINT", "DECIMAL(20,0)"),
+        ("UBIGINT[][]", "DECIMAL(20,0)[][]"),
+        ("STRUCT(UBIGINT UBIGINT)", "STRUCT(UBIGINT DECIMAL(20,0))"),
+        ('STRUCT("a UBIGINT)" UBIGINT[])', 'STRUCT("a UBIGINT)" DECIMAL(20,0)[])'),
+        ("MAP(UBIGINT, STRUCT(k UBIGINT))", "MAP(DECIMAL(20,0), STRUCT(k DECIMAL(20,0)))"),
+        ("STRUCT(my_UBIGINT BIGINT, UBIGINT_x UINTEGER)", None),
+    ],
+    ids=["top-level", "nested-list", "field-named-ubigint", "quoted-name", "map", "no-ubigint"],
+)
+def test_uint64_type_rewrite_changes_types_never_names(duckdb_type, expected):
+    """Only a UBIGINT in a type position becomes DECIMAL(20,0).
+
+    DuckDB prints an unquoted field named ``UBIGINT`` as ``STRUCT(UBIGINT
+    UBIGINT)``, and it accepts the rewritten string back as a CAST target.
+    """
+    assert iceberg_module._uint64_cast(duckdb_type, "DECIMAL(20,0)") == expected
+    string_form = expected.replace("DECIMAL(20,0)", "VARCHAR") if expected else None
+    assert iceberg_module._uint64_cast(duckdb_type, "VARCHAR") == string_form
+
+
+@pytest.mark.parametrize(
+    ("uint64_as", "top_level", "nested"),
+    [
+        ("decimal", "DECIMAL(20,0)", "STRUCT(id DECIMAL(20,0))"),
+        ("string", "VARCHAR", "STRUCT(id VARCHAR)"),
+    ],
+)
+def test_the_select_casts_each_uint64_in_place_and_exactly(tmp_path, uint64_as, top_level, nested):
+    """The SELECT keeps the column order and changes only the uint64 columns.
+
+    It needs no Iceberg write, so it runs on the duckdb 1.5.x leg too.
+    """
+    input_path = tmp_path / "uint64.parquet"
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute(f"""
+            COPY (
+              SELECT {_UINT64_MAX}::UBIGINT AS a5, 7 AS n, {{'id': {_UINT64_MAX}::UBIGINT}} AS s,
+                     ST_Point(1, 1) AS geometry
+            ) TO '{input_path.as_posix()}' (FORMAT PARQUET)
+        """)
+        target = iceberg_module._uint64_target(uint64_as)
+        select_sql, described, cast_columns = iceberg_module._iceberg_select(
+            con, str(input_path), target
+        )
+        result = describe_query(con, select_sql)
+        row = fetch_one(con.execute(f"SELECT a5::VARCHAR, s.id::VARCHAR FROM ({select_sql})"))
+    finally:
+        con.close()
+
+    assert [name for name, _ in described] == ["a5", "n", "s", "geometry"]
+    assert cast_columns == ["a5", "s"]
+    types = dict(result)
+    assert [name for name, _ in result] == ["a5", "n", "s", "geometry"]
+    assert (types["a5"], types["s"], types["n"]) == (top_level, nested, "INTEGER")
+    assert row == (str(_UINT64_MAX), str(_UINT64_MAX))
+
+
+def test_columns_holding_names_each_column_that_carries_the_type():
+    """The refused type is matched in nested types, but not in a quoted field name."""
+    described = [
+        ("id", "INTEGER"),
+        ("span", "INTERVAL"),
+        ("spans", "STRUCT(a INTERVAL[])"),
+        ("named", 'STRUCT("INTERVAL" INTEGER)'),
+        ("clock", "STRUCT(t TIME WITH TIME ZONE)"),
+    ]
+    assert iceberg_module._columns_holding(described, "INTERVAL") == ["span", "spans"]
+    assert iceberg_module._columns_holding(described, "TIME WITH TIME ZONE") == ["clock"]
+    assert iceberg_module._columns_phrase(["span"]) == "column span holds"
+
+    error = RuntimeError("Invalid Input Error: Column type INTERVAL is not a valid Iceberg Type.")
+    described.append(("wait time", "INTERVAL"))
+    with pytest.raises(GeoParquetError) as caught:
+        iceberg_module._refuse_a_type_iceberg_cannot_hold(error, "in.parquet", described)
+    assert "columns span, spans, wait time hold INTERVAL" in str(caught.value)
+    assert "--exclude-cols 'span,spans,wait time'" in str(caught.value)
+    with pytest.raises(GeoParquetError, match="a column holds JSON") as caught:
+        iceberg_module._refuse_a_type_iceberg_cannot_hold(
+            RuntimeError("Invalid type Error: Type JSON is not a valid Iceberg Type"),
+            "in.parquet",
+            described,
+        )
+    assert "<" not in str(caught.value)  # no placeholder column name
+    assert (
+        iceberg_module._refuse_a_type_iceberg_cannot_hold(
+            RuntimeError("disk full"), "in.parquet", described
+        )
+        is None
+    )
