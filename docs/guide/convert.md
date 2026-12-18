@@ -348,10 +348,12 @@ All formats support cloud destinations via upload:
 ## Apache Iceberg Output
 
 `gpio convert iceberg` writes a GeoParquet file as a catalog-free Apache
-Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`,
-including `metadata/version-hint.text`) that any Iceberg reader can open
-directly -- no catalog service involved. DuckDB's own `iceberg_scan('<dir>')`
-reads it straight back.
+Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`) that
+any Iceberg reader can open directly -- no catalog service involved. The
+metadata file is `metadata/v1.metadata.json`, and `metadata/version-hint.text`
+holds `1`: the Hadoop table convention, so a reader that follows the hint
+(DuckDB's `iceberg_scan('<dir>')`, Iceberg Java's `HadoopTables`, icebird)
+opens the table by its folder alone.
 
 !!! warning "Requires DuckDB >= 2.0"
     `gpio convert iceberg` refuses outright on DuckDB < 2.0. DuckDB 1.5.x
@@ -416,7 +418,7 @@ new home is unreadable until those paths are rewritten to match. `--location
 URL` does that rewrite in place, immediately after the write: run it once the
 local table is finished, then publish `OUTPUT_DIR` to `URL` (e.g. with `gpio
 publish upload`), and it reads back via
-`iceberg_scan('<url>/metadata/<uuid>.metadata.json')`. Writing straight to a
+`iceberg_scan('<url>/metadata/v1.metadata.json')`. Writing straight to a
 remote `OUTPUT_DIR` is refused, with that three-step route in the message.
 `--location` rewrites the metadata Avro files, so it needs the `iceberg`
 extra (`pip install 'geoparquet-io[iceberg]'`, for `fastavro`) -- checked
