@@ -480,6 +480,7 @@ def write_iceberg_table(
     compression_level: int | None = None,
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
+    keep_order: bool = False,
 ) -> None:
     """Write ``input_path`` as a catalog-free, static Apache Iceberg v3 table.
 
@@ -560,6 +561,8 @@ def write_iceberg_table(
             same reason as ``row_group_size_mb``. ``None`` writes one data
             file, so the manifest holds one bounds entry for the whole table
             and a spatial sort of the input buys no file-level pruning.
+        keep_order: Use one writer thread to keep adjacent input rows together
+            in the data files. Useful for spatially sorted input.
         location: If given, :func:`relocate_iceberg_table` is run against
             ``output_dir`` immediately after the write, rewriting every
             absolute path the write baked in to point at this URL/path
@@ -640,7 +643,8 @@ def write_iceberg_table(
         # once the COPY inside this scope has succeeded.
         with replacing_output_dir(output_dir, overwrite):
             try:
-                with scoped_write_memory_limit(con, None, verbose):
+                pinned = {"threads": 1, "preserve_insertion_order": True} if keep_order else None
+                with scoped_write_memory_limit(con, None, verbose, pinned=pinned):
                     con.execute(copy_sql)
             finally:
                 # Closed here, inside the scope, because everything that can

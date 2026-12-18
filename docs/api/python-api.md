@@ -2211,6 +2211,7 @@ The return value is a dict with `processed`, `skipped`, `errors`, `candidates`
 | `ops.convert_to_geopackage(table, output, layer_name=None, overwrite=False, bbox=None, geometry=None, where=None, use_first_geometry=False)` | Convert to GeoPackage, optionally filtering rows |
 | `ops.convert_to_flatgeobuf(table, output, bbox=None, geometry=None, where=None, use_first_geometry=False)` | Convert to FlatGeobuf, optionally filtering rows |
 | `ops.convert_to_csv(table, output, include_wkt=True, include_bbox=True, bbox=None, geometry=None, where=None, use_first_geometry=False)` | Convert to CSV, optionally filtering rows |
+| `ops.convert_to_iceberg(input_path, output_dir, target_file_size_mb=None, keep_order=False, ...)` | Write a static Iceberg v3 table. Set `keep_order=True` to keep adjacent source rows together when splitting files (DuckDB 2.0+) |
 | `ops.convert_to_shapefile(table, output, encoding='UTF-8', overwrite=False)` | Convert to Shapefile |
 | `ops.from_wfs(service_url, typename, version='auto', bbox=None, limit=None, max_workers=1, page_size=100000, auto_tile=True, ...)` | Fetch from WFS service |
 | `ops.from_wfs_layers(service_url, typenames, output_dir, parallel_layers=1, max_workers=1, page_size=100000, ...)` | Fetch multiple WFS layers to directory |

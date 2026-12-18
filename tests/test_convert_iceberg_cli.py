@@ -168,6 +168,7 @@ def test_write_options_reach_the_written_files(places_test_file, tmp_path):
             "0.01",
             "--target-file-size-mb",
             "0.02",
+            "--keep-order",
         ],
     )
 
