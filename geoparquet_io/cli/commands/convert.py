@@ -996,6 +996,12 @@ def convert_shapefile(
         "spatial sort of the input buys no file-level pruning"
     ),
 )
+@click.option(
+    "--allow-no-geometry",
+    is_flag=True,
+    default=False,
+    help="Allow converting a Parquet input with no geometry column into a tabular Iceberg v3 table",
+)
 @verbose_option
 @click.pass_context
 @pack_write_options
@@ -1007,6 +1013,7 @@ def convert_iceberg(
     location,
     write,
     target_file_size_mb,
+    allow_no_geometry,
     verbose,
 ):
     """
@@ -1067,4 +1074,5 @@ def convert_iceberg(
             compression_level=write.compression_level,
             row_group_size_mb=write.row_group_size_mb,
             target_file_size_mb=cli_size_mb(target_file_size_mb, label="target file size"),
+            allow_no_geometry=allow_no_geometry,
         )

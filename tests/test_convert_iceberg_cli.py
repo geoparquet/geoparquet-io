@@ -240,3 +240,27 @@ def test_help_keeps_every_example_block_verbatim():
         "# Rewrite the table's paths to its eventual published URL",
     ):
         assert comment in lines, f"{comment!r} was rewrapped into another line"
+
+
+def test_allow_no_geometry_flag_forwards_to_core(tmp_path, monkeypatch):
+    """--allow-no-geometry reaches write_iceberg_table with allow_no_geometry=True."""
+    from geoparquet_io.cli.commands import convert as convert_cmd
+
+    captured: dict = {}
+
+    def _fake_write(input_file, output_dir, **kwargs):
+        captured["input_file"] = input_file
+        captured["output_dir"] = output_dir
+        captured.update(kwargs)
+
+    monkeypatch.setattr(convert_cmd, "write_iceberg_table", _fake_write)
+    src = tmp_path / "tabular.parquet"
+    src.write_bytes(b"")
+    dst = tmp_path / "table"
+
+    result = CliRunner().invoke(
+        cli, ["convert", "iceberg", str(src), str(dst), "--allow-no-geometry"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["allow_no_geometry"] is True
