@@ -242,7 +242,12 @@
 # valid Iceberg Type"; another type with no Iceberg equivalent refused with the
 # columns named. Seven of them are pure string cases that also run on the
 # duckdb 1.5.x leg: six type rewrites and the column match.
-max_collected = 15191
+# +21 (Iceberg snapshot writer, #1507): create, append and replace through a
+# local REST stand-in, with the snapshot ids each returns; the write properties;
+# the uint64 and CRS rules of convert iceberg before any statement reaches the
+# catalog; and the refusals of a bad mode, table name or option. All of them run
+# on the duckdb 1.5.x leg too: a REST write needs no format-version COPY.
+max_collected = 15212
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

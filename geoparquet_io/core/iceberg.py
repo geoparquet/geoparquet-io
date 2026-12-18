@@ -18,6 +18,7 @@ happened, so :func:`require_iceberg_write_support` gates on
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shlex
@@ -34,6 +35,8 @@ from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     describe_query,
     duckdb_capabilities,
+    duckdb_type_is_geometry,
+    fetch_one,
     get_duckdb_connection,
     quote_identifier,
     sql_literal,
@@ -60,7 +63,12 @@ from geoparquet_io.core.partition.reader import require_single_file
 from geoparquet_io.core.remote import is_remote_url, needs_httpfs
 from geoparquet_io.core.sizing import format_size, mb_to_bytes
 
-__all__ = ["relocate_iceberg_table", "require_iceberg_write_support", "write_iceberg_table"]
+__all__ = [
+    "relocate_iceberg_table",
+    "require_iceberg_write_support",
+    "write_iceberg_snapshot",
+    "write_iceberg_table",
+]
 
 
 def _require_duckdb_v2() -> None:
@@ -454,21 +462,29 @@ def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_d
     if crs is None or crs_equal(crs, "OGC:CRS84"):
         return
 
+    shutil.rmtree(output_dir, ignore_errors=True)
+    raise _indirect_crs_error(output_dir, input_path, crs, then="convert")
+
+
+def _crs_label(crs: object) -> str:
+    """``AUTHORITY:code`` for a PROJJSON CRS that carries an id, else its text, cut short."""
     identifier = crs.get("id") if isinstance(crs, dict) else None
     if isinstance(identifier, dict) and identifier.get("authority") and identifier.get("code"):
-        label = f"{identifier['authority']}:{identifier['code']}"
-    else:
-        label = str(crs)[:80]
-    shutil.rmtree(output_dir, ignore_errors=True)
-    raise GeoParquetError(
-        f"Refusing to write {output_dir}: the table would declare "
-        f"{_CRS84_GEOMETRY_TYPE}, but {input_path}'s geometry is in {label}. "
+        return f"{identifier['authority']}:{identifier['code']}"
+    return str(crs)[:80]
+
+
+def _indirect_crs_error(target: str, input_path: str, crs: object, *, then: str) -> GeoParquetError:
+    """The refusal of an input whose CRS DuckDB's Iceberg writer would read as OGC:CRS84."""
+    return GeoParquetError(
+        f"Refusing to write {target}: the table would declare "
+        f"{_CRS84_GEOMETRY_TYPE}, but {input_path}'s geometry is in {_crs_label(crs)}. "
         "DuckDB's Iceberg writer only resolves an inline PROJJSON CRS; an "
         "'srid:<n>' or 'projjson:<key>' one falls back to Iceberg's "
         "OGC:CRS84 default, which would leave the coordinates correct and "
         "the declared CRS wrong. Rewrite the CRS inline first:\n"
         "  gpio convert geoparquet <input> rewritten.parquet\n"
-        "then convert rewritten.parquet instead."
+        f"then {then} rewritten.parquet instead."
     )
 
 
@@ -777,6 +793,204 @@ def write_iceberg_table(
             "unsigned integer type, and decimal(20, 0) holds every uint64 value exactly."
         )
     _report_written_table(output_dir, location)
+
+
+#: What ``write_iceberg_snapshot`` does to the table, and so how many snapshots it commits.
+_SNAPSHOT_MODES = ("create", "append", "replace")
+
+
+def _table_sql(table: str) -> str:
+    """``catalog.namespace.table`` as three quoted identifiers, or a refusal naming the shape."""
+    parts = table.split(".")
+    if len(parts) != 3 or not all(parts):
+        raise InvalidParameterError(
+            "table",
+            f"must be 'catalog.namespace.table' (the catalog as the caller attached it), "
+            f"got {table!r}",
+        )
+    return ".".join(quote_identifier(part) for part in parts)
+
+
+def _require_a_crs_duckdb_reads(
+    described: list[tuple[str, str]], geometry_column: str, input_path: str, table: str
+) -> None:
+    """Refuse, before any statement, an input DuckDB would write as OGC:CRS84 over another CRS.
+
+    DuckDB types a geometry column whose CRS it resolved as ``GEOMETRY('<crs>')``
+    and one whose CRS it could not read -- ``srid:<n>``, ``projjson:<key>`` -- as
+    a bare ``GEOMETRY``, which the table then declares as Iceberg's OGC:CRS84
+    default (measured on DuckDB 1.5.6 and 2.0.1). ``convert iceberg`` checks the
+    table it wrote and removes it. A catalog commit cannot be taken back that
+    way, so this check reads the input's own CRS through ``crs_of`` first.
+    """
+    if not duckdb_type_is_geometry(dict(described).get(geometry_column), allow_crs=False):
+        return
+    crs = crs_of(input_path, geometry_column=geometry_column, quiet=True)
+    if crs is None or crs_equal(crs, "OGC:CRS84"):
+        return
+    raise _indirect_crs_error(table, input_path, crs, then="write")
+
+
+def _require_the_table(con, table: str) -> None:
+    """Refuse an append or a replace to a table the attached catalog does not list.
+
+    Without it, ``iceberg_snapshots`` reads an unknown name as a path and fails
+    on a missing version hint, which names neither the table nor the fix.
+    """
+    catalog, namespace, name = table.split(".")
+    found = fetch_one(
+        con.execute(
+            "SELECT 1 FROM duckdb_tables() "
+            "WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+            [catalog, namespace, name],
+        )
+    )
+    if found is None:
+        raise GeoParquetError(
+            f"Table {table} does not exist in the attached catalog. "
+            "Write its first snapshot with mode='create'."
+        )
+
+
+def _snapshot_ids(con, table_sql: str) -> list[int]:
+    """The table's snapshot ids, in commit order."""
+    rows = con.execute(
+        f"SELECT snapshot_id FROM iceberg_snapshots({table_sql}) ORDER BY sequence_number"
+    ).fetchall()
+    return [int(row[0]) for row in rows]
+
+
+def write_iceberg_snapshot(
+    con,
+    input_path: str,
+    table: str,
+    *,
+    mode: str = "append",
+    compression: str | None = None,
+    compression_level: int | None = None,
+    target_file_size_mb: float | None = None,
+) -> list[int]:
+    """Write ``input_path`` into ``table`` through a catalog ``con`` has attached.
+
+    The catalog half of :func:`write_iceberg_table`: the same type, CRS and
+    write-property rules, but the write goes through an Iceberg REST catalog
+    (a hosted one, or a local stand-in), so a table gets a second snapshot.
+    DuckDB writes past the first snapshot only through a catalog
+    (duckdb/duckdb-iceberg#668). The caller owns ``con``: it attached the
+    catalog, with its secret, and it keeps any tag or property it commits on
+    the snapshots this returns. This function opens no catalog and commits
+    nothing but rows. Run it outside an open transaction: a create and a
+    replace use one of their own. It works on DuckDB 1.5.6 and 2.0.
+
+    DuckDB's own error propagates for a create of a table that exists, an
+    append or replace to one that does not, an input whose columns or geometry
+    CRS do not match the table, and any catalog failure. None of these commits
+    a snapshot.
+
+    Args:
+        con: A DuckDB connection with the ``iceberg`` extension loaded and
+            the catalog attached.
+        input_path: A single GeoParquet file, or a quoted glob matching
+            several that share a schema. Must have a resolvable geometry column.
+        table: ``catalog.namespace.table``, the catalog by the name ``con``
+            attached it as. Each part is quoted, so a part holds no dot.
+        mode: ``"create"`` makes the table and writes its first snapshot in
+            one commit. ``"append"`` adds the rows as one snapshot.
+            ``"replace"`` deletes every row and adds the new ones in one
+            commit, as two snapshots: a ``delete`` and an ``append``. The
+            earlier snapshots stay readable.
+        compression, compression_level, target_file_size_mb:
+            The table properties of :func:`write_iceberg_table`, for
+            ``"create"`` only. A later snapshot follows the table's own
+            properties, so these are refused with another mode. There is no
+            row-group size: DuckDB refuses that property on an ``INSERT``
+            while ``preserve_insertion_order`` is on, and turning it off can
+            undo a spatial sort of the input.
+
+    Returns:
+        The ids of the snapshots this call committed, in commit order.
+
+    Raises:
+        InvalidParameterError: An unknown mode, a table name that is not three
+            parts, a write property with a mode other than ``"create"``, or
+            an invalid codec, level or size.
+        GeoParquetError: ``input_path`` is ``-`` or a directory, has no
+            resolvable geometry column, declares non-planar edges, holds a
+            column type Iceberg cannot hold (the columns named), or has a
+            geometry CRS DuckDB's Iceberg writer reads as OGC:CRS84
+            (``srid:<n>`` or ``projjson:<key>``). Each is refused before any
+            statement reaches the catalog.
+    """
+    if mode not in _SNAPSHOT_MODES:
+        raise InvalidParameterError("mode", f"must be one of {', '.join(_SNAPSHOT_MODES)}")
+    table_sql = _table_sql(table)
+    options = {
+        "compression": compression,
+        "compression_level": compression_level,
+        "target_file_size_mb": target_file_size_mb,
+    }
+    given = [name for name, value in options.items() if value is not None]
+    if given and mode != "create":
+        raise InvalidParameterError(
+            given[0],
+            f"sets a table property, so it applies with mode='create' only; "
+            f"a {mode} follows the properties the table already has",
+        )
+    properties = _write_properties(**options, row_group_size_mb=None) if mode == "create" else {}
+    _reject_stdin_input(input_path, "Iceberg", "iceberg", "catalog.namespace.table")
+    if not has_glob_pattern(input_path):
+        require_single_file(input_path, "write an Iceberg snapshot")
+
+    geometry_column = require_geometry_column(
+        primary_geometry_column(input_path, con=con), input_path
+    )
+    require_planar_export_file(input_path, target="iceberg", geometry_column=geometry_column)
+    select_sql, described, uint64_columns = _iceberg_select(con, input_path)
+    _require_a_crs_duckdb_reads(described, geometry_column, input_path, table)
+
+    statements: list[str] = []
+    if mode == "create":
+        columns = ", ".join(
+            f"{quote_identifier(name)} {_uint64_as_decimal(duckdb_type) or duckdb_type}"
+            for name, duckdb_type in described
+        )
+        property_clause = "".join(
+            f", {sql_literal(key)} = {sql_literal(value)}" for key, value in properties.items()
+        )
+        statements.append(
+            f"CREATE TABLE {table_sql} ({columns}) WITH ('format-version' = 3{property_clause})"
+        )
+    elif mode == "replace":
+        statements.append(f"DELETE FROM {table_sql}")
+    statements.append(f"INSERT INTO {table_sql} BY NAME {select_sql}")
+
+    if mode != "create":
+        _require_the_table(con, table)
+    before = [] if mode == "create" else _snapshot_ids(con, table_sql)
+    in_transaction = len(statements) > 1
+    try:
+        with scoped_write_memory_limit(con, None, False):
+            if in_transaction:
+                con.execute("BEGIN TRANSACTION")
+            for statement in statements:
+                con.execute(statement)
+            if in_transaction:
+                con.execute("COMMIT")
+    except Exception as exc:
+        if in_transaction:
+            # A failed COMMIT has already ended the transaction; nothing to roll back then.
+            with contextlib.suppress(Exception):
+                con.execute("ROLLBACK")
+        _refuse_a_type_iceberg_cannot_hold(exc, input_path, described)
+        raise
+
+    if uint64_columns:
+        info(
+            f"Wrote uint64 values as decimal(20, 0): {_columns_phrase(uint64_columns)} "
+            "uint64 (DuckDB UBIGINT), at the top level or nested. Iceberg has no "
+            "unsigned integer type, and decimal(20, 0) holds every value exactly."
+        )
+    return [snapshot for snapshot in _snapshot_ids(con, table_sql) if snapshot not in before]
 
 
 def relocate_iceberg_table(table_dir: str, new_root: str) -> None:
