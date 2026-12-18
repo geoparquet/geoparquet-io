@@ -81,6 +81,12 @@ gpio convert geojson data.parquet --no-rs | some-other-tool
 
 For a simpler PMTiles workflow, use the built-in `gpio pmtiles` command. It provides integrated PMTiles generation with production-quality defaults and built-in CRS handling.
 
+For a single archive, `gpio pmtiles create` uses the output filename without its extension as
+the tileset name and description. For example, `maps/parks.pmtiles` is named `parks`.
+The output directory is left out of tippecanoe's recorded command. Check the metadata before
+publishing: tippecanoe still records other arguments such as its scratch directory, and
+chunked and pyramid builds also record tile-join inputs.
+
 !!! note "Requires tippecanoe"
     Install tippecanoe first: `brew install tippecanoe` (macOS) or `sudo apt install tippecanoe` (Ubuntu)
 
