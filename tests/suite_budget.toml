@@ -242,7 +242,11 @@
 # valid Iceberg Type"; another type with no Iceberg equivalent refused with the
 # columns named. Seven of them are pure string cases that also run on the
 # duckdb 1.5.x leg: six type rewrites and the column match.
-max_collected = 15191
+# +6 (uint64 as a string): the string write and the refusal of an unknown
+# target; the cast SELECT for both targets on a real connection, on every
+# leg; the type refusal split from its overwrite half, so the refusal runs on
+# every leg; and the CLI's --uint64-as pass-through.
+max_collected = 15197
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

@@ -996,6 +996,18 @@ def convert_shapefile(
         "spatial sort of the input buys no file-level pruning"
     ),
 )
+@click.option(
+    "--uint64-as",
+    type=click.Choice(["decimal", "string"]),
+    default="decimal",
+    show_default=True,
+    help=(
+        "The Iceberg type of a uint64 column, top-level or nested, such as an "
+        "A5 cell id. Iceberg has no unsigned integer type. Both types hold every "
+        "value exactly, but a reader that maps a decimal to a float rounds a "
+        "value above 2^53"
+    ),
+)
 @verbose_option
 @click.pass_context
 @pack_write_options
@@ -1007,6 +1019,7 @@ def convert_iceberg(
     location,
     write,
     target_file_size_mb,
+    uint64_as,
     verbose,
 ):
     """
@@ -1067,4 +1080,5 @@ def convert_iceberg(
             compression_level=write.compression_level,
             row_group_size_mb=write.row_group_size_mb,
             target_file_size_mb=cli_size_mb(target_file_size_mb, label="target file size"),
+            uint64_as=uint64_as,
         )

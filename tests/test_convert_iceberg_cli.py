@@ -240,3 +240,32 @@ def test_help_keeps_every_example_block_verbatim():
         "# Rewrite the table's paths to its eventual published URL",
     ):
         assert comment in lines, f"{comment!r} was rewrapped into another line"
+
+
+def test_uint64_as_reaches_the_writer(places_test_file, tmp_path, monkeypatch):
+    """``--uint64-as`` is passed through, and an unknown value is refused by Click."""
+    from geoparquet_io.cli.commands import convert as convert_module
+
+    seen = {}
+    monkeypatch.setattr(
+        convert_module, "write_iceberg_table", lambda *args, **kwargs: seen.update(kwargs)
+    )
+    output_dir = str(tmp_path / "table")
+
+    result = CliRunner().invoke(
+        cli, ["convert", "iceberg", places_test_file, output_dir, "--uint64-as", "string"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["uint64_as"] == "string"
+
+    seen.clear()
+    assert (
+        CliRunner().invoke(cli, ["convert", "iceberg", places_test_file, output_dir]).exit_code == 0
+    )
+    assert seen["uint64_as"] == "decimal"
+
+    result = CliRunner().invoke(
+        cli, ["convert", "iceberg", places_test_file, output_dir, "--uint64-as", "long"]
+    )
+    assert result.exit_code == 2
+    assert "'long' is not one of 'decimal', 'string'" in result.output

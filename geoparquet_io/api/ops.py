@@ -3339,6 +3339,7 @@ def convert_to_iceberg(
     compression_level: int | None = None,
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
+    uint64_as: str = "decimal",
 ) -> None:
     """
     Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
@@ -3393,6 +3394,10 @@ def convert_to_iceberg(
             same reason as `row_group_size_mb`. None writes one data file, so
             the manifest holds one bounds entry for the whole table and a
             spatial sort of the input buys no file-level pruning
+        uint64_as: The Iceberg type a uint64 column is written as, top-level
+            or nested: ``"decimal"`` (``decimal(20, 0)``, the default) or
+            ``"string"``. Both hold every value exactly. A reader that maps a
+            decimal to a float rounds a value above 2^53
 
     Raises:
         GeoParquetError: ``output_dir`` is a remote URL, ``input_path`` is
@@ -3427,4 +3432,5 @@ def convert_to_iceberg(
         compression_level=compression_level,
         row_group_size_mb=row_group_size_mb,
         target_file_size_mb=target_file_size_mb,
+        uint64_as=uint64_as,
     )

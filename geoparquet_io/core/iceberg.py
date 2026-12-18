@@ -472,12 +472,17 @@ def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_d
     )
 
 
-#: The Iceberg type a uint64 is written as. Iceberg has no unsigned type, and
-#: DuckDB's Iceberg writer refuses UBIGINT ("Column type UBIGINT is not a valid
-#: Iceberg Type"), while it widens UTINYINT, USMALLINT and UINTEGER to int and
-#: long itself. DECIMAL(20,0) holds every value from 0 to 2^64-1 exactly, and
-#: it is the type Spark reads a Parquet UINT_64 as.
-_UINT64_AS_ICEBERG = "DECIMAL(20,0)"
+#: The DuckDB type a uint64 is cast to, by ``uint64_as``. Iceberg has no
+#: unsigned type, and DuckDB's Iceberg writer refuses UBIGINT ("Column type
+#: UBIGINT is not a valid Iceberg Type"), while it widens UTINYINT, USMALLINT
+#: and UINTEGER to int and long itself. DECIMAL(20,0) holds every value from 0
+#: to 2^64-1 exactly, and it is the type Spark reads a Parquet UINT_64 as. A
+#: string holds every value too, and a reader that maps a decimal to a float
+#: (icebird gives a JS number) cannot round it.
+_UINT64_TARGETS = {"decimal": "DECIMAL(20,0)", "string": "VARCHAR"}
+
+#: The Iceberg type each DuckDB target is written as, for the log line.
+_UINT64_TARGET_LABELS = {"DECIMAL(20,0)": "decimal(20, 0)", "VARCHAR": "string"}
 
 #: A quoted identifier, kept whole, or a UBIGINT in a type position: one
 #: followed by ``[``, ``,``, ``)`` or the end. DuckDB prints a field *named*
@@ -491,32 +496,44 @@ _NOT_AN_ICEBERG_TYPE = re.compile(r"(?:Column type|Type) (.+?) is not a valid Ic
 _QUOTED_IDENTIFIER = re.compile(r'"(?:[^"]|"")*"')
 
 
-def _uint64_as_decimal(duckdb_type: str) -> str | None:
-    """``duckdb_type`` with every UBIGINT in it made DECIMAL(20,0); ``None`` if it has none.
+def _uint64_target(uint64_as: str) -> str:
+    """The DuckDB type for ``uint64_as`` (``"decimal"`` or ``"string"``)."""
+    target = _UINT64_TARGETS.get(uint64_as)
+    if target is None:
+        raise InvalidParameterError(
+            "uint64_as", f"must be 'decimal' or 'string', got {uint64_as!r}"
+        )
+    return target
+
+
+def _uint64_cast(duckdb_type: str, target: str) -> str | None:
+    """``duckdb_type`` with every UBIGINT in it made ``target``; ``None`` if it has none.
 
     Nested types included (``STRUCT(id UBIGINT)``, ``UBIGINT[]``, a MAP key):
     DuckDB accepts the rewritten string back as a CAST target, on 1.5 and 2.0.
     """
     rewritten = _UBIGINT_IN_TYPE.sub(
-        lambda match: match.group(0) if match.group(0).startswith('"') else _UINT64_AS_ICEBERG,
+        lambda match: match.group(0) if match.group(0).startswith('"') else target,
         duckdb_type,
     )
     return None if rewritten == duckdb_type else rewritten
 
 
-def _iceberg_select(con, input_path: str) -> tuple[str, list[tuple[str, str]], list[str]]:
+def _iceberg_select(
+    con, input_path: str, uint64_target: str = _UINT64_TARGETS["decimal"]
+) -> tuple[str, list[tuple[str, str]], list[str]]:
     """The COPY's SELECT, the input's described columns, and the uint64 columns it casts.
 
-    Every column holding a UBIGINT is cast to :data:`_UINT64_AS_ICEBERG` in
-    place (``SELECT * REPLACE``), so the column order and every other column
-    stay as they are.
+    Every column holding a UBIGINT is cast to ``uint64_target`` in place
+    (``SELECT * REPLACE``), so the column order and every other column stay as
+    they are.
     """
     source = sql_path(input_path)
     described = describe_query(con, f"SELECT * FROM {source}")
     casts: list[str] = []
     cast_columns: list[str] = []
     for name, duckdb_type in described:
-        target = _uint64_as_decimal(duckdb_type)
+        target = _uint64_cast(duckdb_type, uint64_target)
         if target is not None:
             column = quote_identifier(name)
             casts.append(f"CAST({column} AS {target}) AS {column}")
@@ -581,6 +598,7 @@ def write_iceberg_table(
     compression_level: int | None = None,
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
+    uint64_as: str = "decimal",
 ) -> None:
     """Write ``input_path`` as a catalog-free, static Apache Iceberg v3 table.
 
@@ -661,6 +679,10 @@ def write_iceberg_table(
             same reason as ``row_group_size_mb``. ``None`` writes one data
             file, so the manifest holds one bounds entry for the whole table
             and a spatial sort of the input buys no file-level pruning.
+        uint64_as: The Iceberg type a uint64 column (DuckDB ``UBIGINT``) is
+            written as, top-level or nested: ``"decimal"`` (``decimal(20, 0)``,
+            the default) or ``"string"``. Both hold every value exactly. A
+            reader that maps a decimal to a float rounds a value above 2^53.
         location: If given, :func:`relocate_iceberg_table` is run against
             ``output_dir`` immediately after the write, rewriting every
             absolute path the write baked in to point at this URL/path
@@ -680,8 +702,9 @@ def write_iceberg_table(
         OptionalDependencyError: ``location`` was given and ``fastavro`` is
             not installed -- raised up front, before any side effect.
         InvalidParameterError: An unknown codec or an out-of-range level
-            (:func:`~geoparquet_io.core.compression.resolve_codec`), or a
-            non-positive size.
+            (:func:`~geoparquet_io.core.compression.resolve_codec`), a
+            non-positive size, or a ``uint64_as`` other than ``"decimal"`` or
+            ``"string"``.
     """
     _require_local_output_dir(output_dir)
     _reject_stdin_input(input_path, "Iceberg", "iceberg", "table_dir/")
@@ -705,6 +728,7 @@ def write_iceberg_table(
         row_group_size_mb=row_group_size_mb,
         target_file_size_mb=target_file_size_mb,
     )
+    uint64_target = _uint64_target(uint64_as)
     if location is not None:
         # Before handle_output_overwrite and the COPY: relocation is the last
         # step, but its prerequisites are cheap and failing either after the
@@ -733,7 +757,7 @@ def write_iceberg_table(
         property_clause = "".join(
             f", {quote_identifier(key)} {sql_literal(value)}" for key, value in properties.items()
         )
-        select_sql, described, uint64_columns = _iceberg_select(con, input_path)
+        select_sql, described, uint64_columns = _iceberg_select(con, input_path, uint64_target)
         copy_sql = (
             f"COPY ({select_sql}) TO {sql_path(output_dir)} "
             f'(FORMAT iceberg, "format-version" 3{property_clause})'
@@ -771,10 +795,11 @@ def write_iceberg_table(
         relocate_iceberg_table(output_dir, location)
 
     if uint64_columns:
+        label = _UINT64_TARGET_LABELS[uint64_target]
         info(
-            f"Wrote uint64 values as decimal(20, 0): {_columns_phrase(uint64_columns)} "
+            f"Wrote uint64 values as {label}: {_columns_phrase(uint64_columns)} "
             "uint64 (DuckDB UBIGINT), at the top level or nested. Iceberg has no "
-            "unsigned integer type, and decimal(20, 0) holds every uint64 value exactly."
+            f"unsigned integer type, and {label} holds every uint64 value exactly."
         )
     _report_written_table(output_dir, location)
 
