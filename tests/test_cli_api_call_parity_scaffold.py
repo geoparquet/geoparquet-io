@@ -1706,7 +1706,13 @@ CASES: list[ParityCase] = [
         cli=_cli(
             "write_iceberg_table",
             write_iceberg_table,
-            lambda c: ["convert", "iceberg", c.convert_input, c.scratch("parity-cli-table")],
+            lambda c: [
+                "convert",
+                "iceberg",
+                c.convert_input,
+                c.scratch("parity-cli-table"),
+                "--keep-order",
+            ],
             module=cli_convert,
         ),
         # `convert_to_iceberg` has no `Table` twin: Iceberg output is a table
@@ -1716,11 +1722,14 @@ CASES: list[ParityCase] = [
         ops=_ops(
             "write_iceberg_table",
             write_iceberg_table,
-            lambda c: ops.convert_to_iceberg(c.convert_input, c.scratch("parity-ops-table")),
+            lambda c: ops.convert_to_iceberg(
+                c.convert_input, c.scratch("parity-ops-table"), keep_order=True
+            ),
         ),
         normalize={
             "overwrite": ("overwrite", "overwrite"),
             "location": ("location", "location"),
+            "keep_order": ("keep_order", "keep_order"),
         },
     ),
     ParityCase(
