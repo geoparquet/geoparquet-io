@@ -29,7 +29,9 @@ class TestTippecanoeNotFoundError:
 
     def test_error_message_content(self):
         """Test error message contains installation instructions."""
-        from geoparquet_io.core.pmtiles import TippecanoeNotFoundError
+        from unittest.mock import patch
+
+        from geoparquet_io.core.pmtiles import TippecanoeNotFoundError, _run_pipeline
 
         error = TippecanoeNotFoundError()
         error_msg = str(error)
@@ -37,6 +39,10 @@ class TestTippecanoeNotFoundError:
         assert "tippecanoe not found" in error_msg
         assert "brew install tippecanoe" in error_msg
         assert "sudo apt install tippecanoe" in error_msg
+
+        # A relative PATH entry must be resolved before changing the tiler's cwd.
+        with patch("shutil.which", return_value=None), pytest.raises(TippecanoeNotFoundError):
+            _run_pipeline([], ["tippecanoe", "-o", "maps/output.pmtiles"], False)
 
 
 class TestGpioExecutableDetection:
@@ -201,6 +207,7 @@ class TestBuildTippecanoeCommand:
         assert "-P" in cmd
         assert "-o" in cmd
         assert "output.pmtiles" in cmd
+        assert "--name=output" in cmd
         assert "-l" in cmd
         assert "test_layer" in cmd
         assert "-zg" in cmd
@@ -513,6 +520,16 @@ class TestPathValidation:
 class TestPMTilesIntegration:
     """Integration tests for PMTiles creation (require tippecanoe)."""
 
+    @staticmethod
+    def _check_archive_metadata(output):
+        """Check the published metadata on both real tiler paths (#637)."""
+        from pmtiles.reader import MemorySource, Reader
+
+        metadata = Reader(MemorySource(output.read_bytes())).metadata()
+        assert metadata["name"] == metadata["description"] == output.stem
+        assert output.parent.name not in metadata["generator_options"]
+        assert output.name in metadata["generator_options"]
+
     @skip_windows
     @pytest.mark.skipif(not has_gpio(), reason="gpio not installed")
     @pytest.mark.skipif(not has_tippecanoe(), reason="tippecanoe not installed")
@@ -538,6 +555,7 @@ class TestPMTilesIntegration:
 
         assert output_file.exists()
         assert output_file.stat().st_size > 0
+        self._check_archive_metadata(output_file)
 
     @skip_windows
     @pytest.mark.skipif(not has_gpio(), reason="gpio not installed")
@@ -622,6 +640,7 @@ class TestPMTilesIntegration:
 
         assert output_file.exists()
         assert output_file.stat().st_size > 0
+        self._check_archive_metadata(output_file)
 
         with pytest.raises(ValueError):
             # ensure that both a layer by column
@@ -689,20 +708,34 @@ class TestScratchDirectory:
     def test_gpio_children_inherit_the_scratch_as_tmpdir(self, tmp_path):
         """``-t`` only moves tippecanoe; the extract|convert chain spills where
         its own TMPDIR points, so the run hands it the same directory."""
+        from io import BytesIO
         from unittest.mock import MagicMock, patch
 
         from geoparquet_io.core.pmtiles import _run_pipeline
 
-        proc = MagicMock()
-        proc.stdout = MagicMock()
+        scratch = str(tmp_path)
+        archive = tmp_path / "map exports" / "places.pmtiles"
+        command = ["tippecanoe", "-o", str(archive), "-t", scratch]
+        proc = MagicMock(returncode=0)
+        proc.stdout = BytesIO(b'{"type":"Feature","properties":{"group":"roads"}}\n')
+        tiler = MagicMock(returncode=0)
+        tiler.poll.return_value = None
         with (
-            patch("geoparquet_io.core.pmtiles.subprocess.Popen", return_value=proc) as popen,
-            patch("geoparquet_io.core.pmtiles._run_simple"),
+            patch(
+                "geoparquet_io.core.pmtiles.subprocess.Popen", side_effect=[proc, tiler]
+            ) as popen,
+            patch("shutil.which", return_value="bin/tippecanoe"),
         ):
-            _run_pipeline([["gpio", "extract"]], ["tippecanoe"], False, None, str(tmp_path))
+            _run_pipeline([["gpio", "extract"]], command, False, "group", scratch)
 
-        env = popen.call_args.kwargs["env"]
+        gpio, tippecanoe = popen.call_args_list
+        env = gpio.kwargs["env"]
         assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(tmp_path)
+        assert gpio.kwargs.get("cwd") is None
+        assert tippecanoe.kwargs["cwd"] == str(archive.parent)
+        assert tippecanoe.kwargs["executable"] == str(Path("bin/tippecanoe").absolute())
+        assert tippecanoe.args[0] == ["tippecanoe", "-o", archive.name, "-t", scratch]
+        assert command[2] == str(archive)
 
     def test_create_threads_the_resolved_directory_to_tippecanoe_and_children(self, tmp_path):
         from unittest.mock import patch
