@@ -3339,6 +3339,7 @@ def convert_to_iceberg(
     compression_level: int | None = None,
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
+    allow_no_geometry: bool = False,
 ) -> None:
     """
     Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
@@ -3427,4 +3428,5 @@ def convert_to_iceberg(
         compression_level=compression_level,
         row_group_size_mb=row_group_size_mb,
         target_file_size_mb=target_file_size_mb,
+        allow_no_geometry=allow_no_geometry,
     )
