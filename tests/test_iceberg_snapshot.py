@@ -225,7 +225,10 @@ def test_append_and_replace_need_the_table(lake, mode):
         write_iceberg_snapshot(lake, str(BUILDINGS), _new_table(), mode=mode)
 
 
-def test_a_uint64_column_is_written_as_an_exact_decimal(lake, stand_in, tmp_path):
+@pytest.mark.parametrize(
+    ("uint64_as", "iceberg_type"), [("decimal", "decimal(20, 0)"), ("string", "string")]
+)
+def test_a_uint64_column_is_written_exactly(lake, stand_in, tmp_path, uint64_as, iceberg_type):
     """The rule of ``convert iceberg``: Iceberg has no unsigned type."""
     input_path = tmp_path / "uint64.parquet"
     lake.execute(
@@ -235,10 +238,10 @@ def test_a_uint64_column_is_written_as_an_exact_decimal(lake, stand_in, tmp_path
     )
     table = _new_table()
 
-    write_iceberg_snapshot(lake, str(input_path), table, mode="create")
-    write_iceberg_snapshot(lake, str(input_path), table, mode="append")
+    write_iceberg_snapshot(lake, str(input_path), table, mode="create", uint64_as=uint64_as)
+    write_iceberg_snapshot(lake, str(input_path), table, mode="append", uint64_as=uint64_as)
 
-    assert _field_types(_metadata(stand_in, table))["h3"] == "decimal(20, 0)"
+    assert _field_types(_metadata(stand_in, table))["h3"] == iceberg_type
     values = lake.execute(f"SELECT DISTINCT h3::VARCHAR FROM {_sql(table)} ORDER BY 1").fetchall()
     assert values == [("0",), (str(_UINT64_MAX),)]
 
@@ -312,6 +315,8 @@ def test_an_input_with_no_geometry_is_refused(lake, tmp_path):
 def test_an_unknown_mode_is_refused(lake):
     with pytest.raises(InvalidParameterError, match="mode"):
         write_iceberg_snapshot(lake, str(BUILDINGS), _new_table(), mode="overwrite")
+    with pytest.raises(InvalidParameterError, match="uint64_as"):
+        write_iceberg_snapshot(lake, str(BUILDINGS), _new_table(), mode="create", uint64_as="long")
 
 
 @pytest.mark.parametrize("table", ["ns.t", "lake.ns.t.x", "lake..t", "lake.ns."])

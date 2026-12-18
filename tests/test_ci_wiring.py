@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+from tests._ci_matrix import EVENTS, cells
 
 PROJECT_ROOT = Path(__file__).parent.parent
 WORKFLOWS = PROJECT_ROOT / ".github" / "workflows"
@@ -203,6 +206,12 @@ class TestTriggers:
         branches = triggers["push"]["branches"]
         assert branches == ["main", "refactor"], f"tests.yml push branches: {branches}"
         assert triggers["pull_request"]["branches"] == ["main"]
+        # A new push to a PR cancels its old run; runs on main never cancel
+        # each other.
+        group = workflow["concurrency"]["group"].replace(" ", "")
+        assert group == (
+            "${{github.workflow}}-${{github.event_name=='pull_request'&&github.ref||github.run_id}}"
+        )
 
 
 def _ruleset_contexts() -> list[str]:
@@ -239,13 +248,75 @@ class TestBranchRuleset:
         )
 
 
-def test_supported_python_matrix():
-    """Python 3.10 reached EOL on 2026-10-04; CI starts at the 3.11 floor."""
-    workflow = yaml.safe_load(
-        (PROJECT_ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
-    )
-    assert workflow["jobs"]["test"]["strategy"]["matrix"]["python-version"] == [
-        "3.11",
-        "3.12",
-        "3.13",
-    ]
+PR_TEST_CELLS = [
+    {"os": "ubuntu-latest", "python-version": "3.11"},
+    {"os": "ubuntu-latest", "python-version": "3.13"},
+    {"os": "windows-latest", "python-version": "3.13"},
+]
+MAIN_TEST_CELLS = [*PR_TEST_CELLS, {"os": "macos-latest", "python-version": "3.13"}]
+SLOW_OSES = ["ubuntu-latest", "windows-latest"]
+NIGHTLY_SLOW_OSES = [*SLOW_OSES, "macos-latest"]
+
+# Cells per event: (`test` cells, `slow-tests` operating systems).
+EXPECTED_CELLS = {
+    "pull_request": (PR_TEST_CELLS, SLOW_OSES),
+    "push": (MAIN_TEST_CELLS, SLOW_OSES),
+    "schedule": (MAIN_TEST_CELLS, NIGHTLY_SLOW_OSES),
+    "workflow_dispatch": (MAIN_TEST_CELLS, NIGHTLY_SLOW_OSES),
+}
+
+# The jobs whose cells name a Python version, and so must run that version.
+MATRIX_PYTHON_JOBS = ("test", "slow-tests")
+INTERPRETER_CHECK = "Check the interpreter matches the cell"
+
+
+class TestMatrix:
+    """Which cells run on which event, and that each runs its own Python."""
+
+    def test_cells_per_event(self, tests_jobs: dict[str, Any]):
+        """A pull request runs the 3.11 floor with coverage, 3.13, and Windows.
+
+        macOS joins after merge: in the 30 days to 2026-12-14 no macOS fast
+        cell failed unless every cell failed. Python 3.10 reached EOL on
+        2026-10-04, so CI starts at 3.11. 3.12 runs on every pull request in
+        `test-duckdb-2`.
+        """
+        assert set(EXPECTED_CELLS) == set(EVENTS)
+        for event, (test_cells, slow_oses) in EXPECTED_CELLS.items():
+            assert cells(tests_jobs["test"], event) == test_cells, event
+            slow = cells(tests_jobs["slow-tests"], event)
+            assert [cell["os"] for cell in slow] == slow_oses, event
+            assert {cell["python-version"] for cell in slow} == {"3.11"}, event
+        duckdb_2_steps = yaml.safe_dump(tests_jobs["test-duckdb-2"]["steps"])
+        assert "--python 3.12" in duckdb_2_steps
+
+    def test_cells_run_their_own_python(self, tests_jobs: dict[str, Any], tmp_path: Path):
+        """UV_PYTHON picks the cell's version; the step after install proves it.
+
+        Without UV_PYTHON, a `.python-version` file would pin every cell to one
+        interpreter while the job names still claimed three.
+        """
+        for job_id in MATRIX_PYTHON_JOBS:
+            job = tests_jobs[job_id]
+            uv_python = job.get("env", {}).get("UV_PYTHON", "").replace(" ", "")
+            assert uv_python == "${{matrix.python-version}}", job_id
+            names = [step.get("name", "") for step in job["steps"]]
+            check = names.index(INTERPRETER_CHECK)
+            assert check == names.index("Install dependencies") + 1, job_id
+            step = job["steps"][check]
+            assert step["env"]["EXPECTED"].replace(" ", "") == "${{matrix.python-version}}"
+        if sys.platform == "win32":
+            return  # the step runs under bash on every runner; run it on POSIX
+        # The step runs the venv's python through uv; the current interpreter
+        # stands in for it.
+        script = step["run"].replace("uv run --no-sync python", shlex.quote(sys.executable))
+        running = f"{sys.version_info.major}.{sys.version_info.minor}"
+        for expected, passes in ((running, True), ("2.7", False)):
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                env={**os.environ, "EXPECTED": expected},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
