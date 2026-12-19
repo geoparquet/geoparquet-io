@@ -380,6 +380,30 @@ def test_refuses_no_geometry_input(tmp_path, monkeypatch):
     assert len(copy_stmts) == 1
     assert 'FORMAT iceberg, "format-version" 3' in copy_stmts[0]
 
+    # The geometry path still runs the CRS check after the COPY. Real geometry
+    # writes need DuckDB >= 2.0, so on the 1.5.x legs this stubbed write is what
+    # covers that call for the changed-lines coverage gate.
+    crs_checks: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(iceberg_mod, "get_duckdb_connection", lambda **kw: _FakeCon())
+        mp.setattr(iceberg_mod, "primary_geometry_column", lambda path, con=None: "geometry")
+        mp.setattr(iceberg_mod, "require_geometry_column", lambda detected, path: detected)
+        mp.setattr(iceberg_mod, "require_planar_export_file", lambda *a, **kw: None)
+        mp.setattr(iceberg_mod, "_load_iceberg_extension", lambda con: None)
+        mp.setattr(
+            iceberg_mod, "scoped_write_memory_limit", lambda *a, **kw: contextlib.nullcontext()
+        )
+        mp.setattr(
+            iceberg_mod,
+            "_require_the_crs_was_carried",
+            lambda path, column, out: crs_checks.append(column),
+        )
+
+        with pretend_duckdb_version("2.0.0"):
+            write_iceberg_table(str(PLACES_PARQUET), str(tmp_path / "geometry_table"))
+
+    assert crs_checks == ["geometry"]
+
     if not duckdb_capabilities().is_v2:
         return
 
