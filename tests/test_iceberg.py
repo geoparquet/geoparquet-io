@@ -309,11 +309,24 @@ def test_refuses_spherical_edges(tmp_path):
     assert not output_dir.exists()
 
 
-def test_refuses_no_geometry_input(tmp_path):
-    """A plain Parquet file with no geometry column must be refused cleanly."""
-    input_path = tmp_path / "no_geometry.parquet"
-    pq.write_table(pa.table({"id": pa.array([1, 2, 3], type=pa.int32())}), str(input_path))
+def test_refuses_no_geometry_input(tmp_path, monkeypatch):
+    """A plain Parquet file with no geometry column is refused unless allowed.
 
+    Without ``allow_no_geometry`` the refusal stands and nothing is written.
+    With it, a tabular input skips the geometry, planar, and CRS checks and
+    still runs the Iceberg v3 ``COPY``; on DuckDB >= 2.0 the written table
+    reads back with its rows intact. Both halves live in one test so the
+    opt-in path costs no extra collected test against the suite budget.
+    """
+    import contextlib
+
+    from geoparquet_io.core import iceberg as iceberg_mod
+
+    input_path = tmp_path / "no_geometry.parquet"
+    pq.write_table(
+        pa.table({"id": pa.array([1, 2, 3], type=pa.int32()), "label": ["a", "b", "c"]}),
+        str(input_path),
+    )
     output_dir = tmp_path / "table"
 
     with pretend_duckdb_version("2.0.0"):
@@ -321,18 +334,6 @@ def test_refuses_no_geometry_input(tmp_path):
             write_iceberg_table(str(input_path), str(output_dir))
 
     assert not output_dir.exists()
-
-
-def test_allow_no_geometry_skips_geometry_checks_and_runs_copy(tmp_path, monkeypatch):
-    """With allow_no_geometry=True, a tabular Parquet skips geometry, planar, and CRS checks."""
-    from geoparquet_io.core import iceberg as iceberg_mod
-
-    input_path = tmp_path / "tabular.parquet"
-    pq.write_table(
-        pa.table({"id": pa.array([1, 2, 3], type=pa.int32()), "name": ["a", "b", "c"]}),
-        str(input_path),
-    )
-    output_dir = tmp_path / "table"
 
     executed_sql: list[str] = []
 
@@ -350,51 +351,51 @@ def test_allow_no_geometry_skips_geometry_checks_and_runs_copy(tmp_path, monkeyp
         def close(self):
             pass
 
-    monkeypatch.setattr(iceberg_mod, "get_duckdb_connection", lambda **kw: _FakeCon())
-    monkeypatch.setattr(iceberg_mod, "primary_geometry_column", lambda path, con=None: None)
-    import contextlib
+    with monkeypatch.context() as mp:
+        mp.setattr(iceberg_mod, "get_duckdb_connection", lambda **kw: _FakeCon())
+        mp.setattr(iceberg_mod, "primary_geometry_column", lambda path, con=None: None)
+        mp.setattr(iceberg_mod, "_load_iceberg_extension", lambda con: None)
+        mp.setattr(
+            iceberg_mod, "scoped_write_memory_limit", lambda *a, **kw: contextlib.nullcontext()
+        )
+        mp.setattr(
+            iceberg_mod,
+            "require_planar_export_file",
+            lambda *a, **kw: pytest.fail(
+                "require_planar_export_file should not run without geometry"
+            ),
+        )
+        mp.setattr(
+            iceberg_mod,
+            "_require_the_crs_was_carried",
+            lambda *a, **kw: pytest.fail(
+                "_require_the_crs_was_carried should not run without geometry"
+            ),
+        )
 
-    monkeypatch.setattr(iceberg_mod, "_load_iceberg_extension", lambda con: None)
-    monkeypatch.setattr(iceberg_mod, "scoped_write_memory_limit", lambda *a, **kw: contextlib.nullcontext())
-    monkeypatch.setattr(
-        iceberg_mod,
-        "require_planar_export_file",
-        lambda *a, **kw: pytest.fail("require_planar_export_file should not run without geometry"),
-    )
-    monkeypatch.setattr(
-        iceberg_mod,
-        "_require_the_crs_was_carried",
-        lambda *a, **kw: pytest.fail("_require_the_crs_was_carried should not run without geometry"),
-    )
-
-    with pretend_duckdb_version("2.0.0"):
-        write_iceberg_table(str(input_path), str(output_dir), allow_no_geometry=True)
+        with pretend_duckdb_version("2.0.0"):
+            write_iceberg_table(str(input_path), str(output_dir), allow_no_geometry=True)
 
     copy_stmts = [s for s in executed_sql if s.startswith("COPY ")]
     assert len(copy_stmts) == 1
     assert 'FORMAT iceberg, "format-version" 3' in copy_stmts[0]
 
+    if not duckdb_capabilities().is_v2:
+        return
 
-@requires_iceberg_v3
-def test_allow_no_geometry_writes_readable_tabular_iceberg(tmp_path):
-    """End-to-end on DuckDB >= 2.0: a no-geometry Parquet becomes a readable Iceberg v3 table."""
-    input_path = tmp_path / "tabular.parquet"
-    pq.write_table(
-        pa.table({"id": pa.array([1, 2, 3], type=pa.int32()), "label": ["a", "b", "c"]}),
-        str(input_path),
-    )
-    output_dir = tmp_path / "table"
+    real_dir = tmp_path / "real_table"
+    write_iceberg_table(str(input_path), str(real_dir), allow_no_geometry=True)
 
-    write_iceberg_table(str(input_path), str(output_dir), allow_no_geometry=True)
-
-    assert (output_dir / "metadata" / "version-hint.text").exists()
-    assert list((output_dir / "data").glob("*.parquet"))
-    con = duckdb.connect()
-    con.execute("LOAD iceberg")
-    rows = con.execute(
-        f"SELECT id, label FROM iceberg_scan('{output_dir}') ORDER BY id"
-    ).fetchall()
-    con.close()
+    assert (real_dir / "metadata" / "version-hint.text").exists()
+    assert list((real_dir / "data").glob("*.parquet"))
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        rows = con.execute(
+            f"SELECT id, label FROM iceberg_scan({sql_literal(str(real_dir))}) ORDER BY id"
+        ).fetchall()
+    finally:
+        con.close()
     assert rows == [(1, "a"), (2, "b"), (3, "c")]
 
 

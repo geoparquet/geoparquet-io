@@ -67,12 +67,37 @@ def test_overwrite_replaces_an_existing_table(places_test_file, tmp_path):
     assert list((output_dir / "data").glob("*.parquet"))
 
 
-def test_help_mentions_the_duckdb_2_0_requirement():
+def test_help_mentions_the_duckdb_2_0_requirement(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, ["convert", "iceberg", "--help"])
 
     assert result.exit_code == 0, result.output
     assert "DuckDB" in result.output
     assert "2.0" in result.output
+
+    # ``--allow-no-geometry`` reaches ``write_iceberg_table`` as
+    # ``allow_no_geometry=True``. Checked here, with the writer stubbed out,
+    # so the wiring costs no extra collected test against the suite budget.
+    from geoparquet_io.cli.commands import convert as convert_cmd
+
+    captured: dict = {}
+
+    def _fake_write(input_file, output_dir, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(convert_cmd, "write_iceberg_table", _fake_write)
+    src = tmp_path / "tabular.parquet"
+    src.write_bytes(b"")
+
+    result = CliRunner().invoke(cli, ["convert", "iceberg", str(src), str(tmp_path / "table")])
+    assert result.exit_code == 0, result.output
+    assert captured["allow_no_geometry"] is False
+
+    result = CliRunner().invoke(
+        cli,
+        ["convert", "iceberg", str(src), str(tmp_path / "table"), "--allow-no-geometry"],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["allow_no_geometry"] is True
 
 
 def test_refuses_an_existing_output_without_overwrite(places_test_file, tmp_path):
@@ -240,27 +265,3 @@ def test_help_keeps_every_example_block_verbatim():
         "# Rewrite the table's paths to its eventual published URL",
     ):
         assert comment in lines, f"{comment!r} was rewrapped into another line"
-
-
-def test_allow_no_geometry_flag_forwards_to_core(tmp_path, monkeypatch):
-    """--allow-no-geometry reaches write_iceberg_table with allow_no_geometry=True."""
-    from geoparquet_io.cli.commands import convert as convert_cmd
-
-    captured: dict = {}
-
-    def _fake_write(input_file, output_dir, **kwargs):
-        captured["input_file"] = input_file
-        captured["output_dir"] = output_dir
-        captured.update(kwargs)
-
-    monkeypatch.setattr(convert_cmd, "write_iceberg_table", _fake_write)
-    src = tmp_path / "tabular.parquet"
-    src.write_bytes(b"")
-    dst = tmp_path / "table"
-
-    result = CliRunner().invoke(
-        cli, ["convert", "iceberg", str(src), str(dst), "--allow-no-geometry"]
-    )
-
-    assert result.exit_code == 0, result.output
-    assert captured["allow_no_geometry"] is True

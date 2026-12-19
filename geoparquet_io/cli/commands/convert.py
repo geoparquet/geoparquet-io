@@ -999,7 +999,6 @@ def convert_shapefile(
 @click.option(
     "--allow-no-geometry",
     is_flag=True,
-    default=False,
     help="Allow converting a Parquet input with no geometry column into a tabular Iceberg v3 table",
 )
 @verbose_option
