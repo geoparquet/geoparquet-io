@@ -481,7 +481,8 @@ def _iceberg_relation(input_path: str) -> str:
         return sql_path(glob.escape(input_path))
     # A name returned by glob can itself contain a wildcard. Expand once,
     # deduplicating overlapping ** matches, then quote each result literally.
-    files = dict.fromkeys(glob_matches(input_path))
+    # A matched directory would make DuckDB read its children again.
+    files = dict.fromkeys(path for path in glob_matches(input_path) if Path(path).is_file())
     if not files:
         raise GeoParquetError(f"No files match the Iceberg input pattern {input_path!r}.")
     paths = ", ".join(sql_path(glob.escape(path)) for path in files)

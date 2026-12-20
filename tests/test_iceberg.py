@@ -941,6 +941,15 @@ def test_iceberg_glob_selection_and_overwrite_guard(tmp_path):
         for path, expected in ((literal, [(1,)]), (pattern, [(1,), (2,)])):
             rows = con.sql(f"SELECT id FROM {relation(str(path))} ORDER BY id").fetchall()
             assert rows == expected
+
+        # DuckDB expands a directory in a read_parquet list a second time.
+        archive = parts / "archive.parquet"
+        archive.mkdir()
+        pq.write_table(pa.table({"id": [4]}), archive / "part.parquet")
+        source = relation(str(parts / "**" / "*.parquet"))
+        assert con.sql(f"SELECT id FROM {source} ORDER BY id").fetchall() == [(1,), (2,), (4,)]
+        with pytest.raises(GeoParquetError, match="No files match"):
+            relation(str(parts / "archive*.parquet"))
     finally:
         con.close()
 
