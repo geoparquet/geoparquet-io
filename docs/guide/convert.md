@@ -360,6 +360,11 @@ reads it straight back.
     checked and enforced before any write is attempted -- never discovered
     after the fact.
 
+An existing local file such as `map[1].parquet` is read literally, even if
+`map1.parquet` sits beside it. For multiple files with the same schema, quote
+the glob (for example, `'parts/*.parquet'`) so gpio expands it. That pattern
+skips hidden files and each matching path is read once.
+
 Every run writes one complete table with a single snapshot into a fresh
 `OUTPUT_DIR`: there is no append and no in-place update, so converting again
 needs `--overwrite` (same refusal as every other gpio write). `--overwrite`

@@ -30,6 +30,7 @@ from geoparquet_io.core.duckdb_utils import (
     duckdb_capabilities,
     get_duckdb_connection,
     sql_literal,
+    sql_path,
 )
 from geoparquet_io.core.exceptions import (
     GeoParquetError,
@@ -131,6 +132,23 @@ def test_writes_v3_table_locally(tmp_path):
 
     data_files = list((output_dir / "data").glob("*.parquet"))
     assert len(data_files) >= 1
+
+    # An existing local file is literal even if a neighbour matches its
+    # spelling as a glob. Check the rows, not just the output schema.
+    source = tmp_path / "map[1].parquet"
+    shutil.copyfile(PLACES_PARQUET, source)
+    neighbour = pq.read_table(PLACES_PARQUET).slice(0, 2)
+    pq.write_table(neighbour, tmp_path / "map1.parquet")
+    pq.write_table(neighbour, tmp_path / ".old.parquet")
+    expected = pq.read_metadata(PLACES_PARQUET).num_rows
+    for name, path, rows in (
+        ("literal", source, expected),
+        ("glob", tmp_path / "*.parquet", expected + 2),
+    ):
+        table = tmp_path / name
+        write_iceberg_table(str(path), str(table))
+        metadata = next((table / "metadata").glob("*.metadata.json"))
+        assert _iceberg_scan_summary(metadata)[0] == rows
 
 
 # ---------------------------------------------------------------------------
@@ -888,8 +906,8 @@ def test_refuses_an_input_inside_the_output_dir(tmp_path):
     assert list((table_dir / "metadata").glob("*.metadata.json"))
 
 
-def test_refuses_a_glob_input_inside_the_output_dir(tmp_path):
-    """The same refusal for a glob, checked from the pattern rather than its matches.
+def test_iceberg_glob_selection_and_overwrite_guard(tmp_path):
+    """Check the input relation and the overwrite guard even on DuckDB 1.5.
 
     A quoted glob is read as one relation, so its matches are as destroyable
     as a single file -- and the guard must fire even when the pattern matches
@@ -901,6 +919,30 @@ def test_refuses_a_glob_input_inside_the_output_dir(tmp_path):
 
     with pytest.raises(GeoParquetError, match=r"(?i)inside the output directory"):
         write_iceberg_table(f"{table_dir / 'data'}/*.parquet", str(table_dir), overwrite=True)
+
+    relation = iceberg_module._iceberg_relation
+    with pytest.raises(GeoParquetError, match="No files match"):
+        relation(str(table_dir / "data" / "*.parquet"))
+
+    # No writer or network required. A signed URL must not be glob-escaped.
+    url = "https://example.org/map.parquet?part=1"
+    assert relation(url) == sql_path(url)
+
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    literal = parts / "city's[1].parquet"
+    pq.write_table(pa.table({"id": [1]}), literal)
+    pq.write_table(pa.table({"id": [2]}), parts / "city's1.parquet")
+    pq.write_table(pa.table({"id": [3]}), parts / ".old.parquet")
+    con = get_duckdb_connection(load_spatial=False)
+    try:
+        # Repeated ** can return the same path twice. Each row belongs once.
+        pattern = tmp_path / "**" / "**" / "*.parquet"
+        for path, expected in ((literal, [(1,)]), (pattern, [(1,), (2,)])):
+            rows = con.sql(f"SELECT id FROM {relation(str(path))} ORDER BY id").fetchall()
+            assert rows == expected
+    finally:
+        con.close()
 
 
 @requires_iceberg_v3

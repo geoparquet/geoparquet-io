@@ -18,6 +18,7 @@ happened, so :func:`require_iceberg_write_support` gates on
 
 from __future__ import annotations
 
+import glob
 import json
 import shutil
 from collections.abc import Callable
@@ -39,6 +40,7 @@ from geoparquet_io.core.duckdb_utils import (
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 from geoparquet_io.core.file_utils import (
     atomic_write,
+    glob_matches,
     guard_input_not_inside_output_dir,
     handle_output_overwrite,
     has_glob_pattern,
@@ -469,6 +471,23 @@ def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_d
     )
 
 
+def _iceberg_relation(input_path: str) -> str:
+    """Use the same local paths for COPY as for gpio's metadata and overwrite checks."""
+    if is_remote_url(input_path):
+        return sql_path(input_path)
+    if not has_glob_pattern(input_path):
+        # Existing map[1].parquet names that file. Even inside a SQL string
+        # DuckDB treats it as a pattern and can silently read map1.parquet.
+        return sql_path(glob.escape(input_path))
+    # A name returned by glob can itself contain a wildcard. Expand once,
+    # deduplicating overlapping ** matches, then quote each result literally.
+    files = dict.fromkeys(glob_matches(input_path))
+    if not files:
+        raise GeoParquetError(f"No files match the Iceberg input pattern {input_path!r}.")
+    paths = ", ".join(sql_path(glob.escape(path)) for path in files)
+    return f"read_parquet([{paths}])"
+
+
 def write_iceberg_table(
     input_path: str,
     output_dir: str,
@@ -632,7 +651,7 @@ def write_iceberg_table(
             f", {quote_identifier(key)} {sql_literal(value)}" for key, value in properties.items()
         )
         copy_sql = (
-            f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "
+            f"COPY (SELECT * FROM {_iceberg_relation(input_path)}) TO {sql_path(output_dir)} "
             f'(FORMAT iceberg, "format-version" 3{property_clause})'
         )
         # Every refusal above has passed: only now is a pre-existing table
