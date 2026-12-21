@@ -329,9 +329,11 @@ def _name_the_metadata_for_hint_readers(output_dir: str) -> None:
     if source != target:
         with atomic_write(str(target), suffix=".json") as staged:
             Path(staged).write_bytes(source.read_bytes())
-        source.unlink()
     with atomic_write(str(metadata_dir / "version-hint.text"), suffix=".text") as staged:
         Path(staged).write_text("1", encoding="utf-8")
+    # Delete the old file last, so the hint names a file that exists at every step.
+    if source != target:
+        source.unlink()
 
 
 def _declared_geometry_types(metadata: dict) -> list[str]:

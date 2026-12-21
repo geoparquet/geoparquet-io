@@ -1881,6 +1881,27 @@ def test_the_version_hint_naming_on_a_hand_built_table(tmp_path):
     assert (metadata_dir / "v2.metadata.json").exists()
 
 
+def test_a_failed_hint_write_leaves_the_hint_naming_a_file_that_exists(tmp_path, monkeypatch):
+    """The UUID metadata file is deleted only after the new hint is in place."""
+    metadata_dir = tmp_path / "table" / "metadata"
+    metadata_dir.mkdir(parents=True)
+    uuid = "0e96ce14-ec5a-4e4d-9276-795409e791bc"
+    (metadata_dir / f"{uuid}.metadata.json").write_text('{"format-version": 3}', encoding="utf-8")
+    (metadata_dir / "version-hint.text").write_text(uuid, encoding="utf-8")
+    real_atomic_write = iceberg_module.atomic_write
+
+    def failing_hint_write(path, **kwargs):
+        if path.endswith("version-hint.text"):
+            raise OSError("disk full")
+        return real_atomic_write(path, **kwargs)
+
+    monkeypatch.setattr(iceberg_module, "atomic_write", failing_hint_write)
+    with pytest.raises(OSError, match="disk full"):
+        iceberg_module._name_the_metadata_for_hint_readers(str(tmp_path / "table"))
+    assert (metadata_dir / "version-hint.text").read_text(encoding="utf-8") == uuid
+    assert (metadata_dir / f"{uuid}.metadata.json").exists()
+
+
 @pytest.mark.parametrize(
     "location",
     ["/srv/data/table", "C:/data/table", "C:\\data\\table"],

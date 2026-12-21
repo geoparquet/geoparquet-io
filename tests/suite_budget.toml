@@ -241,7 +241,9 @@
 # version-hint.text (DuckDB wrote a UUID there, which Hadoop-convention readers
 # such as icebird cannot follow), and the rename on a hand-built table, which
 # also runs on the duckdb 1.5.x leg.
-max_collected = 15184
+# +1 (version hint review): a failed hint write leaves the hint naming a
+# metadata file that exists.
+max_collected = 15185
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
