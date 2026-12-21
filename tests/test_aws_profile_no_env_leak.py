@@ -437,7 +437,8 @@ def httpfs_loaded_with_env_keys(monkeypatch):
     duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True).close()
 
 
-@pytest.mark.usefixtures("httpfs_loaded_with_env_keys", "fake_aws_files")
+# The __name__ reference is a use vulture can see, so the fixture needs no whitelist entry.
+@pytest.mark.usefixtures(httpfs_loaded_with_env_keys.__name__, "fake_aws_files")
 def test_anonymous_read_builds_no_secret_and_sends_no_signature(fake_s3_endpoint):
     endpoint, seen = fake_s3_endpoint
     with s3_config_scope({"s3_endpoint": endpoint, "s3_use_ssl": False}):
