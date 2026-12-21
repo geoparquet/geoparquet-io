@@ -246,7 +246,9 @@
 # target; the cast SELECT for both targets on a real connection, on every
 # leg; the type refusal split from its overwrite half, so the refusal runs on
 # every leg; and the CLI's --uint64-as pass-through.
-max_collected = 15197
+# +2 (type refusal review): a column name that --exclude-cols cannot spell
+# (a comma, spaces at its ends) gets no printed command.
+max_collected = 15199
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

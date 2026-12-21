@@ -2066,25 +2066,43 @@ def test_the_select_casts_each_uint64_in_place_and_exactly(tmp_path, uint64_as, 
     assert row == (str(_UINT64_MAX), str(_UINT64_MAX))
 
 
+@pytest.mark.parametrize("unspellable", ["a,b", " padded"])
+def test_a_column_the_exclude_list_cannot_name_gets_no_exclude_command(unspellable):
+    """``--exclude-cols`` splits on commas and strips each name, so it cannot drop these."""
+    error = RuntimeError("Invalid Input Error: Column type INTERVAL is not a valid Iceberg Type.")
+    described = [("span", "INTERVAL"), (unspellable, "INTERVAL")]
+    with pytest.raises(GeoParquetError) as caught:
+        iceberg_module._refuse_a_type_iceberg_cannot_hold(error, "in.parquet", described)
+    message = str(caught.value)
+    assert f"columns span, {unspellable} hold INTERVAL" in message
+    assert "gpio extract <input>" not in message  # no command that drops the wrong columns
+    assert "Rename the column" in message
+
+
 def test_columns_holding_names_each_column_that_carries_the_type():
-    """The refused type is matched in nested types, but not in a quoted field name."""
+    """The refused type is matched in a type position only, never in a field name or an enum value."""
     described = [
         ("id", "INTEGER"),
         ("span", "INTERVAL"),
         ("spans", "STRUCT(a INTERVAL[])"),
+        ("keyed", "MAP(INTERVAL, INTEGER)"),
         ("named", 'STRUCT("INTERVAL" INTEGER)'),
+        ("labels", "ENUM('INTERVAL', 'b')"),
         ("clock", "STRUCT(t TIME WITH TIME ZONE)"),
+        ("ns_named", "STRUCT(TIME_NS BIGINT)"),  # DuckDB prints this field name unquoted
+        ("ns", "STRUCT(t TIME_NS)"),
     ]
-    assert iceberg_module._columns_holding(described, "INTERVAL") == ["span", "spans"]
+    assert iceberg_module._columns_holding(described, "INTERVAL") == ["span", "spans", "keyed"]
     assert iceberg_module._columns_holding(described, "TIME WITH TIME ZONE") == ["clock"]
+    assert iceberg_module._columns_holding(described, "TIME_NS") == ["ns"]
     assert iceberg_module._columns_phrase(["span"]) == "column span holds"
 
     error = RuntimeError("Invalid Input Error: Column type INTERVAL is not a valid Iceberg Type.")
     described.append(("wait time", "INTERVAL"))
     with pytest.raises(GeoParquetError) as caught:
         iceberg_module._refuse_a_type_iceberg_cannot_hold(error, "in.parquet", described)
-    assert "columns span, spans, wait time hold INTERVAL" in str(caught.value)
-    assert "--exclude-cols 'span,spans,wait time'" in str(caught.value)
+    assert "columns span, spans, keyed, wait time hold INTERVAL" in str(caught.value)
+    assert "--exclude-cols 'span,spans,keyed,wait time'" in str(caught.value)
     with pytest.raises(GeoParquetError, match="a column holds JSON") as caught:
         iceberg_module._refuse_a_type_iceberg_cannot_hold(
             RuntimeError("Invalid type Error: Type JSON is not a valid Iceberg Type"),
