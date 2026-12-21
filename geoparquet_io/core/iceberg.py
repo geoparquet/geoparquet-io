@@ -508,8 +508,8 @@ _UBIGINT_IN_TYPE = re.compile(r'"(?:[^"]|"")*"|(?<!\w)UBIGINT(?=[\[,)]|$)')
 #: DuckDB's two wordings (2.0.1) of "this column type has no Iceberg type".
 _NOT_AN_ICEBERG_TYPE = re.compile(r"(?:Column type|Type) (.+?) is not a valid Iceberg Type")
 
-#: A quoted identifier in a DuckDB type string, with ``""`` as its escaped quote.
-_QUOTED_IDENTIFIER = re.compile(r'"(?:[^"]|"")*"')
+#: A quoted identifier or an enum value in a DuckDB type string, each with its quote doubled.
+_QUOTED_IN_TYPE = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'")
 
 
 def _uint64_target(uint64_as: str) -> str:
@@ -559,12 +559,15 @@ def _iceberg_select(
 
 
 def _columns_holding(described: list[tuple[str, str]], type_name: str) -> list[str]:
-    """The columns whose DuckDB type is or contains ``type_name``, quoted field names aside."""
-    pattern = re.compile(rf"(?<!\w){re.escape(type_name)}(?!\w)")
+    """The columns whose DuckDB type is or contains ``type_name`` in a type position.
+
+    As for UBIGINT, a field *named* ``type_name`` is followed by a space, so it does not match.
+    """
+    pattern = re.compile(rf"(?<!\w){re.escape(type_name)}(?=[\[,)]|$)")
     return [
         name
         for name, duckdb_type in described
-        if pattern.search(_QUOTED_IDENTIFIER.sub('""', duckdb_type))
+        if pattern.search(_QUOTED_IN_TYPE.sub('""', duckdb_type))
     ]
 
 
@@ -587,10 +590,18 @@ def _refuse_a_type_iceberg_cannot_hold(
             "which has no Iceberg type. Drop that column first with "
             "`gpio extract --exclude-cols`, then convert the result."
         ) from exc
-    raise GeoParquetError(
+    refusal = (
         f"Cannot write {input_path} as Iceberg: {_columns_phrase(columns)} "
         f"{type_name}, which has no Iceberg type. Drop {'it' if len(columns) == 1 else 'them'} "
-        "first, for example:\n"
+    )
+    if any("," in name or name != name.strip() for name in columns):
+        # --exclude-cols splits on commas and strips each name, so it cannot spell these.
+        raise GeoParquetError(
+            f"{refusal}first. `gpio extract --exclude-cols` cannot name a column with a comma "
+            "or with spaces at its ends. Rename the column, then drop it and convert the result."
+        ) from exc
+    raise GeoParquetError(
+        f"{refusal}first, for example:\n"
         f"  gpio extract <input> without.parquet --exclude-cols {shlex.quote(','.join(columns))}\n"
         "then convert without.parquet instead."
     ) from exc
