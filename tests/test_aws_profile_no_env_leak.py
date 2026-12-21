@@ -247,7 +247,10 @@ def fake_aws_files(tmp_path, monkeypatch):
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    return tmp_path
+    # httpfs copies AWS_* env vars into a database at LOAD, so drop the shared one.
+    duckdb_utils._reset_shared_database_for_tests()
+    yield tmp_path
+    duckdb_utils._reset_shared_database_for_tests()
 
 
 class _S3Recorder(http.server.BaseHTTPRequestHandler):
@@ -426,7 +429,15 @@ class TestProfileSecretKeepsResolvedSettings:
         assert f"Credential={_FAKE_ENV_KEY}/" in seen[0]["authorization"]
 
 
-@pytest.mark.usefixtures("fake_aws_files")
+@pytest.fixture
+def httpfs_loaded_with_env_keys(monkeypatch):
+    """Load httpfs into the shared database while AWS keys are in the environment."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "loadtime")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "loadtime")
+    duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True).close()
+
+
+@pytest.mark.usefixtures("httpfs_loaded_with_env_keys", "fake_aws_files")
 def test_anonymous_read_builds_no_secret_and_sends_no_signature(fake_s3_endpoint):
     endpoint, seen = fake_s3_endpoint
     with s3_config_scope({"s3_endpoint": endpoint, "s3_use_ssl": False}):
