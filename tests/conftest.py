@@ -276,6 +276,27 @@ def _shared_database_snapshot(root):
     )
 
 
+#: The settings httpfs copies from the AWS_* variables when it loads. A test's keys must not
+#: outlive it: a cursor of the shared database would sign a later test's anonymous read with them.
+_HTTPFS_AWS_SETTINGS = ("s3_access_key_id", "s3_secret_access_key", "s3_session_token", "s3_region")
+
+
+def _forget_aws_environment(root) -> None:
+    """Reset the AWS settings httpfs copied into ``root``. Without httpfs there is nothing to reset."""
+    # A RESET of an s3_* setting autoloads httpfs, and duckdb_extensions() reads the extension
+    # folder that another worker can be installing into. So autoload is off, and an unknown setting
+    # means httpfs is not loaded.
+    autoload = root.execute("SELECT current_setting('autoload_known_extensions')").fetchall()[0][0]
+    root.execute("SET GLOBAL autoload_known_extensions = false")
+    try:
+        for name in _HTTPFS_AWS_SETTINGS:
+            root.execute(f"RESET GLOBAL {name}")
+    except duckdb.CatalogException:
+        pass
+    finally:
+        root.execute(f"SET GLOBAL autoload_known_extensions = {str(autoload).lower()}")
+
+
 @contextmanager
 def _isolate_shared_database():
     """Keep the root (and loaded spatial extension), but undo test-owned state."""
@@ -314,6 +335,7 @@ def _isolate_shared_database():
                 }
                 if changed:
                     duckdb_utils.restore_duckdb_settings(current, changed)
+                _forget_aws_environment(current)
 
 
 @pytest.fixture(autouse=True)

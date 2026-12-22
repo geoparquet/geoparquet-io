@@ -18,7 +18,6 @@ import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
-from geoparquet_io.core import duckdb_utils
 from tests._fake_s3 import fake_s3
 
 BUILDINGS = Path(__file__).parent / "data" / "buildings_test.parquet"
@@ -37,8 +36,6 @@ def loopback(monkeypatch):
     objects: dict[str, bytes] = {}
     with fake_s3(objects) as (endpoint, requests):
         yield endpoint, requests, objects
-    # httpfs copied the keys above into the shared database at LOAD. Drop it.
-    duckdb_utils._reset_shared_database_for_tests()
 
 
 COMMANDS = {
