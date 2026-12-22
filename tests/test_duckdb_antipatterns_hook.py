@@ -29,6 +29,9 @@ double-quoted path, an ``awk`` regex match, a ``--exclude=`` on the search, or
 the path held in a shell variable. Pinning the stages catches all of them,
 including shapes nobody has thought of.
 
+:class:`TestCrashArmsExemptOnlyCommentedOutLines` covers the arms that ban calls
+DuckDB cannot run, which a trailing comment used to switch off (#975).
+
 The sibling arm that bans bare ``duckdb.connect(`` is self-tested in
 ``tests/test_duckdb_connection_factory_bypass.py``.
 """
@@ -291,6 +294,50 @@ class TestManualQuoteRuleHasNoPathExemptions:
         assert "quote_identifier(geom_col)" in source
         assert "_quote_bigquery_identifier(geom_col)" in source
         assert "allow-manual-quote" not in source
+
+
+# One banned call per arm that #975 fixed.
+CRASHING_CALLS = (
+    'con.execute("SELECT 1").fetch_arrow_table()',
+    'con.execute("SELECT 1").to_arrow_table()',
+    'con.execute("SELECT 1").fetch_record_batch(10)',
+    'con.sql("SELECT TRY_CAST(wkt AS GEOMETRY) FROM t")',
+)
+
+
+class TestCrashArmsExemptOnlyCommentedOutLines:
+    """#975: three of these arms dropped every line that said "DuckDB 1.5" or
+    "instead of", so a trailing comment hid the call in front of it. And the
+    ``grep -v "^\\s*#"`` on all four never matched, because ``grep -rn`` starts
+    each line with ``path:line:``, so commented-out calls were reported."""
+
+    @_NEEDS_BASH
+    def test_every_call_is_reported_and_no_commented_out_one(self, tmp_path):
+        calls = [f"{call}  # ok under DuckDB 1.5 instead of 2.0" for call in CRASHING_CALLS]
+        commented_out = [f"    # {call}" for call in CRASHING_CALLS]
+        source = "\n".join([*calls, *commented_out, ""])
+
+        result = run_hook_script(_hook_script(), core_tree(tmp_path, {"some_module.py": source}))
+
+        reported = [
+            line.split(":", 2)[2]
+            for line in result.stdout.splitlines()
+            if line.startswith("geoparquet_io/")
+        ]
+        assert sorted(reported) == sorted(calls), result.stdout + result.stderr
+        assert result.returncode != 0
+
+    def test_the_arms_filter_nothing_else(self):
+        """Pinned for the reason in the module docstring: the test above knows the
+        two phrases that used to hide a call, and the next one would be different."""
+        pipeline = "awk -F: '$3 !~ /^[[:space:]]*#/' | grep .; then"
+        for name in ("fetch_arrow_table", "to_arrow_table", "fetch_record_batch", "TRY_CAST"):
+            [arm] = [
+                line
+                for line in _hook_script().splitlines()
+                if line.startswith("if grep") and name in line
+            ]
+            assert arm.endswith(f' geoparquet_io/ --include="*.py" | {pipeline}'), arm
 
 
 if __name__ == "__main__":
