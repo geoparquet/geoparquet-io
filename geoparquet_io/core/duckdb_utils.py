@@ -1761,6 +1761,46 @@ def _ensure_shared_extension(state, name):
         state.loaded.add(name)
 
 
+#: The settings httpfs fills from the environment when it loads, with the
+#: variables it reads for each, highest precedence first.
+_HTTPFS_AWS_ENV = {
+    "s3_access_key_id": ("AWS_ACCESS_KEY_ID",),
+    "s3_secret_access_key": ("AWS_SECRET_ACCESS_KEY",),
+    "s3_session_token": ("AWS_SESSION_TOKEN",),
+    "s3_region": ("AWS_REGION", "AWS_DEFAULT_REGION"),
+}
+
+
+def _sync_aws_environment(root) -> None:
+    """Bring the AWS settings of the shared database up to date with ``os.environ``.
+
+    httpfs copies the variables into global settings once, at LOAD, and every
+    cursor inherits that copy. Without this, a process that rotates or removes
+    its keys keeps signing with the first ones (#1517). Call it only once httpfs
+    is loaded, because setting an ``s3_*`` option autoloads the extension.
+
+    The settings stay global so that a cursor opened from a gpio connection
+    sees them too. Connections that are already open therefore follow along.
+    gpio owns these four globals: a caller that wants its own keys on a shared
+    connection sets them for the session, with a plain ``SET``. Only settings
+    that differ are written, so nothing changes under a running query unless
+    the environment did.
+    """
+    current = fetch_one(
+        root.execute(
+            "SELECT " + ", ".join(f"current_setting('{name}')" for name in _HTTPFS_AWS_ENV)
+        )
+    )
+    for (setting, names), held in zip(_HTTPFS_AWS_ENV.items(), current, strict=True):
+        value = next((os.environ[name] for name in names if name in os.environ), None)
+        if value == held:
+            continue
+        if value is None:
+            root.execute(f"RESET GLOBAL {setting}")
+        else:
+            root.execute(f"SET GLOBAL {setting} = {sql_literal(value)}")
+
+
 def _registration_owner(con):
     while isinstance(con, ProfiledConnection):
         con = con._con
@@ -1929,6 +1969,8 @@ def _open_shared_cursor(load_spatial, load_httpfs):
             _ensure_shared_extension(state, "spatial")
         if load_httpfs:
             _ensure_shared_extension(state, "httpfs")
+        if "httpfs" in state.loaded:
+            _sync_aws_environment(state.root)
         con = state.root.cursor()
         _shared_cursors[con] = state.root
         if "spatial" in state.loaded:
