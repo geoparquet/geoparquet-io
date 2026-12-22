@@ -254,7 +254,10 @@
 # catalog; and the refusals of a bad mode, table name or option. All of them run
 # on the duckdb 1.5.x leg too: a REST write needs no format-version COPY.
 # +1: the snapshot writer's uint64 test runs for both uint64_as targets.
-max_collected = 15221
+# +15 (snapshot writer review): a failed create and replace, an open transaction
+# per mode, a glob in two CRSs, three column mismatches, the column check on
+# the create input and on four narrower integers, and the catalog name case.
+max_collected = 15236
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

@@ -28,7 +28,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import ModuleType
 from urllib.parse import urlparse
 
-from geoparquet_io.core.column_selection import find_column
+from geoparquet_io.core.column_selection import find_column, fold
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import crs_equal, crs_of
 from geoparquet_io.core.duckdb_utils import (
@@ -869,6 +869,89 @@ def _require_a_crs_duckdb_reads(
     raise _indirect_crs_error(table, input_path, crs, then="write")
 
 
+def _require_no_open_transaction(con, table: str) -> None:
+    """Refuse a call inside the caller's open transaction, before any statement can fail in it.
+
+    A failed statement, a nested ``BEGIN`` included, aborts the caller's transaction
+    and loses its uncommitted work. Inside one transaction ``txid_current()`` gives
+    the same id twice. In autocommit each statement gets a new id.
+    """
+    first = fetch_one(con.execute("SELECT txid_current()"))[0]
+    if fetch_one(con.execute("SELECT txid_current()"))[0] == first:
+        raise GeoParquetError(
+            f"Cannot write {table} inside an open transaction. "
+            "Commit or roll back the transaction first, then write the snapshot."
+        )
+
+
+def _require_one_crs(con, input_path: str, geometry_column: str, table: str) -> None:
+    """Refuse a glob whose files differ in geometry CRS.
+
+    DuckDB types the column from one file, so the table would declare that CRS
+    over the coordinates of every file (measured on DuckDB 1.5.6 and 2.0.1).
+    """
+    if not has_glob_pattern(input_path):
+        return
+    rows = con.execute("SELECT file FROM glob(?) ORDER BY file", [input_path]).fetchall()
+    files = [row[0] for row in rows]
+    if len(files) < 2:
+        return
+
+    def crs_of_file(path: str) -> object:
+        # No CRS in GeoParquet metadata means OGC:CRS84.
+        return crs_of(path, geometry_column=geometry_column, quiet=True) or "OGC:CRS84"
+
+    first = crs_of_file(files[0])
+    for path in files[1:]:
+        other = crs_of_file(path)
+        if not crs_equal(first, other):
+            raise GeoParquetError(
+                f"Refusing to write {table}: {files[0]} has its geometry in "
+                f"{_crs_label(first)}, but {path} has it in {_crs_label(other)}. "
+                "DuckDB types the column from one file, so the table would declare "
+                "one CRS over both. Write each CRS to its own table, or reproject "
+                "the files to one CRS first."
+            )
+
+
+#: The casts an INSERT makes with no loss, as (input type, table type).
+_WIDENING_CASTS = frozenset(
+    {(narrow, "INTEGER") for narrow in ("TINYINT", "SMALLINT", "UTINYINT", "USMALLINT")}
+    | {
+        (narrow, "BIGINT")
+        for narrow in ("TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER")
+    }
+    | {("FLOAT", "DOUBLE")}
+)
+
+
+def _require_the_table_columns(con, table_sql: str, table: str, select_sql: str) -> None:
+    """Refuse an input that lacks a table column, or has a type the INSERT would cast with a loss.
+
+    ``INSERT ... BY NAME`` fills a missing column with NULL and casts any type it
+    can: a DOUBLE 1.9 into an INTEGER column becomes 2. A geometry column is left
+    to DuckDB, which refuses a different CRS itself.
+    """
+    given = dict(describe_query(con, select_sql))
+    for name, kind in describe_query(con, f"SELECT * FROM {table_sql}"):
+        match = find_column(name, given)
+        source = None if match is None else given[match]
+        if source is None:
+            raise GeoParquetError(
+                f"Refusing to write {table}: the input has no column {name}, "
+                "and the write would fill it with NULL. Add the column to the input first."
+            )
+        if source == kind or (source, kind) in _WIDENING_CASTS:
+            continue
+        if duckdb_type_is_geometry(source) and duckdb_type_is_geometry(kind):
+            continue
+        raise GeoParquetError(
+            f"Refusing to write {table}: column {name} is {kind} in the table but "
+            f"{source} in the input, and the cast can change the values. "
+            f"Cast the column to {kind} in the input first."
+        )
+
+
 def _require_the_table(con, table: str) -> None:
     """Refuse an append or a replace to a table the attached catalog does not list.
 
@@ -876,14 +959,12 @@ def _require_the_table(con, table: str) -> None:
     on a missing version hint, which names neither the table nor the fix.
     """
     catalog, namespace, name = table.split(".")
-    found = fetch_one(
-        con.execute(
-            "SELECT 1 FROM duckdb_tables() "
-            "WHERE database_name = ? AND schema_name = ? AND table_name = ?",
-            [catalog, namespace, name],
-        )
-    )
-    if found is None:
+    rows = con.execute(
+        "SELECT database_name FROM duckdb_tables() WHERE schema_name = ? AND table_name = ?",
+        [namespace, name],
+    ).fetchall()
+    # DuckDB matches an attached database name without case. Iceberg names keep it.
+    if not any(fold(row[0]) == fold(catalog) for row in rows):
         raise GeoParquetError(
             f"Table {table} does not exist in the attached catalog. "
             "Write its first snapshot with mode='create'."
@@ -918,13 +999,12 @@ def write_iceberg_snapshot(
     (duckdb/duckdb-iceberg#668). The caller owns ``con``: it attached the
     catalog, with its secret, and it keeps any tag or property it commits on
     the snapshots this returns. This function opens no catalog and commits
-    nothing but rows. Run it outside an open transaction: a create and a
-    replace use one of their own. It works on DuckDB 1.5.6 and 2.0.
+    nothing but rows. Each call runs in a transaction of its own, so it refuses
+    a call inside the caller's open transaction. It works on DuckDB 1.5.6 and 2.0.
 
-    DuckDB's own error propagates for a create of a table that exists, an
-    append or replace to one that does not, an input whose columns or geometry
-    CRS do not match the table, and any catalog failure. None of these commits
-    a snapshot.
+    DuckDB's own error propagates for a create of a table that exists, an input
+    with a column the table lacks, an input whose geometry CRS is not the
+    table's, and any catalog failure. None of these commits a snapshot.
 
     Args:
         con: A DuckDB connection with the ``iceberg`` extension loaded and
@@ -951,7 +1031,10 @@ def write_iceberg_snapshot(
             replace the value the table was created with.
 
     Returns:
-        The ids of the snapshots this call committed, in commit order.
+        The ids of the snapshots that are new since the call started, in commit
+        order. Another writer's commit in that time is in the list too. An
+        input with no rows adds no append snapshot, and a replace of a table
+        with no rows adds no delete snapshot, so the list can be shorter.
 
     Raises:
         InvalidParameterError: An unknown mode, a table name that is not three
@@ -961,8 +1044,10 @@ def write_iceberg_snapshot(
             resolvable geometry column, declares non-planar edges, holds a
             column type Iceberg cannot hold (the columns named), or has a
             geometry CRS DuckDB's Iceberg writer reads as OGC:CRS84
-            (``srid:<n>`` or ``projjson:<key>``). Each is refused before any
-            statement reaches the catalog.
+            (``srid:<n>`` or ``projjson:<key>``). Also a call inside an open
+            transaction, a glob whose files differ in CRS, and an append or a
+            replace whose input lacks a table column or would change a value
+            in a cast. Each is refused before any statement reaches the catalog.
     """
     if mode not in _SNAPSHOT_MODES:
         raise InvalidParameterError("mode", f"must be one of {', '.join(_SNAPSHOT_MODES)}")
@@ -984,6 +1069,7 @@ def write_iceberg_snapshot(
     _reject_stdin_input(input_path, "Iceberg", "iceberg", "catalog.namespace.table")
     if not has_glob_pattern(input_path):
         require_single_file(input_path, "write an Iceberg snapshot")
+    _require_no_open_transaction(con, table)
 
     geometry_column = require_geometry_column(
         primary_geometry_column(input_path, con=con), input_path
@@ -991,6 +1077,7 @@ def write_iceberg_snapshot(
     require_planar_export_file(input_path, target="iceberg", geometry_column=geometry_column)
     select_sql, described, uint64_columns = _iceberg_select(con, input_path, uint64_target)
     _require_a_crs_duckdb_reads(described, geometry_column, input_path, table)
+    _require_one_crs(con, input_path, geometry_column, table)
 
     statements: list[str] = []
     if mode == "create":
@@ -1010,18 +1097,18 @@ def write_iceberg_snapshot(
 
     if mode != "create":
         _require_the_table(con, table)
+        _require_the_table_columns(con, table_sql, table, select_sql)
     before = [] if mode == "create" else _snapshot_ids(con, table_sql)
-    in_transaction = len(statements) > 1
+    begun = False
     try:
         with scoped_write_memory_limit(con, None, False):
-            if in_transaction:
-                con.execute("BEGIN TRANSACTION")
+            con.execute("BEGIN TRANSACTION")
+            begun = True
             for statement in statements:
                 con.execute(statement)
-            if in_transaction:
-                con.execute("COMMIT")
+            con.execute("COMMIT")
     except Exception as exc:
-        if in_transaction:
+        if begun:
             # A failed COMMIT has already ended the transaction; nothing to roll back then.
             with contextlib.suppress(Exception):
                 con.execute("ROLLBACK")

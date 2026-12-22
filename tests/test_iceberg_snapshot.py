@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -330,3 +331,152 @@ def test_write_options_are_refused_outside_create(lake, mode):
     """The table's own properties govern a later snapshot; an option would be ignored."""
     with pytest.raises(InvalidParameterError, match="create"):
         write_iceberg_snapshot(lake, str(BUILDINGS), _new_table(), mode=mode, compression="zstd")
+
+
+class _FailingInsert:
+    """``con`` with every INSERT failing, so a write fails after its CREATE or DELETE ran."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def execute(self, sql, *args):
+        if sql.lstrip().upper().startswith("INSERT"):
+            raise RuntimeError("injected INSERT failure")
+        return self._con.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def _committed(stand_in, table: str) -> bool:
+    """Whether the catalog committed ``table``. The stand-in lists a staged create too."""
+    warehouse, _ = stand_in
+    _, namespace, name = table.split(".")
+    return any((warehouse / namespace / name / "metadata").glob("v*.metadata.json"))
+
+
+def test_a_failed_create_commits_no_table(lake, stand_in):
+    table = _new_table()
+
+    with pytest.raises(RuntimeError, match="injected"):
+        write_iceberg_snapshot(_FailingInsert(lake), str(BUILDINGS), table, mode="create")
+
+    assert not _committed(stand_in, table)
+
+
+def test_a_failed_replace_keeps_the_rows_and_adds_no_snapshot(lake):
+    table = _new_table()
+    write_iceberg_snapshot(lake, str(BUILDINGS), table, mode="create")
+    before = _snapshots(lake, table)
+
+    with pytest.raises(RuntimeError, match="injected"):
+        write_iceberg_snapshot(_FailingInsert(lake), str(BUILDINGS), table, mode="replace")
+
+    assert _snapshots(lake, table) == before
+    assert _count(lake, table) == _input_rows()
+
+
+@pytest.mark.parametrize("mode", ["create", "append", "replace"])
+def test_an_open_transaction_is_refused_and_keeps_the_callers_work(lake, mode):
+    table = _new_table()
+    if mode != "create":
+        write_iceberg_snapshot(lake, str(BUILDINGS), table, mode="create")
+    lake.execute("CREATE TABLE memory.main.caller_work (i INTEGER)")
+    try:
+        lake.execute("BEGIN TRANSACTION")
+        lake.execute("INSERT INTO memory.main.caller_work VALUES (1)")
+
+        with pytest.raises(GeoParquetError, match="open transaction"):
+            write_iceberg_snapshot(lake, str(BUILDINGS), table, mode=mode)
+
+        lake.execute("COMMIT")
+        assert fetch_one(lake.execute("SELECT count(*) FROM memory.main.caller_work"))[0] == 1
+    finally:
+        lake.execute("DROP TABLE IF EXISTS memory.main.caller_work")
+
+
+def test_a_glob_of_files_in_different_crs_is_refused(lake, stand_in, tmp_path):
+    """DuckDB types the column from the first file, so only a check of every file sees this."""
+    lake.execute(
+        "COPY (SELECT wkt, ST_GeomFromText('POINT(1 1)') AS geometry "
+        f"FROM '{SRID_INPUT.as_posix()}') TO '{(tmp_path / 'a.parquet').as_posix()}' "
+        "(FORMAT PARQUET)"
+    )
+    (tmp_path / "b.parquet").write_bytes(SRID_INPUT.read_bytes())
+    table = _new_table()
+
+    with pytest.raises(GeoParquetError, match=r"(?s)b\.parquet.*EPSG:5070"):
+        write_iceberg_snapshot(lake, f"{tmp_path.as_posix()}/*.parquet", table, mode="create")
+
+    assert not _committed(stand_in, table)
+
+
+def _write_columns(lake, path: Path, select: str) -> Path:
+    lake.execute(
+        f"COPY (SELECT {select}, geometry FROM '{BUILDINGS.as_posix()}') "
+        f"TO '{path.as_posix()}' (FORMAT PARQUET)"
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("appended", "column"),
+    [
+        ("1.9::DOUBLE AS n", "n"),  # stored as 2
+        ("'7' AS n", "n"),  # stored as 7
+        ("1::INTEGER AS other", "n"),  # n filled with NULL
+    ],
+    ids=["double-into-integer", "string-into-integer", "missing-column"],
+)
+def test_an_append_that_does_not_match_the_table_is_refused(lake, tmp_path, appended, column):
+    table = _new_table()
+    created = _write_columns(lake, tmp_path / "created.parquet", "1::INTEGER AS n")
+    write_iceberg_snapshot(lake, str(created), table, mode="create")
+    before = _snapshots(lake, table)
+    other = _write_columns(lake, tmp_path / "other.parquet", appended)
+
+    with pytest.raises(GeoParquetError, match=rf"(?s){re.escape(table)}.*column {column}"):
+        write_iceberg_snapshot(lake, str(other), table, mode="append")
+
+    assert _snapshots(lake, table) == before
+
+
+def test_an_append_of_the_create_input_passes_the_column_check(lake, tmp_path):
+    source = _write_columns(
+        lake,
+        tmp_path / "typed.parquet",
+        "1::INTEGER AS a, 2::BIGINT AS b, 1.5::FLOAT AS c, 2.5::DOUBLE AS d, "
+        "2.25::DECIMAL(9, 2) AS e, TIMESTAMP '2026-01-01' AS f, DATE '2026-01-01' AS g, "
+        "true AS h, [1, 2] AS i, {'x': 1} AS j",
+    )
+    table = _new_table()
+    write_iceberg_snapshot(lake, str(source), table, mode="create")
+
+    write_iceberg_snapshot(lake, str(source), table, mode="append")
+
+    assert _count(lake, table) == 2 * _input_rows()
+
+
+@pytest.mark.parametrize("narrow", ["TINYINT", "SMALLINT", "UTINYINT", "USMALLINT"])
+def test_an_append_of_a_narrower_integer_is_kept_exactly(lake, tmp_path, narrow):
+    """A widening cast loses nothing, so the check lets it through."""
+    table = _new_table()
+    created = _write_columns(lake, tmp_path / "created.parquet", "1::INTEGER AS n")
+    write_iceberg_snapshot(lake, str(created), table, mode="create")
+    narrower = _write_columns(lake, tmp_path / "narrow.parquet", f"100::{narrow} AS n")
+
+    write_iceberg_snapshot(lake, str(narrower), table, mode="append")
+
+    assert fetch_one(lake.execute(f"SELECT max(n) FROM {_sql(table)}"))[0] == 100
+
+
+def test_the_catalog_name_matches_without_regard_to_case(lake):
+    """DuckDB resolves ``LAKE`` to the catalog attached as ``lake``."""
+    table = _new_table()
+    write_iceberg_snapshot(lake, str(BUILDINGS), table, mode="create")
+
+    appended = write_iceberg_snapshot(
+        lake, str(BUILDINGS), table.replace("lake.", "LAKE.", 1), mode="append"
+    )
+
+    assert len(appended) == 1
