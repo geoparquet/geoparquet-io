@@ -586,8 +586,10 @@ def _refuse_a_type_iceberg_cannot_hold(
         ) from exc
     raise GeoParquetError(
         f"{refusal}first, for example:\n"
-        f"  gpio extract <input> without.parquet --exclude-cols {shlex.quote(','.join(columns))}\n"
-        "then convert without.parquet instead."
+        f"  gpio extract {shlex.quote(input_path)} without.parquet "
+        f"--exclude-cols {shlex.quote(','.join(columns))}\n"
+        "then convert without.parquet instead. DuckDB reports one refused type at a time, "
+        "so another column can still hold a type that Iceberg refuses."
     ) from exc
 
 
@@ -782,7 +784,7 @@ def write_iceberg_table(
                     con.execute(copy_sql)
             except Exception as exc:
                 # Raised inside the scope, so an overwrite caller's previous
-                # table is put back. A failed COPY leaves nothing on a new path.
+                # table is put back. A type refusal comes before any file is written.
                 _refuse_a_type_iceberg_cannot_hold(exc, input_path, described)
                 raise
             finally:

@@ -2075,7 +2075,7 @@ def test_a_column_the_exclude_list_cannot_name_gets_no_exclude_command(unspellab
         iceberg_module._refuse_a_type_iceberg_cannot_hold(error, "in.parquet", described)
     message = str(caught.value)
     assert f"columns span, {unspellable} hold INTERVAL" in message
-    assert "gpio extract <input>" not in message  # no command that drops the wrong columns
+    assert "without.parquet" not in message  # no command that drops the wrong columns
     assert "Rename the column" in message
 
 
@@ -2091,6 +2091,7 @@ def test_columns_holding_names_each_column_that_carries_the_type():
         ("clock", "STRUCT(t TIME WITH TIME ZONE)"),
         ("ns_named", "STRUCT(TIME_NS BIGINT)"),  # DuckDB prints this field name unquoted
         ("ns", "STRUCT(t TIME_NS)"),
+        ("tricky", 'STRUCT("INTERVAL)" INTEGER)'),  # a type position inside a quoted name
     ]
     assert iceberg_module._columns_holding(described, "INTERVAL") == ["span", "spans", "keyed"]
     assert iceberg_module._columns_holding(described, "TIME WITH TIME ZONE") == ["clock"]
@@ -2102,7 +2103,11 @@ def test_columns_holding_names_each_column_that_carries_the_type():
     with pytest.raises(GeoParquetError) as caught:
         iceberg_module._refuse_a_type_iceberg_cannot_hold(error, "in.parquet", described)
     assert "columns span, spans, keyed, wait time hold INTERVAL" in str(caught.value)
-    assert "--exclude-cols 'span,spans,keyed,wait time'" in str(caught.value)
+    assert (
+        "gpio extract in.parquet without.parquet --exclude-cols 'span,spans,keyed,wait time'"
+        in str(caught.value)
+    )
+    assert "one refused type at a time" in str(caught.value)
     with pytest.raises(GeoParquetError, match="a column holds JSON") as caught:
         iceberg_module._refuse_a_type_iceberg_cannot_hold(
             RuntimeError("Invalid type Error: Type JSON is not a valid Iceberg Type"),
