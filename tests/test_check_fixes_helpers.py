@@ -10,7 +10,6 @@ from geoparquet_io.core.check_fixes import (
     _apply_bbox_metadata_fix,
 )
 from tests.fix_output_oracle import (
-    PLACES_V11_FIXTURE_BASELINE,
     assert_buildings_output_is_sound,
     assert_places_output_is_sound,
 )
@@ -182,12 +181,7 @@ class TestFixBboxAll:
         )
 
         assert fix_result["success"] is True
-        assert_places_output_is_sound(
-            output_file,
-            version="1.1",
-            covering=True,
-            known_spec_failures=PLACES_V11_FIXTURE_BASELINE,
-        )
+        assert_places_output_is_sound(output_file, version="1.1", covering=True)
 
     def test_both_fixes(self, buildings_test_file, temp_output_dir):
         """Test fixing both column and metadata."""
