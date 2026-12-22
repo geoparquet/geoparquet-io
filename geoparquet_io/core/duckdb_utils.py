@@ -1771,6 +1771,20 @@ _HTTPFS_AWS_ENV = {
 }
 
 
+def _httpfs_loaded(state) -> bool:
+    """Whether the shared database has httpfs, loaded by gpio or autoloaded by DuckDB.
+
+    An ``s3://`` read or a ``SET s3_*`` autoloads it without passing through
+    :func:`_ensure_shared_extension`. httpfs registers the ``s3`` secret type,
+    and unlike ``duckdb_extensions()`` this query reads no extension folder.
+    """
+    return "httpfs" in state.loaded or bool(
+        fetch_one(
+            state.root.execute("SELECT count(*) FROM duckdb_secret_types() WHERE type = 's3'")
+        )[0]
+    )
+
+
 def _sync_aws_environment(root) -> None:
     """Bring the AWS settings of the shared database up to date with ``os.environ``.
 
@@ -1969,7 +1983,7 @@ def _open_shared_cursor(load_spatial, load_httpfs):
             _ensure_shared_extension(state, "spatial")
         if load_httpfs:
             _ensure_shared_extension(state, "httpfs")
-        if "httpfs" in state.loaded:
+        if _httpfs_loaded(state):
             _sync_aws_environment(state.root)
         con = state.root.cursor()
         _shared_cursors[con] = state.root

@@ -449,16 +449,20 @@ def fresh_factory():
 
 
 @pytest.mark.usefixtures("fake_aws_files")
+@pytest.mark.parametrize("load_httpfs", [True, None], ids=["loaded", "autoloaded"])
 def test_new_connection_signs_with_the_current_env_keys(
-    fresh_factory, fake_s3_endpoint, monkeypatch
+    load_httpfs, fresh_factory, fake_s3_endpoint, monkeypatch
 ):
-    """httpfs copies AWS_* once, at LOAD. A later connection must not reuse that copy (#1517)."""
+    """httpfs copies AWS_* once, at LOAD. A later connection must not reuse that copy (#1517).
+
+    Without ``load_httpfs``, DuckDB autoloads httpfs at the first ``s3_*`` setting.
+    """
     endpoint, seen = fake_s3_endpoint
 
     def signature():
         seen.clear()
         with s3_config_scope({"s3_endpoint": endpoint, "s3_use_ssl": False}):
-            con = fresh_factory(load_spatial=False, load_httpfs=True)
+            con = fresh_factory(load_spatial=False, load_httpfs=load_httpfs)
         try:
             _read_s3(con)
         finally:
