@@ -153,6 +153,42 @@ def test_the_table_opens_from_its_version_hint(tmp_path):
     assert geometry_type.startswith("GEOMETRY")
 
 
+def test_the_crs_check_runs_before_the_hint_rename(tmp_path, monkeypatch):
+    """A failed rename must not skip the CRS refusal."""
+    calls = []
+    monkeypatch.setattr(
+        iceberg_module, "_require_the_crs_was_carried", lambda *args: calls.append("crs")
+    )
+    monkeypatch.setattr(
+        iceberg_module, "_name_the_metadata_for_hint_readers", lambda *args: calls.append("hint")
+    )
+    with pretend_duckdb_version("2.0.0"):
+        write_iceberg_table(str(PLACES_PARQUET), str(tmp_path / "table"))
+
+    assert calls == ["crs", "hint"]
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_failed_hint_rename_leaves_the_path_as_it_was(tmp_path, monkeypatch, overwrite):
+    """A new path stays empty, and an overwrite keeps the previous table."""
+    output_dir = tmp_path / "table"
+    with pretend_duckdb_version("2.0.0"):
+        if overwrite:
+            write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
+        previous = sorted(p.relative_to(output_dir) for p in output_dir.rglob("*"))
+
+        def failing_rename(output_dir):
+            raise PermissionError("held by a scanner")
+
+        monkeypatch.setattr(iceberg_module, "_name_the_metadata_for_hint_readers", failing_rename)
+        with pytest.raises(PermissionError):
+            write_iceberg_table(str(PLACES_PARQUET), str(output_dir), overwrite=overwrite)
+
+    assert output_dir.exists() is overwrite
+    if overwrite:
+        assert sorted(p.relative_to(output_dir) for p in output_dir.rglob("*")) == previous
+
+
 # ---------------------------------------------------------------------------
 # Manifest-reading helpers (test-only: production code never decodes Avro)
 # ---------------------------------------------------------------------------

@@ -679,11 +679,16 @@ def write_iceberg_table(
                 # staging directory. Closing a cursor twice is a no-op, so
                 # the outer `finally` stays the one guaranteed close.
                 con.close()
-            _name_the_metadata_for_hint_readers(output_dir)
-            # Inside the block on purpose: this is the last thing that can
-            # refuse, and raising here is what puts an overwrite caller's
-            # previous table back.
+            # Inside the block on purpose: raising here is what puts an
+            # overwrite caller's previous table back. The CRS check runs first,
+            # so a failed rename cannot skip it.
             _require_the_crs_was_carried(input_path, geometry_column, output_dir)
+            try:
+                _name_the_metadata_for_hint_readers(output_dir)
+            except BaseException:
+                # Leave no half-renamed table behind, as the CRS refusal leaves none.
+                shutil.rmtree(output_dir, ignore_errors=True)
+                raise
     finally:
         con.close()
 

@@ -352,7 +352,7 @@ Iceberg v3 table: a self-contained `OUTPUT_DIR` (`data/` + `metadata/`) that
 any Iceberg reader can open directly -- no catalog service involved. The
 metadata file is `metadata/v1.metadata.json`, and `metadata/version-hint.text`
 holds `1`: the Hadoop table convention, so a reader that follows the hint
-(DuckDB's `iceberg_scan('<dir>')`, Iceberg Java's `HadoopTables`, icebird)
+(DuckDB's `iceberg_scan('<dir>')` and icebird, for example)
 opens the table by its folder alone.
 
 !!! warning "Requires DuckDB >= 2.0"

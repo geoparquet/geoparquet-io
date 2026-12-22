@@ -243,7 +243,9 @@
 # also runs on the duckdb 1.5.x leg.
 # +1 (version hint review): a failed hint write leaves the hint naming a
 # metadata file that exists.
-max_collected = 15185
+# +3 (version hint review): the CRS check runs before the rename, and a failed
+# rename leaves a new path empty and an overwritten table as it was.
+max_collected = 15188
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
