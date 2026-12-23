@@ -1855,6 +1855,13 @@ def _declares_a_bbox_covering(geo_meta: dict) -> bool:
     return _declares_a_covering(geo_meta, "bbox")
 
 
+def _ordered_column_entry(entry: dict) -> dict:
+    """Sort JSON field names; keep legacy Python mappings with non-string keys untouched."""
+    if all(isinstance(key, str) for key in entry):
+        return dict(sorted(entry.items()))
+    return entry
+
+
 def compose_geo_block(source: GeoBlockSource, options: GeoBlockOptions) -> dict:
     """Compose the ``geo`` block a write declares. The only composer (#1367 concept 4).
 
@@ -1969,7 +1976,14 @@ def compose_geo_block(source: GeoBlockSource, options: GeoBlockOptions) -> dict:
         geo_meta, col_meta, options.covering, view, version, provenance, options.verbose
     )
     # Steps 10-13.
-    return _covering_gates(geo_meta, view, version, options.verbose)
+    block = _covering_gates(geo_meta, view, version, options.verbose)
+    # A carried declaration may precede newly measured bbox/type fields, even
+    # when another path declares the same keys in reverse order. Normalize only
+    # the geometry entry, not geometry column order or nested CRS documents.
+    block["columns"] = {
+        name: _ordered_column_entry(entry) for name, entry in block["columns"].items()
+    }
+    return block
 
 
 def geoarrow_geometry_types(encoding: str, arrow_type) -> list[str]:
