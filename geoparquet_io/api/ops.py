@@ -3083,6 +3083,7 @@ def create_pmtiles_pyramid(
     input_path: str | Path,
     output_path: str | Path,
     *,
+    backend: str = "tylertoo",
     levels: str | list[int | str] | None = None,
     bands: str | None = None,
     max_tile_kb: int = 500,
@@ -3102,17 +3103,17 @@ def create_pmtiles_pyramid(
     Create a banded multi-level PMTiles pyramid from an aggregate file.
 
     Detects the aggregate's scheme (a5/h3/admin) and base level, assigns each
-    level a zoom band that fits the tile budget, runs tippecanoe once per band,
-    and merges everything into one archive with tile-join. Existing overview
-    siblings (from `gpio process overview` / `ops.create_overviews`) are
-    reused; missing levels are built automatically. Bands are recorded in the
-    PMTiles metadata under ``gpio:pyramid``.
-
-    Requires tippecanoe and tile-join (ships with tippecanoe) in PATH.
+    level a zoom band that fits the tile budget, and tiles every cell of each
+    level into one archive. Existing overview siblings (from `gpio process
+    overview` / `ops.create_overviews`) are reused; missing levels are built
+    automatically. Bands are recorded in the PMTiles metadata under
+    ``gpio:pyramid``.
 
     Args:
         input_path: Path to a `gpio process aggregate` output (GeoParquet)
         output_path: Path for the output PMTiles archive
+        backend: "tylertoo" (default), or "tippecanoe" for the previous output;
+            that one needs tippecanoe and tile-join in PATH
         levels: Explicit overview levels (comma string or list; admin:
             "country"). Default: auto-select against max_tile_kb
         bands: Explicit zoom bands as level:minzoom pairs, e.g. "5:0,8:6,10:9".
@@ -3127,7 +3128,8 @@ def create_pmtiles_pyramid(
         features_source: GeoParquet source for the features band
         features_min_zoom: First zoom of the features band (default: base
             band max zoom + 1)
-        max_zoom: Max zoom of the base aggregate band
+        max_zoom: Max zoom of the base aggregate band (tylertoo: 14 unless a
+            features band sets it; tippecanoe: auto-detected)
         attribution: Attribution HTML for the tiles
         force: Overwrite the output archive if it exists
         verbose: Enable verbose output
@@ -3137,9 +3139,9 @@ def create_pmtiles_pyramid(
             rollups (e.g. "2GB"); default: half the memory ceiling (#1191)
 
     Raises:
-        TippecanoeNotFoundError: If tippecanoe is not in PATH
-        TileJoinNotFoundError: If tile-join is not in PATH
-        RuntimeError: If a tippecanoe or tile-join run fails
+        TippecanoeNotFoundError: If backend is tippecanoe and it is not in PATH
+        TileJoinNotFoundError: If backend is tippecanoe and tile-join is not in PATH
+        RuntimeError: If a tiler or tile-join run fails
 
     Example:
         >>> from geoparquet_io.api import ops
@@ -3160,28 +3162,32 @@ def create_pmtiles_pyramid(
     features_source = _opt_path_str(features_source)
     temporary_directory = _opt_path_str(temporary_directory)
 
+    from geoparquet_io.core.duckdb_utils import get_active_s3_config, s3_config_scope
     from geoparquet_io.core.pmtiles_pyramid import (
         create_pmtiles_pyramid as _create_pmtiles_pyramid,
     )
+    from geoparquet_io.core.remote import resolve_s3_config
 
-    _create_pmtiles_pyramid(
-        input_path,
-        output_path,
-        levels=levels,
-        bands=bands,
-        max_tile_kb=max_tile_kb,
-        bytes_per_cell=bytes_per_cell,
-        layer_mode=layer_mode,
-        include_features=include_features,
-        features_source=features_source,
-        features_min_zoom=features_min_zoom,
-        max_zoom=max_zoom,
-        attribution=attribution,
-        force=force,
-        verbose=verbose,
-        temporary_directory=temporary_directory,
-        memory_limit=memory_limit,
-    )
+    with s3_config_scope({**resolve_s3_config(), **get_active_s3_config()}):
+        _create_pmtiles_pyramid(
+            input_path,
+            output_path,
+            backend=backend,
+            levels=levels,
+            bands=bands,
+            max_tile_kb=max_tile_kb,
+            bytes_per_cell=bytes_per_cell,
+            layer_mode=layer_mode,
+            include_features=include_features,
+            features_source=features_source,
+            features_min_zoom=features_min_zoom,
+            max_zoom=max_zoom,
+            attribution=attribution,
+            force=force,
+            verbose=verbose,
+            temporary_directory=temporary_directory,
+            memory_limit=memory_limit,
+        )
 
 
 def simplify(

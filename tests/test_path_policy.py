@@ -237,8 +237,7 @@ def test_the_tile_switch_gets_past_the_overwrite_check(command, tmp_path, monkey
     out = tmp_path / "existing.pmtiles"
     out.write_bytes(b"precious")
 
-    backend = ["--backend", "tippecanoe"] if command == "pmtiles create" else []
-    result = _run(*build(PLACES, out), switch, *backend)
+    result = _run(*build(PLACES, out), switch, "--backend", "tippecanoe")
 
     assert "already exists" not in result.output, _explain(result)
     assert "tippecanoe" in result.output.lower(), _explain(result)

@@ -4,7 +4,7 @@
 describes exactly that shape in a single file -- levels are additional **rows**
 tagged by a ``level`` column rather than parallel columns -- and
 ``tylertoo export-pmtiles`` tiles such a file directly, reading the levels as
-written. Emitting it here removes the per-level tippecanoe run and the
+written. Emitting it here removes the tiler run per level and the
 hand-pinned zoom bands from the caller.
 
 The contract implemented is OVERVIEWS_SPEC (tylertoo, ``context/OVERVIEWS_SPEC.md``):

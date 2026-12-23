@@ -35,7 +35,6 @@ from tests.e2e.journey_support import (
     leaf_files,
     q,
     requires_gpio,
-    requires_tippecanoe,
     rows,
     run_gpio,
     run_pipeline,
@@ -265,7 +264,6 @@ def test_journey_05_reproject_crs_metadata(tmp_path):
 # ---------------------------------------------------------------------------
 # Journey 6 -- aggregate, overview, PMTiles pyramid (budget 20s, fast)
 # ---------------------------------------------------------------------------
-@requires_tippecanoe
 def test_journey_06_aggregate_overview_pyramid(tmp_path):
     """process aggregate h3 -> process overview -> pmtiles pyramid; header sanity."""
     cells = tmp_path / "cells.parquet"

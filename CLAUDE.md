@@ -148,7 +148,7 @@ geoparquet_io/
 | `parquet_writer.py` | The write facade: the decisions every gpio write shares, owned in one place. |
 | `pmtiles.py` | PMTiles generation with tylertoo or the optional tippecanoe subprocess. |
 | `pmtiles_chunks.py` | Chunked tiling: split a large file into a centroid grid, tile each part, join. |
-| `pmtiles_pyramid.py` | PMTiles pyramid generation: banded multi-level archives via tile-join. |
+| `pmtiles_pyramid.py` | PMTiles pyramid generation: banded multi-level PMTiles archives. |
 | `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading (#1310). |
 | `remote.py` | Remote URL handling for S3, GCS, Azure, and HTTP/HTTPS. |
 | `reproject.py` | Core reprojection logic for GeoParquet files. |

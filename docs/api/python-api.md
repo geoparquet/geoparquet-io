@@ -1890,15 +1890,16 @@ native controls unchanged. Empty input errors with tylertoo. See the
 for mappings, staging and output differences, and
 [tylertoo issues](https://github.com/geoparquet-io/tylertoo/issues) for tiler problems.
 
-#### `create_pmtiles_pyramid(output, levels=None, bands=None, max_tile_kb=500, layer_mode='grouped', ...)`
+#### `create_pmtiles_pyramid(output, backend='tylertoo', levels=None, bands=None, max_tile_kb=500, layer_mode='grouped', ...)`
 
-Build a zoom-banded PMTiles pyramid from an aggregate table (tippecanoe and
-tile-join). Takes the options of `ops.create_pmtiles_pyramid`. Read from the
-aggregate file, it reuses that file's overview siblings; missing levels are
-built in the run's scratch.
+Build a zoom-banded PMTiles pyramid from an aggregate table. Takes the options of
+`ops.create_pmtiles_pyramid`. Read from the aggregate file, it reuses that file's
+overview siblings; missing levels are built in the run's scratch. tylertoo ends the
+base band at zoom 14 unless `max_zoom` is given; `backend="tippecanoe"` keeps the
+previous output and needs tippecanoe and tile-join.
 
 ```python
-gpio.read('cells.parquet').create_pmtiles_pyramid('cells.pmtiles')
+gpio.read('cells.parquet').create_pmtiles_pyramid('cells.pmtiles', max_zoom=10)
 ```
 
 ## Converting Other Formats
@@ -2226,7 +2227,7 @@ The return value is a dict with `processed`, `skipped`, `errors`, `candidates`
 | `ops.create_overviews(input_parquet, levels=None, max_tile_kb=500, bytes_per_cell=None, cell_column=None, scheme=None, output_dir=None, force=False, ...)` | Build coarser overview levels from an aggregate file; an unset ZSTD level resolves to the process default 9 |
 | `ops.create_overview_file(input_parquet, overview_out, levels=None, cell_detail=None, explicit_gsd=None, output_dir=None, force=False, ...)` | Assemble the overview ladder into one levelled GeoParquet (tylertoo overviews format) |
 | `ops.create_pmtiles(input_path, output_path, backend="tylertoo", tylertoo_args=None, layer=None, min_zoom=None, max_zoom=None, bbox=None, where=None, include_cols=None, chunks=None, temporary_directory=None, ...)` | Tile GeoParquet with bundled tylertoo; select `backend="tippecanoe"` for legacy defaults and `chunks` (also needs tile-join) |
-| `ops.create_pmtiles_pyramid(input_path, output_path, levels=None, max_tile_kb=500, layer_mode='grouped', include_features=False, features_source=None, max_zoom=None, temporary_directory=None, memory_limit=None, ...)` | Build a zoom-banded multi-level PMTiles archive from an aggregate file (requires tippecanoe + tile-join) |
+| `ops.create_pmtiles_pyramid(input_path, output_path, backend="tylertoo", levels=None, max_tile_kb=500, layer_mode='grouped', include_features=False, features_source=None, max_zoom=None, temporary_directory=None, memory_limit=None, ...)` | Build a zoom-banded multi-level PMTiles archive from an aggregate file |
 | `ops.partition_by_h3(table, output_dir, resolution=None, auto=False, target_rows=100000, max_partitions=10000, compression='ZSTD', hive=False, keep_h3_column=None, overwrite=False, geometry_column=None)` | Partition into a directory by H3 cell |
 | `ops.partition_by_a5(table, output_dir, resolution=None, auto=False, target_rows=100000, max_partitions=10000, compression='ZSTD', hive=False, keep_a5_column=None, overwrite=False, geometry_column=None)` | Partition into a directory by A5 cell |
 | `ops.partition_by_s2(table, output_dir, level=None, auto=False, target_rows=100000, max_partitions=10000, compression='ZSTD', hive=False, keep_s2_column=None, overwrite=False, geometry_column=None)` | Partition into a directory by S2 cell |

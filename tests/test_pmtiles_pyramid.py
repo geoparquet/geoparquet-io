@@ -242,7 +242,7 @@ def fake_tools(monkeypatch):
     monkeypatch.setattr(pp, "_check_tile_join", lambda: True)
 
     def fake_tiles(input_path, output_path, **kwargs):
-        assert kwargs["backend"] == "tippecanoe"  # the default tiler writes no pyramid bands yet
+        assert kwargs["backend"] == "tippecanoe"  # these tests pin the tippecanoe path
         calls["tiles"].append({"input": input_path, "output": output_path, **kwargs})
         _Path(output_path).write_bytes(b"fake pmtiles")
 
@@ -260,7 +260,7 @@ def fake_tools(monkeypatch):
 # (400 KB) but 3 region cells do not (600 KB); at z1 the worst region tile
 # holds the 2 US regions (400 KB) so the base fits => country [0,0], region
 # [1, None]. Deterministic for the fixture's geography.
-_BAND_FORCING = {"bytes_per_cell": 200000.0, "max_zoom": 6}
+_BAND_FORCING = {"backend": "tippecanoe", "bytes_per_cell": 200000.0, "max_zoom": 6}
 
 
 @pytest.mark.usefixtures("fake_country_cache")
@@ -337,7 +337,10 @@ class TestOrchestration:
 
         with pytest.raises(InvalidParameterError, match="not a directory"):
             pp.create_pmtiles_pyramid(
-                str(src), str(tmp_path / "out.pmtiles"), temporary_directory=str(tmp_path / "nope")
+                str(src),
+                str(tmp_path / "out.pmtiles"),
+                backend="tippecanoe",
+                temporary_directory=str(tmp_path / "nope"),
             )
         assert probed == []
 
@@ -489,6 +492,7 @@ class TestOrchestration:
         create_pmtiles_pyramid(
             str(src),
             str(out),
+            backend="tippecanoe",
             bytes_per_cell=1e9,  # nothing fits: coarse band stretches to the cap
             include_features=True,
             features_source=str(features),
@@ -561,7 +565,7 @@ class TestPreflightAndErrors:
         from geoparquet_io.core.pmtiles import TippecanoeNotFoundError
 
         with pytest.raises(TippecanoeNotFoundError):
-            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles")
+            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles", backend="tippecanoe")
 
     def test_missing_tile_join(self, monkeypatch):
         import geoparquet_io.core.pmtiles_pyramid as pp
@@ -569,9 +573,10 @@ class TestPreflightAndErrors:
         monkeypatch.setattr(pp, "_check_tippecanoe", lambda: True)
         monkeypatch.setattr(pp, "_check_tile_join", lambda: False)
         with pytest.raises(TileJoinNotFoundError):
-            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles")
+            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles", backend="tippecanoe")
 
-    def test_aggregate_without_geometry_errors(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+    def test_aggregate_without_geometry_errors(self, tmp_path, monkeypatch, backend):
         import duckdb
 
         import geoparquet_io.core.pmtiles_pyramid as pp
@@ -582,8 +587,8 @@ class TestPreflightAndErrors:
         con = duckdb.connect()
         con.execute(f"COPY (SELECT 'US-CA' AS admin_code, 1 AS count) TO '{src}' (FORMAT PARQUET)")
         con.close()
-        with pytest.raises(InvalidParameterError, match="geometry"):
-            pp.create_pmtiles_pyramid(str(src), str(tmp_path / "o.pmtiles"))
+        with pytest.raises(InvalidParameterError, match="with --out-geometry"):
+            pp.create_pmtiles_pyramid(str(src), str(tmp_path / "o.pmtiles"), backend=backend)
 
 
 class TestRunTileJoin:
@@ -797,7 +802,7 @@ class TestApiAndCliWrappers:
 
 
 # ---------------------------------------------------------------------------
-# Integration (tippecanoe + tile-join + DuckDB community extensions)
+# Integration (real tilers + DuckDB community extensions)
 # ---------------------------------------------------------------------------
 
 _POINTS = [
@@ -840,17 +845,28 @@ def _read_pyramid_metadata(path):
     return reader.header(), reader.metadata()
 
 
-integration = pytest.mark.skipif(
-    not (has_gpio() and has_tippecanoe() and has_tile_join()),
-    reason="requires gpio, tippecanoe, and tile-join on PATH",
+either_backend = pytest.mark.parametrize(
+    "backend",
+    [
+        "tylertoo",
+        pytest.param(
+            "tippecanoe",
+            marks=[
+                skip_windows,
+                pytest.mark.skipif(
+                    not (has_gpio() and has_tippecanoe() and has_tile_join()),
+                    reason="requires gpio, tippecanoe, and tile-join on PATH",
+                ),
+            ],
+        ),
+    ],
 )
 
 
-@skip_windows
-@integration
+@either_backend
 @pytest.mark.slow
 @pytest.mark.network
-def test_pyramid_end_to_end_grouped(tmp_path):
+def test_pyramid_end_to_end_grouped(tmp_path, backend):
     """Aggregate -> pyramid: bands are pinned, joined, and recorded in metadata."""
     from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
     from geoparquet_io.core.process.aggregate.by_a5 import aggregate_by_a5
@@ -866,6 +882,7 @@ def test_pyramid_end_to_end_grouped(tmp_path):
     create_pmtiles_pyramid(
         str(cells),
         str(out),
+        backend=backend,
         levels=[5],
         bytes_per_cell=1e9,
         max_zoom=3,
@@ -886,11 +903,10 @@ def test_pyramid_end_to_end_grouped(tmp_path):
     assert all(band["layer"] == "aggregate" for band in pyramid["bands"])
 
 
-@skip_windows
-@integration
+@either_backend
 @pytest.mark.slow
 @pytest.mark.network
-def test_pyramid_per_level_with_features(tmp_path):
+def test_pyramid_per_level_with_features(tmp_path, backend):
     from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
     from geoparquet_io.core.process.aggregate.by_a5 import aggregate_by_a5
 
@@ -903,6 +919,7 @@ def test_pyramid_per_level_with_features(tmp_path):
     create_pmtiles_pyramid(
         str(cells),
         str(out),
+        backend=backend,
         levels=[5],
         bytes_per_cell=1e9,
         max_zoom=3,
@@ -969,6 +986,8 @@ class TestPyramidMemoryLimit:
                 "pyramid",
                 str(src),
                 str(tmp_path / "out.pmtiles"),
+                "--backend",
+                "tippecanoe",
                 "--bytes-per-cell",
                 "200000",
                 "--max-zoom",

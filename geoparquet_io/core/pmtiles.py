@@ -48,7 +48,7 @@ class TippecanoeNotFoundError(Exception):
             "  macOS:  brew install tippecanoe\n"
             "  Ubuntu: sudo apt install tippecanoe\n"
             "  Source: https://github.com/felt/tippecanoe#installation\n\n"
-            "'gpio pmtiles create' needs it only for the tippecanoe backend: drop "
+            "gpio needs it only for the tippecanoe backend: drop "
             "--backend tippecanoe to use the bundled tylertoo tiler."
         )
 
@@ -704,6 +704,96 @@ def _run_file_commands(
             _terminate_processes(processes)
 
 
+def _tylertoo_source(
+    input_path: str,
+    staged: str,
+    env: dict[str, str],
+    *,
+    bbox: str | None = None,
+    where: str | None = None,
+    include_cols: str | None = None,
+    src_crs: str | None = None,
+    profile: str | None = None,
+    verbose: bool = False,
+) -> tuple[str, dict[str, str]]:
+    """What tylertoo should read for ``input_path``: itself, or a lon/lat copy at ``staged``.
+
+    Also returns the path names a message must show in place of the staged ones.
+    """
+    from geoparquet_io.core.crs_utils import source_crs_string
+
+    if is_levelled_overview(get_kv_metadata(input_path)):
+        raise InvalidParameterError(
+            "input_path", "Levelled overviews must be tiled with `tylertoo export-pmtiles`"
+        )
+    declared_crs = source_crs_string(input_path, verbose=verbose) if src_crs is None else None
+    # tylertoo does not read hive keys as columns; DuckDB does, for one file in
+    # a `key=value` directory too.
+    hive = is_partition_path(input_path) or any(
+        "=" in part for part in Path(http_url_path(input_path)).parts[:-1]
+    )
+    source = input_path
+    names = {}
+    if src_crs or declared_crs or bbox or where or include_cols or hive:
+        source = staged
+        # The second covers a name tylertoo derives, as in its "gpio sort" hint.
+        # Not display_path, which shortens a deep path to one that does not exist.
+        shown = redact_credentials(input_path) if is_remote_url(input_path) else input_path
+        names = {
+            source: shown,
+            source.removesuffix(".parquet"): shown.removesuffix(".parquet"),
+        }
+        commands = _build_gpio_commands(
+            input_path,
+            bbox,
+            where,
+            include_cols,
+            6,
+            verbose,
+            profile,
+            src_crs or declared_crs,
+            parquet_output=source,
+            filter_first=declared_crs is not None,
+        )
+        # gpio's stderr is progress as much as warnings, so only --verbose shows it.
+        _run_file_commands(commands, env, info if verbose else None, {})
+    if declared_crs is None:
+        refuse_extent_outside_lonlat(
+            source,
+            resolve_geometry_column(source),
+            name=input_path,
+            remedy="tiled. If the coordinates are projected, name their CRS: `gpio pmtiles "
+            "create` and `gpio convert reproject` take --src-crs, for example "
+            "'--src-crs EPSG:3857'.",
+        )
+    return source, names
+
+
+def _run_tylertoo(
+    arguments: list[str],
+    building: str,
+    output_path: str,
+    env: dict[str, str],
+    names: dict[str, str],
+    chatty: bool,
+    on_warnings: Callable[[str], None] = warn,
+) -> None:
+    """Run one tylertoo command that must write ``building``, shown as ``output_path``."""
+    # -P: without it a tylertoo.py in the caller's directory would run instead.
+    _run_file_commands(
+        [[sys.executable, "-P", "-m", "tylertoo", *arguments]],
+        env,
+        info if chatty else on_warnings,
+        {**names, building: output_path},
+        live=chatty,
+    )
+    if not Path(building).exists():
+        raise RuntimeError(
+            f"tylertoo exited without writing {output_path}. Native options that only "
+            "print, such as --help, belong to `python -m tylertoo`."
+        )
+
+
 @uses_aws_profile
 def _create_with_tylertoo(
     input_path: str,
@@ -728,56 +818,26 @@ def _create_with_tylertoo(
 ) -> None:
     """Keep gpio's CRS/filter semantics, then let tylertoo own native tiling policy."""
     from geoparquet_io.core.aws_credentials import aws_profile_env
-    from geoparquet_io.core.crs_utils import source_crs_string
 
-    declared_crs = source_crs_string(input_path, verbose=verbose) if src_crs is None else None
-    # tylertoo does not read hive keys as columns; DuckDB does, for one file in
-    # a `key=value` directory too.
-    hive = is_partition_path(input_path) or any(
-        "=" in part for part in Path(http_url_path(input_path)).parts[:-1]
-    )
     with ExitStack() as stack:
         # Private, because a tiler stopped by a signal leaves its spill behind.
         private = stack.enter_context(scratch_dir(directory=scratch))
         env = aws_profile_env(profile, scratch_env(private))
-        source = input_path
-        names = {}
-        if src_crs or declared_crs or bbox or where or include_cols or hive:
-            source = str(Path(private) / "scratch.parquet")
-            # The second covers a name tylertoo derives, as in its "gpio sort" hint.
-            # Not display_path, which shortens a deep path to one that does not exist.
-            shown = redact_credentials(input_path) if is_remote_url(input_path) else input_path
-            names = {
-                source: shown,
-                source.removesuffix(".parquet"): shown.removesuffix(".parquet"),
-            }
-            commands = _build_gpio_commands(
-                input_path,
-                bbox,
-                where,
-                include_cols,
-                6,
-                verbose,
-                profile,
-                src_crs or declared_crs,
-                parquet_output=source,
-                filter_first=declared_crs is not None,
-            )
-            # gpio's stderr is progress as much as warnings, so only --verbose shows it.
-            _run_file_commands(commands, env, info if verbose else None, {})
-        if declared_crs is None:
-            refuse_extent_outside_lonlat(
-                source,
-                resolve_geometry_column(source),
-                name=input_path,
-                remedy="tiled. If the coordinates are projected, name their CRS with --src-crs, "
-                "for example '--src-crs EPSG:3857'.",
-            )
+        source, names = _tylertoo_source(
+            input_path,
+            str(Path(private) / "scratch.parquet"),
+            env,
+            bbox=bbox,
+            where=where,
+            include_cols=include_cols,
+            src_crs=src_crs,
+            profile=profile,
+            verbose=verbose,
+        )
         building = stack.enter_context(
             atomic_write(output_path, suffix=".pmtiles", reclaim_staging=True)
         )
-        # -P: without it a tylertoo.py in the caller's directory would run instead.
-        command = [sys.executable, "-P", "-m", "tylertoo", "tiles", source, building]
+        command = ["tiles", source, building]
         # One token per option: a value such as "-x" is not a flag of its own.
         command.append(f"--spill-dir={private}")
         stem = Path(output_path).stem
@@ -804,19 +864,8 @@ def _create_with_tylertoo(
             command.append(f"--name={stem}")
         if not given & {"-q", "--quiet", "-v", "--verbose"}:
             command.append("--verbose" if verbose else "--quiet")
-        chatty = verbose or given & {"-v", "--verbose"}
-        _run_file_commands(
-            [[*command, *native]],
-            env,
-            info if chatty else warn,
-            {**names, building: output_path},
-            live=bool(chatty),
-        )
-        if not Path(building).exists():
-            raise RuntimeError(
-                f"tylertoo exited without writing {output_path}. Native options that only "
-                "print, such as --help, belong to `python -m tylertoo tiles`."
-            )
+        chatty = bool(verbose or given & {"-v", "--verbose"})
+        _run_tylertoo([*command, *native], building, output_path, env, names, chatty)
 
 
 @uses_aws_profile
@@ -965,10 +1014,6 @@ def create_pmtiles_from_geoparquet(
         sweep_orphaned_staging_dirs(Path(output_path).resolve().parent)
 
     if backend == "tylertoo":
-        if is_levelled_overview(get_kv_metadata(input_path)):
-            raise InvalidParameterError(
-                "input_path", "Levelled overviews must be tiled with `tylertoo export-pmtiles`"
-            )
         if layer_by_column and cols and layer_by_column not in cols:
             cols.append(layer_by_column)
         _create_with_tylertoo(

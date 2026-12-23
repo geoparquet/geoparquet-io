@@ -1,29 +1,41 @@
-"""PMTiles pyramid generation: banded multi-level archives via tile-join.
+"""PMTiles pyramid generation: banded multi-level PMTiles archives.
 
-Builds one tippecanoe run per aggregate level, each pinned to the zoom band
-selected by the shared overview level-selection core, then merges the per-band
-archives into a single PMTiles file with ``tile-join`` and records the bands
-under a ``gpio:pyramid`` key in the archive's metadata JSON.
+Each aggregate level is pinned to the zoom band selected by the shared overview
+level-selection core. One ``tylertoo pyramid`` run builds all bands; the
+tippecanoe backend tiles each one and merges them with ``tile-join``. The bands
+are recorded under a ``gpio:pyramid`` key in the archive's metadata JSON.
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import suppress
 from pathlib import Path
 
 import pyarrow.parquet as pq
 
 from geoparquet_io.core.exceptions import InvalidParameterError
-from geoparquet_io.core.file_utils import atomic_write, handle_output_overwrite, scratch_dir
+from geoparquet_io.core.file_utils import (
+    atomic_write,
+    handle_output_overwrite,
+    scratch_dir,
+    sweep_orphaned_staging_dirs,
+)
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
+from geoparquet_io.core.geometry_detection import GeometryColumnNotFoundError
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import configure_verbose, debug, success, warn
 from geoparquet_io.core.pmtiles import (
     TippecanoeNotFoundError,
+    _attribution,
     _check_tippecanoe,
+    _refuse_writing_over_input,
+    _run_tylertoo,
+    _tylertoo_source,
     _validate_path,
     create_pmtiles_from_geoparquet,
     resolve_scratch_directory,
+    scratch_env,
 )
 from geoparquet_io.core.process.overview.detect import (
     ADMIN_SCHEME,
@@ -38,6 +50,7 @@ from geoparquet_io.core.process.overview.run import (
     parse_levels,
     plan_bands,
 )
+from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.tile_join import (
     TileJoinNotFoundError,
     _build_tile_join_command,
@@ -46,6 +59,8 @@ from geoparquet_io.core.tile_join import (
 )
 
 VALID_LAYER_MODES = ("single", "grouped", "per-level")
+# Top zoom when none is given: `pmtiles create`'s, as tylertoo does not guess one.
+_TYLERTOO_MAX_ZOOM = 14
 
 
 def _layer_name(layer_mode: str, scheme: str, level: int | str, stem: str) -> str:
@@ -210,6 +225,33 @@ def _resolve_band_sources(
     return sources
 
 
+def _band_source(
+    path: str, tmpdir: str, name: str, env: dict[str, str], verbose: bool
+) -> tuple[str, dict[str, str]]:
+    """``path`` as tylertoo should read it for one band, copied to ``tmpdir`` when it cannot."""
+    source, names = _tylertoo_source(
+        path,
+        os.path.join(tmpdir, f"{name}_band.parquet"),
+        env,
+        # A band spec cannot name the layer of a URL with a query, so copy that one.
+        where="true" if is_remote_url(path) and "?" in path else None,
+        verbose=verbose,
+    )
+    # Absolute, so that a file named like a tylertoo cell system ("h3=...") is still a path.
+    return source if is_remote_url(source) else os.path.abspath(source), names
+
+
+def _warn_about_bands(text: str) -> None:
+    """Show tylertoo's warnings, minus its advice to sort the cells.
+
+    That one is about tiles over a size cap, which a band does not have, and it
+    names overview files that are gone once the run ends.
+    """
+    lines = [line for line in text.splitlines() if "not sorted by location" not in line]
+    if lines:
+        warn("\n".join(lines))
+
+
 def _pyramid_metadata(
     info: AggregateInfo,
     bands: list[Band],
@@ -217,6 +259,7 @@ def _pyramid_metadata(
     layer_mode: str,
     stem: str,
     features_min_zoom: int | None,
+    features_max_zoom: int | None = None,
 ) -> dict:
     entries = []
     for band in bands:
@@ -235,7 +278,7 @@ def _pyramid_metadata(
                 "level": "features",
                 "layer": _feature_layer_name(layer_mode, stem),
                 "minzoom": features_min_zoom,
-                "maxzoom": None,
+                "maxzoom": features_max_zoom,
             }
         )
     return {"scheme": info.scheme, "bands": entries}
@@ -287,6 +330,7 @@ def create_pmtiles_pyramid(
     input_path: str,
     output_path: str,
     *,
+    backend: str = "tylertoo",
     levels: str | list[int | str] | None = None,
     bands: str | None = None,
     max_tile_kb: int = 500,
@@ -305,15 +349,17 @@ def create_pmtiles_pyramid(
     """Create a banded multi-level PMTiles archive from an aggregate file.
 
     Detects the aggregate's scheme and base level, selects zoom bands (shared
-    core with `gpio process overview`), runs tippecanoe once per level pinned
-    to its band, merges the results with tile-join, and records the bands in
-    the archive metadata under ``gpio:pyramid``. Existing overview siblings
+    core with `gpio process overview`), tiles every cell of each level for its
+    band, and records the bands in the archive metadata under
+    ``gpio:pyramid``. Existing overview siblings
     (``cells_r5.parquet``) are reused; missing levels are built into a temp
     directory.
 
     Args:
         input_path: Path to a `gpio process aggregate` output (GeoParquet).
         output_path: Path for the output PMTiles archive.
+        backend: ``tylertoo`` (default) or ``tippecanoe``, which also needs
+            tile-join and keeps its previous output.
         levels: Explicit overview levels (comma string or list); default
             auto-selects against ``max_tile_kb``.
         max_tile_kb: Tile-size budget in KB for band selection (default 500).
@@ -325,12 +371,13 @@ def create_pmtiles_pyramid(
         features_source: GeoParquet source for the features band.
         features_min_zoom: First zoom of the features band (default: base band
             max zoom + 1).
-        max_zoom: Max zoom of the base aggregate band (tippecanoe guesses when
-            omitted and no features band is requested).
+        max_zoom: Max zoom of the base aggregate band. When omitted and no
+            features band is requested, tylertoo uses 14 (or the band's min zoom
+            if higher) and tippecanoe guesses.
         attribution: Attribution HTML for the tiles.
         force: Overwrite the output archive if it exists.
         verbose: Enable verbose output.
-        temporary_directory: Scratch for this run -- tippecanoe's ``-t``, the
+        temporary_directory: Scratch for this run -- the tiler's own, the
             gpio children's temp files and the parent of the intermediate
             per-band archives (and of any overview levels built on the fly).
             Must exist; defaults to the OS temp directory (``TMPDIR``).
@@ -339,15 +386,19 @@ def create_pmtiles_pyramid(
             every gpio connection does.
         memory_limit: DuckDB memory limit for band planning and the overview
             rollups (e.g. ``"2GB"``); ``None`` takes gpio's default, half the
-            memory ceiling (#1191). The tippecanoe runs are separate processes
-            and are not bounded by it.
+            memory ceiling (#1191). The tiler is a separate process and is not
+            bounded by it.
 
     Raises:
-        TippecanoeNotFoundError: tippecanoe missing from PATH.
-        TileJoinNotFoundError: tile-join missing from PATH.
+        TippecanoeNotFoundError: tippecanoe backend, tippecanoe missing from PATH.
+        TileJoinNotFoundError: tippecanoe backend, tile-join missing from PATH.
         InvalidParameterError: invalid parameter combinations or input shape.
-        RuntimeError: a tippecanoe or tile-join run failed.
+        GeoParquetError: the output is an input, or coordinates without a declared
+            CRS lie outside lon/lat.
+        RuntimeError: a tiler or tile-join run failed.
     """
+    if backend not in ("tylertoo", "tippecanoe"):
+        raise InvalidParameterError("backend", "Choose tylertoo or tippecanoe")
     configure_verbose(verbose)
     _validate_path(input_path)
     _validate_path(output_path)
@@ -377,46 +428,86 @@ def create_pmtiles_pyramid(
     scratch = resolve_scratch_directory(temporary_directory)
     if features_source:
         _validate_path(features_source)
-    # Fail fast before any tiling work: tile-join would only reject an
-    # existing output after every per-band tippecanoe run had completed.
+    stem = Path(output_path).stem
+    if (
+        backend == "tylertoo"
+        and layer_mode == "single"
+        and (stem != stem.strip() or set(stem) & set(":=\\"))
+    ):
+        raise InvalidParameterError(
+            "layer_mode",
+            f"tylertoo cannot name a pyramid layer '{stem}'. Rename the output, or use "
+            "another --layer-mode or --backend tippecanoe.",
+        )
+    if include_features and features_source:
+        _refuse_writing_over_input(features_source, [output_path])
+    # Fail fast before any tiling work, not when the archive is written.
     handle_output_overwrite(output_path, force, flag="--force")
     base_max, feat_min = _resolve_feature_zooms(max_zoom, features_min_zoom, include_features)
-    if not _check_tippecanoe():
-        raise TippecanoeNotFoundError()
-    if not _check_tile_join():
-        raise TileJoinNotFoundError()
+    feat_max = None
+    if backend == "tippecanoe":
+        if not _check_tippecanoe():
+            raise TippecanoeNotFoundError()
+        if not _check_tile_join():
+            raise TileJoinNotFoundError()
+    elif not is_remote_url(output_path):
+        # A killed run cannot remove its own stage beside the output.
+        sweep_orphaned_staging_dirs(Path(output_path).resolve().parent)
 
     require_planar_export_file(input_path, target=GEOJSON_EXPORT)
     if include_features and features_source:
         require_planar_export_file(features_source, target=GEOJSON_EXPORT)
 
-    info, plan = _detect_and_plan(
-        input_path,
-        levels,
-        max_tile_kb,
-        bytes_per_cell,
-        base_max,
-        verbose,
-        stated_bands,
-        memory_limit=memory_limit,
-    )
-    stem = Path(output_path).stem
-
     with scratch_dir(directory=scratch) as tmpdir:
+        env = scratch_env(tmpdir)
+        base = input_path
+        names: dict[str, str] = {}
+        if backend == "tylertoo":
+            # Before planning, which needs the cells in lon/lat as well. Planning also
+            # has the better error for an aggregate without geometry.
+            with suppress(GeometryColumnNotFoundError):
+                base, names = _band_source(input_path, tmpdir, "base", env, verbose)
+        info, plan = _detect_and_plan(
+            base,
+            levels,
+            max_tile_kb,
+            bytes_per_cell,
+            base_max,
+            verbose,
+            stated_bands,
+            memory_limit=memory_limit,
+        )
+        if backend == "tylertoo":
+            if base_max is None:
+                base_max = max(_TYLERTOO_MAX_ZOOM, plan[-1].minzoom)
+            if feat_min is not None:
+                feat_max = max(_TYLERTOO_MAX_ZOOM, feat_min)
         sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
+        band_specs: list[str] = []
         band_files: list[str] = []
         for i, band in enumerate(plan):
+            source = sources[band.level]
+            _refuse_writing_over_input(source, [output_path])
+            layer = _layer_name(layer_mode, info.scheme, band.level, stem)
             min_zoom, band_max = _band_zoom_args(band, base_max)
+            if backend == "tylertoo":
+                if band.level == info.base_level:
+                    source = base
+                elif not Path(source).is_relative_to(tmpdir):
+                    source, renamed = _band_source(source, tmpdir, str(i), env, verbose)
+                    names.update(renamed)
+                band_specs.append(f"--band={min_zoom}-{band_max}={source}={layer}")
+                continue
             band_file = os.path.join(tmpdir, f"band_{i}.pmtiles")
             debug(
                 f"Tiling level {band.level} for zooms {min_zoom}.."
                 f"{band_max if band_max is not None else 'auto'}"
             )
             create_pmtiles_from_geoparquet(
-                sources[band.level],
+                source,
                 band_file,
-                backend="tippecanoe",
-                layer=_layer_name(layer_mode, info.scheme, band.level, stem),
+                backend=backend,
+                layer=layer,
                 min_zoom=min_zoom,
                 max_zoom=band_max,
                 no_tile_size_limit=True,
@@ -433,34 +524,44 @@ def create_pmtiles_pyramid(
             if features_source is None or feat_min is None:  # pragma: no cover
                 raise RuntimeError("features band requested without a source or min zoom")
             features_file = os.path.join(tmpdir, "band_features.pmtiles")
+            layer = _feature_layer_name(layer_mode, stem)
             debug(f"Tiling raw features from zoom {feat_min}")
             create_pmtiles_from_geoparquet(
                 features_source,
                 features_file,
-                backend="tippecanoe",
-                layer=_feature_layer_name(layer_mode, stem),
+                backend=backend,
+                layer=layer,
                 min_zoom=feat_min,
-                max_zoom=None,
-                # Real feature data can be arbitrarily dense: keep tippecanoe's
-                # size cap so --drop-densest-as-needed has a limit to enforce.
+                max_zoom=feat_max,
+                # Real feature data can be arbitrarily dense: keep the tiler's
+                # size cap so it has a limit to enforce.
                 no_tile_size_limit=False,
-                drop_densest_as_needed=True,
+                drop_densest_as_needed=True if backend == "tippecanoe" else None,
                 attribution=attribution,
                 force=True,
                 verbose=verbose,
                 temporary_directory=scratch,
             )
+            band_specs.append(f"--band={feat_min}-{feat_max}={features_file}={layer}")
             band_files.append(features_file)
 
-        _run_tile_join(
-            _build_tile_join_command(
-                output_path, band_files, name=stem, attribution=attribution, force=force
-            ),
-            verbose,
-        )
-
-    _merge_pyramid_metadata(
-        output_path,
-        _pyramid_metadata(info, plan, base_max, layer_mode, stem, feat_min),
-    )
+        pyramid = _pyramid_metadata(info, plan, base_max, layer_mode, stem, feat_min, feat_max)
+        if backend == "tylertoo":
+            with atomic_write(output_path, suffix=".pmtiles", reclaim_staging=True) as building:
+                command = ["pyramid", building, *band_specs, f"--work-dir={tmpdir}"]
+                command += [f"--name={stem}", f"--attribution={_attribution(attribution)}"]
+                if not verbose:
+                    command.append("--quiet")
+                _run_tylertoo(
+                    command, building, output_path, env, names, verbose, _warn_about_bands
+                )
+                _merge_pyramid_metadata(building, pyramid)
+        else:
+            _run_tile_join(
+                _build_tile_join_command(
+                    output_path, band_files, name=stem, attribution=attribution, force=force
+                ),
+                verbose,
+            )
+            _merge_pyramid_metadata(output_path, pyramid)
     success(f"Created {output_path} with {len(plan)} aggregate band(s)")

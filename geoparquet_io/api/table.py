@@ -2925,6 +2925,7 @@ class Table:
         self,
         output: str,
         *,
+        backend: str = "tylertoo",
         levels: str | list[int | str] | None = None,
         bands: str | None = None,
         max_tile_kb: int = 500,
@@ -2948,7 +2949,7 @@ class Table:
         rows to a scratch file first and removes it after (missing levels are
         built in the run's own scratch either way). Takes the options of
         ``ops.create_pmtiles_pyramid`` (see it for each one). Mirrors
-        ``gpio pmtiles pyramid``. Requires tippecanoe and tile-join in PATH.
+        ``gpio pmtiles pyramid``.
 
         Args:
             output: Path for the output PMTiles archive
