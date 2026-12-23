@@ -148,9 +148,10 @@ The backends produce different tiles. With no zoom or size options, tylertoo use
 max zoom **14**, a **500 KiB gzip-compressed tile cap** and a **2 MiB raw MVT
 backstop**. Its native defaults thin features by zoom and reduce dense tiles
 using its size valve, which can merge lines/polygons and drop features. These
-are targets: some tiles can remain over the caps with warnings. Dropped features
-are always reported, for example `113187 tile feature(s) dropped by the size
-valve`; pass `--no-tile-size-limit` to keep them all. Native
+are targets: some tiles can remain over the caps with warnings. Features dropped
+by the caps are always reported, for example `113187 tile feature(s) dropped by
+the size valve`; pass `--no-tile-size-limit` to lift both caps. Low zooms are
+still thinned; `-- --verbatim` keeps every feature at every zoom. Native
 `--verbatim` disables thinning, simplification and density reduction, and removes
 the default caps. See `python -m tylertoo tiles --help` for the native controls.
 
@@ -176,7 +177,7 @@ as `None` in Python use the chosen backend's defaults.
     ```python
     from geoparquet_io.api import ops
 
-    ops.create_pmtiles("dense.parquet", "whole.pmtiles", no_tile_size_limit=True)
+    ops.create_pmtiles("dense.parquet", "uncapped.pmtiles", no_tile_size_limit=True)
     ops.create_pmtiles("dense.parquet", "capped.pmtiles", maximum_tile_bytes=1_000_000)
     ```
 
