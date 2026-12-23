@@ -133,17 +133,17 @@ benchmark = [
     "fiona>=1.9.0",
 ]
 simplify = [
-    "coarsen>=0.2.0",  # Rust simplify/coverage_simplify (ADR-0007); abi3 wheels cp310+; LGPL-2.1; brings shapely>=2.1
+    "coarsen>=0.2.0",  # Rust simplify/coverage_simplify; abi3 wheels cp310+; LGPL-2.1, so never vendor its code; brings shapely>=2.1
 ]
 raster = [
     # contourrs ships wheels only for CPython 3.12-3.14; the marker keeps
     # `uv sync --all-extras` and `pip install 'geoparquet-io[raster]'` working on
     # 3.11 (core/optional_deps.py explains the floor at runtime there).
-    "contourrs>=0.8.0; python_version >= '3.12'",  # raster polygonize/contour (ADR-0007)
+    "contourrs>=0.8.0; python_version >= '3.12'",  # raster polygonize/contour
     "rasterio>=1.3",  # GeoTIFF input for gpio process polygonize/contour
 ]
 iceberg = [
-    "fastavro>=1.9",  # relocates Iceberg manifest/manifest-list Avro paths (ADR-0007)
+    "fastavro>=1.9",  # relocates Iceberg manifest/manifest-list Avro paths
 ]
 
 [tool.uv]
@@ -502,7 +502,7 @@ omit = [
 # rounded down); never lower it to admit a regression. The move is one command,
 # `uv run python scripts/coverage_floor.py --apply`, which re-measures and
 # rewrites this value, the dated figure above, and the prose that repeats it
-# (see ADR-0006). This is the ONE place the number lives: pytest-cov reads it
+# This is the ONE place the number lives: pytest-cov reads it
 # on the CI coverage leg because COV_ARGS passes no --cov-fail-under, and
 # tests/test_coverage_job.py asserts that stays so (and that branch = true
 # stays on, since turning it off would silently turn this into a looser
