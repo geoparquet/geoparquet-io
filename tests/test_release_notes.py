@@ -97,6 +97,9 @@ class TestClassify:
         # ci: bumps from dependabot are action version updates, not repo chores.
         assert rn.classify("ci: bump actions/checkout", "dependabot[bot]") == "Dependencies"
         assert rn.classify("ci: harden the gates", "nlebovits") == "Internal"
+        # Renovate opens its pull requests as the owner of its token.
+        title = "ci(deps): update astral-sh/setup-uv action to v10.4.2"
+        assert rn.classify(title, "nlebovits") == "Dependencies"
 
 
 class TestRender:
