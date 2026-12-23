@@ -122,11 +122,7 @@ class TestPartitionByString:
 
 
 def _strip_geometry_types(src, dst):
-    """Copy ``src`` to ``dst`` with ``geometry_types`` removed from its geo metadata.
-
-    That makes the file unreadable by DuckDB, which is how a non-conformant
-    GeoParquet from any producer reaches a partition command (#722).
-    """
+    """Copy ``src`` to ``dst`` with ``geometry_types`` removed, which DuckDB refuses to read."""
     import json
 
     import pyarrow.parquet as pq
@@ -142,14 +138,7 @@ def _strip_geometry_types(src, dst):
 
 
 class TestNonConformantGeoMetadata:
-    """A file DuckDB cannot read must fail with an explanation, not a traceback.
-
-    gpio's own writers always emit ``geometry_types``, so this is the residual
-    case: an input produced elsewhere whose ``geo`` metadata omits the key the
-    GeoParquet spec requires. DuckDB refuses to open such a file at all, so
-    there is nothing to fall back to -- but the user gets told what is wrong
-    with which column instead of a raw ``_duckdb.InvalidInputException``.
-    """
+    """A file DuckDB cannot read fails with an error naming the column, not a traceback."""
 
     def test_unrelated_errors_pass_through_untouched(self):
         """The translation is narrow: only DuckDB's missing-geometry-types text."""
@@ -179,12 +168,9 @@ class TestNonConformantGeoMetadata:
         assert "gpio check spec" in message  # tells the user what to run next
 
     def test_analysis_error_is_not_swallowed_by_force(self, places_test_file, tmp_path):
-        """``--force`` waives *analysis* findings, not an unreadable input.
+        """``--force`` waives analysis findings, not an unreadable input.
 
-        Also: the refusal must not litter. ``--skip-analysis`` pushes the first
-        DuckDB read past the pre-flight into ``partition_by_column``, which used
-        to create the output directory first -- so a raise left an empty
-        directory behind that a later ``--overwrite``-less run would trip over.
+        The refusal must not leave an empty output directory behind.
         """
         from geoparquet_io.core.exceptions import PartitionError
 

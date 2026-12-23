@@ -1,9 +1,5 @@
 """Ctrl-C stops ``gpio check`` instead of becoming a "could not run" verdict.
-
-DuckDB 1.5.6 surfaces a real SIGINT in Python as ``RuntimeError("Query
-interrupted")``, not as ``duckdb.InterruptException``. A stage guard that
-catches ``Exception`` would print it as a failed check, carry on, and in
-``check all --fix`` go on to rewrite the file the user asked it to stop on.
+DuckDB 1.5.6 raises a real SIGINT as ``RuntimeError("Query interrupted")``.
 """
 
 from __future__ import annotations
@@ -77,11 +73,6 @@ def _interrupted(*_args, **_kwargs):
     raise RuntimeError(QUERY_INTERRUPTED)
 
 
-# =============================================================================
-# The helper
-# =============================================================================
-
-
 @pytest.mark.parametrize(
     "exc",
     [
@@ -148,11 +139,6 @@ def test_is_interrupt_survives_a_cause_cycle():
     first.__cause__ = second
     second.__cause__ = first
     assert not is_interrupt(first)
-
-
-# =============================================================================
-# check all and check spatial
-# =============================================================================
 
 
 def test_check_all_fix_writes_output_when_not_interrupted(fixable_file, tmp_path):
@@ -231,11 +217,8 @@ def test_fix_summary_is_printed_once_on_interrupt(tmp_path, monkeypatch):
 def test_multi_file_fix_stops_on_an_interrupted_fix_write(
     tmp_path, monkeypatch, interrupt, command, patched
 ):
-    """A Ctrl-C during one file's fix write stops the run, even when wrapped.
-
-    ``apply_all_fixes`` re-raises it as ``GeoParquetError(...) from e``, which
-    used to read as "Fix failed" so the next file was rewritten. The
-    interrupted file is put back and left with no ``.bak``.
+    """A Ctrl-C during one file's fix write stops the run, even when wrapped in ``GeoParquetError``.
+    The interrupted file is put back and left with no ``.bak``.
     """
     from geoparquet_io.core import check_fixes
 
@@ -249,9 +232,8 @@ def test_multi_file_fix_stops_on_an_interrupted_fix_write(
         raise interrupt()
 
     monkeypatch.setattr(check_fixes, patched, interrupted_write)
-    # The shuffled files have no row-group statistics, so gpio withholds the
-    # verdict and the batch fix would not sort them (#774). This test is about
-    # the interrupt, so it lets the batch fix sort.
+    # The shuffled files have no row-group statistics, so gpio would withhold the verdict and not
+    # sort them. This test needs the sort to run.
     monkeypatch.setattr(check_fixes, "_batch_sort_wanted", lambda _result: True)
     result = CliRunner().invoke(
         cli, ["check", command, str(tmp_path / "*.parquet"), "--all-files", "--fix"]
@@ -311,17 +293,12 @@ def test_structure_stage_failure_fails_the_file_and_fixes_nothing(
     result = CliRunner().invoke(
         cli, ["check", "all", fixable_file, "--fix", "--fix-output", str(out)]
     )
-    # Reported as a check that could not run, not a traceback (#1252).
+    # Reported as a check that could not run, not a traceback.
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert "Check could not run, structure exploded" in result.output
     assert "Spec Validation:" not in result.output
     assert not out.exists()
-
-
-# =============================================================================
-# core
-# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -374,11 +351,6 @@ def test_validation_stops_when_a_check_is_interrupted(fixable_file, monkeypatch)
         validate.validate_geoparquet(fixable_file, validate_data=True, sample_size=0)
 
 
-# =============================================================================
-# A real SIGINT
-# =============================================================================
-
-
 def _write_large(path: Path, rows: int) -> None:
     con = duckdb.connect()
     con.execute("LOAD spatial")
@@ -397,11 +369,8 @@ def _write_large(path: Path, rows: int) -> None:
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform == "win32", reason="SIGINT to a child is POSIX only")
 def test_real_sigint_during_check_all_writes_no_fix(tmp_path):
-    """SIGINT lands inside the spatial order query, which takes about 20s here.
-
-    The sample size, not the file size, sets that duration (the distance query
-    grows with its square), so the signal reliably arrives mid-query even on a
-    loaded runner. Output is unbuffered so the stage header is seen when printed.
+    """SIGINT inside the spatial order query stops ``check all --fix`` before it writes.
+    The sample size, not the file size, makes the query long enough for the signal to land in it.
     """
     source = tmp_path / "big.parquet"
     _write_large(source, 1_000_000)

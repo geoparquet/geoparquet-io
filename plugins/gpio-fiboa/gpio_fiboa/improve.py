@@ -40,10 +40,7 @@ DATETIME_PATTERN = re.compile(
 
 def _validate_improve_inputs(category: list[str] | None, determination_method: str | None) -> None:
     """Validate values that get interpolated into SQL.
-
-    The CLI already checks these, but ``improve_fiboa`` is a public API entry
-    point, so re-check here to keep unvalidated input out of the query (defense
-    in depth, independent of the CLI layer).
+    ``improve_fiboa`` is public API, so the CLI's own checks are not enough.
     """
     if category:
         invalid = [c for c in category if c not in VALID_CATEGORIES]
@@ -95,11 +92,8 @@ def improve_fiboa(
         warn("No improvements requested. Use -sz, -a, -s, or column options.")
         return
 
-    # Enforce overwrite intent once, against the real output. The pipeline runs
-    # every intermediate step to a temp file and only the final step writes
-    # output_file, so a single up-front check is sufficient. This also rejects
-    # output_file == input_file. (Individual steps below force overwrite=True
-    # because they only ever write fresh temp files or this cleared output.)
+    # Check overwrite once, against the real output; this also rejects output_file == input_file.
+    # The steps below force overwrite=True because they write only temp files or this output.
     from geoparquet_io.core.file_utils import handle_output_overwrite
 
     handle_output_overwrite(output_file, overwrite, input_file)
@@ -120,12 +114,8 @@ def improve_fiboa(
     current_input = input_file
     temp_files: list[str] = []
 
-    # Add bbox up front when an admin spatial join is requested but the input
-    # lacks a bbox column. The join's cheap bbox pre-filter needs it (otherwise
-    # it falls back to a full-geometry intersection over every candidate), and
-    # the column survives the join even though the join does not preserve row
-    # order. Hilbert sorting still runs last, so the final file stays spatially
-    # ordered. Written at the target version so a native 2.0 input becomes 1.1.
+    # Without a bbox column the admin join falls back to full-geometry intersection.
+    # Written at the target version, so a native 2.0 input becomes 1.1.
     add_bbox_first = add_admin and not _has_bbox_column(input_file)
 
     steps_remaining = sum(
@@ -305,7 +295,7 @@ def _add_determination_datetime(
     from geoparquet_io.core.duckdb_metadata import get_column_names
     from geoparquet_io.core.duckdb_utils import quote_identifier
 
-    # RAW path: get_column_names escapes its own argument (issue #718).
+    # RAW path: get_column_names escapes its own argument.
     columns = get_column_names(input_file)
     replace_col = None
 
@@ -367,7 +357,7 @@ def _add_schemas_metadata(
 
     verbose = kwargs.pop("verbose", False)
 
-    # RAW path: get_column_names escapes its own argument (issue #718).
+    # RAW path: get_column_names escapes its own argument.
     columns = get_column_names(input_file)
 
     schemas = [FIBOA_CORE_SCHEMA, VECOREL_CORE_SCHEMA]
@@ -402,12 +392,8 @@ def _handle_geoparquet_version(
     user_requested: bool,
     verbose: bool,
 ) -> tuple[str | None, bool]:
-    """Handle GeoParquet version for vecorel/fiboa compatibility.
-
-    Returns (effective_version, need_bbox):
-    - If input is 2.0 and user didn't request a version, downgrades to 1.1
-    - If user explicitly requests 2.0, warns but respects it
-    - Returns need_bbox=True when downgrading from 2.0 (bbox column needed for 1.x)
+    """Return ``(effective_version, need_bbox)`` for vecorel/fiboa compatibility.
+    A 2.0 input is downgraded to 1.1 and needs a bbox, unless the user asked for 2.0 (warns).
     """
     from geoparquet_io.core.common import detect_geoparquet_file_type
 

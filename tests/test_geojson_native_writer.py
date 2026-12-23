@@ -1,14 +1,5 @@
-"""
-Tests for the DuckDB 2.0 native GeoJSON fast path (issue #1349).
-
-DuckDB 2.0's spatial extension can write a GeoJSON FeatureCollection itself
-(``COPY ... TO 'x.geojson' (FORMAT GEOJSON)``). gpio uses it for the file-output
-path only when the result is semantically equivalent to the hand-built
-``ST_AsGeoJSON`` writer. These tests ARE the proof: every eligible shape is
-converted through both writers and the parsed outputs compared feature by
-feature. Options the native writer cannot reproduce (``--pretty``,
-``--description``, ``--id-field``, ``--write-bbox``, a second geometry-typed
-column) must fall back to the hand-built writer, on every DuckDB version.
+"""DuckDB 2.0's native GeoJSON writer matches the hand-built one, feature by feature.
+Options it cannot reproduce (``--pretty``, ``--id-field``, ``--write-bbox``, ...) fall back.
 """
 
 import json
@@ -41,10 +32,8 @@ def _write_parquet(path: Path, select_sql: str) -> None:
         con.close()
 
 
-# Fixture shapes chosen to exercise what the issue asked to compare: point and
-# polygon geometries, NULL geometries, nested list/struct columns, a column
-# named ``id`` (which the native writer promotes by default), and non-ASCII
-# strings. Each is a SELECT whose result is written to GeoParquet.
+# Fixture shapes: point and polygon geometries, NULL geometries, nested columns, a column named
+# ``id`` (which the native writer promotes by default) and non-ASCII strings.
 EQUIVALENCE_CASES = {
     "points_mixed_props": """
         SELECT * FROM (VALUES
@@ -199,11 +188,7 @@ class TestNativeEquivalence:
         assert native_fc == legacy_fc
 
     def test_repair_disabled_invalid_geometry_errors_identically(self, tmp_path, monkeypatch):
-        """Both writers run the same SQL chain, so they fail the same way too.
-
-        ST_ReducePrecision raises TopologyException on an unrepaired bowtie;
-        the fast path must not turn that error into silent different output.
-        """
+        """Both writers fail the same way on an unrepaired bowtie, with a TopologyException."""
         parquet = tmp_path / "in.parquet"
         _write_parquet(parquet, EQUIVALENCE_CASES["invalid_bowtie"])
         with pytest.raises(duckdb.Error):
@@ -302,11 +287,7 @@ class TestNativeEquivalence:
 
 
 class TestFastPathPlumbing:
-    """Version-independent pieces, exercised on every DuckDB version.
-
-    The CI coverage leg runs the locked DuckDB 1.5, where the equivalence
-    tests skip; these cover the fast path's plumbing there.
-    """
+    """Version-independent pieces of the fast path, exercised on every DuckDB version."""
 
     @pytest.fixture
     def con(self):
@@ -459,11 +440,7 @@ class TestFastPathPlumbing:
 
     def test_native_copy_runs_inside_write_memory_scope(self, tmp_path, monkeypatch):
         """The COPY is a DuckDB write, so it runs inside scoped_write_memory_limit.
-
-        Without the scope the COPY runs at the connection's default ceiling but
-        full host threads -- the under-250MB-per-thread regime where DuckDB
-        raises instead of spilling on cgroup-limited hosts (#1174, like the
-        GDAL and CSV export COPY sites in format_writers).
+        Without it, DuckDB can raise instead of spilling on a cgroup-limited host.
         """
         from contextlib import contextmanager
 
@@ -516,10 +493,7 @@ class TestFastPathPlumbing:
     @pytest.mark.usefixtures("null_write_scope")
     def test_unknown_format_refusal_returns_none(self, tmp_path, exc_name):
         """A bind-time refusal of FORMAT GEOJSON signals "not taken", not failure.
-
-        The version gate proves the library is 2.x, not that this build ships
-        the copy format; an engine without it must leave the conversion on the
-        hand-built writer.
+        A 2.x version does not prove that this build ships the copy format.
         """
 
         class _Con:
@@ -665,12 +639,7 @@ class TestFallbacks:
 
     @pytest.mark.usefixtures("native_writer_on")
     def test_missing_copy_format_falls_back_to_hand_built(self, parquet, tmp_path, monkeypatch):
-        """A 2.x library whose engine lacks FORMAT GEOJSON converts via fallback.
-
-        The gate trusts the major version; if the COPY itself comes back as an
-        unknown copy function, the conversion must land on the hand-built
-        writer instead of hard-failing where DuckDB 1.5 worked.
-        """
+        """A 2.x library whose engine lacks FORMAT GEOJSON converts via the hand-built writer."""
         real = geojson_stream._native_feature_collection_to_file
 
         class _CopyRefusingCon:

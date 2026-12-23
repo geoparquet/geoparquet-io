@@ -1,28 +1,5 @@
-"""Four write paths, one answer to the covering question (#1172).
-
-Every gpio write ends at one of four places, and each used to decide the
-``covering`` question for itself:
-
-* the **Arrow** block builders (``in-memory``, ``streaming``,
-  ``write_geoparquet_table``) -- covered by
-  ``tests/test_covering_bbox_field_order.py``, whose every-path slice is the
-  other half of this issue;
-* ``Table.write``, which hands a strategy an Arrow table and *no*
-  ``original_metadata``, so three of the four strategies could not see what the
-  table's own block declared;
-* the 2.0 **fast path**, a plain DuckDB ``COPY`` whose generated ``geo`` key
-  carries no covering at all, so the input's block is substituted -- unless the
-  substitute was judged too thin to stand in, which happens exactly when a
-  caller invalidated the derived stats;
-* the **stdout** Arrow IPC stream, which carries the input's block forward and
-  ran none of the gates a file write runs.
-
-What each class pins is the *parity*: the same input, through any of them, comes
-out declaring the same covering. The decision itself is
-``geo_metadata.compose_geo_block``'s; a case runs on every strategy only where a
-strategy once answered it differently (a carried non-self-evident name, a table
-with no block, a secondary column's illegal covering), and on one representative
-where the code that answers it runs before a strategy is chosen.
+"""Every write path declares the same covering for the same input.
+Covers ``Table.write``, the 2.0 fast path and the stdout stream.
 """
 
 from __future__ import annotations
@@ -58,13 +35,7 @@ def bbox_covering_column(path: Path) -> str | None:
 
 
 def bbox_covering_columns(path: Path) -> set[str]:
-    """Every column named by a ``covering.bbox`` anywhere in the output's block.
-
-    ``covering_of`` reads one column, and the primary by default; a defect on a
-    SECONDARY column's entry is invisible to it (#953/#1035). Nothing in
-    ``geo["columns"]`` may name a struct the spec forbids, so the assertion is
-    over all of them.
-    """
+    """Every column named by a ``covering.bbox`` in the output's block, secondaries included."""
     found = set()
     for col_meta in (geo_block_of(path).get("columns") or {}).values():
         bbox = ((col_meta or {}).get("covering") or {}).get("bbox")
@@ -73,19 +44,8 @@ def bbox_covering_columns(path: Path) -> set[str]:
     return found
 
 
-# ---------------------------------------------------------------------------
-# Table.write
-# ---------------------------------------------------------------------------
-
-
 class TestTableWriteKeepsADeclaredCovering:
-    """``Table.write`` hands the strategy a table and ``original_metadata=None``.
-
-    ``in-memory`` reads the covering off the table's own schema anyway; the other
-    three rebuilt the block from nothing and could only fall back to the one
-    self-evident name, so a covering over any other column was lost on the
-    DEFAULT strategy.
-    """
+    """``Table.write`` keeps a covering over a column of any name, though it passes no metadata."""
 
     # The default strategy is the documented call; a non-self-evident name on
     # every strategy is ``test_a_gdal_style_covering_survives``.
@@ -93,11 +53,8 @@ class TestTableWriteKeepsADeclaredCovering:
     def test_the_documented_add_bbox_call_keeps_its_column(
         self, buildings_test_file, strategy, tmp_path
     ):
-        """``docs/guide/add.md``: ``add_bbox(column_name='bounds').write(...)``.
-
-        The shared ``buildings_test_file`` is 1.0, CRS84, 42 rows and -- the point
-        here -- carries no bbox column of its own, so ``bounds`` is the only one
-        the output has and no self-evident name can stand in for it.
+        """``docs/guide/add.md``: ``add_bbox(column_name='bounds').write(...)`` keeps ``bounds``.
+        The input has no bbox column, so no self-evident name can stand in for it.
         """
         import geoparquet_io as gpio
 
@@ -121,15 +78,7 @@ class TestTableWriteKeepsADeclaredCovering:
 
     @pytest.mark.parametrize("strategy", STRATEGIES)
     def test_a_table_with_no_block_at_all_still_declares_its_bbox(self, strategy, tmp_path):
-        """A table with a bbox struct and no ``geo`` block still declares the covering.
-
-        ``convert`` of a CSV used to hand back exactly that. It now describes its
-        geometry (#1222), so the block is stripped here to keep the case covered,
-        as any bare Arrow table wrapped in ``Table`` still reaches it. The
-        table's schema is then the only evidence left -- which the shared gate
-        reads, and three of the four strategies asked it. ``write_from_table``
-        hard-coded "no bbox column" instead and wrote the struct undeclared.
-        """
+        """A table with a bbox struct and no ``geo`` block still declares the covering."""
         import geoparquet_io as gpio
 
         csv = tmp_path / "plain.csv"
@@ -169,8 +118,6 @@ class TestTableWriteKeepsADeclaredCovering:
         assert set(covering) == {"bbox", "quadkey"}, covering
         assert spec_failures(out) == {}
 
-    # in-memory and disk-rewrite are tests/test_covering_bbox_field_order.py's
-    # #1172 pin; duckdb-kv (the default) its ``test_the_python_api_write``.
     @pytest.mark.parametrize("strategy", ["streaming"])
     def test_an_illegal_declared_covering_is_still_dropped(
         self, overture_order_covering, strategy, tmp_path
@@ -185,19 +132,8 @@ class TestTableWriteKeepsADeclaredCovering:
         assert spec_failures(out) == {}
 
 
-# ---------------------------------------------------------------------------
-# The 2.0 fast path
-# ---------------------------------------------------------------------------
-
-
 class TestTheFastPathKeepsALegalCoveringAfterInvalidation:
-    """A 2.0 input with a declared bbox covering, written by a row filter.
-
-    The filter invalidates the carried stats, which strips the primary's
-    ``geometry_types`` -- and the fast path's carry declined on exactly that,
-    *before* the covering step ran. DuckDB's own bare block went out instead, and
-    ``gpio check bbox`` then reported an undeclared bbox column.
-    """
+    """A 2.0 input keeps its declared bbox covering through a filter that voids its stats."""
 
     # --where and --bbox take the same branch of ``_stale_stat_columns`` as --limit.
     @pytest.mark.parametrize(("flag", "value"), [("--limit", "10")], ids=["limit"])
@@ -243,12 +179,7 @@ class TestTheFastPathKeepsALegalCoveringAfterInvalidation:
         assert bbox_covering_column(out) == "bbox"
 
     def test_write_memory_is_honoured_on_the_rewrite(self, v2_with_declared_covering, tmp_path):
-        """Keeping the covering routes the write; the user's flags still apply.
-
-        `extract --limit N --write-strategy streaming --write-memory 2GB` of a
-        2.0 input was exit 2, then a warning that dropped the limit (#1172).
-        Every strategy now bounds its DuckDB work by it (#761).
-        """
+        """``--write-memory`` is honoured when keeping the covering forces a rewrite."""
         out = tmp_path / "wm_streaming.parquet"
 
         output = run_cli(
@@ -270,21 +201,8 @@ class TestTheFastPathKeepsALegalCoveringAfterInvalidation:
         assert spec_failures(out) == {}
 
 
-# ---------------------------------------------------------------------------
-# A secondary column's illegal covering
-# ---------------------------------------------------------------------------
-
-
 class TestASecondaryColumnsIllegalCoveringIsGatedEverywhere:
-    """The struct-shape gate is per *column*, and every path has to run it.
-
-    Each DuckDB path's declare step (the composer's bbox-covering step) is scoped
-    to the primary, so a SECONDARY column's ``covering`` over an Overture-order
-    struct was never judged at all: the fast path and the two DuckDB rewrite
-    strategies wrote it verbatim and ``gpio check spec`` then failed the file
-    gpio had just written (#1035/#1172). The Arrow builders ran the gate over
-    every column already, which is the parity the four cases below pin.
-    """
+    """The struct-shape gate runs per *column* on every path, not only for the primary."""
 
     ILLEGAL_STRUCT = "boundary_extent"
 
@@ -317,21 +235,8 @@ class TestASecondaryColumnsIllegalCoveringIsGatedEverywhere:
         assert spec_failures(out) == {}
 
 
-# ---------------------------------------------------------------------------
-# A covering naming a column that is not there
-# ---------------------------------------------------------------------------
-
-
 class TestACoveringNamingAnAbsentColumnIsPrunedOnEveryPath:
-    """``write_geoparquet_table`` deferred to a prune that never ran on its path.
-
-    ``write_parquet_with_metadata`` prunes the carried block against the output's
-    own columns before any strategy sees it, which is why all four agree. The
-    Arrow table funnel had no equivalent: it wrote the entry verbatim and
-    ``gpio check spec`` then failed the file gpio had just written three ways --
-    the column does not exist, so its structure and its field types cannot be
-    read either.
-    """
+    """Every path, ``write_geoparquet_table`` included, prunes a covering on an absent column."""
 
     ABSENT = "missing_bbox_col"
 
@@ -394,18 +299,9 @@ class TestACoveringNamingAnAbsentColumnIsPrunedOnEveryPath:
         assert spec_failures(out) == {}
 
 
-# ---------------------------------------------------------------------------
-# The stdout Arrow IPC stream
-# ---------------------------------------------------------------------------
-
-
 class TestTheStdoutStreamIsGatedLikeAFileWrite:
-    """A stream is read, and persisted, exactly like the file a gpio write makes.
-
-    ``geopandas.read_parquet`` indexes ``covering["bbox"]["xmin"][0]`` unguarded,
-    so a covering whose only member is a spatial-index entry makes the file
-    unopenable (#954). Every gpio *file* write re-gates that shape; the stream
-    carried it through.
+    """The stdout stream drops a covering with no ``bbox`` member, exactly as a file write does.
+    geopandas cannot open a file that carries one.
     """
 
     @staticmethod
@@ -457,17 +353,10 @@ class TestTheStdoutStreamIsGatedLikeAFileWrite:
         assert self._covering(table) is None
 
 
-# ---------------------------------------------------------------------------
-# Fixtures: inputs, built once per module and only ever read
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="module")
 def gdal_style_covering(tmp_path_factory) -> Path:
-    """A ``geometry_bbox`` struct and a covering naming it -- what GDAL writes.
-
-    Nothing but the input's own block vouches for that name: it is not the one
-    self-evident ``bbox``, so a write that cannot see the block cannot declare it.
+    """A ``geometry_bbox`` struct and a covering naming it, as GDAL writes them.
+    Only the input's own block vouches for that name.
     """
     tmp_path = tmp_path_factory.mktemp("gdal_style_covering")
     table = pq.read_table(str(PLACES_TEST_FILE))
@@ -509,17 +398,8 @@ def overture_order_covering(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def v2_with_illegal_secondary_covering(tmp_path_factory) -> Path:
-    """2.0, a SECONDARY geometry column, and its covering over an illegal struct.
-
-    The #953 shape carrying #1035's defect on the secondary: primary Point
-    ``geometry``, secondary Polygon ``boundary``, and a ``boundary_extent``
-    struct whose fields run ``xmin, xmax, ymin, ymax`` -- Overture's order, which
-    a 1.1 ``covering`` may not point at. The primary declares nothing, so every
-    primary-scoped step leaves the secondary's entry untouched.
-
-    The entry is footer-patched on at the end, after gpio has written the 2.0
-    file: declaring it on the 1.1 source instead would let the conversion strip
-    it, and the fixture would then prove nothing.
+    """2.0 with a SECONDARY geometry column whose covering points at an Overture-order struct.
+    The entry is footer-patched on at the end, because the conversion would strip it.
     """
     tmp_path = tmp_path_factory.mktemp("v2_with_illegal_secondary_covering")
     from geoparquet_io.core.parquet_footer import _patch_footer_file

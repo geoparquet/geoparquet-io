@@ -1,23 +1,5 @@
-"""#699: the CRS helpers must distinguish an absent ``crs`` from an explicit null.
-
-Two spec rules govern every assertion here, and gpio has already shipped both
-elsewhere (root ``CHANGELOG.md``, "Distinguish an explicit crs: null (CRS
-*unknown*) from an omitted crs key", #471, and ``gpio convert reproject
---assume-crs84``):
-
-1. An **omitted** ``crs`` key means the OGC:CRS84 default.
-2. An explicit ``"crs": null`` means the CRS is **unknown** -- not the default.
-
-Both shapes collapse to ``None`` under ``col_meta.get("crs")``, so the helpers
-take :data:`~geoparquet_io.core.crs_utils.CRS_ABSENT` for the first and ``None``
-for the second, and call sites extract with
-:func:`~geoparquet_io.core.crs_utils.crs_from_column_meta`.
-
-A third rule covers the CRS84/EPSG:4326 pair: GeoParquet fixes the stored
-coordinate order to (x, y) regardless of the CRS's own axis definition, so
-OGC:CRS84 and EPSG:4326 describe the same coordinates in every GeoParquet file
-and must compare equal in every representation (bare ``id`` stub, authority
-string, URN, and full pyproj PROJJSON).
+"""An omitted ``crs`` means OGC:CRS84; an explicit null means unknown; the helpers keep them apart.
+OGC:CRS84 equals EPSG:4326, because GeoParquet always stores (x, y).
 """
 
 import json
@@ -64,9 +46,8 @@ EPSG3857_ID = {
     "id": {"authority": "EPSG", "code": 3857},
 }
 
-# The full PROJJSON form: what pyproj (and therefore most real writers) emit.
-# Generated rather than hand-written so the test exercises real files, not a
-# synthetic stub that only the id fast path ever sees.
+# The full PROJJSON that pyproj and most real writers emit, generated rather than hand-written
+# so the test goes past the id fast path.
 CRS84_PROJJSON = PyprojCRS.from_user_input("OGC:CRS84").to_json_dict()
 EPSG4326_PROJJSON = PyprojCRS.from_epsg(4326).to_json_dict()
 EPSG3857_PROJJSON = PyprojCRS.from_epsg(3857).to_json_dict()
@@ -79,11 +60,6 @@ def _idless(crs: dict) -> dict:
     stripped = dict(crs)
     stripped.pop("id", None)
     return stripped
-
-
-# =============================================================================
-# The extraction boundary
-# =============================================================================
 
 
 class TestCrsFromColumnMeta:
@@ -118,11 +94,7 @@ class TestCrsFromColumnMeta:
         assert "CRS_ABSENT" not in get_crs_display_name(CRS_ABSENT)
 
     def test_display_name_renders_an_explicit_null_as_unknown(self):
-        """``None`` reaches the same messages and must not claim the default.
-
-        It renders inside the v2-consistency FAILED detail line; calling an
-        explicit null "OGC:CRS84" there makes the failure contradict itself.
-        """
+        """An explicit null renders as unknown, never as the default "OGC:CRS84"."""
         rendered = get_crs_display_name(None)
         assert "unknown" in rendered.lower()
         assert "CRS84" not in rendered
@@ -133,11 +105,6 @@ class TestCrsFromColumnMeta:
 
     def test_absent_crs_is_the_default_crs(self):
         assert is_default_crs(CRS_ABSENT) is True
-
-
-# =============================================================================
-# Case (a): the unary helpers
-# =============================================================================
 
 
 class TestUnaryHelpersAbsentVsNull:
@@ -156,11 +123,6 @@ class TestUnaryHelpersAbsentVsNull:
     def test_other_crs_is_not_crs84(self):
         assert _is_crs84_equivalent(EPSG3857_ID) is False
         assert _is_crs84_equivalent(EPSG3857_PROJJSON) is False
-
-
-# =============================================================================
-# Case (b): absent vs null in the binary helpers
-# =============================================================================
 
 
 class TestBinaryHelpersAbsentVsNull:
@@ -197,11 +159,7 @@ class TestBinaryHelpersAbsentVsNull:
 
     @BINARY_HELPERS
     def test_absent_does_not_equal_an_empty_crs_value(self, compare):
-        """``{}`` / ``""`` name no CRS at all, so they cannot be the default.
-
-        ``is_default_crs`` agrees since #1267: an empty value is unknown, the
-        same as an explicit null.
-        """
+        """``{}`` / ``""`` name no CRS at all, so they are unknown and cannot be the default."""
         assert compare(CRS_ABSENT, {}) is False
         assert compare(CRS_ABSENT, "") is False
         assert compare(CRS_ABSENT, []) is False
@@ -209,13 +167,7 @@ class TestBinaryHelpersAbsentVsNull:
 
     @BINARY_HELPERS
     def test_absent_equals_id_less_crs84_projjson(self, compare):
-        """The absent branch must recognize CRS84 with no ``id`` to match on.
-
-        Both helpers claim to resolve absent identically, but each called its
-        own "is this the default?" predicate: ``_is_crs84_equivalent`` (which
-        falls back to pyproj) versus ``is_default_crs`` (which only reads an
-        authority id, so id-less CRS84 PROJJSON came back False).
-        """
+        """An absent crs equals CRS84 PROJJSON that has no ``id`` to match on."""
         assert compare(CRS_ABSENT, _idless(CRS84_PROJJSON)) is True
         assert compare(_idless(CRS84_PROJJSON), CRS_ABSENT) is True
 
@@ -231,17 +183,8 @@ class TestBinaryHelpersAbsentVsNull:
 
     @BINARY_HELPERS
     def test_two_unknown_crs_declarations_agree(self, compare):
-        """Both helpers must give the same answer; ``crs_equal`` already said True.
-
-        The call sites compare two declarations *of the same file* (geo metadata
-        vs Parquet logical type), so "both say unknown" is a consistent file.
-        """
+        """Two declarations of the same file that both say unknown agree."""
         assert compare(None, None) is True
-
-
-# =============================================================================
-# Case (c): OGC:CRS84 == EPSG:4326 in every representation
-# =============================================================================
 
 
 class TestCrs84EqualsEpsg4326:
@@ -299,11 +242,6 @@ class TestIdLessProjjsonAxisOrder:
         assert compare(_idless(CRS84_PROJJSON), _idless(EPSG3857_PROJJSON)) is False
 
 
-# =============================================================================
-# Call sites: an omitted crs must keep validating as CRS84
-# =============================================================================
-
-
 def _schema(logical_type: str) -> list[dict]:
     return [{"name": "geometry", "logical_type": logical_type}]
 
@@ -315,10 +253,8 @@ def _column_meta(col_meta: dict) -> ColumnMeta:
 # A Parquet GEOMETRY logical type with no CRS. Per the Parquet spec that means
 # OGC:CRS84, which is why it is the "default" side of every pair below.
 SCHEMA_NO_CRS = _schema("GeometryType(crs=<null>)")
-# The spec's spelling of "the CRS is unknown" on the Parquet side: "When the
-# GeoParquet column-metadata crs is null, the Parquet logical-type crs property
-# SHOULD be set to the string srid:0" (conformance row: srid:0 | null | "CRS
-# undefined or unknown").
+# The spec's Parquet-side spelling of an unknown CRS: a null column-metadata crs pairs with
+# the logical-type crs string srid:0.
 SCHEMA_SRID0 = _schema("GeometryType(crs=srid:0)")
 SCHEMA_EPSG3857 = _schema(
     'GeometryType(crs={"type": "ProjectedCRS", "name": "x", '
@@ -387,14 +323,7 @@ class TestOmittedCrsStillValidatesAsCrs84:
 
 
 class TestUnknownCrsHasAValidTwoZeroRepresentation:
-    """``crs: null`` + Parquet ``srid:0`` is the spec's canonical unknown-CRS pair.
-
-    The spec: "When the GeoParquet column-metadata crs is null, the Parquet
-    logical-type crs property SHOULD be set to the string srid:0", with a
-    conformance row of ``srid:0 | null | "CRS undefined or unknown"``. Now that
-    null-vs-absent is a real mismatch, this pairing is the *only* way to declare
-    an unknown CRS in a GeoParquet 2.0 file, so it has to validate.
-    """
+    """``crs: null`` + Parquet ``srid:0`` validates: 2.0's pair for an unknown CRS."""
 
     def test_v2_consistency_passes_for_null_metadata_and_srid_zero_schema(self):
         check = _check_v2_crs_consistency(_column_meta({"crs": None}), SCHEMA_SRID0, "geometry", "")
@@ -426,11 +355,7 @@ class TestUnknownCrsHasAValidTwoZeroRepresentation:
 
 
 class TestEpochResolvesAbsentAndNullLikeEveryOtherCheck:
-    """``_check_epoch_valid`` shares the sentinel, so it must keep both answers.
-
-    It is the last check that told absent from null with a private marker; these
-    pin the two outcomes across the move onto ``crs_from_column_meta``.
-    """
+    """``_check_epoch_valid`` tells an absent crs from a null one."""
 
     def test_absent_crs_epoch_fails_on_the_default_datum_ensemble(self):
         """Absent means OGC:CRS84, a datum ensemble, which cannot carry an epoch."""
@@ -455,17 +380,9 @@ class TestEpochResolvesAbsentAndNullLikeEveryOtherCheck:
         )
 
 
-# =============================================================================
-# End to end: a real file that declares an unknown CRS
-# =============================================================================
-
-
 def _write_v2_file(tmp_path, name: str, geom_expr: str, col_meta_update: dict):
-    """Write a real GeoParquet 2.0 file: native geo type + hand-set geo metadata.
-
-    ``geom_expr`` sets the CRS carried by the Parquet ``GEOMETRY`` logical type;
-    ``col_meta_update`` is merged into the geo metadata's geometry column, so the
-    two carriers can be made to agree or disagree on purpose.
+    """Write a real GeoParquet 2.0 file whose two CRS carriers can disagree on purpose.
+    ``geom_expr`` sets the logical type's CRS; ``col_meta_update`` merges into the geo metadata.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 

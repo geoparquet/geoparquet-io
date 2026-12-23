@@ -55,9 +55,7 @@ _POLE_SAFE_LAT = 89.9
 def _lat_lon_to_quadkey(lat: float, lon: float, level: int) -> str | None:
     """Convert latitude and longitude to a quadkey string using mercantile.
 
-    Web Mercator stops at about 85.05 degrees, and every latitude past it keys to
-    the edge row. mercantile raises at a pole itself, where a spherical polar cap's
-    point lies (#1293), so the latitude is held to 89.9, which keys to that row.
+    mercantile raises at a pole, so latitude is held to 89.9, which keys to the same edge row.
     """
     if lat is None or lon is None:
         return None
@@ -73,9 +71,7 @@ def _lat_lon_to_quadkey(lat: float, lon: float, level: int) -> str | None:
 def register_quadkey_udf(con) -> None:
     """Register :func:`_lat_lon_to_quadkey` as ``lat_lon_to_quadkey(lat, lon, level)``.
 
-    The one quadkey keyer and its one latitude bound, for every path that keys
-    a quadkey in SQL: add, sort and partition (through ``SPEC.register``), the
-    partition resolution probe, and the overview tile probe.
+    Every path that keys a quadkey in SQL must use it, so all share one latitude bound.
     """
     register_shared_function(
         con,
@@ -118,24 +114,9 @@ def add_quadkey_table(
     use_centroid: bool = False,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add a quadkey column to an Arrow Table.
+    """Add a quadkey column (zoom 0-23) to an Arrow Table.
 
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        quadkey_column_name: Name for the quadkey column (default: 'quadkey')
-        resolution: Quadkey zoom level (0-23). Default: 13
-        use_centroid: Force using geometry centroid even if bbox exists
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        New table with quadkey column added
-
-    Raises:
-        ValueError: If resolution is not an integer between 0 and 23
-        GeoParquetError: If CRS is detected as projected (quadkeys require lat/lon)
+    Raises ValueError for a bad resolution and GeoParquetError for a projected CRS.
     """
     return add_index_table(
         SPEC, table, quadkey_column_name, resolution, geometry_column, use_centroid=use_centroid
@@ -161,35 +142,9 @@ def add_quadkey_column(
     allow_schema_diff: bool = False,
     hive_input: bool | None = None,
 ) -> None:
-    """
-    Add a quadkey column to a GeoParquet file.
+    """Add a quadkey column (zoom 0-23) to a GeoParquet file or Arrow IPC stream (``"-"``).
 
-    Computes quadkey tile IDs based on geometry location. By default, uses the
-    bbox column midpoint if available, otherwise falls back to geometry centroid.
-
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Args:
-        input_parquet: Path to the input parquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        quadkey_column_name: Name for the quadkey column (default: 'quadkey')
-        resolution: Quadkey zoom level (0-23). Default: 13
-        use_centroid: Force using geometry centroid even if bbox exists
-        dry_run: Whether to print SQL commands without executing them
-        verbose: Whether to print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
-        allow_schema_diff: Read a multi-file input as the union of its columns
-            (DuckDB ``union_by_name``) rather than the first file's schema
-        hive_input: Read a multi-file input with hive partitioning on, so the
-            ``key=value`` directory names come through as columns
+    Keys the bbox midpoint if there is a bbox column, else the centroid; ``use_centroid`` forces it.
     """
     write = WriteOptions.pick(locals())
     return add_index_column(

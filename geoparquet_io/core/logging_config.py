@@ -1,24 +1,4 @@
-"""
-Logging configuration for geoparquet-io.
-
-This module provides centralized logging that works for both CLI and library usage:
-- CLI mode: Clean output with colors, no timestamps by default
-- Library mode: Standard Python logging, users configure their own handlers
-
-Usage in core modules:
-    from geoparquet_io.core.logging_config import success, warn, error, info, debug, progress
-
-    success("Operation completed")  # Green
-    warn("Something to note")       # Yellow
-    error("Something went wrong")   # Red
-    info("Informational message")   # Cyan
-    debug("Debug details")          # Only shown when verbose
-    progress("Processing...")       # Plain text
-
-Usage in CLI:
-    from geoparquet_io.core.logging_config import setup_cli_logging
-    setup_cli_logging(verbose=True, show_timestamps=False)
-"""
+"""Logging configuration for geoparquet-io."""
 
 import logging
 import os
@@ -58,24 +38,13 @@ def _stdout_is_terminal() -> bool:
 
 
 class CLIFormatter(logging.Formatter):
-    """
-    Formatter for CLI output that mimics click.echo() behavior.
+    """Formatter for CLI output that mimics click.echo() behavior.
 
-    Features:
-    - No log level prefix by default (just the message)
-    - Optional timestamp support via show_timestamps parameter
-    - Color support for WARNING/ERROR levels and embedded markers
-    - Strips colors for non-TTY output
+    No level prefix, optional timestamps, and colors stripped for non-TTY output.
     """
 
     def __init__(self, show_timestamps: bool = False, use_colors: bool | None = None):
-        """
-        Initialize CLI formatter.
-
-        Args:
-            show_timestamps: If True, prepend timestamps to messages
-            use_colors: If True, apply ANSI colors. If None, auto-detect TTY.
-        """
+        """Initialize CLI formatter; ``use_colors=None`` auto-detects a TTY."""
         self.show_timestamps = show_timestamps
         self.use_colors = use_colors if use_colors is not None else _stdout_is_terminal()
 
@@ -123,14 +92,9 @@ class CLIFormatter(logging.Formatter):
 
 
 class DynamicStreamHandler(logging.StreamHandler):
-    """
-    A StreamHandler that works correctly with Click's CliRunner and piping.
+    """A StreamHandler that picks its stream per record, so Click's CliRunner captures it.
 
-    Click's CliRunner substitutes sys.stdout with a wrapper. To ensure
-    output is captured by CliRunner, we dynamically select the stream.
-
-    When stdout is piped (for binary data like Arrow IPC), logs go to stderr.
-    When stdout is a terminal, logs go to stdout (standard CLI behavior).
+    Logs go to stderr when stdout is piped, because stdout may carry binary Arrow IPC.
     """
 
     def __init__(self):
@@ -139,9 +103,8 @@ class DynamicStreamHandler(logging.StreamHandler):
 
     def emit(self, record):
         try:
-            # When stdout is piped (not a TTY), write to stderr to avoid
-            # corrupting binary data streams (like Arrow IPC).
-            # When stdout is a terminal, write to stdout for normal CLI output.
+            # When stdout is piped, write to stderr to avoid corrupting a binary stream such as
+            # Arrow IPC.
             if _stdout_is_terminal():
                 self.stream = sys.stdout
             else:
@@ -162,16 +125,9 @@ class DynamicStreamHandler(logging.StreamHandler):
 def setup_cli_logging(
     verbose: bool = False, show_timestamps: bool = False, use_colors: bool | None = None
 ) -> None:
-    """
-    Configure logging for CLI usage.
+    """Configure logging for CLI usage, at DEBUG when ``verbose``, else INFO.
 
-    This sets up a handler with CLIFormatter that produces clean output
-    similar to click.echo().
-
-    Args:
-        verbose: If True, set level to DEBUG; otherwise INFO
-        show_timestamps: If True, include timestamps in output
-        use_colors: If True, use ANSI colors. If None, auto-detect TTY.
+    ``use_colors=None`` auto-detects a TTY.
     """
     handler = DynamicStreamHandler()
     handler.setFormatter(CLIFormatter(show_timestamps=show_timestamps, use_colors=use_colors))
@@ -196,16 +152,7 @@ def setup_cli_logging(
 
 
 def get_logger(name: str | None = None) -> logging.Logger:
-    """
-    Get a logger for a specific module.
-
-    Args:
-        name: Module name (e.g., "geoparquet_io.core.convert")
-              If None, returns the root package logger
-
-    Returns:
-        logging.Logger instance
-    """
+    """Get the logger for a module name, or the root package logger for None."""
     if name is None:
         return logger
     return logging.getLogger(name)
@@ -214,21 +161,7 @@ def get_logger(name: str | None = None) -> logging.Logger:
 def _bootstrap_default_handler(verbose: bool) -> None:
     """Attach a default handler for non-CLI usage without hijacking the host's.
 
-    ``setup_cli_logging()`` installs a stream handler *and* sets a level, which
-    is right at a CLI entry point but wrong when the first thing that touches
-    logging is a library call inside somebody else's application.
-
-    Two cases:
-
-    * The host has already configured logging (the root logger has handlers).
-      Library convention then applies: attach a :class:`logging.NullHandler`
-      only, so this bootstrap does not run again, and let records propagate to
-      the host's handlers exactly once at whatever level the host chose.
-      Installing a second stream handler here made every gpio message appear
-      twice in an embedding application.
-    * Nothing has configured logging at all — a bare script importing gpio.
-      Install a package handler so output is not silently dropped. The root
-      logger remains available for the host to configure later.
+    With root handlers present, attach only a NullHandler: a stream handler would print twice.
     """
     if logging.getLogger().handlers:
         logger.addHandler(logging.NullHandler())
@@ -242,20 +175,9 @@ def _bootstrap_default_handler(verbose: bool) -> None:
 
 
 def configure_verbose(verbose: bool) -> None:
-    """
-    Raise the package logger to DEBUG for a verbose call.
+    """Raise the package logger to DEBUG for a verbose call, attaching a handler if none exists.
 
-    Call this at the start of a function that has a verbose parameter.
-    Also ensures a handler is attached if none exists (for non-CLI usage).
-
-    Deliberately one-way: this is called from ~60 nested core functions, nearly
-    all of which default to ``verbose=False``. Lowering the level on a
-    non-verbose call would (a) truncate an outer ``--verbose`` run the moment it
-    reached a nested default call, and (b) stamp gpio's idea of a level onto an
-    embedding application's logger on every single default call.
-
-    Args:
-        verbose: If True, set logger to DEBUG level
+    Never lower the level: a nested ``verbose=False`` call would cut an outer ``--verbose`` run.
     """
     # Ensure at least a basic handler exists for non-CLI usage (e.g., tests, library usage)
     if not logger.handlers:
@@ -264,11 +186,8 @@ def configure_verbose(verbose: bool) -> None:
         logger.setLevel(logging.DEBUG)
 
 
-# ============================================================================
-# Helper functions for styled output
-# Clean for host handlers too; token redaction is idempotent with CLI formatter cleaning.
-# These map to the current click.echo patterns used throughout the codebase
-# ============================================================================
+# The helpers clean messages for host handlers too. Token redaction is idempotent with the
+# CLI formatter's own cleaning.
 
 
 def success(message: str) -> None:
@@ -281,12 +200,9 @@ def success(message: str) -> None:
 
 
 def warn(message: str) -> None:
-    """
-    Log a warning message (displayed in yellow in CLI).
+    """Log a warning message (displayed in yellow in CLI).
 
-    Use for: Non-critical issues, recommendations, deprecation notices.
-
-    The CLI formatter also cleans interpolated and third-party records.
+    For non-critical issues, recommendations and deprecation notices.
     """
     logger.warning(clean_error_text(message))
 

@@ -1,14 +1,4 @@
-"""
-Tests for format_writers module.
-
-Tests verify that format conversions:
-- GeoPackage: Creates valid .gpkg with spatial index
-- FlatGeobuf: Creates valid .fgb with spatial index
-- CSV: Exports WKT geometry and handles complex types
-- Shapefile: Creates valid .shp with all sidecar files
-- Handles errors (missing files, invalid paths, overwrite protection)
-- Escapes SQL injection attempts in paths and parameters
-"""
+"""Tests for format_writers: valid output per format, clear errors, and escaped SQL."""
 
 import tempfile
 import uuid
@@ -74,9 +64,8 @@ class TestGeoPackageWriter:
         layers = [row[0] for row in cursor.fetchall()]
         con.close()
 
-        # The layer name should be in gpkg_contents
-        # Note: DuckDB's GDAL driver may or may not respect the layer name fully
-        # Just verify the file was created successfully
+        # DuckDB's GDAL driver may not respect the layer name fully, so only check that a layer
+        # exists.
         assert len(layers) > 0, "GeoPackage should have at least one layer"
 
     def test_overwrite_protection(self, output_file):
@@ -131,9 +120,7 @@ class TestGeoPackageWriter:
 
     def test_sql_injection_in_output_path(self):
         """Test that SQL injection in output path is escaped."""
-        #  Try SQL injection in output path
-        # Single quotes in filenames are valid on Linux, so test actually succeeds
-        # which proves escaping is working (file is created, no SQL error)
+        # Single quotes are valid in Linux filenames, so success proves the path is escaped.
         malicious_path = str(
             Path(tempfile.gettempdir()) / f"test_{uuid.uuid4()}'; DROP TABLE features; --.gpkg"
         )
@@ -479,9 +466,8 @@ class TestNoGeometryConversions:
 
         output_file = tmp_path / "output.shp"
 
-        # Assert on the log record, not on stdout: which handler the package
-        # logger carries depends on whether the embedding application (here,
-        # pytest) has configured logging itself.
+        # Assert on the log record, not stdout: the package logger's handler depends on whether the
+        # embedding application (here, pytest) has configured logging.
         with caplog.at_level(logging.WARNING, logger="geoparquet_io"):
             write_shapefile(
                 input_path=plain_parquet,
@@ -510,8 +496,7 @@ class TestNoGeometryConversions:
 
         output_file = tmp_path / "output.json"
 
-        # Should raise error about missing geometry
-        # The owner's one error (#1367), naming the CSV alternative.
+        # The missing-geometry error names the CSV alternative.
         with pytest.raises(GeoParquetError, match="(?s)No geometry column found.*GeoJSON.*CSV"):
             write_geojson(
                 input_path=plain_parquet,
@@ -539,9 +524,8 @@ class TestNoGeometryConversions:
 
         output_path = tmp_path / "output.fgb"
 
-        # Should NOT raise "no geometry column" error - the uppercase Geometry should be detected
-        # Note: This may fail for other reasons (e.g., invalid WKB), but should not fail
-        # with the "no geometry" error
+        # The uppercase Geometry must be detected. This may still fail for other reasons (e.g.
+        # invalid WKB), but not with "no geometry column".
         try:
             write_flatgeobuf(
                 input_path=str(input_path),
@@ -926,8 +910,7 @@ class TestCRSPreservation:
 
         assert Path(shapefile_output).exists()
 
-        # .prj file MUST be created for EPSG:4326 (fixes #190)
-        # GDAL formats don't have implicit CRS defaults - must be explicit
+        # GDAL formats have no implicit CRS default, so EPSG:4326 needs a .prj file too.
         prj_file = Path(shapefile_output).with_suffix(".prj")
         assert prj_file.exists(), "Shapefile must have .prj file even for EPSG:4326"
 

@@ -1,22 +1,6 @@
-"""Preview which row groups a bbox-filtered read would touch, before reading (#1310).
+"""Preview which row groups a bbox-filtered read would touch, before reading.
 
-Given a file and a query bbox, :func:`preview_bbox_filter` answers from the
-Parquet footer alone: which row groups can match, and how many rows and
-compressed bytes those groups hold. A consumer (the QGIS download plugins, a
-dry run) gets a real denominator for a progress bar and a size warning before
-the first data byte moves.
-
-The numbers are derived only from per-row-group spatial statistics the file
-actually carries -- native Parquet geo statistics first, then a bbox covering
-column's chunk statistics, the same two sources ``gpio check`` and the Python
-API's ``get_row_group_geo_stats`` read. A file with neither gets a first-class
-"no estimate" (:attr:`BboxFilterPreview.has_estimate` False, with the reason),
-never a guess. The estimate is conservative the way DuckDB's own pruning is: a
-row group whose statistics are absent cannot be ruled out, so it is counted.
-
-Everything duckdb-flavoured is imported inside the function bodies: this module
-belongs to the embeddable set (tracker #1311) and must import without pulling
-duckdb into the process.
+This module must import without pulling in duckdb: keep such imports inside functions.
 """
 
 from __future__ import annotations
@@ -49,11 +33,7 @@ class RowGroupEstimate:
 class BboxFilterPreview:
     """What a bbox-filtered read of one file would touch, estimated from its footer.
 
-    ``has_estimate`` is the first thing to read: when it is False the file
-    exposed no usable per-row-group spatial statistics, ``reason`` says so, and
-    ``row_groups``/``est_rows``/``est_bytes`` are empty/None rather than a
-    guess. The ``total_*`` fields are facts of the file either way, so a caller
-    can still warn about whole-file size when there is no estimate.
+    Check ``has_estimate`` first: when False, the estimates are empty/None and ``reason`` says why.
     """
 
     has_estimate: bool
@@ -77,25 +57,9 @@ def preview_bbox_filter(
     bbox: Sequence[float],
     geometry_column: str | None = None,
 ) -> BboxFilterPreview:
-    """Preview the row groups a bbox-filtered read of ``parquet_file`` would touch.
+    """Preview the row groups a read of ONE file (a glob's first) would touch for ``bbox``.
 
-    Args:
-        parquet_file: Path or URL of ONE (Geo)Parquet file. A glob or
-            partition directory is resolved to its first file, so the preview
-            (totals included) describes that file alone, not the dataset.
-        bbox: Query bounds as ``(xmin, ymin, xmax, ymax)`` in the file's CRS.
-        geometry_column: Geometry column whose statistics to read;
-            auto-detected from the ``geo`` metadata when None.
-
-    Returns:
-        A :class:`BboxFilterPreview`. Check ``has_estimate`` before using the
-        estimates: a file without usable statistics reports why instead of
-        guessing.
-
-    Raises:
-        InvalidParameterError: If ``bbox`` is not four finite numbers with
-            ``xmin <= xmax`` and ``ymin <= ymax``, or if ``geometry_column``
-            names a column the file does not have.
+    ``bbox`` is in the file's CRS; InvalidParameterError if it or ``geometry_column`` is bad.
     """
     query_bbox = parse_bbox(bbox)
 
@@ -200,11 +164,9 @@ def _matching_row_groups(
     sizes: list[dict],
     bbox: tuple[float, float, float, float],
 ) -> tuple[RowGroupEstimate, ...]:
-    """The row groups the read touches: bbox-intersecting ones, plus unvouched ones.
+    """The row groups the read touches: bbox-intersecting ones, plus those with no statistics.
 
-    A group with no statistics row cannot be pruned -- the real read touches it
-    -- so it is counted. That keeps the preview an upper bound: a group it
-    leaves out contributes no rows to the real read.
+    A group without statistics cannot be pruned, so the preview stays an upper bound.
     """
     bboxes_by_group = {stat["row_group_id"]: stat for stat in stats}
     return tuple(
@@ -221,11 +183,7 @@ def _matching_row_groups(
 def _intersects(stat: dict, bbox: tuple[float, float, float, float]) -> bool:
     """Whether a row group's bbox statistics intersect the query bbox (edges count).
 
-    Either box may wrap the antimeridian: the query bbox, and a group's
-    statistics, which Parquet permits to have xmin > xmax (see
-    aggregate_native_geo_stats). Each is split into its lobes by the owner
-    (``BBox.pieces``) and they intersect when any two lobes do; pruning a
-    wrapped group as an empty interval would drop rows the real read returns.
+    Either box may wrap the antimeridian (xmin > xmax), so compare lobes: pruning would drop rows.
     """
     group = BBox(stat["xmin"], stat["ymin"], stat["xmax"], stat["ymax"])
     return any(_boxes_meet(g, q) for g in group.pieces() for q in BBox(*bbox).pieces())

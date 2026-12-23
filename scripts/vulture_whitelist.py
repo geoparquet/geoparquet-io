@@ -1,18 +1,5 @@
-"""Vulture whitelist (package): the dead-code baseline for guard G4 of #1367.
-
-vulture runs at ``min_confidence = 60`` (``[tool.vulture]`` in pyproject.toml), over the package
-alone, so a name only a test calls is still reported. At 80 it reported only
-unused imports and arguments, so a function with no caller passed.
-
-Each line is a finding on the tree it was generated from, tagged
-``dynamic: <how it is used>`` (a name used only by a framework, a decorator,
-reflection or the public API). Reasons for the
-baseline as a whole are in ``scripts/owner_exemptions.toml`` (``[G4]``);
-``tests/test_owner_guards.py`` pins the entry count and fails on an entry whose
-name no longer occurs in its file's AST. Delete a line with the code it names.
-Never add a line to make a new finding go away.
-
-This module is never imported; vulture only parses it.
+"""Vulture whitelist (package): the dead-code baseline, one finding per line.
+Tag each line ``dynamic: <how it is used>``; never add one to silence a new finding.
 """
 
 issue_severity  # unused variable (geoparquet_io/core/check_bbox_values.py:152) -- dynamic: field of a dataclass/TypedDict, part of the result's public shape
@@ -161,7 +148,7 @@ convert_to_geoparquet_cmd  # unused function (geoparquet_io/cli/commands/convert
 partition_quadkey  # unused function (geoparquet_io/cli/commands/partition.py:929) -- dynamic: Click command, registered by its decorator
 extract_bigquery_cmd  # unused function (geoparquet_io/cli/commands/extract.py:590) -- dynamic: Click command, registered by its decorator
 extract_wfs_cmd  # unused function (geoparquet_io/cli/commands/extract.py:851) -- dynamic: Click command, registered by its decorator
-a5_from_query_farm  # unused variable (geoparquet_io/core/duckdb_utils.py:415) -- dynamic: field of the frozen DuckDBCapabilities, no reader yet by design (#1360 reads it)
+a5_from_query_farm  # unused variable (geoparquet_io/core/duckdb_utils.py:415) -- dynamic: field of the frozen DuckDBCapabilities, no reader yet by design
 
 _.format_commands  # unused method (geoparquet_io/cli/main.py:65) -- dynamic: Click invokes the LazyGroup help-rendering override
 alias_target  # unused function (geoparquet_io/api/_deprecation.py:77) -- dynamic: read by the parity census in tests/parity_registry.py

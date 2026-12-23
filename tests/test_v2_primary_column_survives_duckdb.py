@@ -1,16 +1,5 @@
 """A 2.0 write names the primary the input declared, not DuckDB's first column.
-
-DuckDB's ``GEOPARQUET_VERSION 'V2'`` writer generates its own ``geo`` block, and
-that block's ``primary_column`` is the FIRST geometry column in the schema. When
-a secondary geometry column comes before the primary (``centroid`` before
-``geometry``), every 2.0 write that let DuckDB generate the block relabelled the
-secondary as the primary -- ``convert`` from a 1.x input, and ``convert``,
-``extract``, ``sort column`` and ``sort hilbert`` from a 2.0 input. Readers then
-use the centroid as the dataset's geometry.
-
-The funnel already knows the right answer (the ``geometry_column`` it was handed)
-and already inspects the footer after every V2 COPY (the #589 repair), so the
-same post-write step corrects ``primary_column`` with a footer patch.
+DuckDB's V2 writer picks the FIRST geometry column, so gpio patches the footer after the COPY.
 """
 
 import json

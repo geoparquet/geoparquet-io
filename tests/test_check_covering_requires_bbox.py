@@ -1,16 +1,6 @@
-"""``check spec`` fails a ``covering`` with no ``bbox`` member; ``--fix`` drops it.
+"""``check spec`` fails a ``covering`` with no ``bbox`` member, and ``--fix`` repairs it.
 
-Regression tests for #1173. gpio stopped *writing* such a covering in #954, but
-the files gpio 1.6 and earlier wrote with ``gpio add h3/s2/a5/quadkey/kdtree``
-or ``gpio partition <index> --keep-*-column`` over a bbox-less input are still
-out there, and until now ``gpio check spec`` passed them (24 passed, 0 failed)
-while ``geopandas.read_parquet`` raised ``KeyError: 'bbox'`` on the same file.
-
-The spec text (GeoParquet 1.1, ``covering``) is explicit: "The keys of the
-'covering' object MUST be a supported encoding. Currently the only supported
-encoding is 'bbox'." An index entry *beside* a bbox member is gpio's own
-deliberate extension (#694/#738) and stays valid; a covering with no bbox member
-at all is the broken shape.
+An index entry beside a bbox member is gpio's own extension and stays valid.
 """
 
 import contextlib
@@ -75,7 +65,7 @@ def _named(result, name):
 
 @pytest.fixture
 def bboxless(buildings_test_file, tmp_path):
-    """The #954 shape: a 1.1 file whose only covering member is an h3 entry."""
+    """A 1.1 file whose only covering member is an h3 entry."""
     return _refooter(buildings_test_file, tmp_path / "bboxless.parquet", {"h3": H3_ENTRY})
 
 
@@ -91,14 +81,7 @@ def with_bbox_column(buildings_test_file, tmp_path):
 
 @pytest.fixture
 def declarable(with_bbox_column, tmp_path):
-    """The repairable shape: a spec-order ``bbox`` struct the covering forgot.
-
-    The file carries a real, legal, conventionally named bbox column *and* a
-    real quadkey column, and its ``covering`` declares only the quadkey entry --
-    the bbox member is missing, but it is supplyable from the file itself
-    rather than lost. This is what ``gpio 1.6 add quadkey`` wrote over an input
-    whose bbox column was undeclared.
-    """
+    """A file with a spec-order ``bbox`` struct that its quadkey ``covering`` omits."""
     indexed = tmp_path / "indexed.parquet"
     result = CliRunner().invoke(cli, ["add", "quadkey", with_bbox_column, str(indexed)])
     assert result.exit_code == 0, result.output
@@ -236,15 +219,9 @@ class TestFixDropsIt:
 
 
 class TestFixSuppliesTheMissingMember:
-    """When the file carries a declarable bbox column, the member is supplied.
+    """When the file carries a declarable bbox column, the missing member is supplied.
 
-    Dropping the covering is the repair for a file that has nothing to declare.
-    A file whose ``bbox`` struct is right there, in the spec's field order and
-    under the conventional name, loses a usable covering *and* its index entry
-    if the repair just strips -- and the write funnels, asked the same question
-    by ``bbox_column_to_declare``, would have supplied it. Both arms of the fix
-    now ask that one gate, so the footer patch and the funnel rewrite cannot
-    answer differently for the same bytes.
+    The footer patch and the funnel rewrite both ask ``bbox_column_to_declare``, so they agree.
     """
 
     def test_the_member_is_supplied_and_the_index_entry_survives(self, declarable, tmp_path):
@@ -295,14 +272,9 @@ class TestFixSuppliesTheMissingMember:
 
 
 class TestARacedPatchIsNotAnsweredByARewrite:
-    """A file that changed under the call is not an invitation to rewrite it.
+    """A file that another writer replaced mid-copy raises ``FooterPatchRaced``, with no rewrite.
 
-    ``_patch_footer_file`` refuses both a footer it cannot read and an input
-    another writer replaced mid-copy. Falling back to a rewrite is right for the
-    first and wrong for the second: the rewrite re-reads whatever is on disk
-    *now* and stamps those rows with a ``geo`` block derived from the bytes that
-    have already gone -- another writer's data described by our metadata.
-    ``FooterPatchRaced`` is the refusal that must travel.
+    A rewrite would stamp the new rows with a ``geo`` block derived from the old bytes.
     """
 
     def test_the_repair_propagates_the_race_and_writes_nothing(
@@ -363,14 +335,7 @@ class TestCheckAllFix:
 
 
 class TestOnePredicateBehindAllThreeVerdicts:
-    """``covering_lacks_bbox`` says what the illegal shape is -- once.
-
-    Its docstring promises the write gate, the read-side verdict and the
-    ``--fix`` repair all ask it, which is what keeps "what gpio refuses to
-    write", "what it fails" and "what it repairs" from drifting apart.
-    ``validate`` used to re-spell the test as ``"bbox" in covering`` instead,
-    so the promise was documentation rather than structure.
-    """
+    """The write gate, the read-side verdict and ``--fix`` all ask ``covering_lacks_bbox``."""
 
     def test_validate_asks_the_shared_predicate(self):
         from geoparquet_io.core import validate
@@ -400,8 +365,7 @@ class TestOnePredicateBehindAllThreeVerdicts:
 
 
 class TestTheGuardsOnMalformedInput:
-    """The shared predicates read a block exactly as a file may hold it, so a
-    malformed one is answered rather than crashed on (#947/#1062)."""
+    """The shared predicates answer a malformed block instead of crashing on it."""
 
     @pytest.mark.parametrize("col_meta", ["not-a-dict", None, 42, ["bbox"]])
     def test_a_column_entry_that_is_not_an_object_declares_no_covering(self, col_meta):
@@ -462,9 +426,10 @@ class TestTheRemoteRepairPath:
     def test_a_remote_output_takes_the_funnel_rewrite_not_the_footer_patch(
         self, bboxless, monkeypatch
     ):
-        """A remote URL cannot be footer-patched in place, so the repair falls
-        through to the funnel's one rewrite. Nothing here reaches a store: the
-        rewrite is planted, and the owner's own remote check is what routes."""
+        """A remote URL cannot be footer-patched, so the repair is the funnel's one rewrite.
+
+        The rewrite is planted, so nothing here reaches a store.
+        """
         import geoparquet_io.core.check_fixes as cf
 
         src = bboxless
@@ -485,10 +450,10 @@ class TestTheRemoteRepairPath:
         assert summary["success"] is True
 
     def test_the_gate_reads_the_schema_the_funnels_rewrite_reads(self, declarable, monkeypatch):
-        """One probe for a local and a remote file: ``query_schema`` over the
-        owner's ``duckdb_utils.file_relation`` (``file_schema``), so the declaration gate and the rewrite see
-        the same columns (``pq.read_schema`` cannot open a URL, and a second
-        branch for it is how the remote repair used to strip unasked)."""
+        """The declaration gate and the rewrite see the same columns, local or remote.
+
+        ``pq.read_schema`` cannot open a URL, so the probe is ``query_schema``.
+        """
         import geoparquet_io.core.check_fixes as cf
         import geoparquet_io.core.duckdb_utils as du
         from geoparquet_io.core.common import get_parquet_metadata

@@ -1,17 +1,6 @@
-"""Characterization snapshot of the ``gpio`` CLI surface.
+"""Snapshot of the ``gpio`` CLI structure: groups, commands and parameters, not help prose.
 
-This suite freezes the *structure* of the Click command tree - groups,
-commands, parameter names, types, defaults and flags - not the help prose.
-Help wording may be reflowed freely; adding, removing or re-typing an option
-is a user-visible change and must be acknowledged explicitly.
-
-To accept an intentional change::
-
-    GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_cli_surface.py
-
-then review the diff of ``tests/data/cli_surface.json`` before committing. The
-variable is honored only for an affirmative value (``1``/``true``/``yes``/``on``)
-and is refused outright when ``CI`` is set.
+To accept a change (not in CI): GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_cli_surface.py
 """
 
 from __future__ import annotations
@@ -31,14 +20,8 @@ from tests.conftest import UNSET as _UNSET
 SNAPSHOT_PATH = Path(__file__).parent / "data" / "cli_surface.json"
 UPDATE_ENV_VAR = "GPIO_UPDATE_SNAPSHOT"
 
-# Click 8.2 introduced a sentinel distinguishing "no default declared" from an
-# explicitly declared ``None``. Its ``repr`` is a click implementation detail,
-# so it is recorded as a stable token instead; ``None`` still records as
-# ``'None'``, keeping the unset-vs-explicit-None distinction visible.
-#
-# On click 8.1 that distinction does not exist -- every unset default reads back
-# as plain ``None`` -- so the committed snapshot is simply not representable
-# there and the comparison is skipped. The help-render cases below still run.
+# A stable token for Click 8.2's "no default declared" sentinel. Click 8.1 cannot tell it from
+# an explicit ``None``, so the snapshot comparison is skipped there.
 UNSET_TOKEN = "<unset>"
 requires_click_unset = pytest.mark.skipif(
     not CLICK_HAS_UNSET,
@@ -48,8 +31,7 @@ requires_click_unset = pytest.mark.skipif(
     ),
 )
 
-# Commands contributed by third-party plugins (loaded through the
-# ``gpio.plugins`` entry point group) are excluded from the snapshot so an
+# Commands from third-party ``gpio.plugins`` entry points are excluded from the snapshot, so an
 # installed plugin cannot break this test.
 BUILTIN_PACKAGE = "geoparquet_io"
 
@@ -68,11 +50,7 @@ def _is_builtin(command: click.Command) -> bool:
 
 
 def _type_repr(param_type: click.ParamType) -> str:
-    """Render a param type as a stable, machine-independent string.
-
-    ``str(click.Path(...))`` embeds the object's memory address, so types are
-    described structurally instead of by their default repr.
-    """
+    """Render a param type as a stable string; ``str(click.Path(...))`` embeds a memory address."""
     if isinstance(param_type, click.Choice):
         choices = "|".join(str(choice) for choice in param_type.choices)
         return f"choice[{choices},case_sensitive={param_type.case_sensitive}]"
@@ -105,13 +83,7 @@ def _type_repr(param_type: click.ParamType) -> str:
 def _default_repr(param: click.Parameter) -> str:
     """Return ``repr`` of a parameter default, invoking callable defaults.
 
-    Click's "no default declared" sentinel is normalized to ``<unset>`` so the
-    snapshot does not churn wholesale when click changes the sentinel's repr.
-
-    A flag with no explicit ``default=`` resolves to ``False`` at runtime under
-    every click version, but click 8.5 ("Streamline Option flag handling")
-    introspects it as ``UNSET`` where 8.4 materialized ``False``. Resolve the
-    sentinel the way click's parser does so the snapshot matches both versions.
+    A flag with no ``default=`` reads ``UNSET`` on click 8.5 and ``False`` on 8.4; both match.
     """
     default = param.default
     if default is _UNSET and getattr(param, "is_flag", False):
@@ -126,17 +98,7 @@ def _default_repr(param: click.Parameter) -> str:
 def describe_param(param: click.Parameter) -> dict:
     """Describe one Click parameter as a JSON-serializable dict.
 
-    ``opts`` and ``secondary_opts`` are recorded separately: concatenating them
-    makes ``--warmup/--no-warmup`` (a boolean flag whose off-switch clears the
-    value) indistinguishable from ``--warmup``/``--no-warmup`` declared as two
-    aliases for the *same* switch, which is a user-visible behavior change.
-
-    ``metavar`` records the *declared* override, not the rendered token. Click
-    derives an argument's usage token from ``name.upper()`` when none is
-    declared, so ``name``, ``metavar``, ``type``, ``required`` and ``nargs``
-    together pin the placeholder a user reads in ``Usage:`` (Click's
-    ``make_metavar`` consults all of them) -- the one piece of help text that
-    is an addressable part of the CLI surface rather than reflowable prose.
+    ``opts`` and ``secondary_opts`` stay separate: ``--x/--no-x`` is not two aliases for one switch.
     """
     return {
         "name": param.name,
@@ -155,16 +117,9 @@ def describe_param(param: click.Parameter) -> dict:
 
 
 def _dispatch_target(ctx: click.Context, group: click.Group) -> str | None:
-    """Return the subcommand name ``parse_args`` left on a context, if any.
+    """Return the subcommand name ``parse_args`` left on a context, if it names a real one.
 
-    Click 8.2 renamed ``Context.protected_args`` to ``_protected_args`` and left
-    the old name as a deprecated property, so the private name is preferred when
-    present to avoid emitting ``DeprecationWarning`` during collection.
-
-    The result is only reported when it names a real subcommand: a plain
-    ``click.Group`` handed ``["in.parquet", "out.gpkg"]`` leaves the *filename*
-    in this slot, which is a parse failure waiting to happen at invoke time, not
-    a dispatch decision.
+    Prefers ``_protected_args``: the public name is a deprecated property from Click 8.2 on.
     """
     attrs = (
         ("_protected_args", "args")
@@ -181,53 +136,25 @@ def _dispatch_target(ctx: click.Context, group: click.Group) -> str | None:
 def _probe_dispatch(group: click.Group, argv: list[str]) -> str | None:
     """Return the subcommand a group rewrites ``argv`` to, or ``None``.
 
-    ``create_default_group`` in ``cli/_shared.py`` builds its groups from a
-    factory, so every generated class is named ``_DefaultGroup`` and the
-    configured subcommand lives only in a closure. Rather than reaching into
-    ``__closure__`` cells, this asks the group what it actually does with an
-    argv through the public ``parse_args`` API.
-
-    ``resilient_parsing=True`` is load-bearing twice over. Without it, click 8.1
-    answers an empty argv by echoing the group's help to stdout and raising
-    ``click.exceptions.Exit`` -- not a ``UsageError``, so it would escape the
-    handler below and fail collection of this whole module.
-
-    It also stops click from *enforcing* the group's own parameters: a group
-    that later grows a required option would otherwise raise
-    ``MissingParameter`` (a ``UsageError``) here and be recorded as a bogus
-    ``None`` default rather than its real dispatch target.
-
-    Note it does not stop eager callbacks from running -- click's convention is
-    that a callback checks ``ctx.resilient_parsing`` and returns early, which
-    the only eager option in the tree (``--version`` on the root group) does.
+    ``resilient_parsing=True`` stops click from printing help and exiting, or enforcing parameters.
     """
     ctx = click.Context(group, resilient_parsing=True)
     try:
         group.parse_args(ctx, list(argv))
     except click.UsageError:
-        # Defensive: resilient parsing suppresses click's own usage errors, but
-        # a future click answering "no subcommand" this way must not turn into a
-        # collection-time error for the entire module.
+        # Defensive: a click that answers "no subcommand" this way must not become a collection-time
+        # error for the whole module.
         return None
     return _dispatch_target(ctx, group)
 
 
 def _probe_default_subcommand(group: click.Group) -> str | None:
-    """Return the subcommand a group dispatches to when given no arguments.
-
-    Note this pins the *dispatch target* only. Full behavioral coverage of bare
-    default dispatch (``gpio check <file>`` running ``check all``) is deferred
-    to the test-consolidation issue, #666.
-    """
+    """Return the subcommand a group dispatches to when given no arguments."""
     return _probe_dispatch(group, [])
 
 
-# Output extensions probed against each group's argv rewriting. ``gpio convert``
-# picks its subcommand from the output file's extension, and that map -- not the
-# empty-argv fallback -- is the user-visible behavior of the group. The probe set
-# is the union of a fixed baseline (so *dropping* a mapping is caught) and
-# whatever a group declares for itself (so *adding* one is discovered rather
-# than silently missed).
+# Output extensions probed against each group's argv rewriting. The fixed baseline catches a
+# dropped mapping; each group's own declared extensions reveal an added one.
 BASELINE_PROBE_EXTENSIONS = (
     ".csv",
     ".fgb",
@@ -241,12 +168,7 @@ BASELINE_PROBE_EXTENSIONS = (
 
 
 def _probe_extension_dispatch(group: click.Group, default_subcommand: str | None) -> dict:
-    """Map output-file extension -> subcommand, for extensions that change it.
-
-    Extensions that dispatch to the same place as a bare argv are omitted: they
-    are behaviorally indistinguishable from the fallback, so recording them
-    would bulk up every group in the tree with a copy of the same answer.
-    """
+    """Map output-file extension -> subcommand, for extensions that differ from a bare argv."""
     declared = getattr(type(group), "EXTENSION_TO_SUBCOMMAND", None) or {}
     extensions = sorted({*BASELINE_PROBE_EXTENSIONS, *declared})
     dispatch = {}
@@ -319,14 +241,9 @@ def _is_name_keyed_list(value) -> bool:
 
 
 def _describe_subtree(value, prefix: str, verb: str) -> list[str]:
-    """Render a wholly added/removed value as readable, path-addressed lines.
+    """Render a wholly added or removed value as readable, path-addressed lines.
 
-    A single ``repr`` of an added or removed *group* is one 18k-character line
-    that no line cap can help with, so containers are walked and each branch
-    reported at its own path. Recursion stops at the first level with nothing
-    nested below it -- a params list is summarized by name, and one parameter's
-    field bag is reported whole -- which keeps a deleted group to a few dozen
-    lines instead of several hundred.
+    Recursion stops at the first level with nothing nested below it.
     """
     if _is_name_keyed_list(value):
         names = ", ".join(sorted(str(item["name"]) for item in value))
@@ -374,11 +291,7 @@ TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def _env_flag(name: str) -> bool:
-    """True only for an explicitly affirmative value.
-
-    Plain truthiness would treat ``GPIO_UPDATE_SNAPSHOT=0`` -- the obvious way
-    to say "no" -- as a request to rewrite the baseline.
-    """
+    """True only for an explicitly affirmative value, so ``GPIO_UPDATE_SNAPSHOT=0`` means no."""
     return os.environ.get(name, "").strip().lower() in TRUTHY_ENV_VALUES
 
 
@@ -394,9 +307,7 @@ def test_cli_surface_matches_snapshot():
             "baseline instead of checking against it. Re-record the snapshot "
             "locally and commit the diff."
         )
-        # newline="\n" keeps a re-record on Windows from rewriting all 11k lines
-        # with CRLF. The read side deliberately keeps universal newlines, so a
-        # snapshot that arrives with CRLF still compares clean.
+        # newline="\n" keeps a re-record on Windows from rewriting every line with CRLF.
         SNAPSHOT_PATH.write_text(_serialize(surface), encoding="utf-8", newline="\n")
         pytest.skip(f"{UPDATE_ENV_VAR} set: refreshed {SNAPSHOT_PATH.name}")
 
@@ -443,11 +354,9 @@ GROUP_PATHS = iter_group_paths(build_surface())
     ids=["/".join(path) or "gpio" for path in GROUP_PATHS],
 )
 def test_group_help_renders(argv):
-    """``--help`` renders for every group, including default-dispatch groups.
+    """``--help`` renders for every group, including the groups ``create_default_group`` builds.
 
-    The groups built by ``create_default_group`` intercept ``--help`` in their
-    own ``parse_args`` before falling through to the default subcommand, so
-    this covers a branch the leaf cases never reach.
+    Those intercept ``--help`` in their own ``parse_args``.
     """
     result = CliRunner().invoke(cli, [*argv, "--help"])
     assert result.exit_code == 0, (

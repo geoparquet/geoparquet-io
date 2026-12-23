@@ -1,20 +1,6 @@
-"""The two ``geo`` block decoders (#1367 concept 3, approved change 6).
+"""The two ``geo`` block decoders, across key spelling, value encoding and payload.
 
-``core/geo_metadata.py`` owns the only two ways a ``geo`` value is decoded:
-
-* :func:`read_raw_geo` -- the raw diagnostic decoder, for the readers that must
-  report what a file literally holds (``check spec``, ``inspect meta``). It
-  never sanitizes and never warns; an undecodable value comes back as a
-  structured result that carries why.
-* :func:`sanitized_carried_geo` -- the sanitized carried decoder, for every
-  write and transform path. Bytes or str keys; bad UTF-8 or bad JSON warns once
-  and reads as absent (``{}``); a non-object top level and non-object
-  ``columns`` entries are sanitized to the documented shapes.
-
-The table below pins both across key spelling x value encoding x payload. That
-nothing outside the owner calls ``json.loads`` on a ``geo`` value is the
-``G1.geo_parse`` owner guard's job (pinned at zero); the last test here checks
-that arm sees each spelling the old sites used.
+:func:`read_raw_geo` never sanitizes or warns; :func:`sanitized_carried_geo` warns once.
 """
 
 from __future__ import annotations
@@ -60,10 +46,8 @@ PAYLOADS = [
     ("invalid-utf8", b'\xff\xfe{"version": "1.1.0"}', {}, True, None, "not valid UTF-8"),
 ]  # fmt: skip
 
-#: The key and the value are normalized before the payload is read, so the
-#: payload table runs on the all-bytes and the all-str shapes; every mixed
-#: shape is ``tests/test_malformed_geo_metadata.py::
-#: test_strategy_base_reader_sanitizes_every_key_shape`` (#1402).
+#: The key and the value are normalized before the payload is read, so the payload table runs on
+#: the all-bytes and the all-str shapes only.
 SHAPES = [
     pytest.param(b"geo", bytes, id="bytes-value-bytes-key"),
     pytest.param("geo", str, id="str-value-str-key"),
@@ -143,7 +127,7 @@ def test_raw_block_is_the_object_or_none():
 
 
 def test_sanitized_warning_names_its_source(caplog):
-    """#957: the path is in the message and in the warn-once key."""
+    """The path is in the message and in the warn-once key."""
     bad = {b"geo": json.dumps({**GOOD, "primary_column": 5}).encode()}
     with caplog.at_level(logging.WARNING):
         sanitized_carried_geo(bad, source="a.parquet")
@@ -180,11 +164,6 @@ def test_undecodable_warning_names_its_source(caplog):
     assert all("not valid JSON" in m for m in messages)
 
 
-# ---------------------------------------------------------------------------
-# Callers that read a carried block through the owner (T3a second audit)
-# ---------------------------------------------------------------------------
-
-
 def _parquet_with_geo(path, raw):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -195,7 +174,7 @@ def _parquet_with_geo(path, raw):
 
 
 def test_geoparquet_crs_is_null_warns_with_the_path(tmp_path, caplog):
-    """``crs_utils.geoparquet_crs_is_null`` names the file it could not decode (#957)."""
+    """``crs_utils.geoparquet_crs_is_null`` names the file it could not decode."""
     from geoparquet_io.core.crs_utils import geoparquet_crs_is_null
 
     path = _parquet_with_geo(tmp_path / "trunc.parquet", b'{"version": ')
@@ -257,9 +236,7 @@ def test_needs_metadata_rewrite_for_2_0_reads_through_the_owner(metadata, expect
 def test_inspect_meta_of_a_bad_json_block_warns_with_the_path_and_reads_absent(
     tmp_path, caplog, args
 ):
-    """``inspect meta`` reads the block through the file-level carried reader:
-    an undecodable ``geo`` value warns once, naming the file, and the display
-    treats the block as absent (approved change 6 of #1367)."""
+    """``inspect meta`` of an undecodable ``geo`` warns once and shows it as absent."""
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli
@@ -341,9 +318,10 @@ def test_list_shaped_block_reads_absent_and_warns_on_the_write_path_readers(tmp_
 
 
 def test_list_shaped_block_is_reported_by_the_check_paths(tmp_path):
-    """``check bbox`` reads the block raw and reports the missing version, not a
-    crash; ``check all`` gets as far as DuckDB, whose Parquet reader refuses the
-    block, and that refusal is a clean ``Error:`` line (as in #982)."""
+    """``check bbox`` reads the block raw and reports the missing version.
+
+    In ``check all`` DuckDB's refusal of the block is a clean ``Error:`` line.
+    """
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli
@@ -370,14 +348,8 @@ def test_raw_geo_of_file_reports_the_list_and_has_no_block(tmp_path):
     assert raw.present and raw.value == [1, 2] and raw.block is None
 
 
-# ---------------------------------------------------------------------------
-# The G1.geo_parse arm (tests/test_owner_guards.py) sees every spelling
-# ---------------------------------------------------------------------------
-
-
 def test_the_owner_guard_sees_each_spelling_of_a_raw_decode(tmp_path):
-    """The tree-wide zero is pinned by ``G1.geo_parse`` (EXPECTED_COUNTS = 0); this
-    plants the spellings the #1367 sites used and checks that arm catches each."""
+    """The ``G1.geo_parse`` arm catches each planted spelling of a raw decode."""
     from tests.test_owner_guards import _plant, arm_hits
 
     source = (

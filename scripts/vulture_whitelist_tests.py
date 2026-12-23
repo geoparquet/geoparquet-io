@@ -1,18 +1,5 @@
-"""Vulture whitelist (tests): the dead-code baseline for guard G4 of #1367.
-
-vulture runs at ``min_confidence = 60`` (the ``vulture-tests`` commit/push hook), over the test tree
-alone. At 80 it reported only
-unused imports and arguments, so a function with no caller passed.
-
-Each line is a finding on the tree it was generated from, tagged
-``dynamic: <how it is used>`` (a name used only by a framework, a decorator,
-reflection or the public API). Reasons for the
-baseline as a whole are in ``scripts/owner_exemptions.toml`` (``[G4]``);
-``tests/test_owner_guards.py`` pins the entry count and fails on an entry whose
-name no longer occurs in its file's AST. Delete a line with the code it names.
-Never add a line to make a new finding go away.
-
-This module is never imported; vulture only parses it.
+"""Vulture whitelist (tests): the dead-code baseline, one finding per line.
+Tag each line ``dynamic: <how it is used>``; never add one to silence a new finding.
 """
 
 style  # unused variable (tests/docs_examples/collector.py:173) -- dynamic: parameter of a stub that mirrors the real signature

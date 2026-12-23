@@ -1,32 +1,12 @@
-"""LLM skills for geoparquet-io.
-
-This package contains skill files that help LLMs (ChatGPT, Claude, etc.)
-work effectively with the gpio CLI tool.
-
-Skills are markdown files with structured instructions that teach LLMs
-how to use gpio for spatial data workflows.
-
-Usage:
-    gpio skills              # List available skills
-    gpio skills --show       # Print skill content to stdout
-    gpio skills --copy .     # Copy skill to current directory
-"""
+"""LLM skills for geoparquet-io: markdown files that teach LLMs to use the gpio CLI."""
 
 from importlib.resources import files
 from pathlib import Path
 
 
 def get_skill_path(name: str = "geoparquet") -> Path:
-    """Get the path to a bundled skill file.
-
-    Args:
-        name: Skill name (without .md extension). Default: "geoparquet"
-
-    Returns:
-        Path to the skill markdown file.
-
-    Raises:
-        FileNotFoundError: If skill doesn't exist.
+    """Get the path to a bundled skill file, named without its .md extension.
+    Raises ``FileNotFoundError`` if the skill doesn't exist.
     """
     filename = f"{name}.md"
 
@@ -47,24 +27,13 @@ def get_skill_path(name: str = "geoparquet") -> Path:
 
 
 def get_skill_content(name: str = "geoparquet") -> str:
-    """Get the content of a bundled skill file.
-
-    Args:
-        name: Skill name (without .md extension). Default: "geoparquet"
-
-    Returns:
-        Skill content as string.
-    """
+    """Get the content of a bundled skill file, named without its .md extension."""
     skill_path = get_skill_path(name)
     return skill_path.read_text(encoding="utf-8")
 
 
 def list_skills() -> list[str]:
-    """List all available skill names.
-
-    Returns:
-        List of skill names (without .md extension).
-    """
+    """List all available skill names, without the .md extension."""
     # Try importlib.resources first (works for installed packages)
     try:
         skills_dir = files(__package__)

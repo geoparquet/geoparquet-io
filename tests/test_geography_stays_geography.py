@@ -1,20 +1,6 @@
-"""A GEOGRAPHY column must come back GEOGRAPHY from every 2.0 write (#999).
+"""A GEOGRAPHY column comes back GEOGRAPHY from every 2.0 write.
 
-DuckDB reads a Parquet ``GEOGRAPHY`` column as a planar ``GEOMETRY`` and has no
-geography type to write one back, so every gpio write that goes through it --
-``add``, ``sort``, ``convert``, ``extract``, ``partition`` -- used to emit a
-planar ``GEOMETRY`` logical type while ``_preserve_edges_after_write`` restored
-``"edges": "spherical"`` in the ``geo`` block. The two halves of the output then
-described different shapes over the same bytes, and ``gpio check spec`` warned::
-
-    metadata declares non-planar edges 'spherical' but column has planar
-    GEOMETRY logical type
-
-Every assertion here reads the two carriers separately -- the Parquet logical
-type plus the GeoArrow edge type pyarrow materialises from it, and the ``geo``
-block -- and then asks ``gpio check spec`` whether they agree.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/999
+DuckDB reads it as a planar GEOMETRY; the logical type and ``geo`` block are checked separately.
 """
 
 from __future__ import annotations
@@ -171,10 +157,8 @@ def test_a_native_geography_stays_geography(path_name, native_geography, tmp_pat
     assert _spec_failures_and_warnings(out) == ([], [])
 
 
-#: ``convert geoparquet``, ``sort hilbert`` and ``extract`` (the pipe) retype a
-#: block-declared spherical column at 2.0 in tests/test_edges_owner.py's
-#: cross-path table (``[vincenty-2.0-geographic]``); the paths it does not run
-#: are held to it here.
+#: ``convert geoparquet``, ``sort hilbert`` and ``extract`` are covered by the cross-path table in
+#: tests/test_edges_owner.py; the paths it does not run are held to it here.
 DECLARED_AT_2_0_PATHS = ["add-bbox", "add-quadkey", "sort-column", "partition-string"]
 
 
@@ -231,8 +215,7 @@ def test_only_the_spherical_secondary_becomes_a_geography(
 def test_an_ellipsoidal_algorithm_is_kept_verbatim(rows, tmp_path):
     """A 2.0 block's ``vincenty`` becomes the GEOGRAPHY's algorithm, not spherical.
 
-    pyarrow cannot write a vincenty GEOGRAPHY, so the input declares it the way a
-    2.0 writer may: a native GEOMETRY whose ``geo`` block names the edges.
+    pyarrow cannot write a vincenty GEOGRAPHY, so a native GEOMETRY's ``geo`` block declares it.
     """
     import geoarrow.pyarrow as ga
 
@@ -312,12 +295,9 @@ def projected_spherical_wkb(tmp_path_factory) -> Path:
 def test_a_projected_crs_is_not_retyped_geography(
     path_name, projected_spherical_wkb, tmp_path, caplog
 ):
-    """GEOGRAPHY requires a geographic CRS: a projected one stays a GEOMETRY.
+    """GEOGRAPHY requires a geographic CRS: a column in a projected one stays a GEOMETRY.
 
-    The input's ``edges`` claim is incoherent on a plane (``check spec`` warns
-    about it either way), but retyping the column made it a spec-invalid
-    GEOGRAPHY that ``check spec`` fails. The column keeps its planar type, the
-    block keeps what the input declared, and the user is told why.
+    The block keeps the input's ``edges``, and the user is told why.
     """
     out = _run_path(
         path_name, projected_spherical_wkb, tmp_path / "out.parquet", "--geoparquet-version", "2.0"
@@ -364,11 +344,6 @@ def test_duckdb_still_reads_the_output(native_geography, tmp_path):
 def test_a_pyarrow_geography_without_a_bbox_is_not_warned_about(native_geography):
     """Arrow writes no bbox for a GEOGRAPHY: a vertex box does not bound its edges."""
     assert spec_problems(native_geography, status="warning") == []
-
-
-# ---------------------------------------------------------------------------
-# The funnel hook itself: `apply_nonplanar_edges`
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -440,12 +415,10 @@ def test_an_output_with_no_carrier_at_all_says_the_edges_are_lost(tmp_path, capl
 
 
 def test_an_edges_value_parquet_cannot_name_is_refused_before_the_retype(duckdb_v2):
-    """A malformed ``edges`` must not crash the write in the retype.
+    """An ``edges`` value outside the vocabulary is refused before the footer is touched.
 
-    The edges owner refuses a value outside its vocabulary once, at the version
-    gate, with a parameter error and before the footer is touched (#1367
-    concept 6). No read path hands one over: a carried typo is no declaration
-    (``edges.detect_edges``), so only a direct caller can reach this."""
+    Only a direct caller can reach this: a carried typo reads as no declaration.
+    """
     from geoparquet_io.core import write_funnels
     from geoparquet_io.core.exceptions import InvalidParameterError
 

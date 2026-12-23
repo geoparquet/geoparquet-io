@@ -148,21 +148,9 @@ class TestSingleFileCommand:
         assert "gpio partition admin consolidated.parquet" in result.output
 
     def test_convert_iceberg_shell_expanded_glob_error(self):
-        """Test convert iceberg tells the user to QUOTE the glob, not to consolidate.
+        """convert iceberg, which reads a glob natively, tells the user to quote it.
 
-        This command reads a quoted glob natively (DuckDB reads the matches as
-        one relation), and both its docstring and the guide advertise that --
-        so the advice has to be the glob-supporting branch's. It was declared
-        `cls=SingleFileCommand`, whose branch says "requires a single file ...
-        first consolidate using gpio extract", sending the user away from an
-        input that works.
-
-        Directory-output like `partition admin` above: OUTPUT_DIR is the
-        second positional and never ends in `.parquet`, so it does not count
-        toward the >2 threshold and the message still reports exactly the
-        input files. Never reaches `write_iceberg_table` -- the glob check
-        runs in `make_context`, before the command body -- so this needs no
-        DuckDB >= 2.0.
+        The check runs in `make_context`, before the command body, so it needs no DuckDB >= 2.0.
         """
         runner = CliRunner()
         result = runner.invoke(

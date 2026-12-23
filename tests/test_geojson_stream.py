@@ -1,14 +1,4 @@
-"""
-Tests for GeoJSON conversion.
-
-Tests verify that gpio convert geojson:
-- Outputs valid GeoJSON Features in streaming mode
-- Includes RFC 8142 record separators by default
-- Supports --no-rs flag to disable separators
-- Works with both file input and stdin (pipeline)
-- Writes valid GeoJSON FeatureCollection to file
-- Supports --precision, --write-bbox, --id-field options
-"""
+"""``gpio convert geojson`` streams RFC 8142 Features and writes a valid FeatureCollection file."""
 
 import io
 import json
@@ -357,12 +347,7 @@ class TestPipelineIntegration:
         reason="needs POSIX platform with `head` binary (Git-for-Windows head triggers cp1252 encoding bug, unrelated to #421)",
     )
     def test_streaming_handles_broken_pipe(self):
-        """Stream survives downstream closing pipe early (e.g. tippecanoe done).
-
-        Regression for issue #421: piping `gpio convert geojson` to a consumer
-        that closes early caused a silent BrokenPipeError exit 1, surfaced to
-        users as `gpio failed with exit code 1` with no logs.
-        """
+        """Stream survives downstream closing pipe early (e.g. tippecanoe done)."""
         import subprocess
 
         producer = subprocess.Popen(
@@ -396,14 +381,8 @@ class TestPipelineIntegration:
 
 @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
 class TestNonUtf8Stdout:
-    """GeoJSON stays writable when the console codec cannot spell the data.
-
-    Regression for the Windows slow-tests failure on `docs/guide/geojson.md`:
-    GeoJSON is UTF-8 by definition (RFC 7946 s11), but Python gives
-    ``sys.stdout`` the console's codec - cp1252 on a default Windows console -
-    and only the CLI group callback reconfigured it. A Python API caller kept
-    the console codec, so ``Table.to_geojson()`` died on the first place name
-    outside Latin-1 (``UnicodeEncodeError`` on ``\u016b``, "Reicelas Buris").
+    """GeoJSON is UTF-8 (RFC 7946), so it is writable when the console codec cannot spell it.
+    A Python API caller on a default Windows console has a cp1252 stdout.
     """
 
     #: A name in the fixture that cp1252 cannot encode; 125 of the 766 rows
@@ -442,12 +421,8 @@ class TestNonUtf8Stdout:
         )
 
     def test_a_pipe_that_broke_before_the_first_write_is_still_handled(self, monkeypatch):
-        """Entering the wrapper flushes, and that flush is inside the handler.
-
-        Switching stdout to UTF-8 has to push out whatever the caller already
-        buffered under the old codec first. If the reader is gone by then that
-        flush raises, and it must reach the BrokenPipeError handler below rather
-        than escaping as the exit-1 regression of issue #421.
+        """A pipe that broke before the first write still reaches the BrokenPipeError handler.
+        Switching stdout to UTF-8 flushes first, and that flush can raise.
         """
 
         class _BrokenPipeStdout(io.TextIOWrapper):
@@ -455,11 +430,7 @@ class TestNonUtf8Stdout:
                 raise BrokenPipeError(32, "Broken pipe")
 
             def close(self):
-                """No-op: closing flushes, and this fake's flush always raises.
-
-                Without it the destructor raises during collection and pytest
-                reports an unraisable exception for a test that passed.
-                """
+                """No-op: flush always raises, so the destructor would raise unraisably."""
 
         monkeypatch.setattr(
             sys, "stdout", _BrokenPipeStdout(io.BytesIO(), encoding="cp1252", newline="")
@@ -468,12 +439,7 @@ class TestNonUtf8Stdout:
         assert convert_to_geojson_stream(str(PLACES_PARQUET)) == 0
 
     def test_pretty_geojsonseq_survives_a_cp1252_stdout(self, monkeypatch):
-        """`--pretty` re-serializes each feature through a separate write.
-
-        `json.dumps` escapes non-ASCII by default, so this path could not have
-        hit the encoding bug - but it is the other half of the branch and it
-        must still come out as 766 parseable features with the names intact.
-        """
+        """`--pretty`, which writes each feature separately, keeps names intact."""
         stream = self._cp1252_stdout()
         monkeypatch.setattr(sys, "stdout", stream)
 
@@ -576,14 +542,8 @@ class TestConvertToGeoJSONFile:
 
     @pytest.mark.parametrize("pretty", [False, True])
     def test_file_output_uses_lf_on_every_platform(self, output_file, pretty):
-        """The same input must produce the same bytes on Windows as everywhere else.
-
-        Python text mode translates every "\\n" to ``os.linesep``, so without an
-        explicit ``newline="\\n"`` the writer emitted CRLF GeoJSON on Windows.
-        That is a different file for the same input: checksums stop matching
-        across platforms, byte offsets shift, and anything reading the stream as
-        bytes sees separators it did not ask for. This assertion is load-bearing
-        on the Windows CI lane; elsewhere it just documents the guarantee.
+        """The same input must produce the same LF-only bytes on Windows as everywhere else.
+        Python text mode writes ``os.linesep`` unless the writer passes ``newline`` explicitly.
         """
         convert_to_geojson(str(PLACES_PARQUET), output_path=output_file, pretty=pretty)
 
@@ -700,17 +660,11 @@ class TestWgs84Constant:
 
 class TestRepairAfterReprojection:
     """Geometry must be repaired in the CRS it is written in, not the source CRS.
-
-    Reprojection is not topology-preserving, so repairing first leaves
-    ST_ReducePrecision to raise TopologyException on geometry the transform has
-    just invalidated.
+    Reprojection can invalidate a valid geometry, and ST_ReducePrecision then raises.
     """
 
-    # A sliver from the SITEX Extremadura "mancomunidades" layer: valid in
-    # EPSG:25830 (two of its vertices differ only in the 13th decimal), invalid
-    # once transformed to WGS84. Repairing before the transform makes
-    # ST_ReducePrecision raise "TopologyException: unable to assign free hole to
-    # a shell" on it.
+    # A sliver from the SITEX Extremadura "mancomunidades" layer: valid in EPSG:25830, invalid once
+    # transformed to WGS84.
     SLIVER_25830 = (
         "POLYGON (("
         "217334.43251087563 4419513.990336159, "
@@ -778,10 +732,7 @@ class TestRepairAfterReprojection:
 
 
 class TestFeatureMembersEmitValidJson:
-    """#726: --write-bbox and --id-field appended a comma *outside* the SQL
-    string literal, so it split the feature SELECT into two columns instead of
-    landing in the JSON. Every Feature came out truncated after the option's
-    own member, and the writer failed to parse its own output."""
+    """--write-bbox and --id-field land inside the feature JSON, which stays parseable."""
 
     @staticmethod
     def _convert(tmp_path, places_test_file, *extra_args):
@@ -842,12 +793,7 @@ class TestFeatureMembersEmitValidJson:
             assert len(con.execute(query).description) == 1, options
 
     def test_null_id_value_omits_the_member(self):
-        """A NULL id must not null the whole Feature (`||` propagates NULL).
-
-        An optional key with a missing value is ordinary data, and the failure
-        was not a bad `id` -- it aborted the entire conversion, because the
-        writer got `None` where it expected a Feature string.
-        """
+        """A NULL id must not null the Feature (`||` propagates NULL); the member is omitted."""
         import duckdb
 
         con = duckdb.connect()
@@ -871,10 +817,8 @@ class TestFeatureMembersEmitValidJson:
         assert features[1]["geometry"] is not None
 
     def test_empty_geometry_omits_the_bbox(self):
-        """ST_XMin of an EMPTY geometry is NULL, which nulled the whole Feature.
-
-        EMPTY is not NULL, so it passes the query's `IS NOT NULL` filter, and
-        --precision or geometry repair can produce it from valid input.
+        """An EMPTY geometry omits the bbox instead of nulling the whole Feature.
+        ST_XMin of EMPTY is NULL, but EMPTY passes the query's `IS NOT NULL` filter.
         """
         import duckdb
 

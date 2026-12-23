@@ -116,20 +116,9 @@ from geoparquet_io.core.write_funnels import (
 
 
 def _validate_layer_name(layer: str) -> str:
-    """Validate and sanitize a layer name for use in SQL.
+    """Validate a layer name and return it as a quoted, escaped SQL literal.
 
-    Layer names in GeoPackage/FileGDB can contain letters, numbers, underscores,
-    and spaces. The name comes back as a complete SQL string literal
-    (:func:`sql_literal`), so a quote in it cannot break out.
-
-    Args:
-        layer: Layer name to validate
-
-    Returns:
-        The layer name as a quoted, escaped SQL literal
-
-    Raises:
-        ValueError: If layer name contains dangerous characters
+    Raises ValueError if it contains dangerous characters.
     """
     # Block obviously malicious patterns
     dangerous_patterns = ["--", ";", "/*", "*/", "\\"]
@@ -155,13 +144,9 @@ def _validate_open_option(option: str) -> str:
 
 
 def validate_source_encoding(encoding: str | None, *, is_parquet: bool) -> None:
-    """Check a requested source text encoding before any work starts.
+    """Check a requested source text encoding; Parquet input takes none.
 
-    Both entry points call this first, ahead of opening a connection, validating
-    the output path or printing progress, so a bad value surfaces as
-    :class:`InvalidParameterError` itself and not re-wrapped as a generic
-    "Conversion failed" once the work is under way. Parquet carries its own
-    UTF-8 strings, so there is nothing for the option to decode there.
+    Call before any work starts, or InvalidParameterError is re-wrapped as "Conversion failed".
     """
     if not encoding:
         return
@@ -172,9 +157,8 @@ def validate_source_encoding(encoding: str | None, *, is_parquet: bool) -> None:
         )
 
 
-#: DuckDB's CSV reader spells its encodings its own way; keyed by the codec
-#: registry's canonical name so ``ISO-8859-1``, ``latin1`` and ``latin-1`` all
-#: reach it as the one it knows.
+#: DuckDB's CSV reader names for encodings, keyed by the codec registry's canonical
+#: name so ``ISO-8859-1``, ``latin1`` and ``latin-1`` all match.
 _DUCKDB_CSV_ENCODINGS = {
     "iso8859-1": "latin-1",
     "utf-8": "utf-8",
@@ -191,12 +175,7 @@ _DUCKDB_CSV_BUILTIN_ENCODINGS = frozenset({"utf-8", "utf-16", "latin-1"})
 def _prepare_csv_encoding(con, encoding: str | None) -> None:
     """Load DuckDB's ``encodings`` extension when the CSV reader needs it.
 
-    The reader knows UTF-8, UTF-16 and Latin-1 on its own; CP1252 and the
-    rest live in the ``encodings`` extension. DuckDB autoloads it when it can
-    reach the extension repository, which made ``--encoding windows-1252``
-    work online and fail offline with the reader's bare "does not support the
-    encoding". Loading it here makes the dependency explicit and, when it
-    cannot be loaded, says so in terms of the option the user set.
+    The reader knows only UTF-8, UTF-16 and Latin-1, and cannot autoload the rest offline.
     """
     reader_encoding = csv_encoding(encoding)
     if not reader_encoding or reader_encoding.lower() in _DUCKDB_CSV_BUILTIN_ENCODINGS:
@@ -214,11 +193,7 @@ def _prepare_csv_encoding(con, encoding: str | None) -> None:
 def csv_encoding(encoding: str | None) -> str | None:
     """The DuckDB CSV reader's name for a source text encoding, or None.
 
-    The same ``--encoding`` serves a Latin-1 CSV and a Latin-1 shapefile, so the
-    names users know from GDAL are canonicalized through Python's codec registry
-    and mapped to the reader's spelling. A name the map does not know is handed
-    over as typed: DuckDB then says which encodings it supports, which is more
-    useful than a second list kept here.
+    An unknown name is passed through as typed, so DuckDB's error lists what it supports.
     """
     if not encoding:
         return None
@@ -233,8 +208,7 @@ def csv_encoding(encoding: str | None) -> str | None:
 def force_2d_expr(table_expr: str, geom_column: str) -> str:
     """Wrap a GEOMETRY-typed source so its geometry loses Z and M (``ST_Force2D``).
 
-    Applied to the read expression itself, so bounds, bbox, Hilbert ordering
-    and the write all see the same 2D geometry.
+    Wrap the read expression itself, so bounds, bbox, ordering and the write all see 2D.
     """
     quoted = quote_identifier(geom_column)
     return f"(SELECT * REPLACE (ST_Force2D({quoted}) AS {quoted}) FROM {table_expr})"
@@ -243,10 +217,7 @@ def force_2d_expr(table_expr: str, geom_column: str) -> str:
 def _parquet_geometry_expr(con, source: str, geom_column: str) -> tuple[str, bool]:
     """A GEOMETRY-typed expression for a Parquet geometry column, and whether it was native.
 
-    DuckDB hands a GeoParquet column back either as native ``GEOMETRY`` (a 2.0
-    file, or a 1.x file whose ``geo`` block it recognised) or as the WKB
-    ``BLOB`` it is stored as. ``ST_GeomFromWKB`` binds only against the latter,
-    so the column has to be asked which shape it has before either is wrapped.
+    DuckDB returns native ``GEOMETRY`` or a WKB ``BLOB``; ``ST_GeomFromWKB`` binds only the latter.
     """
     read = resolve_geometry_read(con, source, geom_column, relation=True)
     return read.shape_expr, read.native
@@ -255,11 +226,7 @@ def _parquet_geometry_expr(con, source: str, geom_column: str) -> tuple[str, boo
 def _flatten_geometry_metadata(column_meta: dict) -> dict:
     """The input's declared facts about a geometry column, corrected for 2D.
 
-    A secondary column's ``geo`` entry is copied from the input rather than
-    measured from the converted data, so after ``--force-2d`` its
-    ``geometry_types`` would still carry the ``Z``/``M`` suffixes and a
-    six-element ``bbox`` its Z range. Both would then contradict the geometry
-    ``gpio check spec`` finds in the file.
+    Drops Z/M suffixes from ``geometry_types`` and the Z range from a six-element ``bbox``.
     """
     meta = dict(column_meta)
     types = meta.get("geometry_types")
@@ -275,12 +242,7 @@ def _flatten_geometry_metadata(column_meta: dict) -> dict:
 def _force_2d_parquet_expr(con, input_file: str, geom_info: dict) -> str:
     """Read a Parquet source with Z/M dropped from *every* geometry column.
 
-    The secondary geometry columns are preserved into the output's ``geo``
-    block, so leaving them 3D would ship a file that says 2D for its primary
-    column and still carries Z elsewhere. Each column keeps the shape it had
-    (native GEOMETRY stays GEOMETRY, WKB stays WKB), and the metadata copied
-    for the secondaries is corrected to match (``_flatten_geometry_metadata``),
-    in place on ``geom_info``.
+    Corrects secondaries' metadata in place on ``geom_info``. Native stays native, WKB stays WKB.
     """
     source = f"read_parquet({sql_path(input_file)})"
     replacements = []
@@ -303,8 +265,7 @@ def _force_2d_parquet_expr(con, input_file: str, geom_info: dict) -> str:
 def _csv_wkt_geom_expr(wkt_col: str, geom_info: dict, *, try_parse: bool = False) -> str:
     """``ST_GeomFromText`` over a quoted WKT column, honouring ``force_2d``.
 
-    ``try_parse`` wraps the parse in ``TRY()`` for ``--skip-invalid``;
-    ``ST_Force2D`` sits outside it so an unparsable row still yields NULL.
+    ``ST_Force2D`` must stay outside ``TRY()``, so an unparsable row still yields NULL.
     """
     parsed = f"ST_GeomFromText({wkt_col})"
     if try_parse:
@@ -317,10 +278,8 @@ def _csv_wkt_geom_expr(wkt_col: str, geom_info: dict, *, try_parse: bool = False
 #: The alias gpio gives an ST_Read that had to be renamed column by column.
 _ALIASED_SOURCE = "gpio_source"
 
-#: GDAL exposes the layer's FID under a driver-specific name, and
-#: ``ST_Read_Meta`` does not report which. It matters only on the collision
-#: path below, where the alias list has to name every column including this
-#: one; everywhere else the read keeps whatever GDAL called it.
+#: The FID column GDAL adds, per driver; ``ST_Read_Meta`` does not report it. Needed
+#: only where a positional alias list must name every column.
 _DRIVER_FID_COLUMNS = {"GPKG": "fid", "OpenFileGDB": "OBJECTID", "FileGDB": "OBJECTID"}
 _DEFAULT_FID_COLUMN = "OGC_FID"
 
@@ -337,32 +296,9 @@ def _build_st_read_expr(
     open_options: list[str] | None = None,
     column_aliases: list[str] | None = None,
 ) -> str:
-    """Build ST_Read expression with optional layer/keep_wkb/open_options parameters.
+    """Build an ST_Read expression from a RAW ``input_path``, which is escaped here.
 
-    Args:
-        input_path: RAW (unescaped) path or URL to the spatial file. It is
-            turned into a SQL literal here by ``sql_path`` -- exactly once, so
-            do not pass an already-escaped path (issue #718).
-        layer: Optional layer name for multi-layer formats (GeoPackage, FileGDB)
-        keep_wkb: Return raw WKB blobs instead of parsed GEOMETRY (DuckDB's
-            escape hatch for geometry subtypes it cannot represent)
-        open_options: GDAL ``KEY=VALUE`` open options, e.g. ``ENCODING=ISO-8859-1``
-        column_aliases: Positional names for the read's columns, used only to
-            break a case-insensitive collision the binder would otherwise
-            refuse (see :func:`_case_collision_aliases`). They are applied left
-            to right; any column past the end of the list keeps its own name.
-
-    Returns:
-        SQL expression for ST_Read
-
-    Raises:
-        ValueError: If layer name contains invalid characters
-
-    Warning:
-        DuckDB's ST_Read may segfault (not raise an exception) when given an
-        invalid layer name that doesn't exist in the file. This is an upstream
-        bug. Consider validating layer names against the file's available layers
-        before calling this function if user input is involved.
+    DuckDB may segfault, not raise, on a layer name the file lacks: validate user input first.
     """
     # DuckDB uses := for named parameters
     params = ""
@@ -388,9 +324,7 @@ def _duplicate_column_error(error: Exception) -> bool:
 def _st_read_layer_meta(con, input_path: str, layer: str | None) -> tuple[str, list[str]] | None:
     """``(driver, column names)`` for the layer ``ST_Read`` would read.
 
-    ``ST_Read_Meta`` binds even when ``ST_Read`` itself does not, which is what
-    makes the collision recoverable at all: it is the only way to learn the
-    column names of a file whose names the binder refuses.
+    ``ST_Read_Meta`` binds even when colliding column names stop ``ST_Read`` from binding.
     """
     row = fetch_one(
         con.execute(f"SELECT driver_short_name, layers FROM ST_Read_Meta({sql_path(input_path)})")
@@ -413,9 +347,7 @@ def _st_read_column_count(
 ) -> int:
     """How many columns ``ST_Read`` actually returns, collision or not.
 
-    Binding with throwaway positional names is what makes this answerable:
-    surplus names are ignored, so a list wider than the read describes it
-    without the duplicate ever being bound.
+    Binds with surplus positional names, which DuckDB ignores, so duplicates never bind.
     """
     probe = [f"c{index}" for index in range(probe_width)]
     expr = _build_st_read_expr(input_path, layer, open_options=open_options, column_aliases=probe)
@@ -425,17 +357,9 @@ def _st_read_column_count(
 def _case_collision_aliases(
     con, input_path: str, layer: str | None, open_options: list[str] | None = None
 ) -> list[str] | None:
-    """Positional names that let a case-colliding source be read, or None.
+    """Positional names that let a case-colliding source be read, or None if none are needed.
 
-    DuckDB identifiers are case-insensitive, so a source carrying both ``id``
-    and ``Id`` -- which a GeoServer WFS response produces routinely, the driver
-    materialising the feature-level ``id`` member beside the publisher's own
-    ``Id`` -- cannot be bound at all: not by ``SELECT *``, not by naming the
-    columns, not even by ``DESCRIBE``. Renaming in the projection is therefore
-    out of reach, and a positional alias list on the read is the only way in.
-
-    Returns None when the source's own names are usable, which is the ordinary
-    case and leaves the query gpio builds untouched.
+    DuckDB cannot bind a source with both ``id`` and ``Id``, so only an alias on the read works.
     """
     meta = _st_read_layer_meta(con, input_path, layer)
     if meta is None:
@@ -443,19 +367,16 @@ def _case_collision_aliases(
     driver, names = meta
 
     total = _st_read_column_count(con, input_path, layer, open_options, len(names) + 8)
-    # Whatever sits in front of the declared columns is GDAL's FID, which
-    # ST_Read_Meta does not name. Guessing beyond that one column would rename
-    # something we cannot identify, so leave the collision unresolved instead.
+    # The one column ahead of the declared ones is GDAL's FID, which ST_Read_Meta does not
+    # name. Any other count is unidentifiable, so leave the collision unresolved.
     prefix = total - len(names)
     if prefix < 0 or prefix > 1:
         return None
     if prefix:
         names = [_DRIVER_FID_COLUMNS.get(driver, _DEFAULT_FID_COLUMN)] + names
 
-    # Keep the first spelling of each name and suffix every later case-collision
-    # (['id', 'Id', 'ID'] -> ['id', 'Id_1', 'ID_2']): Parquet field names are
-    # case-sensitive, so no column has to go, only stop colliding under DuckDB's
-    # case-insensitive binder.
+    # Suffix every later case-collision (['id', 'Id', 'ID'] -> ['id', 'Id_1', 'ID_2']) so
+    # no column is dropped: DuckDB's binder is case-insensitive.
     unique: list[str] = []
     for name in names:
         unique.append(unique_name(name, unique))
@@ -484,13 +405,7 @@ def _spatial_source_aliases(
 def _choose_read_strategy(input_path, layer=None, linearize_curves=True):
     """Pick how to read a spatial file: 'normal', 'linearized', or 'error'.
 
-    ``input_path`` must be RAW: this stats the filesystem, and an escaped path
-    never exists, so the pre-scan silently degrades to 'normal' (issue #718).
-
-    Local GeoPackages are pre-scanned for curved geometry types with the
-    stdlib (issue #643) so the strategy is known without provoking a DuckDB
-    error. Formats without a cheap scan return 'normal' and rely on the
-    error-triggered fallback in the caller.
+    ``input_path`` must be RAW: an escaped path never exists, which silently skips the curve scan.
     """
     from geoparquet_io.core.curved_geometry import find_non_linear_gpkg_types
 
@@ -519,12 +434,7 @@ def _detect_geometry_column(
 ):
     """Detect the geometry column of a GDAL (non-parquet) source.
 
-    ``input_file`` is RAW: ``_build_st_read_expr`` escapes at the SQL boundary.
-
-    ``columns_out``, when a list, receives every ``(name, type)`` a non-parquet
-    source binds to: the same ``LIMIT 0`` bind answers the free bbox name
-    (#1079) and which columns hold text to decode or check (#1242), and for
-    GeoJSON a second bind would be a second full GDAL parse.
+    ``input_file`` is RAW. ``columns_out``, when a list, receives every ``(name, type)`` bound.
     """
 
     if verbose:
@@ -533,9 +443,8 @@ def _detect_geometry_column(
     table_expr = _build_st_read_expr(
         input_file, layer, open_options=open_options, column_aliases=column_aliases
     )
-    # A bind, not DESCRIBE: DESCRIBE hands the names back as row values, and a
-    # name that is not UTF-8 (an undeclared shapefile codepage) then fails as a
-    # bare "Invalid unicode" instead of reaching the read's named refusal.
+    # A bind, not DESCRIBE: DESCRIBE returns names as row values, and a name that is not
+    # UTF-8 then fails as a bare "Invalid unicode".
     description = con.execute(f"SELECT * FROM {table_expr} LIMIT 0").description
     typed = [(col[0], str(col[1])) for col in description]
     if columns_out is not None:
@@ -544,13 +453,9 @@ def _detect_geometry_column(
 
 
 def _detect_spatial_geometry(con, input_file, verbose, layer, open_options, columns_out=None):
-    """Detect the geometry column of a non-parquet source, collisions included.
+    """Detect a non-parquet source's geometry column; returns ``(column, aliases)``.
 
-    Returns ``(column, aliases)``. ``aliases`` is None for every source whose
-    own column names bind -- all of them bar the case-collision case -- and
-    when it is not None the caller must read through it, because the source
-    cannot be read any other way. ``columns_out`` is passed on to
-    :func:`_detect_geometry_column`.
+    When ``aliases`` is not None the caller must read through it: the source binds no other way.
     """
     try:
         return (
@@ -594,23 +499,9 @@ def _schema_geometry_column(input_file: str, verbose: bool) -> str | None:
 
 
 def detect_all_geometry_columns(input_file: str, verbose: bool = False) -> dict:
-    """Detect all geometry columns from a GeoParquet file.
+    """Return "primary", "secondary" and per-column "metadata" for a file's geometry columns.
 
-    Reads the GeoParquet metadata to find all geometry columns listed
-    in the `columns` dict, distinguishing primary from secondary columns.
-
-    For non-GeoParquet files, returns only the detected primary column
-    (multi-geometry is only supported for GeoParquet input).
-
-    Args:
-        input_file: Path to input file
-        verbose: Print debug output
-
-    Returns:
-        dict with keys:
-            - "primary": str - name of primary geometry column
-            - "secondary": list[str] - names of secondary geometry columns
-            - "metadata": dict - per-column metadata from input (crs, encoding, etc.)
+    A non-GeoParquet file reports only its detected primary column.
     """
 
     result = {"primary": None, "secondary": [], "metadata": {}}
@@ -624,17 +515,12 @@ def detect_all_geometry_columns(input_file: str, verbose: bool = False) -> dict:
             result["metadata"][geom_col] = {"encoding": "WKB"}
         return result
 
-    # A write-path reader: the column names and encodings this returns are
-    # quoted into the conversion query and copied into the output block, so a
-    # malformed carried block is sanitized rather than indexed as-is (#887).
-    # Without it `columns: null` crashed on `.items()`, a non-string
-    # `primary_column` reached `quote_identifier`, and a non-string `encoding`
-    # reached `_calculate_bounds`'s `encoding.lower()`.
+    # Sanitize the carried block: its names and encodings are quoted into the conversion
+    # query and copied into the output.
     geo_meta = sanitized_carried_geo_of_file(input_file)
 
-    # The primary is the owner's answer over the file's typed columns and the
-    # sanitized block (#1367): a dropped or stale `primary_column` falls through
-    # to the schema rather than naming a column the file may not have (#887).
+    # A missing or stale `primary_column` falls through to the schema rather than naming
+    # a column the file may not have.
     primary_col = primary_geometry_column(input_file, geo=geo_meta, verbose=verbose)
     if not geo_meta or not geo_meta.get("columns"):
         # No GeoParquet metadata -- or nothing left of it once the malformed
@@ -671,17 +557,9 @@ def _calculate_bounds(
     table_expr=None,
     layer=None,
 ):
-    """Calculate dataset bounds from input file (or an explicit table_expr).
+    """Calculate dataset bounds, or None with nothing to measure (no rows, or all empty or NULL).
 
-    ``layer`` selects the layer of a multi-layer source, and must be the layer
-    the conversion itself reads: measuring a bare ``ST_Read`` picked the file's
-    *first* layer, which is a binder error when the layers' geometry columns are
-    named differently and a silently wrong Hilbert extent when they are not
-    (#1176).
-
-    Returns None for a dataset with nothing to measure — no rows, or every
-    geometry empty or NULL — leaving the caller to convert without spatial
-    ordering rather than fail (issue #649).
+    ``layer`` must be the layer the conversion reads: a bare ``ST_Read`` picks the first one.
     """
     if verbose:
         debug("Calculating dataset bounds...")
@@ -730,7 +608,7 @@ def _is_geojson_file(input_file):
 
 
 def _plan_dates(input_file, open_options, columns) -> DatetimeRead:
-    """Read a GeoJSON source's dates as text for DuckDB to parse (#1152).
+    """Read a GeoJSON source's dates as text for DuckDB to parse.
 
     ``columns`` is the detection bind, so planning costs no extra read.
     """
@@ -746,17 +624,11 @@ def _dated_st_read_expr(input_file, layer, dates: DatetimeRead, column_aliases=N
     )
 
 
-# Default max line size for CSV reading: 50MB
-# DuckDB defaults to 2MB, but geospatial CSVs often contain WKT geometries
-# with complex polygons (coastlines, admin boundaries) that exceed this.
-# 50MB should handle virtually any reasonable geospatial data.
+# DuckDB defaults to 2 MB, which WKT of complex polygons can exceed.
 # See: https://github.com/geoparquet/geoparquet-io/issues/301
 CSV_MAX_LINE_SIZE_DEFAULT = 50 * BYTES_PER_MIB  # 50 MiB
-# Floor for the CSV reader's buffer. DuckDB hands parallel scan work out per
-# buffer, so a buffer that tracks a small --csv-max-line-size all the way down
-# starves the scan: a 200k-row read costs 170ms at a 1KB buffer against 26ms at
-# 4MiB. Overhead is flat from ~4MiB up, and 4MiB is nowhere near the 800MiB
-# allocation #1113 removed.
+# Floor for the CSV reader's buffer. DuckDB splits parallel scan work per buffer, so a
+# very small one slows the scan.
 CSV_READ_BUFFER_MIN = 4 * BYTES_PER_MIB  # 4 MiB
 
 # Module-level override (set by CLI --csv-max-line-size option)
@@ -790,35 +662,9 @@ def set_csv_max_line_size(value):
 
 
 def _build_csv_read_expr(input_url: str, delimiter: str | None, encoding: str | None = None) -> str:
-    """Build a DuckDB CSV read expression, pinning both reader size limits.
+    """Build a CSV read expression; the RAW ``input_url`` and ``delimiter`` are escaped here.
 
-    Args:
-        input_url: A RAW path or URL. ``sql_path()`` quotes and escapes it
-            here, so callers must not pre-escape it (#802).
-        delimiter: A RAW CSV delimiter, or None to auto-detect. It goes into a
-            SQL string literal, so it is escaped here -- exactly once, at the
-            boundary -- rather than by the caller (#937).
-        encoding: Source text encoding (``--encoding``), or None for UTF-8.
-            Mapped to the reader's own spelling by :func:`csv_encoding`.
-
-    Returns:
-        SQL expression for read_csv / read_csv_auto.
-
-    Note:
-        ``buffer_size`` is pinned to ``max_line_size`` rather than left to
-        DuckDB, which sizes the reader's buffer at 16x the line size. gpio
-        raises the line size to 50MB so a coastline WKT still parses (#301),
-        which made every CSV read demand a single 800MiB allocation -- for a
-        three-row file as readily as for a large one, and too big to spill.
-        Any CSV conversion under a smaller memory limit then failed outright
-        (#1113). The line size is the floor DuckDB accepts ("Buffer Size of N
-        must be a higher value than the maximum line size"), so this is the
-        smallest buffer that still parses the longest line gpio promises to
-        read. The two must scale together: a buffer fixed at the default would
-        break ``--csv-max-line-size`` values above it. Below
-        ``CSV_READ_BUFFER_MIN`` they part company -- the buffer is also the
-        scan's unit of parallel work, so tracking a tiny line size all the way
-        down costs more than the memory it saves.
+    ``buffer_size`` must scale with ``max_line_size``: DuckDB's 16x would be one 800 MB allocation.
     """
     max_line_size = get_csv_max_line_size()
     buffer_size = max(max_line_size, CSV_READ_BUFFER_MIN)
@@ -834,10 +680,7 @@ def _build_csv_read_expr(input_url: str, delimiter: str | None, encoding: str | 
     return f"read_csv_auto({sql_path(input_url)}, {size_options})"
 
 
-#: How many column names an error message lists before it stops. A wide
-#: scientific table runs to hundreds of columns (the NOAA sounding files that
-#: prompted this have ~190), and a message that prints them all buries the
-#: suggestion that would have fixed the typo.
+#: How many column names an error message lists before it stops.
 _MAX_LISTED_COLUMNS = 20
 
 
@@ -896,9 +739,8 @@ def _try_detect_wkt_column(con, csv_read, column_names):
                     con.execute(f"SELECT {q_col} FROM {csv_read} WHERE {q_col} IS NOT NULL LIMIT 1")
                 )
                 if sample and sample[0]:
-                    # Validate WKT by parsing it — no fetchone, which would hit
-                    # DuckDB 1.5+'s GEOMETRY serialization error. complete() (2.0)
-                    # discards the rows unconverted so the result isn't left open.
+                    # Validate WKT by parsing. No fetchone: GEOMETRY cannot serialize to Python in
+                    # DuckDB 1.5+. complete() discards the rows so the result is not left open.
                     probe = con.execute("SELECT ST_GeomFromText(?)", [sample[0]])
                     complete_without_fetch(probe)
                     return actual_col
@@ -920,9 +762,7 @@ def _name_tokens(name):
 def _axis_affix(name, axis_tokens):
     """The name's words with its one axis word blanked out, or None.
 
-    ``pickup_latitude`` and ``pickup_longitude`` share the affix
-    ``("pickup", "*")``, which is what pairs them. A name holding no axis word,
-    or more than one (``lat_lon``), has no affix.
+    ``pickup_latitude`` gives ``("pickup", "*")``. No axis word, or several (``lat_lon``), is None.
     """
     tokens = _name_tokens(name)
     hits = [i for i, token in enumerate(tokens) if token in axis_tokens]
@@ -933,13 +773,9 @@ def _axis_affix(name, axis_tokens):
 
 
 def _coordinate_castable(col_type):
-    """Whether a column's type could hold a coordinate.
+    """Whether a column's type could hold a coordinate: numeric or VARCHAR.
 
-    Numeric types obviously can. VARCHAR is kept because a CSV reader hands
-    back text for a column it could not type, and the query CASTs it -- that
-    is how ``lat``/``lon`` in a quoted CSV has always worked. Everything else
-    (BOOLEAN, TIMESTAMP, a list or struct) cannot be a coordinate, and used to
-    be "detected" here only to fail later as a raw DuckDB cast error.
+    VARCHAR counts because a CSV reader returns text for a column it could not type.
     """
     return duckdb_type_is_numeric(col_type) or str(col_type).split("(")[0] == "VARCHAR"
 
@@ -947,13 +783,7 @@ def _coordinate_castable(col_type):
 def _exact_latlon_pair(columns, allow_xy=True):
     """A lat/lon pair named exactly (``lat``/``LONGITUDE``/...), else a y/x pair.
 
-    ``allow_xy`` gates the bare ``y``/``x`` fallback. It is a CSV idiom -- a
-    spreadsheet of points often labels its columns that way -- and it stays on
-    for CSV, where it has always applied. It is off for Parquet: there, ``x``
-    and ``y`` are far more often a grid index, a pixel coordinate or a model
-    feature than a position, and reading them as a geometry would silently
-    invent one and consume both columns where the file previously converted as
-    non-spatial.
+    ``allow_xy`` must be off for Parquet, where ``x``/``y`` are often a grid index or a feature.
     """
     by_name = {col[0]: col for col in columns}
     names = list(by_name)
@@ -973,10 +803,8 @@ def _exact_latlon_pair(columns, allow_xy=True):
     return None, None
 
 
-#: Words that mark a column as describing a coordinate rather than being one:
-#: an uncertainty, a bound, a step. ``latitude_error`` is not a latitude, and
-#: ``lat_min`` is a bbox edge. A pair whose affix carries one of these is never
-#: auto-detected -- see :func:`_affixed_latlon_pairs`.
+#: Words that mark a column as describing a coordinate rather than being one, such as
+#: ``latitude_error`` or ``lat_min``. Such a pair is never auto-detected.
 _NOT_A_COORDINATE = frozenset(
     {
         "err",
@@ -1006,24 +834,9 @@ _NOT_A_COORDINATE = frozenset(
 
 
 def _affixed_latlon_pairs(columns):
-    """Numeric lat/lon columns whose names match apart from the axis word.
+    """Numeric lat/lon columns whose names match apart from the axis word, plainest first.
 
-    A pair whose shared affix contains a word from :data:`_NOT_A_COORDINATE` is
-    dropped outright rather than ranked low. Taking the first pair in column
-    order let ``latitude_error``/``longitude_error`` outrank
-    ``decimalLatitude``/``decimalLongitude`` purely because the file declared
-    it first, putting the point off West Africa instead of in Portland; and a
-    bbox table of ``lat_min``/``lat_max``/``lon_min``/``lon_max`` silently
-    became its own corner (review of #1181). Both now either pick the real
-    coordinates or, when every candidate is a descriptor, detect nothing --
-    "no geometry column detected" with ``--lat-column`` to override is a far
-    better answer than a plausible point in the wrong place.
-
-    What remains is ordered plainest affix first, so a bare
-    ``latitude``/``longitude`` beats ``pickup_latitude``/``pickup_longitude``
-    wherever each sits in the file. Two equally plain pairs -- pickup beside
-    dropoff -- are a genuine tie with no better answer, so those keep column
-    order and the warning naming the alternatives.
+    A pair with a :data:`_NOT_A_COORDINATE` word is dropped: no detection beats a wrong point.
     """
     lats, lons, order = {}, {}, {}
     for index, (name, col_type, *_) in enumerate(columns):
@@ -1040,18 +853,9 @@ def _affixed_latlon_pairs(columns):
 
 
 def _try_detect_latlon_columns(columns, allow_xy=True):
-    """Auto-detect lat/lon columns from a result description.
+    """Auto-detect ``(lat_col, lon_col)`` from a result description, or ``(None, None)``.
 
-    Exact names (``lat``, ``Longitude``, ``x``/``y``) are taken as before, at
-    any type. Failing those, a pair of *numeric* columns that carry a latitude
-    and a longitude word and are otherwise named alike -- ``decimalLatitude``/
-    ``decimalLongitude``, ``lat_dd``/``lon_dd``, ``location.lat``/
-    ``location.lon`` -- is taken. Words are matched whole, so ``GCLONG01`` is
-    not a longitude. Several such pairs (pickup and dropoff) take the first
-    and say which others were passed over.
-
-    Returns:
-        (lat_col, lon_col), or (None, None).
+    Exact names win at any type; else similarly named numeric columns, first pair with a warning.
     """
     lat, lon = _exact_latlon_pair(columns, allow_xy=allow_xy)
     if lat:
@@ -1116,13 +920,7 @@ def _detect_tabular_geometry(
 ):
     """Find WKT or lat/lon geometry in any table ``read_expr`` reads.
 
-    Explicit columns win; otherwise a WKT column, then a lat/lon pair, is
-    auto-detected. ``read_expr`` becomes ``geom_info["csv_read"]``, which every
-    later query of the tabular path reads from -- a CSV reader or, for a plain
-    Parquet file with coordinate columns, ``read_parquet``.
-
-    ``allow_xy`` is passed down to the bare ``y``/``x`` fallback; see
-    :func:`_exact_latlon_pair` for why Parquet turns it off.
+    Explicit columns win. ``read_expr`` becomes ``geom_info["csv_read"]``, which later queries read.
     """
     # ``(name, DuckDB type)`` pairs; one relation, so its reader has already
     # de-duplicated the names (``a``, ``a_1``) exactly as ``.description`` did.
@@ -1130,9 +928,8 @@ def _detect_tabular_geometry(
     if verbose:
         debug(f"Detected columns: {', '.join([col[0] for col in columns])}")
 
-    # Explicit columns first, then auto-detection. The column names already
-    # bound here ride along, so later steps (the free bbox name, #1079) need no
-    # second bind of the source.
+    # Explicit columns first, then auto-detection. The bound column names ride along, so
+    # later steps need no second bind of the source.
     geom_info = _handle_explicit_columns(
         wkt_column, lat_column, lon_column, columns, read_expr
     ) or _auto_detect_geometry(con, read_expr, columns, verbose, allow_xy=allow_xy)
@@ -1146,9 +943,7 @@ def _detect_csv_geometry_column(
 ):
     """Detect geometry columns in CSV/TSV.
 
-    The read expression built here is the one every later CSV query reuses
-    (``geom_info["csv_read"]``), so ``encoding`` only has to be applied once,
-    and the extension it may need is loaded on ``con`` once, here.
+    Every later CSV query reuses this read expression, so ``encoding`` is applied only here.
     """
     _prepare_csv_encoding(con, encoding)
     csv_read = _build_csv_read_expr(input_file, delimiter, encoding=encoding)
@@ -1164,17 +959,9 @@ def _detect_csv_geometry_column(
 
 
 def _carried_geometry_name(parquet_geometry):
-    """The geometry column a Parquet file already carries, by any evidence.
+    """The geometry column a Parquet file already carries, by any evidence, or None.
 
-    ``primary`` alone is not enough to answer "does this file have a geometry
-    of its own". A ``geo`` block can list ``columns`` without a usable
-    ``primary_column``, and a file plainly carrying WKB then reads as
-    geometry-less: its real geometry is demoted to a blob while a synthesised
-    lat/lon one takes the ``geometry`` name, and ``--lat-column`` is accepted
-    for a file the contract says should refuse it (review of #1181).
-
-    Returns the name to report in that refusal, or None when the file really
-    has no geometry.
+    ``primary`` alone is not enough: a ``geo`` block can list ``columns`` with no usable primary.
     """
     if not parquet_geometry:
         return None
@@ -1189,20 +976,9 @@ def _carried_geometry_name(parquet_geometry):
 def _detect_parquet_tabular_geometry(
     con, input_url, existing_geom_column, wkt_column, lat_column, lon_column, verbose
 ):
-    """WKT or lat/lon geometry for a Parquet file that has no geometry column.
+    """WKT or lat/lon geometry for a Parquet file with no geometry column, else None.
 
-    A plain Parquet file of observations (``LAT``/``LON`` columns, no ``geo``
-    metadata) converts the way the same data as CSV would. Explicit columns
-    are honoured only when the file has no geometry column of its own -- two
-    geometries would collide on the output's ``geometry`` -- and auto-detection
-    only runs when there is nothing better to use.
-
-    ``existing_geom_column`` is the file's own geometry column, already
-    detected by the caller: reading the footer again to answer the same
-    question would cost a second round trip on a remote file.
-
-    Returns:
-        geom_info for the tabular path, or None to take the spatial path.
+    ``existing_geom_column``, when set, refuses explicit columns: two geometries would collide.
     """
     explicit = bool(wkt_column or lat_column or lon_column)
     if existing_geom_column:
@@ -1222,11 +998,7 @@ def _detect_parquet_tabular_geometry(
 def _check_coord_range(axis, parameter, low, high, measured_min, measured_max):
     """Raise if one axis's measured range falls outside its valid domain.
 
-    ``measured_min`` is None when every value in that column is NULL — MIN/MAX
-    ignore NULLs — leaving no range to check. Each axis is therefore checked
-    independently: a column of nothing but empty values must not silence the
-    *other* axis, which may still hold measurable, and invalid, coordinates
-    (issue #655).
+    ``measured_min`` is None when every value is NULL; the other axis must still be checked.
     """
     if measured_min is None:
         return
@@ -1296,16 +1068,9 @@ def _check_null_wkt_rows(con, csv_read, wkt_col):
 
 
 def _check_invalid_wkt_rows(con, csv_read, wkt_col):
-    """Check and warn about invalid WKT rows when skip_invalid is True.
+    """Count WKT rows that do not parse and warn about them, for ``skip_invalid``.
 
-    Uses TRY(ST_GeomFromText(...)) to count rows where WKT parsing fails.
-    DuckDB 1.5+ requires TRY() instead of TRY_CAST(... AS GEOMETRY) for
-    geometry parsing error handling.
-
-    Args:
-        con: DuckDB connection with spatial extension loaded.
-        csv_read: SQL expression for reading the CSV (e.g., "read_csv('file.csv')").
-        wkt_col: Name of the WKT column to validate.
+    DuckDB 1.5+ needs TRY(ST_GeomFromText(...)), not TRY_CAST(... AS GEOMETRY).
     """
     quoted_wkt = quote_identifier(wkt_col)
     try:
@@ -1325,21 +1090,9 @@ def _check_invalid_wkt_rows(con, csv_read, wkt_col):
 
 
 def _validate_wkt_strict(con, csv_read, wkt_col):
-    """Strictly validate WKT column when skip_invalid is False.
+    """Parse one non-NULL WKT value, raising GeometryError on failure.
 
-    Attempts to parse one non-NULL WKT value to verify the column contains
-    valid geometry. Raises GeometryError with helpful message on failure.
-
-    Uses ::VARCHAR cast on the result to avoid DuckDB 1.5+ GEOMETRY type
-    serialization errors when fetching results to Python.
-
-    Args:
-        con: DuckDB connection with spatial extension loaded.
-        csv_read: SQL expression for reading the CSV (e.g., "read_csv('file.csv')").
-        wkt_col: Name of the WKT column to validate.
-
-    Raises:
-        GeometryError: If WKT parsing fails, with suggestion to use --skip-invalid.
+    The ::VARCHAR cast is needed: DuckDB 1.5+ cannot return a GEOMETRY to Python.
     """
     quoted_wkt = quote_identifier(wkt_col)
     try:
@@ -1399,8 +1152,7 @@ def _validate_wkt_and_check_crs(con, csv_read, wkt_col, skip_invalid, verbose):
 def _csv_carried_columns(geom_info):
     """The source columns the CSV conversion query carries through unchanged.
 
-    The WKT or lat/lon columns it builds the geometry from are consumed, so they
-    are not among them and cannot collide with a name gpio computes.
+    Excludes the consumed WKT or lat/lon columns, which cannot collide with a computed name.
     """
     source = [geom_info.get(key) for key in ("wkt_column", "lat_column", "lon_column")]
     consumed = [str(name) for name in source if name]
@@ -1412,20 +1164,9 @@ def _csv_carried_columns(geom_info):
 
 
 def _resolve_tabular_geometry_name(carried_columns, base=BUILT_GEOMETRY_COLUMN):
-    """The name the geometry built from WKT or lat/lon columns is written under.
+    """The name for geometry built from WKT or lat/lon columns: ``base``, or a suffixed one.
 
-    ``base`` is the name asked for -- ``geometry_column``'s value on the Arrow
-    read path, the ``geometry`` default on the SQL conversion path, which has no
-    caller that requests one. A tabular source can honour the request because it
-    aliases the geometry it builds; a spatial one cannot, and reports back the
-    ``geometry`` its reads hard-code (#1176).
-
-    A source column of that name which is *not* one the geometry is built from --
-    a label, a tile id -- takes it, and aliasing the parsed geometry ``AS base``
-    beside it made DuckDB rename one of the two: the Hilbert key, the repair pass
-    and the ``geo`` block then all bound to the source's VARCHAR column
-    ("ST_IsEmpty(VARCHAR)", #1176). The computed column moves aside instead, as
-    the computed bbox does (#1079).
+    A carried column named ``base`` keeps it: DuckDB would silently rename one of the two.
     """
     geometry_name = unique_name(base, carried_columns)
     if geometry_name != base:
@@ -1446,22 +1187,9 @@ def _build_csv_conversion_query(
     bbox_name="bbox",
     geometry_name=BUILT_GEOMETRY_COLUMN,
 ):
-    """Build SQL query for CSV/TSV conversion with geometry construction.
+    """Return ``(query, order_by)`` for a CSV/TSV conversion with geometry construction.
 
-    Returns ``(query, order_by)``: the unordered SELECT, and the Hilbert ORDER BY
-    terms over its geometry column (None when not ordering). The caller
-    applies the ordering last, so a pass that only counts rows does not sort.
-
-    Args:
-        geom_info: Dict with geometry detection info
-        skip_hilbert: Skip Hilbert ordering
-        bounds: Tuple of bounds for Hilbert ordering
-        skip_invalid: Skip invalid geometries
-        skip_bbox: Skip adding bbox column (for 2.0/parquet-geo-only)
-        bbox_name: Alias for the computed bbox column; the caller picks one no
-            input column uses (#1079) and declares the covering over it
-        geometry_name: Alias for the constructed geometry column, likewise picked
-            clear of the carried columns (#1176)
+    ``bbox_name`` and ``geometry_name`` must not match any carried column. Apply ``order_by`` last.
     """
     csv_read = geom_info["csv_read"]
     quoted_geometry = quote_identifier(geometry_name)
@@ -1479,16 +1207,11 @@ def _build_csv_conversion_query(
         geom_expr = _csv_wkt_geom_expr(wkt_col, geom_info)
         exclude_cols = wkt_col
 
-        # For skip_invalid, use TRY() to silently return NULL for invalid WKT.
-        # A row whose WKT is absent is not invalid — it is a row without
-        # geometry, and dropping it loses its attributes (issue #655), so only
-        # rows that failed to parse are filtered out.
+        # TRY() returns NULL for invalid WKT. A row with no WKT is not invalid and keeps its
+        # attributes, so only rows that failed to parse are filtered out.
         if skip_invalid:
-            # The WKT column rides along inside the CTE so the outer WHERE can
-            # tell "no geometry given" from "geometry did not parse"; it is
-            # excluded from the output there instead. The parsed value gets a
-            # private name: a WKT column that is itself called `geometry` would
-            # otherwise be named twice in the EXCLUDE list.
+            # The WKT column stays in the CTE so the outer WHERE can tell "not given" from "did not
+            # parse". The private name avoids a clash with a WKT column called `geometry`.
             parsed = "_gpio_parsed_geom"
             query = f"""
                 WITH parsed_geoms AS (
@@ -1515,8 +1238,8 @@ def _build_csv_conversion_query(
         geom_expr = f"ST_Point(CAST({lon_col} AS DOUBLE), CAST({lat_col} AS DOUBLE))"
         exclude_cols = f"{lat_col}, {lon_col}"
 
-        # A missing coordinate means no geometry, not no row: ST_Point yields
-        # NULL and the row keeps its attributes (issue #655).
+        # A missing coordinate means no geometry, not no row: ST_Point yields NULL and the
+        # row keeps its attributes.
         where_clause = ""
 
     else:
@@ -1532,18 +1255,14 @@ def _build_csv_conversion_query(
         """
     if skip_hilbert:
         return query, None
-    # Every path Hilbert-orders, --skip-invalid included (#1157). A WKT column
-    # can hold empty geometry, which ST_Hilbert rejects (#649).
+    # A WKT column can hold empty geometry, which ST_Hilbert rejects.
     return query, _geometry_order_by(quoted_geometry, bounds)
 
 
 def _get_geom_expr_and_where(geom_info):
     """Geometry expression and WHERE clause for the CSV *bounds* pass.
 
-    The filters here exclude rows the envelope must not be measured from
-    (missing geometry). The conversion query deliberately keeps those rows —
-    see :func:`_build_csv_conversion_query` and issue #655. ``--skip-invalid``
-    WKT never comes here: it is measured from the parsed temp table instead.
+    Drops rows without geometry; the conversion query must keep those rows.
     """
     if geom_info["type"] == "wkt":
         wkt_col = quote_identifier(geom_info["wkt_column"])
@@ -1560,12 +1279,7 @@ def _get_geom_expr_and_where(geom_info):
 
 
 def _calculate_csv_bounds(con, geom_info, verbose):
-    """Calculate dataset bounds from CSV geometry.
-
-    Returns None when there is nothing to measure, mirroring
-    :func:`_calculate_bounds`: an all-empty or row-less CSV converts unordered
-    instead of failing (issue #649).
-    """
+    """Calculate dataset bounds from CSV geometry, or None when there is nothing to measure."""
     if verbose:
         debug("Calculating dataset bounds from CSV...")
 
@@ -1581,7 +1295,7 @@ def _calculate_csv_bounds(con, geom_info, verbose):
         raise GeoParquetError(str(e)) from e
 
     if bbox is None:
-        return None  # nothing to measure: caller writes unordered (#649)
+        return None  # nothing to measure: caller writes unordered
     bounds_result = tuple(bbox)
 
     if verbose:
@@ -1594,23 +1308,9 @@ def _calculate_csv_bounds(con, geom_info, verbose):
 def _build_plain_select_query(
     input_url, is_parquet=False, is_csv=False, delimiter=None, encoding=None, con=None
 ):
-    """Build a SELECT * query for non-geometry file conversion.
+    """Build a SELECT * query for a file with no geometry to convert.
 
-    Args:
-        input_url: A RAW path or URL, escaped here by ``sql_path()``; not a
-            raw path -- this function writes the surrounding quotes but does not
-            escape. (A raw path would need ``sql_path()`` instead; this branch
-            has not been migrated, see #718.)
-        is_parquet: True if input is a parquet file
-        is_csv: True if input is a CSV/TSV file
-        delimiter: CSV delimiter (only used if is_csv=True)
-        encoding: Source text encoding (``--encoding``); the attribute table
-            still has to decode when there is no geometry to convert.
-        con: The connection the query will run on. When given, a GDAL
-            source's text is decoded or checked there (#1242).
-
-    Returns:
-        SQL SELECT query string
+    ``input_url`` is RAW. With ``con``, a GDAL source's text is decoded or checked there.
     """
     if is_parquet:
         return f"SELECT * FROM read_parquet({sql_path(input_url)})"
@@ -1628,9 +1328,8 @@ def _plain_st_read_expr(input_file, encoding, layer=None, con=None):
     return expr if con is None else text_safe_expr(con, expr, text)
 
 
-#: Warned when Hilbert ordering is skipped for want of an envelope (#649). Both
-#: causes land here — a source with no rows at all, and one where every geometry
-#: is empty or NULL — so the wording has to cover both.
+#: Must cover both causes: a source with no rows, and one where every geometry is
+#: empty or NULL.
 _NO_BOUNDS_WARNING = (
     "No geometry to measure (no rows, or every geometry empty or NULL); "
     "writing without Hilbert ordering."
@@ -1638,11 +1337,9 @@ _NO_BOUNDS_WARNING = (
 
 
 def _usable_bounds(bounds):
-    """``bounds``, or None with a warning when there was nothing to measure (#649).
+    """``bounds``, or None with a warning when there was nothing to measure.
 
-    The caller then falls back to an unordered write. A non-finite bound never
-    arrives: the bounds owner refuses an infinite coordinate and skips NaN
-    (EMPTY) geometries (#1157, #1165).
+    On None, the caller falls back to an unordered write.
     """
     if bounds is None:
         warn(_NO_BOUNDS_WARNING)
@@ -1650,22 +1347,9 @@ def _usable_bounds(bounds):
 
 
 def _orderable_geom(geom_expr, xmin, ymin):
-    """``geom_expr`` with empty/NULL geometry swapped for a keyable point.
+    """``geom_expr`` with empty/NULL geometry swapped for a corner of the dataset envelope.
 
-    ``ST_Hilbert`` raises on empty geometries (issue #649), so a single
-    ``POLYGON EMPTY`` used to fail an entire conversion — while ``gpio sort
-    hilbert`` has always ordered the non-empty rows and appended the rest. The
-    substitute is a corner of the dataset envelope, so it is always in range,
-    and its key never matters: callers sort on an "unorderable" flag first,
-    which pins those rows last exactly where NULL geometry already landed
-    under DuckDB's NULLS LAST default.
-
-    ``ST_Hilbert`` itself is evaluated for every row rather than from inside a
-    branch. The substitution does put ``ST_Point`` in a THEN branch, but with
-    constant arguments and over an already-decoded GEOMETRY, not the raw-blob
-    ``IS NULL`` shape that misaligned the selection vector in #642 (see
-    ``core/geometry_repair.py``); a 200k-row source with NULL and empty rows
-    goes through both the ST_Read and parquet paths without incident.
+    ``ST_Hilbert`` raises on empty geometry. Callers sort first on a flag that puts those rows last.
     """
     return (
         f"CASE WHEN {geom_expr} IS NULL OR ST_IsEmpty({geom_expr}) "
@@ -1710,27 +1394,9 @@ def _build_conversion_query(
     table_expr=None,
     bbox_name="bbox",
 ):
-    """Build SQL query for conversion with optional Hilbert ordering.
+    """Return ``(query, order_by)`` for a conversion, ``order_by`` None with ``skip_hilbert``.
 
-    Returns ``(query, order_by)``: the unordered SELECT, and the Hilbert ORDER BY
-    terms over its geometry column (None with ``skip_hilbert``). The caller
-    applies the ordering last, so a pass that only counts rows does not sort.
-
-    Args:
-        input_file: Path to input file
-        geom_column: Name of geometry column
-        skip_hilbert: Skip Hilbert ordering
-        bounds: Tuple of (xmin, ymin, xmax, ymax) for Hilbert ordering
-        is_parquet: Whether input is a parquet file
-        layer: Layer name for multi-layer formats (GeoPackage, FileGDB)
-        skip_bbox: Skip adding bbox column (for 2.0/parquet-geo-only)
-        existing_bbox_col: Name of existing bbox column to remove (for parquet input)
-        preserve_existing_bbox: If True, keep existing bbox column instead of adding new one
-        encoding: GeoParquet geometry encoding (e.g. "WKB", "multipolygon")
-        table_expr: Explicit source expression overriding the input_file read
-            (used for the linearized-curves view)
-        bbox_name: Alias for the computed bbox column; the caller picks one no
-            input column uses (#1079) and declares the covering over it
+    ``bbox_name`` must not match any input column. Apply ``order_by`` last, after row counts.
     """
     # For parquet files, read directly; for other formats use ST_Read
     if table_expr is None:
@@ -1739,10 +1405,7 @@ def _build_conversion_query(
         else:
             table_expr = _build_st_read_expr(input_file, layer)
 
-    # Build exclusion list - only exclude existing bbox if needed
-    # NOTE: We preserve the original geometry column name (no renaming to "geometry")
-    # This fixes #328: non-standard geometry column names should be preserved
-    # Quote column names to handle special characters, spaces, and reserved words
+    # Keep the original geometry column name; never rename it to "geometry".
     quoted_geom = quote_identifier(geom_column)
     quoted_bbox = quote_identifier(existing_bbox_col) if existing_bbox_col else None
 
@@ -1775,9 +1438,8 @@ def _build_conversion_query(
             FROM {table_expr}
         """
     else:
-        # For 1.x without existing bbox: add bbox column, preserve original
-        # geometry name. (An existing bbox column never reaches this arm: the
-        # caller either preserves it or, for 2.0, skips the bbox.)
+        # An existing bbox column never reaches this arm: the caller either preserves it or,
+        # for 2.0, skips the bbox.
         base_select = f"""
             SELECT *,
                 {bbox_struct_sql(quoted_geom, geom_column, read)} AS {quote_identifier(bbox_name)}
@@ -1790,9 +1452,8 @@ def _build_conversion_query(
     if not geoarrow_native:
         return base_select, _geometry_order_by(quoted_geom, bounds)
 
-    # Native encodings key on centroid coordinates, which are NULL for a
-    # geometry with no coordinates — ST_Hilbert returns NULL rather than
-    # failing, so those rows only need the flag to pin them last.
+    # Native encodings key on centroid coordinates. ST_Hilbert returns NULL for NULL ones,
+    # so those rows only need the flag to sort last.
     _, _, _, _, cx_e, cy_e = _geoarrow_coord_exprs(quoted_geom, encoding)
     return base_select, _hilbert_order_by(
         bounds, f"{cx_e} IS NULL OR {cy_e} IS NULL", f"{cx_e}, {cy_e}"
@@ -1802,11 +1463,7 @@ def _build_conversion_query(
 def _tabular_geometry_info(geometry_column):
     """The ``geometry_info`` a tabular conversion hands the write funnel.
 
-    The funnel otherwise detects the geometry column from the query by standard
-    name, and ``geometry`` may be the source's own VARCHAR column rather than the
-    one gpio built (#1176). Naming it leaves nothing to guess. Empty
-    ``secondary``/``metadata``: a CSV has one geometry column and no carried
-    per-column metadata, which is exactly what passing None meant before.
+    Names the column so the funnel does not mistake a source VARCHAR ``geometry`` for the built one.
     """
     if geometry_column is None:
         return None
@@ -1828,10 +1485,9 @@ def _convert_csv_path(
     encoding=None,
     force_2d=False,
 ):
-    """Handle CSV/TSV conversion path.
+    """Return ``(query, bbox_covering_column, order_by, geometry_column)`` for a CSV/TSV.
 
-    Returns ``(query, bbox_covering_column, order_by, geometry_column)``, all
-    None when no geometry is found; ``order_by`` is for the caller to apply last.
+    All None when no geometry is found; the caller applies ``order_by`` last.
     """
     geom_info = _detect_csv_geometry_column(
         con, input_file, delimiter, wkt_column, lat_column, lon_column, verbose, encoding=encoding
@@ -1860,18 +1516,9 @@ def _convert_tabular_path(
     geoparquet_version=None,
     force_2d=False,
 ):
-    """Build the conversion query for WKT or lat/lon columns.
+    """Build the conversion query for the WKT or lat/lon columns named in ``geom_info``.
 
-    The source is a CSV, or a Parquet file with no geometry column of its own;
-    ``geom_info`` already names the columns and carries the read expression they
-    come from. Returns ``(query, bbox_covering_column, order_by,
-    geometry_column)`` -- the last because the geometry gpio builds is not always
-    called ``geometry``: a carried source column of that name takes it (#1176).
-
-    When skip_invalid=True, materializes parsed geometries into a temp table
-    to avoid re-evaluating TRY(ST_GeomFromText(...)) in downstream metadata
-    queries. DuckDB 1.5 can segfault when ST_GeometryType() or spatial
-    aggregates operate on inlined TRY() subqueries under parallel execution.
+    The returned geometry column is not always ``geometry``: a carried column may have that name.
     """
 
     # Determine if bbox should be skipped for this version
@@ -1894,10 +1541,8 @@ def _convert_tabular_path(
 
     progress(f"Assuming CRS: {crs}")
 
-    # --skip-invalid WKT is parsed once, into a temp table (below), and its
-    # bounds are measured from those rows: a second TRY-parse of the raw CSV
-    # would cost a full extra read, and would hide a real error behind a
-    # "no valid geometries" message (#1157).
+    # --skip-invalid WKT is parsed once into a temp table, and its bounds are measured
+    # there: a second TRY-parse costs a full read and would hide a real error.
     materialize = skip_invalid and geom_info["type"] == "wkt"
 
     # Calculate bounds if needed
@@ -1921,10 +1566,8 @@ def _convert_tabular_path(
         bounds = _usable_bounds(bounds)
         effective_skip_hilbert = bounds is None
 
-    # Neither computed column may collide with a column the query carries
-    # through: DuckDB renames one of the pair silently, so the covering would
-    # point at the input's own "bbox" (#1079) and every later reference to
-    # "geometry" would bind to the input's own column of that name (#1176).
+    # Neither computed column may collide with a carried one: DuckDB silently renames one
+    # of the pair, and the covering and geometry references then bind to the input's.
     carried_columns = _csv_carried_columns(geom_info)
     geometry_name = _resolve_tabular_geometry_name(carried_columns)
     bbox_name = (
@@ -1943,14 +1586,8 @@ def _convert_tabular_path(
         geometry_name=geometry_name,
     )
 
-    # Materialize skip_invalid queries into a temp table to avoid DuckDB <= 1.5.1
-    # segfaults. TRY(ST_GeomFromText(...)) in CTE subqueries gets inlined by
-    # the optimizer, causing repeated re-evaluation when downstream metadata
-    # queries (ST_GeometryType, ST_XMin, etc.) wrap the query. Materializing
-    # parses CSV once and eliminates the unsafe TRY() re-evaluation.
-    # pyproject now floors DuckDB at 1.5.6, which does not have that bug, so
-    # this full materialization is pure overhead on every supported version.
-    # Left in place deliberately: removing it needs its own benchmarking.
+    # DuckDB <= 1.5.1 segfaults on inlined TRY(ST_GeomFromText(...)). The supported floor,
+    # 1.5.6, does not, so this is only overhead; benchmark before removing it.
     if materialize:
         con.execute(f"CREATE OR REPLACE TEMP TABLE _gpio_csv_parsed AS {query}")
         query = "SELECT * FROM _gpio_csv_parsed"
@@ -1959,31 +1596,26 @@ def _convert_tabular_path(
                 _calculate_bounds(con, None, geometry_name, verbose, table_expr="_gpio_csv_parsed")
             )
             if bounds is not None:
-                # Empty geometry sorts last, as on every other path (#649).
+                # Empty geometry sorts last, as on every other path.
                 order_by = _geometry_order_by(quote_identifier(geometry_name), bounds)
 
-    # The bbox column, when written, is computed from the geometry right here,
-    # so this path can vouch for it. Report it rather than leaving a writer to
-    # infer a covering from the column's name (#738).
+    # This path computes the bbox from the geometry, so it can vouch for the covering.
+    # Report the column rather than let a writer infer it from the name.
     return query, (None if skip_bbox else bbox_name), order_by, geometry_name
 
 
 def _is_unsupported_wkb_error(e: BaseException) -> bool:
-    """DuckDB's one message for a WKB type it cannot parse (curves, the surface family).
+    """Whether ``e`` is DuckDB's message for a WKB type it cannot parse, such as curves.
 
-    DuckDB gives no structured field for it, so this is the single place the
-    string is read; every curve fallback and curve message asks here.
+    DuckDB has no structured field for it, so this is the one place that reads the string.
     """
     return "Unsupported geometry type in WKB" in str(e)
 
 
 def _conversion_failure(e: Exception, input_file, layer, prefix: str) -> Exception:
-    """The error a failed read/convert surfaces as: the specific answer, else ``<prefix>: <text>``.
+    """The error a failed read/convert surfaces as, else ``<prefix>: <text>``.
 
-    Specific answers, in order: a WKB type DuckDB cannot parse (name the types and
-    the remedy -- reached when nothing parsed the geometry early enough to
-    linearize it, e.g. ``--skip-hilbert`` skips the bounds pass), a file that is
-    not Parquet, and a refused text encoding.
+    Specific cases, in order: unsupported WKB type, not a Parquet file, refused text encoding.
     """
     if _is_unsupported_wkb_error(e):
         from geoparquet_io.core.curved_geometry import unsupported_wkb_error_message
@@ -1997,11 +1629,7 @@ def _conversion_failure(e: Exception, input_file, layer, prefix: str) -> Excepti
 def _is_linearizable_curve_error(e, *, is_parquet, linearize_curves):
     """True when ``e`` is DuckDB refusing WKB that gpio may try to linearize.
 
-    Parquet inputs have no keep_wkb escape hatch and ``--no-linearize-curves``
-    turns the fallback off; otherwise this is the one string DuckDB raises for
-    every WKB type it cannot parse, curves and the surface family alike. The
-    bounds pass, the Arrow read and the retry in ``convert_to_geoparquet``
-    share it so they stay in step if that string ever changes.
+    Never for Parquet, which has no keep_wkb read, nor with ``--no-linearize-curves``.
     """
     return not is_parquet and linearize_curves and _is_unsupported_wkb_error(e)
 
@@ -2022,26 +1650,9 @@ def _bounds_with_curve_fallback(
     open_options=None,
     force_2d=False,
 ):
-    """Dataset bounds, linearizing curved sources the pre-scan cannot see.
+    """Return ``(bounds, table_expr)``, linearizing curved sources the pre-scan cannot see.
 
-    The GPKG pre-scan only covers local ``*.gpkg`` files, so other curved
-    sources (FileGDB, a GeoPackage on S3) first reveal themselves here — the
-    bounds pass is what parses every geometry. Falling back to the linearized
-    view keeps ``gpio convert`` in step with the Python API instead of
-    surfacing DuckDB's bare "Unsupported geometry type in WKB" (issue #643).
-
-    ``already_linearized`` says whether ``table_expr`` is that view already, in
-    which case the curve error is final. It is an explicit flag rather than
-    ``table_expr is not None``: a source read with GDAL ``open_options`` also
-    arrives as a ready-made expression, and inferring from its presence would
-    wrongly disable this fallback for it. ``open_options`` travels into the
-    linearized re-read so it sees the same source as the first read did, and
-    ``force_2d`` is re-applied on top of the view, since the caller's wrapped
-    expression is replaced by it.
-
-    Returns:
-        tuple: (bounds, table_expr) — table_expr is the linearized view when
-        the fallback fired, otherwise the caller's value unchanged.
+    ``already_linearized`` must be explicit: ``table_expr`` is also set by GDAL ``open_options``.
     """
     # `layer` only reaches the read when table_expr is None -- a ready-made
     # expression already names its own layer -- but it must reach it then.
@@ -2072,8 +1683,7 @@ def _bounds_with_curve_fallback(
 def _text_safe_source(con, input_file, layer, table_expr, text, column_aliases, columns):
     """The source read with its text decoded or checked, or ``table_expr`` as it was.
 
-    A None ``table_expr`` means the bare ``ST_Read``; it stays None when there
-    is nothing to wrap, so the query builders keep building their own.
+    A None ``table_expr`` means the bare ``ST_Read``; it stays None with nothing to wrap.
     """
     base = table_expr or _build_st_read_expr(
         input_file, layer, open_options=text.open_options, column_aliases=column_aliases
@@ -2116,37 +1726,13 @@ def _convert_spatial_path(
     encoding=None,
     force_2d=False,
 ):
-    """Handle standard spatial format conversion path.
+    """Return ``(query, geometry_info, bbox_covering_column, order_by)``, all None without geometry.
 
-    ``encoding`` names the source text encoding for drivers that cannot tell
-    (GDAL open option ``ENCODING``); ``force_2d`` drops Z/M from every geometry
-    at the read expression. Either one fixes the read expression up front, so
-    bounds, bbox, Hilbert ordering and the write all see the same source.
-
-    ``input_file`` is the **RAW** path throughout: the metadata and filesystem
-    helpers each escape their own argument, and the SQL builders escape at the
-    point of interpolation via ``sql_path``. Passing the escaped URL in was what
-    made ``gpio convert geoparquet`` fail on an input path containing an
-    apostrophe (issue #718).
-
-    ``force_linearize`` reads the source through the linearized view without a
-    pre-scan. ``convert_to_geoparquet`` sets it when a first write failed on
-    curved geometry that nothing parsed early enough to see (#985).
-
-    ``parquet_geometry`` is the Parquet source's already-detected geometry
-    columns. The caller reads them to decide between this path and the tabular
-    one, and passes them on so the footer is read once, not once per attempt.
-
-    Returns:
-        tuple: (query, geometry_info, bbox_covering_column, order_by). geometry_info
-               holds the primary/secondary columns and their metadata; order_by is the
-               Hilbert ORDER BY terms for the caller to apply last (None when not
-               ordering). All four are None if no geometry is found.
+    ``input_file`` is RAW throughout: every helper and SQL builder escapes its own argument.
     """
 
-    # ``encoding`` was validated against the input type by the caller, before
-    # any work started; here it becomes GDAL open options, plus a codec when
-    # the source's code page is one GDAL cannot recode (#1242).
+    # The caller has already validated ``encoding``. Here it becomes GDAL open options, plus
+    # a codec when the source's code page is one GDAL cannot recode.
     text = SourceText() if is_parquet else plan_source_text(input_file, encoding)
     open_options = text.open_options
 
@@ -2178,9 +1764,8 @@ def _convert_spatial_path(
     if geom_column is None:
         return None, None, None, None
 
-    # Curved geometries cannot pass through the ST_Read-based query below;
-    # detected up front (GPKG pre-scan, issue #643) they are read once via
-    # the linearize path and exposed as a view the query can use instead.
+    # Curved geometries cannot pass through the ST_Read-based query below, so they are
+    # read once via the linearize path and exposed as a view.
     table_expr = None
     linearized = False
     if not is_parquet:
@@ -2271,13 +1856,8 @@ def _convert_spatial_path(
     if verbose:
         _log_read_plan(secondary_columns, skip_bbox, preserve_existing_bbox, skip_hilbert)
 
-    # When computing a bbox, its name must not collide with an input column
-    # already named "bbox" that check_bbox_structure rightly rejected (a string
-    # tile id, say). DuckDB would silently rename the computed struct while the
-    # covering pointed at the input's column (#1079). The compute arm emits
-    # every source column, so the source's names are the ones that can collide:
-    # a non-parquet source already bound them during detection (the linearized
-    # view is a different source, so it is bound again).
+    # DuckDB would silently rename the computed bbox if an input column had its name, leaving
+    # the covering on the wrong one. A linearized view is a different source, so bind it again.
     if not is_parquet:
         table_expr = _text_safe_source(
             con, input_file, layer, table_expr, text, column_aliases, source_columns
@@ -2308,10 +1888,8 @@ def _convert_spatial_path(
         bbox_name=bbox_name,
     )
 
-    # Provenance for the covering. Two things justify declaring one: gpio
-    # computed the column from the geometry in this query, or the input's own
-    # metadata already declared it for the column being preserved. A column that
-    # merely looks like a bbox justifies nothing (#738).
+    # Declare a covering only if gpio computed the column in this query or the input's
+    # metadata declared it. A column that merely looks like a bbox does not count.
     if skip_bbox:
         bbox_covering_column = None
     elif preserve_existing_bbox:
@@ -2323,12 +1901,9 @@ def _convert_spatial_path(
 
 
 def _carry_input_kv_metadata(arrow_table, input_file: str, verbose: bool):
-    """Put a Parquet source's non-geo KV keys on the table its query built (#1268).
+    """Put a Parquet source's non-geo KV keys on the table its query built.
 
-    The DuckDB query hands back no schema metadata, so without this
-    ``gpio.convert(path).write(out)`` kept only the regenerated ``geo`` key.
-    Which keys survive is :func:`extract_preserved_kv_metadata`'s rule, the one
-    every other write path uses (#690). A key the table already has wins.
+    DuckDB returns no schema metadata. A key the table already has wins.
     """
     preserved = read_preserved_kv_metadata(input_file, verbose=verbose)
     if not preserved:
@@ -2375,53 +1950,9 @@ def read_spatial_to_arrow(
     encoding=None,
     force_2d=False,
 ):
-    """
-    Read a geospatial file and return an Arrow table with geometry.
+    """Read a geospatial file, returning ``(arrow_table, crs_projjson, geometry_column_name)``.
 
-    This is the core reading function used by both the Python API and CLI.
-    Does NOT apply Hilbert sorting or bbox column - those are chainable operations.
-
-    Args:
-        input_file: Path to input file (GeoPackage, GeoJSON, Shapefile, CSV/TSV, etc.)
-        verbose: Print detailed progress
-        wkt_column: CSV/TSV, or a Parquet file with no geometry column - WKT
-            column name (auto-detected if not specified)
-        lat_column: CSV/TSV, or a Parquet file with no geometry column -
-            latitude column name (requires lon_column, auto-detected if not given)
-        lon_column: CSV/TSV, or a Parquet file with no geometry column -
-            longitude column name (requires lat_column, auto-detected if not given)
-        delimiter: CSV/TSV only - Delimiter character (auto-detected if not specified)
-        crs: CRS for CSV geometry data (default: EPSG:4326/WGS84)
-        skip_invalid: Skip rows with invalid geometries instead of failing
-        profile: AWS profile name for S3 operations
-        geometry_column: Requested name for the output geometry column
-            (default: 'geometry'). Every source reports back the name it could
-            actually use, which is the third return value: a tabular source
-            (WKT or lat/lon columns) takes the requested name, moving the built
-            geometry aside to ``<name>_1`` when a carried source column already
-            has it; a spatial source always emits ``geometry``, because both of
-            its reads alias ``ST_AsWKB(...) AS geometry`` (#1176).
-        layer: Layer name for multi-layer formats (GeoPackage, FileGDB). If not specified,
-               reads the first/default layer.
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True).
-        linearize_curves: Stroke curved geometries (CircularString..MultiSurface)
-            into their linear equivalents when DuckDB cannot parse them
-            (default: True). False raises the actionable unsupported-geometry
-            error instead.
-        max_angle_deg: Maximum angular step per stroked arc segment in degrees
-            (default: 4.0, GDAL's OGR_ARC_STEPSIZE default).
-        encoding: Source text encoding for sources that cannot say, e.g. a
-            shapefile DBF without ``.cpg`` or a Latin-1 CSV (``ISO-8859-1``,
-            ``UTF-8``, ...). Passed to GDAL as open option ``ENCODING``, or to
-            DuckDB's CSV reader. Not for Parquet.
-        force_2d: Drop Z and M coordinates (``ST_Force2D``) so 3D sources
-            become 2D geometry (default: False).
-
-    Returns:
-        tuple: (arrow_table, detected_crs_projjson, geometry_column_name)
-
-    Raises:
-        GeoParquetError: If input file not found or reading fails
+    The returned name can differ from ``geometry_column``. No Hilbert sort or bbox is applied.
     """
     _validate_max_angle(max_angle_deg)
     validate_source_encoding(encoding, is_parquet=_is_parquet_file(input_file))
@@ -2433,7 +1964,7 @@ def read_spatial_to_arrow(
     # Show progress for remote files
     show_remote_read_message(input_file, verbose=False)
 
-    # RAW path: every SQL interpolation escapes it through sql_path (#802).
+    # RAW path: every SQL interpolation escapes it through sql_path.
     input_url = resolve_file_url(input_file, verbose)
 
     # Check input file type
@@ -2490,13 +2021,11 @@ def read_spatial_to_arrow(
             # CSV with default CRS - detected_crs stays None
             pass
         elif is_parquet:
-            # RAW path: crs_of escapes its own argument (#718).
-            # Name the primary: with no geo block, a secondary column ahead of
-            # it in schema order would otherwise lend it its CRS (#1232).
+            # RAW path: crs_of escapes its own argument. Name the primary: with no geo block, a
+            # secondary column earlier in the schema would lend it its CRS.
             crs_from_file = crs_of(input_file, verbose=verbose, geometry_column=parquet_geom_column)
             if crs_from_file and not is_default_crs(crs_from_file):
-                # Same repair-or-reject as _determine_effective_crs: the API
-                # write path copies this CRS into the output verbatim (#705).
+                # Repair or reject here: the API write path copies this CRS to the output verbatim.
                 detected_crs = normalize_projjson_crs(crs_from_file, input_file)
                 if verbose:
                     debug(f"Preserving input CRS: {_format_crs_display(detected_crs)}")
@@ -2522,9 +2051,8 @@ def read_spatial_to_arrow(
             # describe the output; keep only its horizontal component.
             detected_crs = horizontal_crs(detected_crs)
 
-        # Build and execute query. A tabular source builds the geometry itself,
-        # so it can take the requested name -- and reports back the one it used,
-        # which a collision may have moved aside (#1176).
+        # A tabular source can take the requested name, and reports back the one it used,
+        # which a collision may have moved aside.
         if parquet_tabular is not None:
             arrow_table, geometry_column = _tabular_geometry_to_arrow(
                 con,
@@ -2561,9 +2089,8 @@ def read_spatial_to_arrow(
                 encoding=encoding,
                 force_2d=force_2d,
             )
-            # Both spatial reads emit `ST_AsWKB(...) AS geometry` (here and in the
-            # linearized retry), so report that rather than the requested name: the
-            # repair below and the Table the API hands back both key off it (#1176).
+            # Both spatial reads emit `ST_AsWKB(...) AS geometry`, so report that name, not the
+            # requested one: the repair below and the returned Table key off it.
             geometry_column = BUILT_GEOMETRY_COLUMN
 
         # No geometry found — read as plain table
@@ -2580,11 +2107,8 @@ def read_spatial_to_arrow(
                 arrow_table = _carry_input_kv_metadata(arrow_table, input_file, verbose)
             return arrow_table, None, None
 
-        # Repair invalid geometry (issue #506). The geometry column is WKB-encoded
-        # at this point; the helper preserves schema metadata. A Parquet input
-        # can declare non-planar edges (geo block or GEOGRAPHY logical type),
-        # which skips the planar repair (#1287) — the read renamed the column to
-        # "geometry", so look the declaration up under the input's own name.
+        # Non-planar edges skip the planar repair. The read renamed the column to "geometry",
+        # so look the declaration up under the input's own name.
         input_edges = None
         if is_parquet:
             edges_by_col = collect_nonplanar_edges(input_file)
@@ -2594,13 +2118,8 @@ def read_spatial_to_arrow(
                 arrow_table, geometry_column, repair=repair_geometry, nonplanar_edges=input_edges
             )
 
-        # The query hands back bare WKB with no schema metadata. Say which column
-        # is the geometry, what CRS it is in and which edges it declares, so every
-        # Table method that passes the Arrow table down to core sees what a
-        # read() table shows (#1222) and the write keeps spherical edges (#1287).
-        # A description, not an output decision (``version=None``, no covering,
-        # ``geometry_types`` "not known"): the write funnels compose again from
-        # the data.
+        # The query returns bare WKB with no metadata, so describe the geometry column, CRS and
+        # edges here. This is not an output decision: the write funnels compose again.
         if geometry_column in arrow_table.column_names:
             arrow_table = _described_read(arrow_table, geometry_column, input_edges, detected_crs)
         if is_parquet:
@@ -2633,7 +2152,7 @@ def read_spatial_to_arrow(
 
 
 def _collect_after_read(con, is_csv, is_parquet):
-    # Keep #322/#401 GDAL cleanup only when closing destroys the database.
+    # Do the GDAL cleanup only when closing destroys the database.
     if not is_csv and not is_parquet and not _is_shared_connection(con):
         gc.collect()
 
@@ -2668,11 +2187,7 @@ def _tabular_geometry_to_arrow(
 ):
     """``(table, geometry column)``: WKB geometry built from WKT or lat/lon columns.
 
-    The column takes ``geometry_name`` -- the caller's requested name, which a
-    tabular source can honour because it aliases what it builds -- unless a
-    carried source column already takes it, in which case the built one moves
-    aside exactly as it does on the SQL conversion path (#1176): two columns of
-    one name is not an Arrow table anything downstream can use.
+    The column takes ``geometry_name`` unless a carried source column already has it.
     """
     geom_info["force_2d"] = force_2d
 
@@ -2747,12 +2262,9 @@ def _read_spatial_to_arrow(
     encoding=None,
     force_2d=False,
 ):
-    """Read spatial file to Arrow table with geometry as WKB. Returns None if no geometry.
+    """Read a spatial file to an Arrow table with WKB geometry, or None if it has none.
 
-    ``input_file`` is RAW; every helper below either escapes its own argument or
-    escapes at the SQL boundary via ``sql_path`` (issue #718). ``encoding`` is
-    the source text encoding (GDAL open option ``ENCODING``); ``force_2d``
-    drops Z/M from the geometry.
+    ``input_file`` is RAW; every helper escapes its own argument.
     """
     text = SourceText() if is_parquet else plan_source_text(input_file, encoding)
     open_options = text.open_options
@@ -2814,11 +2326,8 @@ def _read_spatial_to_arrow(
         result = con.sql(query)
         return result.arrow().read_all()
     except duckdb.Error as e:
-        # Curved geometries (CIRCULARSTRING..MULTISURFACE) cannot pass through
-        # DuckDB's GEOMETRY type; linearize them at the WKB boundary instead
-        # (issue #643). The pre-scan above already caught local GeoPackages —
-        # this fallback covers formats without a cheap scan (e.g. FileGDB).
-        # Parquet inputs have no keep_wkb escape hatch.
+        # DuckDB's GEOMETRY type cannot hold curves, so linearize them at the WKB boundary. This
+        # covers formats the pre-scan skips, such as FileGDB; Parquet has no keep_wkb read.
         if not _is_linearizable_curve_error(
             e, is_parquet=is_parquet, linearize_curves=linearize_curves
         ):
@@ -2836,28 +2345,15 @@ def _read_spatial_to_arrow(
         )
 
 
-#: Rows per batch for the linearized read. DuckDB's ``.arrow()`` defaults to
-#: 1,000,000, which hands back most files as a single batch and defeats the
-#: point of streaming. Stroking multiplies a geometry's size (an arc becomes
-#: ~90 vertices), so the batch has to be small: on a 50k-row curved GeoPackage,
-#: peak RSS was 503 MB at the default and 100k rows, 395 MB at 20k, 370 MB at
-#: 5k, with no measurable difference in wall time. A write's row-group-sized
-#: batch (49,152 rows, ``parquet_writer.DEFAULT_ROW_GROUP_ROWS``) is too coarse
-#: here for that reason.
+#: Rows per batch for the linearized read. Keep it small: stroking turns an arc into
+#: ~90 vertices, and DuckDB's default of 1,000,000 returns most files as one batch.
 _LINEARIZE_BATCH_ROWS = 20_000
 
 
 class _LinearizedRead:
     """A ``keep_wkb`` read whose curved WKB is stroked batch by batch.
 
-    ``ST_Read(keep_wkb := true)`` hands back the raw WKB blobs untouched (the
-    escape hatch DuckDB documents for geometry subtypes it cannot represent),
-    and each curved blob is stroked into its linear equivalent in Python.
-    Working per record batch keeps one chunk of geometry live at a time instead
-    of the whole file (previously the read was materialized, then copied into a
-    Python list of every blob, then rebuilt), and the geometry column keeps its
-    source Arrow type — ``pa.binary()`` caps a column at 2 GB of blobs, which a
-    large curved dataset can exceed.
+    Geometry keeps its source Arrow type: ``pa.binary()`` caps a column at 2 GB of blobs.
     """
 
     def __init__(self, con, input_file, layer, geom_column, max_angle_deg=None, open_options=None):
@@ -2865,8 +2361,7 @@ class _LinearizedRead:
 
         self.con = con
         self.open_options = open_options
-        # RAW path: _build_st_read_expr escapes it at the SQL boundary, and the
-        # error messages below quote it back to the user unmangled (#718).
+        # RAW path: _build_st_read_expr escapes it, and error messages quote it back.
         self.input_file = input_file
         self.layer = layer
         self.max_angle_deg = DEFAULT_MAX_ANGLE_DEG if max_angle_deg is None else max_angle_deg
@@ -2881,16 +2376,8 @@ class _LinearizedRead:
         self.arcs = 0
 
     def _open_reader(self):
-        # A DuckDB streaming result is invalidated by the next statement on its
-        # connection, and the caller runs plenty (the batches are inserted into
-        # a temp relation as they arrive), so the read gets its own cursor. The
-        # cursor is kept alive on self: dropping it would close the reader.
-        #
-        # GLOBAL settings survive the cursor — including arrow_large_buffer_size,
-        # which is what makes DuckDB hand back large_binary blobs and lets this
-        # path exceed the 2 GB a pa.binary() column can address. Connection-level
-        # spatial settings (axis order) would not carry over, but the raw
-        # keep_wkb read does not consult them.
+        # DuckDB invalidates a streaming result on the connection's next statement, so the read has
+        # its own cursor, kept on self. arrow_large_buffer_size is GLOBAL and survives the cursor.
         self._cursor = self.con.cursor()
         return self._cursor.sql(
             "SELECT * FROM "
@@ -2928,8 +2415,7 @@ class _LinearizedRead:
         try:
             linear, changed, arcs = linearize_wkb_stats(value, self.max_angle_deg)
         except LinearizeError as e:
-            # e.g. the surface family (POLYHEDRALSURFACE/TIN/TRIANGLE) or
-            # malformed blobs: fall back to the actionable error (#643).
+            # The surface family (POLYHEDRALSURFACE/TIN/TRIANGLE) or malformed blobs.
             raise GeoParquetError(
                 unsupported_wkb_error_message(self.input_file, self.layer, str(e))
             ) from e
@@ -2990,11 +2476,7 @@ def _register_linearized_view(
 ):
     """Stream a linearized read into a temp relation shaped like ST_Read's output.
 
-    The relation exposes a GEOMETRY-typed column under its original name and
-    position, so the query-based conversion path (bounds, bbox, Hilbert) can use
-    it as a drop-in replacement for the ST_Read expression. Batches are inserted
-    one at a time, so DuckDB owns the data — and can spill it to disk — instead
-    of Python holding the whole file. Returns the relation name.
+    Returns its name. Batches are inserted one at a time, so DuckDB can spill the data to disk.
     """
     import pyarrow as pa
 
@@ -3036,16 +2518,9 @@ def _determine_effective_crs(
     verbose: bool,
     geometry_column: str | None = None,
 ) -> dict | None:
-    """Determine the effective CRS for output based on input file type.
+    """Determine the output CRS; ``is_csv`` is true for any source whose geometry gpio builds.
 
-    ``is_csv`` is true for every tabular source whose geometry gpio builds
-    from WKT or lat/lon columns -- a CSV, or a plain Parquet file routed down
-    the same path -- since only those take a user-supplied ``--crs``.
-
-    ``geometry_column`` is the Parquet input's primary geometry column. A file
-    with no ``geo`` block records each column's CRS only in its logical type,
-    and without the name the first non-default CRS in schema order answers --
-    a secondary column's, when one comes first (#1232).
+    Name the ``geometry_column``: with no ``geo`` block, a secondary's CRS could answer first.
     """
     user_specified_crs = not crs_equal(crs, "EPSG:4326")
 
@@ -3064,14 +2539,12 @@ def _determine_effective_crs(
         return None  # CSV with default CRS
 
     if is_parquet:
-        # RAW path: crs_of escapes its own argument (#718).
+        # RAW path: crs_of escapes its own argument.
         detected = crs_of(input_file, verbose=verbose, geometry_column=geometry_column)
         if not detected or is_default_crs(detected):
             return None
-        # Repair or reject before writing: an input CRS that is not valid
-        # PROJJSON would otherwise be copied verbatim into the output (#705).
-        # After the default check, so an id-only default CRS (which gpio itself
-        # synthesizes for some drivers) is skipped, not "repaired" and warned on.
+        # Repair or reject invalid PROJJSON, which would be copied verbatim into the output. Keep
+        # this after the default check: gpio itself makes id-only default CRSs.
         detected = normalize_projjson_crs(detected, input_file)
         if verbose:
             debug(f"Preserving input CRS: {_format_crs_display(detected)}")
@@ -3169,64 +2642,9 @@ def convert_to_geoparquet(
     encoding=None,
     force_2d=False,
 ):
-    """
-    Convert vector format to optimized GeoParquet.
+    """Convert a vector file, CSV or Parquet to GeoParquet, Hilbert-sorted with a bbox by default.
 
-    Applies best practices:
-    - ZSTD compression
-    - 49,152-row row groups (``parquet_writer.DEFAULT_ROW_GROUP_ROWS``), inside
-      the 10,000-50,000 band ``gpio check optimization`` scores. Nothing used to
-      set a row count here at all, so the writer picked its own 122,880 and the
-      command's own spatial check failed the file it had just written (#981).
-    - Bbox column with metadata
-    - Hilbert spatial ordering (unless --skip-hilbert)
-    - GeoParquet metadata (version configurable)
-
-    Args:
-        input_file: Path to input file (Shapefile, GeoJSON, GeoPackage, CSV/TSV, etc.)
-        output_file: Path to output GeoParquet file
-        skip_hilbert: Skip Hilbert ordering (faster, less optimal)
-        verbose: Print detailed progress
-        compression: Compression type (default: ZSTD)
-        compression_level: Compression level (default: 15)
-        row_group_rows: Rows per group (default: None, meaning the shared
-            write default of 49,152; see parquet_writer.resolve_row_group_rows)
-        row_group_size_mb: Target row group size in MB (alternative to row_group_rows)
-        wkt_column: CSV/TSV, or a Parquet file with no geometry column - WKT
-            column name (auto-detected if not specified)
-        lat_column: CSV/TSV, or a Parquet file with no geometry column -
-            latitude column name (requires lon_column, auto-detected if not given)
-        lon_column: CSV/TSV, or a Parquet file with no geometry column -
-            longitude column name (requires lat_column, auto-detected if not given)
-        delimiter: CSV/TSV only - Delimiter character (auto-detected if not specified)
-        layer: GeoPackage/FileGDB only - Layer name (reads first layer if not specified)
-        crs: CRS for geometry data (default: EPSG:4326/WGS84)
-        skip_invalid: Skip rows with invalid geometries instead of failing
-        allow_no_geometry: Allow conversion to plain Parquet if no geometry detected
-        profile: AWS profile name for S3 operations
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 1.1-geoarrow, 2.0, parquet-geo-only).
-            1.1-geoarrow converts geometry from any input to native GeoArrow nested-coordinate
-            encoding and omits the bbox column; columns with incompatible mixed types fall back to WKB.
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True).
-            When False, invalid geometry is preserved and a warning reports the count.
-        linearize_curves: Stroke curved geometries (CircularString..MultiSurface)
-            into their linear equivalents when DuckDB cannot parse them
-            (default: True, mirroring repair_geometry). Note this alters the
-            geometry: arcs become line segments and a warning reports the count.
-            False raises the actionable unsupported-geometry error instead.
-        max_angle_deg: Maximum angular step per stroked arc segment in degrees
-            (default: 4.0, GDAL's OGR_ARC_STEPSIZE default).
-        memory_limit: DuckDB memory limit for the write, e.g. "2GB" (default: None,
-            meaning half of available RAM).
-        encoding: Source text encoding for sources that cannot say, e.g. a
-            shapefile DBF without ``.cpg`` or a Latin-1 CSV (``ISO-8859-1``,
-            ``UTF-8``, ...). Passed to GDAL as open option ``ENCODING``, or to
-            DuckDB's CSV reader. Not for Parquet.
-        force_2d: Drop Z and M coordinates (``ST_Force2D``) so 3D sources
-            become 2D GeoParquet (default: False).
-
-    Raises:
-        GeoParquetError: If input file not found or conversion fails
+    Alters geometry by default: ``repair_geometry`` repairs it, ``linearize_curves`` strokes arcs.
     """
     _validate_max_angle(max_angle_deg)
     validate_source_encoding(encoding, is_parquet=_is_parquet_file(input_file))
@@ -3248,17 +2666,14 @@ def convert_to_geoparquet(
         require_single_file(input_file, "convert")
 
     try:
-        # Auto version mode: preserve a parquet input's GeoParquet version
-        # (and upgrade native-geo-only inputs to 2.0) instead of silently
-        # falling back to the 1.1 default and stripping native types (#587).
+        # Auto mode preserves a parquet input's GeoParquet version and upgrades
+        # native-geo-only inputs to 2.0; the 1.1 default would strip native types.
         geoparquet_version = resolve_output_geoparquet_version(
             geoparquet_version, input_file=input_file if is_parquet else None, verbose=verbose
         )
 
-        # A plain Parquet file with WKT or lat/lon columns converts like a CSV
-        # would: same detection, same query, same user-supplied CRS. The
-        # file's own geometry columns are read once here and handed to
-        # whichever path runs, rather than each reading the footer again.
+        # A plain Parquet file with WKT or lat/lon columns converts as a CSV would. Its geometry
+        # columns are read once here and handed to whichever path runs.
         parquet_geometry = detect_all_geometry_columns(input_file, verbose) if is_parquet else None
         parquet_tabular = (
             _detect_parquet_tabular_geometry(
@@ -3288,16 +2703,8 @@ def convert_to_geoparquet(
             # Same as the Arrow path: no Z, no vertical CRS component.
             effective_crs = horizontal_crs(effective_crs)
 
-        # Curved geometry the pre-scan cannot see (FileGDB, a GeoPackage on S3)
-        # surfaces as a DuckDB error the first time something parses it. With
-        # Hilbert on, that is the bounds pass and it linearizes on the spot.
-        # With --skip-hilbert nothing parses before the write, so the write (or
-        # the repair count just before it) is where the curves show up:
-        # linearize the source and convert again, once (#985). This costs one
-        # extra read of the source, and only when it holds curves; a second
-        # failure raises as before. Each attempt decides its own output version
-        # and CRS from the outer values, so nothing the first attempt did leaks
-        # into the second.
+        # With --skip-hilbert, curves the pre-scan cannot see first fail at the write, so linearize
+        # and convert once more. Each attempt derives its version and CRS from the outer values.
         def _convert_once(force_linearize):
             output_version = geoparquet_version
             output_crs = effective_crs
@@ -3382,36 +2789,24 @@ def convert_to_geoparquet(
                 output_version = "parquet-geo-only"
                 output_crs = None
 
-            # Geometry repair (issue #506). At this point `query` exposes the geometry
-            # column before WKB conversion (which happens later in the write strategy).
-            # repair_query_geometry auto-detects native GEOMETRY vs WKB and skips
-            # GeoArrow STRUCT encodings it cannot repair in place. It warns with the
-            # invalid count (whether repairing or, on opt-out, leaving as-is).
-            # ST_MakeValid never expands a geometry's envelope, so any bbox already
-            # computed upstream stays correct.
+            # Repair before the write strategy converts to WKB. ST_MakeValid never expands a
+            # geometry's envelope, so a bbox computed upstream stays correct.
             if has_geometry:
                 geom_col = geometry_info["primary"]
-                # Only a Parquet input can declare non-planar edges (geo block
-                # or native GEOGRAPHY logical type); that declaration skips the
-                # planar repair, which would corrupt spherical shapes (#1287).
+                # Only a Parquet input can declare non-planar edges, and they skip the planar
+                # repair, which would corrupt spherical shapes.
                 input_edges = (
                     collect_nonplanar_edges(input_file).get(geom_col) if is_parquet else None
                 )
                 query = repair_query_geometry(
                     con, query, geom_col, repair=repair_geometry, nonplanar_edges=input_edges
                 )
-                # Sort last. The repair count above is a full pass over the
-                # rows, and DuckDB keeps an ORDER BY inside a COUNT subquery:
-                # counting the ordered query sorted the whole input once more,
-                # outside the write's memory limit (#1153).
+                # Sort last: DuckDB keeps an ORDER BY in a COUNT subquery, so the repair count
+                # would sort the whole input again, outside the write's memory limit.
                 query = _apply_order(query, order_by)
 
-                # This convert rebuilds the output's `geo` block from the converted
-                # data (only declarations survive below; at 2.0 DuckDB regenerates
-                # the block on the plain-COPY fast path), so an input `crs`
-                # that spelled out the default never reaches `apply_output_crs` and
-                # its note never fired here. Emit the same note from the same helper
-                # so the key does not vanish unannounced on this path alone (#844).
+                # An input `crs` spelling out the default never reaches `apply_output_crs` here, so
+                # emit its note from the same helper.
                 note_default_crs_normalized(
                     (geometry_info or {}).get("metadata", {}).get(geom_col, {}).get("crs")
                 )
@@ -3419,10 +2814,8 @@ def convert_to_geoparquet(
             # The funnel carries sidecars under the same key policy as a
             # metadata-only rewrite; the composer rebuilds derived geo facts.
 
-            # A covering is declared only for a column this conversion computed, or
-            # one the input's metadata already declared -- never inferred from a
-            # column name by the writer. strip_unsupported_covering drops the key
-            # for 1.0 output, and 2.0/parquet-geo-only carry no bbox column at all.
+            # Declare a covering only for a column this conversion computed or the input's metadata
+            # declared, never from a column name. strip_unsupported_covering drops it for 1.0.
             custom_metadata = (
                 {"covering": {"bbox": build_bbox_covering(bbox_covering_column)}}
                 if has_geometry and bbox_covering_column
@@ -3447,8 +2840,8 @@ def convert_to_geoparquet(
                 geoparquet_version=output_version,
                 input_crs=output_crs,
                 geometry_info=geometry_info,
-                # Geography inputs: DuckDB demotes GEOGRAPHY to GEOMETRY and drops
-                # the edges declaration; the shared write path restores it (#588).
+                # DuckDB demotes GEOGRAPHY to GEOMETRY and drops the edges declaration; the shared
+                # write path restores it from this file.
                 input_file=input_file if is_parquet and has_geometry and not tabular else None,
                 memory_limit=memory_limit,
             )
@@ -3461,11 +2854,8 @@ def convert_to_geoparquet(
                 e, is_parquet=is_parquet, linearize_curves=linearize_curves
             ):
                 raise
-            # DuckDB raises the same string for curves and for the surface
-            # family, so this cannot yet claim curves. Nothing is removed from
-            # the output path: the first attempt dies before its COPY starts,
-            # and COPY overwrites the destination itself, so whatever sits
-            # there is either the user's own file or about to be replaced.
+            # DuckDB raises the same string for curves and surface types, so do not claim curves.
+            # Remove nothing at the output path: a file there may be the user's own.
             warn(
                 "Geometry DuckDB cannot read directly; linearizing the source and converting again"
             )
@@ -3494,10 +2884,7 @@ def convert_to_geoparquet(
         raise GeoParquetError(f"File system error: {str(e)}") from e
 
     except InvalidParameterError:
-        # Already names the parameter and what is wrong with it, the way
-        # read_spatial_to_arrow passes its actionable errors through. Wrapping
-        # would only prefix "Conversion failed:" to a message about a flag the
-        # user typed, which is not a failure of the conversion.
+        # Already names the parameter and its problem; do not prefix "Conversion failed:".
         con.close()
         raise
 

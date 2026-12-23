@@ -1,17 +1,4 @@
-"""Detection of curved/non-linear geometry types GeoParquet cannot hold.
-
-DuckDB's spatial extension parses only the seven linear Simple Features
-types, and GeoParquet's ``geometry_types`` vocabulary is the same linear set,
-so curved geometries (CircularString through MultiSurface) and the surface
-family (PolyhedralSurface, TIN, Triangle) can neither be read nor represented.
-The only correct conversion is linearizing them upstream. This module turns
-DuckDB's opaque ``Unsupported geometry type in WKB`` into an error that names
-the offending types and the remedy (issue #643).
-
-duckdb-spatial has stated there are no plans to support circular geometry
-types (duckdb/duckdb-spatial#510), so this is a permanent boundary, not a
-version gap.
-"""
+"""Detection of curved/non-linear geometry types GeoParquet cannot hold."""
 
 from __future__ import annotations
 
@@ -43,10 +30,8 @@ LINEARIZE_HINT = (
 # whose size depends on bits 1-3 of the flags byte, then ISO WKB.
 _ENVELOPE_SIZES = {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}
 
-#: Bytes of each geometry blob the scan needs: GPKG header, the largest
-#: possible envelope, and the leading WKB byte-order + type code. Slicing in
-#: SQL keeps the scan off the coordinate payload, which is the bulk of a
-#: geometry (a 100k-row scan reads ~8 MB instead of the whole column).
+#: Bytes of each geometry blob the scan needs: GPKG header, the largest possible envelope,
+#: and the leading WKB byte-order + type code. Slicing in SQL skips the coordinate payload.
 _HEADER_BYTES = 8 + 64 + 5
 
 #: Rows scanned per feature table. Bounds the wait on multi-million-feature
@@ -55,14 +40,8 @@ _SCAN_CAP = 100_000
 
 
 def find_non_linear_gpkg_types(path: str | Path, layer: str | None = None) -> list[str]:
-    """Names of non-linear geometry types present in a GeoPackage.
-
-    Scans the geometry blob headers of every feature table (or just ``layer``)
-    with the standard library only, reading just ``_HEADER_BYTES`` per row and
-    capped at ``_SCAN_CAP`` rows per table.
-    Returns a sorted list of type names, empty when all scanned geometries are
-    linear, and empty on any read problem — this is a diagnostic helper, never
-    a gate.
+    """Names of non-linear geometry types present in a GeoPackage, sorted.
+    A diagnostic, never a gate: empty on any read problem, and capped at ``_SCAN_CAP`` rows.
     """
     found: set[str] = set()
     try:

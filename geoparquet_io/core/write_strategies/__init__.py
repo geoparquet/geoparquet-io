@@ -1,28 +1,4 @@
-"""
-Write strategy module for GeoParquet output.
-
-This module provides a pluggable architecture for different write strategies,
-each with different memory and performance characteristics:
-
-- duckdb-kv (default): Use DuckDB COPY TO with native KV_METADATA for geo metadata
-- in-memory: Load entire dataset into memory, apply metadata, write once
-- streaming: Stream Arrow RecordBatches directly to ParquetWriter
-- disk-rewrite: Write with DuckDB, then rewrite row-group by row-group with PyArrow
-
-Strategies are only used when metadata rewrite is needed (GeoParquet 1.0, 1.1).
-For parquet-geo-only and some 2.0 operations, a plain DuckDB COPY TO is used
-without any strategy.
-
-Usage:
-    from geoparquet_io.core.write_strategies import (
-        WriteStrategy,
-        WriteStrategyFactory,
-    )
-
-    # Get a specific strategy
-    strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DUCKDB_KV)
-    strategy.write_from_query(con, query, output_path, ...)
-"""
+"""Write strategies for GeoParquet output, for writes that need a metadata rewrite."""
 
 from __future__ import annotations
 
@@ -63,17 +39,7 @@ class WriteStrategyFactory:
     @classmethod
     @lru_cache(maxsize=4)
     def get_strategy(cls, strategy: WriteStrategy) -> BaseWriteStrategy:
-        """
-        Get a strategy instance by enum value.
-
-        Instances are cached for reuse.
-
-        Args:
-            strategy: Strategy enum value
-
-        Returns:
-            Strategy instance
-        """
+        """Get the cached strategy instance for an enum value."""
         cls._ensure_initialized()
         return cls._strategy_classes[strategy]()
 

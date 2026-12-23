@@ -1,34 +1,5 @@
-"""An offline HTTP transport for the remote extractors.
-
-`gpio extract wfs` and `gpio extract arcgis` reach their servers through one
-seam: ``geoparquet_io.core.http_retry.get_shared_http_client``. ArcGIS calls it
-via ``make_request_with_retry``; WFS re-exports it as
-``geoparquet_io.core.wfs.get_shared_http_client``. Swap what that seam
-returns for an ``httpx.Client`` built on ``httpx.MockTransport`` and the whole
-of both modules — paging, retries, content-type dispatch, the file that gets
-written — runs with no network and no new dependency.
-
-This module is the swap, plus the recording that makes a *request* assertable:
-
-* every request issued is recorded (method, URL, merged query, headers, body),
-  so a test asserts on **what was sent**, not on "the mock was called";
-* responses are served by route, in sequence, so 429-then-200 is one line;
-* failures are first-class — a status code, a ``Retry-After`` header, an
-  ``httpx.TimeoutException``, a connection error;
-* ``time.sleep`` is captured per-module, so backoff is asserted **by value**
-  rather than inferred from a call count (and the suite stays fast).
-
-Typical use::
-
-    def test_count_probe_keeps_the_url_api_key(monkeypatch):
-        http = FakeTransport.install(monkeypatch)
-        http.respond("/wfs", xml_reply(b'<hits numberOfFeatures="7"/>'))
-
-        assert _get_feature_count("https://host/wfs?apikey=k", "ns:layer") == 7
-        assert http.last.params["apikey"] == "k"
-
-Unrouted requests raise ``AssertionError`` naming the URL, so a test that
-forgets a route fails loudly instead of reaching the internet.
+"""An offline ``httpx.MockTransport`` for the WFS and ArcGIS extractors that records every request.
+Replies are served by route, sleeps are captured by value, and an unrouted request raises.
 """
 
 from __future__ import annotations
@@ -44,9 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-# Modules whose ``time`` name is replaced so their sleeps are recorded and
-# instant. Backoff sleeps happen only in ``http_retry`` (the one retry owner);
-# ``wfs`` is patched too for its ``time.time`` timing.
+# Modules whose ``time`` name is replaced so their sleeps are recorded and instant.
 _TIME_PATCHED_MODULES = (
     "geoparquet_io.core.http_retry",
     "geoparquet_io.core.wfs",
@@ -86,10 +55,6 @@ class RecordedRequest:
     def __str__(self) -> str:  # pragma: no cover - debugging aid
         return f"{self.method} {self.url}"
 
-
-# --------------------------------------------------------------------------
-# Replies
-# --------------------------------------------------------------------------
 
 #: A reply is a callable ``(RecordedRequest) -> httpx.Response`` -- so a reply
 #: can read the query the extractor sent -- or an exception instance to raise.
@@ -162,10 +127,7 @@ def error_reply(
     content_type: str = "text/plain",
 ) -> ReplyBuilder:
     """An error status, optionally carrying ``Retry-After``.
-
-    ``retry_after`` is passed through verbatim, so a test can send the integer
-    form (``"120"``) or the HTTP-date form
-    (``"Wed, 21 Oct 2026 07:28:00 GMT"``) and assert what each one does.
+    ``retry_after`` is passed through verbatim, as seconds (``"120"``) or an HTTP-date.
     """
     headers = {} if retry_after is None else {"Retry-After": str(retry_after)}
     return reply(status, content=body, content_type=content_type, headers=headers)
@@ -185,10 +147,6 @@ def protocol_error(message: str = "server disconnected") -> httpx.RemoteProtocol
     """A mid-response disconnect — the error that resets the connection pool."""
     return httpx.RemoteProtocolError(message)
 
-
-# --------------------------------------------------------------------------
-# The transport
-# --------------------------------------------------------------------------
 
 #: A route matcher: a substring of the URL, or a predicate over the request.
 Matcher = str | Callable[[RecordedRequest], bool]
@@ -234,9 +192,7 @@ class FakeTransport:
     sleeps: list[float] = field(default_factory=list)
     client_timeouts: list[float] = field(default_factory=list)
     resets: int = 0
-    #: An extractor that stops advancing its offset re-requests the same page
-    #: forever; without a cap that is a hung test, not a failed one. No test
-    #: here needs more than a few dozen requests.
+    #: A cap, so an extractor that stops advancing its offset fails instead of hanging.
     max_requests: int = 500
     # The parallel ArcGIS path issues requests from a thread pool; the lock
     # makes "the first two requests get the failure" mean exactly that.
@@ -247,10 +203,8 @@ class FakeTransport:
     def install(cls, monkeypatch: pytest.MonkeyPatch) -> FakeTransport:
         """Redirect the shared HTTP client and the retry sleeps at this test."""
         fake = cls()
-        # Model the real singleton: the client is built once, by the first
-        # caller, with *that caller's* timeout, and kept until a reset. A later
-        # caller asking for another timeout gets the same client back, so a
-        # request's recorded ``timeout`` is what production would apply (#1184).
+        # Like the real singleton, the client keeps the first caller's timeout until a reset, so the
+        # recorded ``timeout`` is what production would apply.
         pool: dict[str, httpx.Client] = {}
 
         def _get_client(timeout: float = 60.0, **_kwargs: Any) -> httpx.Client:
@@ -279,14 +233,8 @@ class FakeTransport:
         return fake
 
     def respond(self, matcher: Matcher, *replies: Reply) -> FakeTransport:
-        """Answer requests matching ``matcher`` with ``replies``, in order.
-
-        The last reply repeats once the sequence is exhausted, so a single
-        reply serves every request and ``error_reply(503), json_reply(...)``
-        expresses "fail once, then succeed". Routes are tried in the order
-        they were registered. A reply callable receives the
-        :class:`RecordedRequest`, so a page server can read ``resultOffset``
-        off it and answer with the window that was asked for.
+        """Answer requests matching ``matcher`` with ``replies``, in order; the last reply repeats.
+        Routes are tried in registration order. A callable gets the :class:`RecordedRequest`.
         """
         if not replies:
             raise ValueError("respond() needs at least one reply")
@@ -306,11 +254,7 @@ class FakeTransport:
         return [recorded for recorded in self.requests if probe.matches(recorded)]
 
     def param_series(self, name: str) -> list[str | None]:
-        """One query parameter's value across every request, in order.
-
-        The oracle for paging: ``http.param_series("resultOffset")`` is the
-        offsets the extractor actually walked.
-        """
+        """One query parameter's value across every request, in order."""
         return [recorded.params.get(name) for recorded in self.requests]
 
     # -- the transport itself ---------------------------------------------
@@ -352,33 +296,13 @@ def _record(request: httpx.Request) -> RecordedRequest:
     )
 
 
-# --------------------------------------------------------------------------
-# WFS capabilities
-# --------------------------------------------------------------------------
-
-
 def wfs_capabilities(
     monkeypatch: pytest.MonkeyPatch,
     xml: bytes | dict[str, bytes],
     schema: dict[str, Any] | Iterable[tuple[str, dict[str, Any]]] | None = None,
 ) -> list[str]:
-    """Serve OWSLib a canned GetCapabilities document instead of a live one.
-
-    OWSLib does its own HTTP (through ``requests``), so ``MockTransport`` never
-    sees it — but ``WebFeatureService`` accepts ``xml=`` and then parses
-    offline. This keeps the real OWSLib parsing that ``get_layer_info`` depends
-    on (contents, ``crsOptions``, operation parameters) while removing the
-    network.
-
-    ``xml`` is one document, or a ``{version: document}`` mapping so a test can
-    make version negotiation fail on 2.0.0 and succeed on 1.1.0 — a version
-    with no entry raises, exactly as an unsupported server does.
-
-    ``schema`` is the DescribeFeatureType answer ``wfs.get_schema()`` returns;
-    ``None`` makes it raise, which is the degraded path both detectors already
-    swallow.
-
-    Returns the list of versions OWSLib was asked for, in order.
+    """Serve OWSLib canned capabilities from ``xml`` (one document or ``{version: document}``).
+    Returns the versions OWSLib asked for, in order. ``schema=None`` makes ``get_schema()`` raise.
     """
     from owslib.wfs import WebFeatureService as _real
 

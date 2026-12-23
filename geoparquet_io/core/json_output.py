@@ -1,33 +1,4 @@
-"""The one JSON encoder for gpio's machine-readable reports.
-
-Every ``--json`` report (``inspect``, ``inspect meta``, ``check spec``) carries
-values that came out of a DuckDB query or a Parquet footer, and those are not
-all JSON types: a DATE min is a ``datetime.date``, a DECIMAL a ``Decimal``, a
-BLOB ``bytes``, an INTERVAL a ``timedelta``, and a DOUBLE can be NaN or
-infinite. A bare ``json.dumps`` raised on the first kind (#1226) and printed
-the bare tokens ``NaN``/``Infinity`` for the last, which is not JSON at all.
-
-``to_jsonable`` turns a value into plain JSON types, and ``dumps_json`` is
-``json.dumps`` over that result with ``allow_nan=False``, so a report either
-serializes to strict JSON or fails loudly here rather than downstream.
-
-The conversions:
-
-* ``date``/``datetime``/``time`` become ISO 8601 strings (``isoformat()``).
-* ``timedelta`` becomes an ISO 8601 duration (``P3DT4S``).
-* ``Decimal`` becomes its exact decimal string, so no precision is lost to a
-  float; a non-finite one becomes ``null``.
-* ``bytes``-like values become lowercase hex.
-* numpy scalars and arrays become their Python equivalents. A ``datetime64``
-  becomes an ISO 8601 string at its own precision (nanoseconds included), and
-  a scalar with no plain Python type (``longdouble``, ``clongdouble``) becomes
-  a ``float`` or its string.
-* pandas ``NaT`` and ``NA`` become ``null``.
-* NaN and infinite floats become ``null``.
-* sets and tuples become lists, and mapping keys become strings.
-* Anything else falls back to ``str(value)``, so a report never dies on a
-  type nobody listed.
-"""
+"""The one JSON encoder for gpio's machine-readable reports."""
 
 from __future__ import annotations
 
@@ -58,9 +29,7 @@ def _float_or_none(value: float) -> float | None:
 
 def _is_pandas_missing(value: Any) -> bool:
     """True for pandas ``NaT`` or ``NA``, without importing pandas ourselves.
-
-    A pandas value can only reach us if pandas is already imported, so an
-    absent module means the value is not one of them.
+    If pandas is not already imported, the value is not one of them.
     """
     pd = sys.modules.get("pandas")
     if pd is None:
@@ -117,10 +86,8 @@ def _scalar_to_jsonable(value: Any) -> Any:
 
 
 def to_jsonable(value: Any) -> Any:
-    """Return ``value`` rebuilt from plain JSON types only.
-
-    Containers are walked recursively. See the module docstring for the
-    conversion of each type.
+    """Return ``value`` rebuilt from plain JSON types only, recursively.
+    NaN and infinities become None, bytes hex, Decimal its exact string, unknown types ``str``.
     """
     if value is None or isinstance(value, (str, bool, int)):
         return value
@@ -133,8 +100,6 @@ def to_jsonable(value: Any) -> Any:
 
 def dumps_json(value: Any, **kwargs: Any) -> str:
     """``json.dumps`` for a report: every value made JSON-safe, NaN refused.
-
-    Keyword arguments (``indent``, ``sort_keys``, ...) pass through to
-    ``json.dumps``.
+    Keyword arguments pass through to ``json.dumps``.
     """
     return json.dumps(to_jsonable(value), allow_nan=False, **kwargs)

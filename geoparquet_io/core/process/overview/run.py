@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Orchestration for `gpio process overview`: build coarser aggregate levels.
-
-Reads an existing `gpio process aggregate` output (small), rolls it up to one
-or more coarser levels -- explicit via ``levels`` or auto-selected against a
-tile-size budget -- and writes one GeoParquet sibling per level.
-"""
+"""Orchestration for `gpio process overview`: build coarser aggregate levels."""
 
 from __future__ import annotations
 
@@ -69,10 +64,9 @@ from geoparquet_io.core.write_funnels import write_aggregate_table
 def overview_output_path(
     input_parquet: str, scheme: str, level: int | str, output_dir: str | None = None
 ) -> str:
-    """Sibling path for one overview level.
+    """Sibling path for one overview level, without an http(s) URL's query.
 
-    Grid: ``cells.parquet`` -> ``cells_r7.parquet``. Admin: ``by_region.parquet``
-    -> ``by_region_country.parquet``. An http(s) URL's query is not part of the name.
+    ``cells.parquet`` -> ``cells_r7.parquet``; ``by.parquet`` -> ``by_country.parquet``.
     """
     path = Path(input_parquet.partition("?")[0] if is_http_url(input_parquet) else input_parquet)
     directory = Path(output_dir) if output_dir else path.parent
@@ -154,10 +148,7 @@ def plan_bands(
 ) -> list[Band]:
     """Probe worst-tile cell counts and select zoom bands for the pyramid.
 
-    ``levels`` (already validated, coarse-to-fine, excluding the base) restricts
-    the candidate set; the base level is always the final candidate.
-    ``max_probe_zoom`` caps the probed zoom range (e.g. to an archive's max
-    zoom) so band transitions never land beyond it.
+    ``levels`` must be validated, coarse-to-fine, without the base. ``max_probe_zoom`` caps bands.
     """
     if info.scheme == ADMIN_SCHEME:
         candidates: list[int | str] = ["country", "region"]
@@ -191,11 +182,9 @@ def _auto_levels(
     bytes_per_cell: float | None,
     verbose: bool,
 ) -> list[int | str]:
-    """Auto-select the overview levels to build (excludes the base level).
+    """Auto-select the overview levels to build, ``[]`` when the base already fits the budget.
 
-    Admin and grid schemes share the probe-based selection, so both return
-    ``[]`` when the base level already fits the budget. A geometry-less admin
-    aggregate cannot be probed; it falls back to the only coarser level.
+    A geometry-less admin aggregate cannot be probed and uses its only coarser level.
     """
     if info.scheme == ADMIN_SCHEME and info.out_geometry == "none":
         return ["country"]
@@ -235,11 +224,7 @@ def _write_overview(
 def _overview_geo_bbox(con, table: pa.Table, info: AggregateInfo) -> list[float] | None:
     """RFC 7946 bbox for one rolled-up level, wrap form included.
 
-    A grid rollup regenerates parent geometry through the same seam-repairing
-    builder the aggregate uses, so a parent cell can be a MultiPolygon cut at
-    the antimeridian and needs the same bbox treatment (see
-    ``geo_metadata.bounds_of(..., antimeridian=True)``). Best-effort: a bbox is
-    metadata, so a failure leaves it to the writer rather than losing the level.
+    A parent cell can be cut at the antimeridian. On failure the bbox is left to the writer.
     """
     if info.out_geometry == "none":
         return None
@@ -272,38 +257,14 @@ def create_overviews(
     show_sql: bool = False,
     memory_limit: str | None = None,
 ) -> list[tuple[int | str, str]]:
-    """Build coarser overview levels from an aggregate GeoParquet file.
+    """Build coarser overview levels from a `gpio process aggregate` output.
 
-    Args:
-        input_parquet: Path to a `gpio process aggregate` output.
-        levels: Explicit levels to build (comma string or list). Grid schemes
-            take resolutions coarser than the input's base; admin takes
-            ``country``. Default: auto-select against ``max_tile_kb``.
-        max_tile_kb: Tile-size budget (KB) driving auto level selection.
-        bytes_per_cell: Override the estimated compressed bytes per cell.
-        cell_column: Cell id column when auto-detection fails.
-        scheme: Bucketing scheme (a5/h3/admin) when inference is ambiguous,
-            e.g. H3 ids stored as integers.
-        output_dir: Directory for overview files (default: beside the input).
-        compression: Parquet compression codec (default ZSTD).
-        compression_level: Optional compression level.
-        geoparquet_version: GeoParquet spec version to write.
-        force: Overwrite existing overview output files.
-        verbose: Enable verbose debug logging.
-        show_sql: Log the rollup SQL.
-        memory_limit: DuckDB memory limit for the rollups (e.g. "8GB").
-            Default: half the process's memory ceiling.
-
-    Returns:
-        List of ``(level, output_path)`` for every overview written,
-        coarse to fine.
+    Returns ``(level, output_path)`` pairs, coarse to fine. ``max_tile_kb`` drives auto selection.
     """
     compression_level = resolve_codec(compression, compression_level, context="process").level
     configure_verbose(verbose)
-    # The rollup is planar: cell geometries are unioned and centroided on the
-    # plane. It still runs on a non-planar input -- the answer is the planar
-    # one -- but it says so now, through the same guard every other planar
-    # operation goes through (#1289); only aggregate and simplify announced it.
+    # The rollup unions and centroids cells on the plane, so a non-planar input still
+    # runs but gets a planar answer.
     warn_planar_math_for_file("overview", input_parquet)
     with aggregate_connection(input_parquet, verbose, memory_limit) as (con, relation):
         info = detect_aggregate_info(con, relation, cell_column, scheme)
@@ -353,11 +314,9 @@ def _refuse_existing(paths: list[str], force: bool) -> None:
 
 
 def _input_bbox_field(con, source_sql: str, input_parquet: str | None, info) -> pa.Field | None:
-    """The input's bbox column a rolled-up level carries too, or None (#1121).
+    """The input's bbox column a rolled-up level carries too, or None.
 
-    The column the composer would declare for the input (its declared covering,
-    or the conventional ``bbox`` struct): a level that dropped it lost the
-    covering every other write of the same data declares.
+    It is the column the composer would declare as the input's covering.
     """
     if info.out_geometry == "none":
         return None
@@ -443,23 +402,7 @@ def create_overview_file(
 ) -> str:
     """Build the level ladder and assemble it into one overview GeoParquet.
 
-    `create_overviews` writes a sibling file per level, which a tiler then has
-    to pick zoom bands for. This emits the same ladder as a single levelled
-    file that ``tylertoo export-pmtiles`` tiles in one pass, reading the levels
-    as written (#1117). The sibling files are written too (under
-    ``output_dir``, or beside the input) and left in place.
-
-    Each level's ``gsd`` is its measured cell width -- the median extent of
-    the level's own geometries, in metres -- divided by ``cell_detail``, or
-    the value ``explicit_gsd`` names for it. The band selection `gpio pmtiles
-    pyramid` performs is deliberately not the source: it discards a level
-    whose coarser sibling already fits the budget (#1103), which is the very
-    behaviour a pre-levelled file exists to remove. Every requested level
-    reaches the file with its own GSD.
-
-    Everything that can be checked before the rollups run is checked first:
-    the knobs, the output path against the input and the ``level`` column,
-    so a bad option costs no minutes of aggregation.
+    Every requested level is kept. A level's ``gsd`` (metres) is its cell width / ``cell_detail``.
     """
     compression_level = resolve_codec(compression, compression_level, context="process").level
     from geoparquet_io.core.process.overview.overview_file import (
@@ -529,10 +472,7 @@ def create_overview_file(
 
 
 def _refuse_overview_out(input_parquet: str, overview_out: str, force: bool) -> None:
-    """The levelled file must not be the input (read while written) and, like
-    the siblings, is not silently replaced. Its ``level`` column must not
-    shadow one the input already has (OVERVIEWS_SPEC 4.1) -- checked on the
-    input before any rollup runs."""
+    """Refuse output that is the input, exists without ``force``, or shadows a ``level`` column."""
     handle_output_overwrite(overview_out, force, input_parquet, flag="--force")
     names = matching_columns("level", pq.read_schema(input_parquet).names)
     if names:
@@ -545,14 +485,9 @@ def _refuse_overview_out(input_parquet: str, overview_out: str, force: bool) -> 
 
 
 def _measured_gsds(con, paths: list[str], cell_detail: float) -> list[float]:
-    """Each level's GSD from the median width of its own cells.
+    """Each level's GSD, in metres, from the median width of its own cells.
 
-    Measured, not derived from extent/count: sqrt(extent / cells) is the
-    spacing between cells, which equals the cell width only when cells tile
-    the extent densely. Two hundred scattered points aggregated at H3 r7 gave
-    a ~20x overestimate and every level the same value. The median extent of
-    the level's geometries is the cell width whatever the scheme, converted
-    with the flat 111,320 m/degree OVERVIEWS_SPEC 7.1 prescribes.
+    Do not derive it from extent and count: that is cell spacing, far too large for sparse cells.
     """
     from geoparquet_io.core.process.overview.overview_file import METERS_PER_DEGREE
 
@@ -582,10 +517,9 @@ def _measured_gsds(con, paths: list[str], cell_detail: float) -> list[float]:
 
 
 def _parse_explicit_gsd(spec: str | list[float] | None) -> list[float] | None:
-    """An explicit, strictly decreasing GSD ladder, mirroring tylertoo's ``--gsd``.
+    """An explicit, strictly decreasing GSD ladder in metres, which overrides measured sizing.
 
-    Absolute metres, so it overrides the measured sizing entirely. The count
-    is checked against the ladder once the levels are known.
+    The caller checks the count once the levels are known.
     """
     if spec is None:
         return None

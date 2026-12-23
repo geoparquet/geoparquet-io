@@ -1,11 +1,4 @@
-"""
-CLI tests for ``gpio publish stac`` (cli/commands/publish.py).
-
-Everything here is offline: STAC generation refuses remote inputs, so the
-whole command surface runs against the small committed fixtures. The upload
-credential-failure test mocks ``check_credentials`` where the publish module
-resolves it (patch.object, not a dotted string -- see test_upload.py).
-"""
+"""Offline CLI tests for ``gpio publish stac`` (cli/commands/publish.py)."""
 
 import importlib
 import json
@@ -93,8 +86,7 @@ class TestPublishStacItem:
     def test_any_existing_output_is_refused_without_overwrite(
         self, places_test_file, tmp_path, existing
     ):
-        """One overwrite policy: a non-STAC file, or a STAC file of the other
-        kind, is refused like an existing Item (PR #1387 review, F8)."""
+        """A non-STAC file, or a STAC file of the other kind, is refused like an existing Item."""
         out = tmp_path / "item.json"
         out.write_text(existing)
         result = CliRunner().invoke(

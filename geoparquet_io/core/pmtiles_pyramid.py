@@ -1,10 +1,4 @@
-"""PMTiles pyramid generation: banded multi-level PMTiles archives.
-
-Each aggregate level is pinned to the zoom band selected by the shared overview
-level-selection core. One ``tylertoo pyramid`` run builds all bands; the
-tippecanoe backend tiles each one and merges them with ``tile-join``. The bands
-are recorded under a ``gpio:pyramid`` key in the archive's metadata JSON.
-"""
+"""PMTiles pyramid generation: banded multi-level PMTiles archives."""
 
 from __future__ import annotations
 
@@ -97,10 +91,9 @@ def _band_zoom_args(band: Band, base_max: int | None) -> tuple[int, int | None]:
 def _resolve_feature_zooms(
     max_zoom: int | None, features_min_zoom: int | None, include_features: bool
 ) -> tuple[int | None, int | None]:
-    """Resolve (base_band_max_zoom, features_min_zoom).
+    """Resolve (base_band_max_zoom, features_min_zoom); each derives the other.
 
-    The features band starts one past the base band, so with features enabled
-    one of the two zoom anchors must be given; each derives the other.
+    With features enabled, one of the two must be given.
     """
     if not include_features:
         return max_zoom, None
@@ -130,13 +123,9 @@ def _resolve_feature_zooms(
 
 
 def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
-    """Rewrite the archive with ``gpio:pyramid`` merged into its metadata JSON.
+    """Merge ``gpio:pyramid`` into the archive's metadata JSON, copying the tiles as they are.
 
-    Only the header and the metadata change; the directories and tiles are copied
-    as they are, so that a large archive is neither held in memory nor rebuilt.
-
-    pmtiles' ``MmapSource`` must NOT be used here: its map cannot be closed, and
-    on Windows an open one keeps the staged archive from being published.
+    Do NOT use pmtiles' ``MmapSource``: its mmap cannot be closed, so Windows blocks the replace.
     """
     from pmtiles.reader import Reader
     from pmtiles.tile import Compression, serialize_header
@@ -180,9 +169,7 @@ def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
 def _sibling_is_current(sibling: str, input_path: str, dropped_columns: tuple[str, ...]) -> bool:
     """Whether an existing overview sibling can be reused for this input.
 
-    A sibling older than the input aggregate, or one whose columns do not
-    match the input's rollup schema (e.g. built with a different --metric),
-    would bake stale or mismatched data into the coarse zoom bands.
+    False if it is older than the input or its columns do not match the input's rollup schema.
     """
     try:
         if os.path.getmtime(sibling) < os.path.getmtime(input_path):
@@ -217,9 +204,7 @@ def _resolve_band_sources(
 ) -> dict[int | str, str]:
     """Map each band level to a GeoParquet source.
 
-    The base band uses the input itself. Overview levels reuse existing,
-    still-current sibling files from `gpio process overview`; missing or
-    stale ones are built into ``tmpdir``.
+    Reuses overview siblings that are still current, and builds the others into ``tmpdir``.
     """
     sources: dict[int | str, str] = {info.base_level: input_path}
     missing: list[int | str] = []
@@ -264,9 +249,8 @@ def _band_source(
 
 def _default_top_zoom(info: AggregateInfo, last: Band) -> int:
     """Where tylertoo's last aggregate band ends when no zoom is given."""
-    # Each zoom halves a tile and each a5 level a cell, so a5 level N at zoom N is about
-    # 1/5 of a tile wide: sharp when overzoomed. An h3 level shrinks cells faster but starts
-    # from larger ones, and +4 suits it up to about r9. An admin area has no cell size.
+    # An a5 level N cell is about 1/5 of a zoom N tile wide, which stays sharp when overzoomed.
+    # For h3, +4 suits levels up to about 9. An admin area has no cell size.
     top = 10
     if info.scheme != ADMIN_SCHEME:
         top = int(last.level) + (4 if info.scheme == "h3" else 0)
@@ -284,8 +268,7 @@ def _holds_only_points(path: str) -> bool:
 def _warn_about_bands(text: str) -> None:
     """Show each of tylertoo's warnings once, minus its advice to sort the cells.
 
-    That one is about tiles over a size cap, which a band does not have, and it
-    names overview files that are gone once the run ends.
+    That one is about a size cap that bands lack, and names files gone once the run ends.
     """
     lines: dict[str, str] = {}
     for line in text.splitlines():
@@ -348,10 +331,7 @@ def _detect_and_plan(
                 "with --out-geometry polygon or centroid before tiling",
             )
         if stated_bands is not None:
-            # An explicit plan replaces the probe entirely: the caller has
-            # stated the handovers, so there is nothing to estimate and no
-            # budget to respect. Probing anyway would only cost a full scan to
-            # produce an answer that is then discarded.
+            # An explicit plan replaces the probe entirely, saving a full scan.
             return info, stated_bands
         parsed_levels = parse_levels(levels, info) if levels is not None else None
         # Cap band transitions one below the base band's max zoom so the base
@@ -412,57 +392,9 @@ def create_pmtiles_pyramid(
     temporary_directory: str | None = None,
     memory_limit: str | None = None,
 ) -> None:
-    """Create a banded multi-level PMTiles archive from an aggregate file.
+    """Create a banded multi-level PMTiles archive from a `gpio process aggregate` output.
 
-    Detects the aggregate's scheme and base level, selects zoom bands (shared
-    core with `gpio process overview`), tiles every cell of each level for its
-    band, and records the bands in the archive metadata under
-    ``gpio:pyramid``. Existing overview siblings
-    (``cells_r5.parquet``) are reused; missing levels are built into a temp
-    directory.
-
-    Args:
-        input_path: Path to a `gpio process aggregate` output (GeoParquet).
-        output_path: Path for the output PMTiles archive.
-        backend: ``tylertoo`` (default) or ``tippecanoe``, which also needs
-            tile-join and keeps its previous output.
-        levels: Explicit overview levels (comma string or list); default
-            auto-selects against ``max_tile_kb``.
-        max_tile_kb: Tile-size budget in KB for band selection (default 500).
-        bytes_per_cell: Override the estimated compressed bytes per cell.
-        layer_mode: ``single`` (one layer named after the output), ``grouped``
-            (``aggregate`` + ``features``), or ``per-level`` (``r5``/``r10`` or
-            ``country``/``region`` + ``features``).
-        include_features: Append the original features as the final band.
-        features_source: GeoParquet source for the features band.
-        features_min_zoom: First zoom of the features band (default: base band
-            max zoom + 1).
-        max_zoom: Max zoom of the base aggregate band. When omitted and no
-            features band is requested, tylertoo uses the last level + 4 for h3,
-            the last level for a5 and 10 for admin (or the band's min zoom if
-            higher), and tippecanoe guesses.
-        attribution: Attribution HTML for the tiles.
-        force: Overwrite the output archive if it exists.
-        verbose: Enable verbose output.
-        temporary_directory: Scratch for this run -- the tiler's own, the
-            gpio children's temp files and the parent of the intermediate
-            per-band archives (and of any overview levels built on the fly).
-            Must exist; defaults to the OS temp directory (``TMPDIR``).
-            tile-join has no scratch flag, and the in-process DuckDB rollup
-            that builds missing overview levels spills under ``TMPDIR`` as
-            every gpio connection does.
-        memory_limit: DuckDB memory limit for band planning and the overview
-            rollups (e.g. ``"2GB"``); ``None`` takes gpio's default, half the
-            memory ceiling (#1191). The tiler is a separate process and is not
-            bounded by it.
-
-    Raises:
-        TippecanoeNotFoundError: tippecanoe backend, tippecanoe missing from PATH.
-        TileJoinNotFoundError: tippecanoe backend, tile-join missing from PATH.
-        InvalidParameterError: invalid parameter combinations or input shape.
-        GeoParquetError: the output is an input, or coordinates without a declared
-            CRS lie outside lon/lat.
-        RuntimeError: a tiler or tile-join run failed.
+    ``memory_limit`` bounds DuckDB only, not the tiler, which is a separate process.
     """
     if backend not in ("tylertoo", "tippecanoe"):
         raise InvalidParameterError("backend", "Choose tylertoo or tippecanoe")

@@ -1,12 +1,4 @@
-"""The malformed-input and verbose arms of the #1172 covering gates.
-
-Each gate reads a ``geo`` block exactly as a file may hold it, so the guard
-arms answer rather than crash (#947); and each decision explains itself under
-``verbose``. The happy paths are pinned end to end by
-``tests/test_covering_write_path_parity.py``; these are the arms a CLI run
-only reaches with a hostile footer, kept covered so the fast lane exercises
-every branch the gates carry.
-"""
+"""The covering gates do not crash on a malformed ``geo`` block, and explain in verbose."""
 
 import json
 import logging
@@ -40,7 +32,7 @@ class TestStripIllegalBboxCoveringGuards:
         assert strip_illegal_bbox_covering(geo, schema) is geo
 
     def test_an_index_entry_beside_the_dropped_member_survives(self):
-        """Only the ``bbox`` member goes; what remains is #954's question."""
+        """Only the ``bbox`` member goes; an index entry beside it survives."""
         geo = {
             "version": "1.1.0",
             "primary_column": "geometry",
@@ -139,12 +131,7 @@ class TestTheForcedRewriteSaysWhy:
         assert "Taking the metadata rewrite" in caplog.text
 
     def test_a_bboxless_block_with_types_still_declines_the_carry(self):
-        """Only ``bbox`` gone (the T3e verifier's case): still (None, True).
-
-        ``geometry_types`` survives a filter that drops the ``bbox``; the block
-        is worth keeping (its covering) but a verbatim carry would ship no
-        file bbox, so the rewrite measures it.
-        """
+        """A block without ``bbox`` declines the verbatim carry, which would ship no file bbox."""
         block = {
             "version": "2.0.0",
             "primary_column": "geometry",

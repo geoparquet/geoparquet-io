@@ -1,9 +1,5 @@
-"""Path-level ``gpio.check_*`` functions (#1090) and ``Table.fix`` (#1078).
-
-The path functions are the one call path for a check: a ``Table`` read from a
-file hands them its source, so ``gpio.check_x(path)`` and
-``gpio.read(path).check_x()`` cannot drift. ``Table.fix`` repairs into a new
-Table and never touches the file it was read from.
+"""Path-level ``gpio.check_*`` functions and ``Table.fix``.
+``Table.fix`` repairs into a new Table and never touches the file it was read from.
 """
 
 from __future__ import annotations
@@ -385,7 +381,7 @@ def test_fix_honours_the_checks_subset(tmp_path, unsorted_copy):
 
 
 def test_fix_refuses_an_existing_output_unless_overwrite(tmp_path, unsorted_copy):
-    """An existing output is the CLI's refusal (#1367); a derived Table cannot clobber its file."""
+    """An existing output is the CLI's refusal; a derived Table cannot clobber its file."""
     taken = tmp_path / "taken.parquet"
     taken.write_bytes(b"keep me")
     before = unsorted_copy.read_bytes()
@@ -444,9 +440,7 @@ def test_fix_covering_on_a_good_file_leaves_codec_and_row_groups(tmp_path, unsor
 
 def test_a_table_read_from_a_directory_checks_it_as_main_did(tmp_path, unsorted_test_file):
     """The path functions refuse a directory; a Table read from one still hands it to core.
-
-    Pinned from main: core measures the dataset (its first file, SNAPPY here),
-    and the verdict names the directory as its source.
+    Core measures the dataset's first file, and the verdict names the directory as its source.
     """
     for name in ("a.parquet", "b.parquet"):
         shutil.copy(unsorted_test_file, tmp_path / name)

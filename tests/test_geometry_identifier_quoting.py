@@ -1,31 +1,6 @@
-"""Regression tests: quote geometry-column identifiers at raw SQL interpolation.
+"""Geometry-column names, which come from the file itself, are escaped in every SQL builder.
 
-Many SQL builders used to interpolate a column identifier raw into a query, so
-any file whose geometry column has a space, uppercase letter, reserved word or
-embedded quote broke with a ParserException -- and because the name is read
-verbatim from the file's own ``geo.primary_column`` metadata, a crafted parquet
-was an injection vector (see tests/test_admin_sql_injection.py for the sibling
-guard that already covers admin-divisions / country-codes).
-
-Two different escapes are involved, and mixing them up is the recurring bug:
-
-* An **identifier** (column/table name) is wrapped in double quotes with any
-  embedded ``"`` doubled -- :func:`duckdb_utils.quote_identifier`. Hand-rolling
-  it as ``f'"{col}"'`` tolerates a space but silently breaks on an embedded
-  ``"``, which is why the ``.pre-commit-config.yaml`` ``duckdb-antipatterns``
-  hook now bans that spelling.
-* A **string literal** (e.g. ``WHERE path_in_schema = '...'``) is wrapped in
-  single quotes with any embedded ``'`` doubled --
-  :func:`duckdb_utils._escape_sql_string`. A space is harmless there; only an
-  embedded ``'`` breaks it, and it used to break *silently*, because the
-  callers wrap the query in a broad ``except Exception`` and return
-  ``None``/``{}``/``[]`` instead of raising.
-
-The owner is run against each of the three names
-(:data:`ADVERSARIAL_COLUMNS`); every call site runs against one name that
-carries all three flavours at once (:data:`HOSTILE_COL`), so no site is
-accidentally covered only by the one flavour of hostility it happens to
-tolerate.
+Identifiers need :func:`quote_identifier`; string literals need :func:`_escape_sql_string`.
 """
 
 from __future__ import annotations
@@ -69,18 +44,12 @@ SQUOTE_COL = "geo'm"
 #: one flavour of hostility that site's original bug happened to trip over.
 ADVERSARIAL_COLUMNS = [SPACED_COL, DQUOTE_COL, SQUOTE_COL]
 
-#: A name that is not merely unparsable but *executable* if quoting fails:
-#: unquoted, `ST_XMin("g") AS x, (SELECT 1) AS pwned --")` parses fine and
-#: injects two extra result columns. Asserting the output schema is unchanged
-#: proves the injection was neutralised, not merely that nothing crashed.
+#: A name that is executable if quoting fails: unquoted, it injects two extra result columns.
+#: Asserting the output schema is unchanged proves the injection was neutralised.
 INJECTION_COL = 'g") AS x, (SELECT 1) AS pwned --'
 
-#: All three hostilities in one name: a space (breaks an unquoted identifier),
-#: a ``"`` (breaks hand-rolled ``f'"{col}"'``) and a ``'`` (breaks an unescaped
-#: string literal). The owner, ``quote_identifier``, is run against each name
-#: on its own (:class:`TestQuoteIdentifierContract`); a call site only has to
-#: show it routes through the owner, which one name carrying every flavour does
-#: in one run instead of three (#1402).
+#: One name with a space, a ``"`` and a ``'``, so a single run shows that a call site routes
+#: through the owner.
 HOSTILE_COL = "ge\"o m'x"
 
 site_column = pytest.mark.parametrize("column_name", [HOSTILE_COL], ids=["hostile"])
@@ -224,17 +193,14 @@ class TestStreamIoWkbConversionQuoting:
             wrapped = _wrap_query_with_wkb_conversion("SELECT * FROM t", INJECTION_COL)
             columns = con.sql(wrapped).arrow().read_all().column_names
 
-            # The hostile name itself contains "pwned", so a substring check
-            # would be vacuous: the proof is that the schema gained no EXTRA
-            # column beyond the two the source table actually has.
+            # The hostile name itself contains "pwned", so assert that the schema gained no extra
+            # column instead of checking for a substring.
             assert columns == ["id", INJECTION_COL]
         finally:
             con.close()
 
 
-# --- Site 2: common.add_bbox's STRUCT_PACK expression ------------------------
-# Plus sibling: core/add/bbox.py's _add_bbox_file_based (the real `gpio add
-# bbox` CLI code path).
+# common.add_bbox's STRUCT_PACK expression, and _add_bbox_file_based behind `gpio add bbox`.
 
 
 class TestCommonAddBboxQuoting:
@@ -285,11 +251,9 @@ class TestCliAddBboxOnHostileColumn:
 
 
 class TestAddComputedColumnQuotesUserSuppliedName:
-    """geoparquet_io/core/common.py: add_computed_column.
+    """add_computed_column quotes the name from ``--bbox-name`` / ``--column``.
 
-    ``--bbox-name`` / ``--column`` are supplied directly on the command line and
-    reach the shared ``add_computed_column`` backend used by `add bbox`,
-    `add h3`, `add s2`, `add a5`, `add quadkey` and `add geometry-metrics`.
+    Every column-adding `add` command shares this backend.
     """
 
     @site_column
@@ -350,12 +314,9 @@ class TestCheckSpatialOrderSamplingQuoting:
 
 
 class TestDuckdbMetadataNativeStatsEscaping:
-    """geoparquet_io/core/duckdb_metadata.py: the native-geo-stat getters.
+    """The native-geo-stat getters escape the column name as a string literal.
 
-    These are STRING LITERAL comparisons, not identifiers, so the fix is
-    `_escape_sql_string`. Only an embedded `'` can break them -- a space is a
-    legal string-literal character -- so this class is deliberately narrowed to
-    the name with teeth.
+    Only an embedded `'` can break a literal, so this uses only that name.
     """
 
 
@@ -400,12 +361,8 @@ class TestDuckdbMetadataSiblingLiteralEscaping:
         assert all(k == col for k in result)
 
 
-# --- core/add/bbox.py's manual `"{col}"` quoting ---------------------------
-#
-# add_bbox_table (backing Table.add_bbox() in api/table.py) built `"{col}"` by
-# hand instead of calling quote_identifier, so it tolerated a space but not an
-# embedded `"`. _make_add_bbox_query -- used by _add_bbox_streaming, the
-# `gpio add bbox -` stdin/stdout CLI path -- had the identical bug.
+# core/add/bbox.py: add_bbox_table backs Table.add_bbox(), and _make_add_bbox_query backs
+# `gpio add bbox -`.
 
 
 class TestApiTableAddBboxQuoting:
@@ -441,19 +398,9 @@ class TestApiTableAddBboxQuoting:
 
 
 class TestAddBboxStreamingQuoting:
-    """geoparquet_io/core/add/bbox.py: _make_add_bbox_query, used by
-    _add_bbox_streaming (the `gpio add bbox -` stdin/stdout CLI path).
+    """_make_add_bbox_query, behind `gpio add bbox -`, quotes the geometry and bbox names.
 
-    _add_bbox_streaming's geometry-column auto-detection
-    (geometry_detection.primary_geometry_column over the stream's column names)
-    only knows STANDARD_GEOMETRY_NAMES, so the hostile name is added to that lookup via
-    monkeypatch to let the *real* _add_bbox_streaming run end-to-end rather
-    than testing the SQL-building helper in isolation.
-
-    ``force=True`` takes the ``replace_existing`` branch, whose
-    ``SELECT * EXCLUDE (...)`` interpolates the *bbox* column name -- so the
-    fixture carries a pre-existing bbox column under an equally hostile name,
-    holding a sentinel value that the run must overwrite.
+    The hostile name is patched into STANDARD_GEOMETRY_NAMES so that the real stream path runs.
     """
 
     # A bbox column name that only survives correct `""`-doubling quoting.
@@ -537,11 +484,9 @@ class TestInspectStatsQuoting:
 
 
 class TestCheckSpecQuoting:
-    """geoparquet_io/core/validate.py: the data-validation queries.
+    """validate.py's data queries quote the column name.
 
-    A parse error here does not just crash -- it is caught and reported as a
-    *failed* spec check, so a hostile column name made gpio emit a wrong
-    verdict about a perfectly valid file.
+    An unquoted one is reported as a failed spec check on a valid file.
     """
 
     @site_column
@@ -588,20 +533,13 @@ class TestExtractGeoparquetQuoting:
 
 
 class TestExtractSpatialFilterQuoting:
-    """geoparquet_io/core/extract.py: build_spatial_filter's `--geometry` branch.
+    """build_spatial_filter's `--geometry` branch quotes the file's own ``geo.primary_column``.
 
-    The `--bbox` branch five lines above already used ``quote_identifier``; the
-    `--geometry` branch hand-rolled ``f'"{col}"'`` (#936). The name it
-    interpolates is the file's own ``geo.primary_column``, so a published
-    GeoParquet file chose the text -- the #918/#923 threat model, and the one
-    site of that family that lands in a ``WHERE`` clause, where an injected
-    disjunct silently disables the filter instead of crashing.
+    It lands in a ``WHERE`` clause, where an injected disjunct silently disables the filter.
     """
 
-    #: A `geo.primary_column` that closes ST_Intersects, ORs in an
-    #: always-true scalar subquery, and reopens ST_Intersects so the template's
-    #: own tail still parses. Unquoted it is a *valid* predicate that matches
-    #: every row; quoted it is one (nonexistent) identifier.
+    #: A `geo.primary_column` that ORs an always-true subquery into the filter. Unquoted it is a
+    #: valid predicate that matches every row; quoted it is one (nonexistent) identifier.
     BYPASS_COL = (
         "geometry\", ST_GeomFromText('POINT (0 0)')) "
         "OR ((SELECT 42) = 42) "
@@ -610,11 +548,9 @@ class TestExtractSpatialFilterQuoting:
 
     @pytest.mark.parametrize("column_name", [*ADVERSARIAL_COLUMNS, INJECTION_COL, BYPASS_COL])
     def test_geometry_filter_quotes_the_identifier(self, column_name):
-        """The predicate must contain the name as ONE quoted identifier.
+        """The predicate must contain the name as one quoted identifier.
 
-        Asserted as an exact string rather than a substring: every hostile name
-        here contains its own payload text, so `"payload" in sql` would pass
-        even on the vulnerable spelling.
+        An exact match, because every hostile name contains its own payload text.
         """
         from geoparquet_io.core.extract import build_spatial_filter
 
@@ -648,13 +584,7 @@ class TestExtractSpatialFilterQuoting:
     def test_cli_geometry_filter_injection_cannot_bypass_the_filter(self, tmp_path):
         """End-to-end: a crafted file must not turn `--geometry` into a no-op.
 
-        The fixture declares BOTH the real ``geometry`` column and the payload
-        in ``geo.columns`` -- DuckDB only hands back a GEOMETRY (rather than a
-        BLOB) for a column the `geo` metadata names, and the injected predicate
-        has to bind for the bypass to be observable at all.
-
-        Before the fix this exits 0 having written all ten rows, none of which
-        intersect the requested point.
+        ``geo.columns`` names both columns, because DuckDB reads only declared ones as GEOMETRY.
         """
         con = duckdb.connect()
         con.execute("INSTALL spatial; LOAD spatial;")
@@ -681,11 +611,8 @@ class TestExtractSpatialFilterQuoting:
             extract, ["geoparquet", path, str(out), "--geometry", "POINT (999 999)"]
         )
 
-        # Nothing in the file intersects (999 999), so no row may be written.
-        # The payload names a column the file does not have, so the resolver
-        # does not answer with it (#1367): the filter runs on the real
-        # `geometry` column and keeps nothing. Before #1367 the payload was the
-        # answer, and quoting made the run fail cleanly instead.
+        # Nothing in the file intersects (999 999), so no row may be written. The payload names a
+        # column the file lacks, so the filter runs on the real `geometry` column.
         leaked = pq.read_table(out).num_rows if out.exists() else 0
         assert leaked == 0, f"spatial filter bypassed: {leaked} non-intersecting rows written"
         assert self.BYPASS_COL not in result.output

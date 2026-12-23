@@ -1,9 +1,4 @@
-"""``gpio convert`` refuses an existing output unless --overwrite (#1367, T2e review F9).
-
-Every other writing command refused an existing output through
-``file_utils.handle_output_overwrite``; ``gpio convert`` (and the
-``gpio convert geoparquet`` it defaults to) silently replaced it.
-"""
+"""``gpio convert`` refuses an existing output unless --overwrite."""
 
 from __future__ import annotations
 

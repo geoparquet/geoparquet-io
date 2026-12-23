@@ -1,16 +1,6 @@
-"""Deprecated API name aliases (#1436, decision 4).
+"""Deprecated API name aliases forward to the canonical function and warn once per process.
 
-Two twins were spelled differently on their two API legs: ``ops.read_bigquery``
-against ``Table.from_bigquery``, and ``ops.create_overviews`` against
-``Table.overview``. Each collapsed to one canonical name, and the old spelling
-stays for one minor release as an alias built by
-``api._deprecation.deprecated_alias`` -- the per-keyword deprecation mechanism
-``remote_options_from_keywords`` and ``check_options_from_keywords`` already
-use, raised from a keyword to a whole name.
-
-What is pinned here: the alias forwards the call to the same core function the
-canonical name reaches, it warns once per process naming the replacement and the
-horizon, and the canonical name warns about nothing.
+The canonical name warns about nothing.
 """
 
 from __future__ import annotations
@@ -38,10 +28,7 @@ _CELLS = pa.table({"h3_cell": ["8928308280fffff"], "count": [3]})
 def fresh_deprecations():
     """Record warnings with an empty "warned once" ledger, then put it back.
 
-    The warning fires once per process, so a test that asserts on it has to
-    start from a clean ledger -- and a test that asserts on its *absence* has
-    to, too, or it passes only because an earlier test warned first. The same
-    contract tests/test_remote_options.py works under.
+    The warning fires once per process, so a test of its presence or absence needs a clean ledger.
     """
     saved = set(deprecation._warned)
     deprecation._warned.clear()
@@ -86,11 +73,6 @@ ALIASES = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# The mechanism
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(("old", "alias", "canonical", "call"), ALIASES)
 def test_the_alias_is_marked_with_its_canonical_name(old, alias, canonical, call):
     """The marker is what the parity census reads, so it is part of the contract."""
@@ -132,11 +114,6 @@ def test_the_canonical_name_warns_about_nothing(old, alias, canonical, call):
     with fresh_deprecations() as caught:
         call(canonical.__name__)
         assert deprecations(caught) == []
-
-
-# ---------------------------------------------------------------------------
-# Forwarding: the alias is the same operation, not a stub
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(("old", "alias", "canonical", "call"), ALIASES)

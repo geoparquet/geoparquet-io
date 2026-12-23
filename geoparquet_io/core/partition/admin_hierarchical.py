@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 
-"""
-Hierarchical admin partition functionality.
-
-This module provides partitioning by administrative boundaries through a two-step process:
-1. Spatial join with remote admin boundaries dataset to add admin columns
-2. Partition the enriched data by those admin columns
-"""
+"""Partition by admin boundaries: join the admin columns, then split on them."""
 
 from __future__ import annotations
 
@@ -62,9 +56,7 @@ from geoparquet_io.core.write_funnels import read_stdin_to_temp_file
 def _get_input_file_info(input_parquet, verbose):
     """Get input file info (RAW path, geometry column, bbox column).
 
-    The path is returned unescaped: it is chained through ``current_source``,
-    which alternately holds a temp-table name, so the escape belongs at the SQL
-    boundary (:func:`sql_path`) rather than in this return value (#802).
+    The path stays unescaped: escape it with :func:`sql_path` at the SQL boundary.
     """
     input_path = resolve_file_url(input_parquet, verbose)
     input_geom_col = require_geometry_column(
@@ -77,11 +69,9 @@ def _get_input_file_info(input_parquet, verbose):
 
 
 def _report_join_strategy(input_bbox_col, admin_bbox_col, source_crs):
-    """Name the predicate the join runs, as the owner classifies it (#538).
+    """Name the predicate the join runs, as the owner classifies it.
 
-    ``partition admin`` keeps an input's bbox column whatever its geometry
-    encoding, so its join never takes the native-geometry path; the bbox
-    pre-filter goes only when the input geometry is rewritten (#525).
+    Never the native-geometry path: ``partition admin`` always keeps the input's bbox column.
     """
     strategy = spatial_join_strategy(
         False,
@@ -98,12 +88,7 @@ def _report_join_strategy(input_bbox_col, admin_bbox_col, source_crs):
 def _build_admin_select_for_partitioning(levels, boundary_columns, dataset=None, vecorel=False):
     """Build admin SELECT clause for partitioning.
 
-    In normal mode the admin columns get temporary internal names
-    (``_admin_<level>``) used only to drive the partition split. In Vecorel
-    mode they are named with Vecorel-compliant column names (e.g.
-    ``admin:country_code``) and any dataset column transform (such as stripping
-    the country prefix from Overture region codes) is applied, so the columns
-    can be written into the output partitions.
+    Vecorel names and transforms are applied only with ``vecorel``; else names are temporary.
     """
     admin_select_parts = []
     output_column_names = []
@@ -137,26 +122,9 @@ def _enrich_with_admin(
     source_crs=None,
     memory_limit=None,
 ):
-    """Fill ``enriched_table`` with the input plus its admin columns.
+    """Fill ``enriched_table`` with the input's rows plus admin columns; return the column names.
 
-    The join is :func:`run_admin_join`'s: for a dataset with per-level sources
-    (Overture's land-only caches, see
-    ``OvertureAdminDataset._build_level_cache_query``) one join per level,
-    each reading the one before; for any other, one join of every level. Each
-    join keeps one admin region per input feature
-    (:func:`~geoparquet_io.core.duckdb_utils.build_spatial_join_query`, #543),
-    so ``enriched_table`` has exactly the input's rows; the per-level caches
-    are about cost -- smaller, pre-filtered polygons to join against.
-
-    The last join materializes the whole input into the temp table, the
-    largest piece of DuckDB work in the command -- bigger than the split that
-    follows it. Like every chained join, it runs under the same memory policy
-    as every gpio write (``--write-memory`` when given, else the
-    ceiling-based default): left unbounded it sized itself for the host and
-    was measured at 14.3 GiB on 12 threads while ``--write-memory 700MB`` was
-    in force (#1174).
-
-    Returns the list of output admin column names.
+    The last join materializes the whole input, so it must run under the write memory limit.
     """
     output_column_names = []
 
@@ -195,10 +163,7 @@ def _enrich_with_admin(
 def _verify_enrichment_results(con, enriched_table, output_column_names):
     """Verify enrichment results and return stats.
 
-    Also warns when features match a coarser level but are NULL at a finer level:
-    they pass the "matched" (any-level) check but are excluded from every
-    partition by the all-levels-NOT-NULL filter, so they would otherwise vanish
-    silently (#480).
+    Warns when a feature matches a coarse level but not a finer one: no partition will hold it.
     """
     any_clause = " OR ".join(
         [f"{quote_identifier(col)} IS NOT NULL" for col in output_column_names]
@@ -243,11 +208,7 @@ def _build_admin_staging_select(
 ):
     """Build the SELECT for the single admin partitioned COPY.
 
-    Keeps the original columns (plus the admin columns in Vecorel mode, so each
-    partition is Vecorel-compliant) and adds one aliased partition key per level
-    (``aliases``, guaranteed not to collide with a real column). PARTITION_BY
-    drops those aliases from the written files, so the admin columns are dropped
-    from non-Vecorel output exactly as before.
+    ``aliases`` must not collide with a real column: PARTITION_BY drops them from the files.
     """
     keep_cols = list(original_cols)
     if vecorel:
@@ -326,21 +287,9 @@ def _create_all_partitions(
     vecorel=False,
     extra_kv=None,
 ):
-    """Create all partition files in a single pass.
+    """Create all partition files in one pass, through a staging directory.
 
-    Routes the enriched rows into a staging dir with one DuckDB
-    ``COPY ... PARTITION_BY`` (no per-combination re-scan, issue #478), then
-    rewrites each (small) staging partition into its final nested file with the
-    correct per-partition metadata.
-
-    ``input_parquet`` is the user's own file, and it is here because the
-    version this run writes, and the CRS and edges each partition declares, have
-    to come from it, not from the staging file each partition write actually
-    reads. See ``PartitionWriteOptions``.
-    Unlike the index-adding partition drivers, the admin join reads the user's
-    file directly -- the enriched table is ``a.*`` plus the admin columns, with
-    only the join predicate reprojected -- so this file is a truthful witness
-    for the geometry that will be written.
+    ``input_parquet`` must be the user's own file: version, CRS and edges are read from it.
     """
     # Aliases must not collide with kept columns (originals + admin columns).
     aliases = make_partition_aliases(
@@ -411,43 +360,9 @@ def partition_by_admin_hierarchical(
     memory_limit: str | None = None,
     vecorel: bool = False,
 ) -> int:
-    """
-    Partition a GeoParquet file by administrative boundaries.
+    """Partition a GeoParquet file by admin boundaries; returns the number of partitions.
 
-    Supports Arrow IPC streaming for input:
-    - Input "-" reads from stdin (output is always a directory)
-
-    This performs a two-step operation:
-    1. Spatial join with remote admin boundaries to add admin columns
-    2. Partition the enriched data by those admin columns
-
-    Args:
-        input_parquet: Input GeoParquet file (local, remote URL, or "-" for stdin)
-        output_folder: Output directory for partitioned files
-        dataset_name: Name of admin dataset ("gaul", "overture")
-        levels: List of hierarchical levels to partition by
-        hive: Use Hive-style partitioning
-        overwrite: Overwrite existing partition files
-        preview: Preview partitions without creating files
-        preview_limit: Number of partitions to show in preview
-        verbose: Enable verbose output
-        force: Force partitioning even if analysis detects issues
-        skip_analysis: Skip partition strategy analysis
-        filename_prefix: Prefix for output filenames
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write
-        compression: Compression codec (default: ZSTD)
-        compression_level: Compression level (default: 15)
-        row_group_size_mb: Row group size in MB (mutually exclusive with row_group_rows)
-        row_group_rows: Row group size in number of rows (mutually exclusive with row_group_size_mb)
-        memory_limit: DuckDB memory limit for write operations (e.g., "2GB")
-        vecorel: Output Vecorel-compliant admin columns (admin:country_code,
-            admin:subdivision_code) in each partition along with Vecorel
-            collection metadata. Expects the Overture dataset with
-            country,region levels.
-
-    Returns:
-        Number of partitions created
+    ``vecorel`` writes Vecorel admin columns and expects the Overture dataset's country,region.
     """
     # Handle stdin input
     stdin_temp_file = None
@@ -458,20 +373,17 @@ def partition_by_admin_hierarchical(
         actual_input = stdin_temp_file
 
     try:
-        # Nothing to partition: stop before fetching remote admin
-        # boundaries and spatially joining against nothing (#823).
+        # Nothing to partition: stop before fetching and joining remote admin boundaries.
         raise_if_no_rows(actual_input)
 
-        # Setup dataset and get input file info. --write-memory also bounds
-        # the dataset's cache downloads (#1156).
+        # --write-memory also bounds the dataset's cache downloads.
         dataset, _boundary_columns, _ = resolve_admin_dataset(
             dataset_name, levels, cache=False, memory_limit=memory_limit, verbose=verbose
         )
         input_path, input_geom_col, input_bbox_col = _get_input_file_info(actual_input, verbose)
 
-        # Admin boundaries are OGC:CRS84; reproject a non-CRS84 input before the
-        # join so ST_Intersects neither errors on a CRS mismatch nor silently
-        # matches nothing (#525).
+        # Admin boundaries are OGC:CRS84. Reproject any other input before the join, or
+        # ST_Intersects errors on the CRS mismatch or matches nothing.
         source_crs = source_crs_string(actual_input, verbose, input_geom_col)
 
         admin_bbox_col = dataset.get_bbox_column()

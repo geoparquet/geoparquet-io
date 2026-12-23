@@ -1,9 +1,5 @@
 """Friendly errors for --metric/--breakdown columns that don't exist in the input.
-
-Previously a missing metric column surfaced as a raw DuckDB binder error. The
-common trap is `--metric count`: `count` is produced automatically for every
-bucket, so requesting it (on input without a literal `count` column) now gets a
-message explaining that, instead of failing on the generated `SUM("count")`.
+`--metric count` gets a hint that `count` is produced automatically for every bucket.
 """
 
 import duckdb
@@ -16,10 +12,6 @@ from geoparquet_io.core.process.aggregate.common import (
     parse_metrics,
     validate_agg_columns,
 )
-
-# ---------------------------------------------------------------------------
-# Unit: validate_agg_columns
-# ---------------------------------------------------------------------------
 
 
 def test_count_metric_gets_automatic_count_hint():
@@ -52,11 +44,6 @@ def test_valid_columns_pass():
     validate_agg_columns({"geometry", "height", "crop"}, parse_metrics("avg:height"), "crop")
 
 
-# ---------------------------------------------------------------------------
-# Name matching follows DuckDB: ASCII case-insensitive, nothing more
-# ---------------------------------------------------------------------------
-
-
 def test_mixed_case_metric_column_resolves():
     # DuckDB binds SUM("HEIGHT") against a `Height` column, so validation must too.
     validate_agg_columns({"geometry", "Height"}, parse_metrics("sum:HEIGHT"), None)
@@ -82,11 +69,6 @@ def test_internal_aliases_are_not_listed_as_available():
         validate_agg_columns({"__pt", "__key", "height"}, parse_metrics("sum:area"), None)
     assert "__pt" not in str(exc.value)
     assert "height" in str(exc.value)
-
-
-# ---------------------------------------------------------------------------
-# Grid query builder applies the validation (no grid extension execution)
-# ---------------------------------------------------------------------------
 
 
 def _build(metric=None, breakdown=None, source="SELECT 1 AS height, 'x' AS crop, NULL AS __pt"):
@@ -139,11 +121,6 @@ def test_grid_query_missing_metric_omits_internal_alias():
     with pytest.raises(InvalidParameterError, match="'area' not found") as exc:
         _build(metric="sum:area")
     assert "__pt" not in str(exc.value)
-
-
-# ---------------------------------------------------------------------------
-# Admin path applies the validation (fake dataset, no network)
-# ---------------------------------------------------------------------------
 
 
 class _FakeAdminDataset:
@@ -233,11 +210,6 @@ def test_admin_validates_before_resolving_boundaries(tmp_path, monkeypatch):
         aggregate_by_admin(
             str(src), str(tmp_path / "o.parquet"), level="country", metric="sum:altitude"
         )
-
-
-# ---------------------------------------------------------------------------
-# CLI surfaces the message cleanly (needs grid extension)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.slow

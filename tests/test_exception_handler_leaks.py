@@ -1,9 +1,5 @@
-"""An exception's text never carries a credential to the user (#1034).
-
-``extract wfs`` / ``extract carto`` build error lines out of the exception
-that was caught, and the exception text of httpx / OWSLib / DuckDB embeds the
-full request URL -- query string, ``api_key=`` and all. Every message that
-reaches the user passes through ``clean_error_text`` once, at the owner.
+"""An exception's text never carries a credential to the user.
+httpx, OWSLib and DuckDB errors embed the full request URL, ``api_key=`` and all.
 """
 
 from __future__ import annotations

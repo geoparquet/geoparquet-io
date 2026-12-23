@@ -1,8 +1,5 @@
-# Open dependency update pull requests. The policy is in .github/renovate.json5.
-#
-# RENOVATE_TOKEN is needed because GitHub starts no workflow for a pull request
-# opened with GITHUB_TOKEN, and because GITHUB_TOKEN cannot edit workflow files.
-# scripts/apply_branch_protection.sh lists the permissions the token needs.
+# Policy: .github/renovate.json5. Token permissions: scripts/apply_branch_protection.sh.
+# GITHUB_TOKEN cannot replace RENOVATE_TOKEN: it starts no CI and cannot edit workflow files.
 name: Renovate
 
 on:

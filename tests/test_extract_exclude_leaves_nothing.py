@@ -1,15 +1,4 @@
-"""A column selection that leaves nothing is refused, not sent to DuckDB (#1176).
-
-``gpio extract arcgis`` got this guard first; its siblings did not.
-``build_column_selection`` happily returned ``[]``, which reached three SQL
-builders and came back as a raw ``ParserException: SELECT clause without
-selection list`` -- on the file-based CLI path, the streaming path and
-``extract_table`` alike. Carto's tabular ``_apply_column_exclusions`` was worse:
-it wrote a 0-column file without a word.
-
-One guard in ``build_column_selection`` covers all three extract paths; carto's
-own exclusion does the same for the table it fetched.
-"""
+"""A column selection that leaves nothing is refused, not sent to DuckDB."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq

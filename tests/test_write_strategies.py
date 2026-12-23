@@ -1,11 +1,4 @@
-"""
-Tests for write strategy implementations.
-
-Tests the Strategy Pattern for GeoParquet writes including:
-- Factory methods
-- Individual strategy implementations
-- Security validations
-"""
+"""Tests for the GeoParquet write strategies: factory methods, implementations and security."""
 
 import json
 import logging
@@ -150,7 +143,7 @@ class TestAtomicWrite:
                 pytest.fail("remote multi-file writes must fail before invoking the writer")
 
     def test_successful_write_and_orphan_cleanup(self, tmp_path, monkeypatch):
-        """An abruptly exited writer is collectable after aging; a live writer never is (#1149)."""
+        """An abruptly exited writer is collectable after aging; a live writer never is."""
         import os
         import subprocess
         import time
@@ -354,9 +347,7 @@ class TestDuckDBKVStrategy:
             strategy._validate_output_path("file;DROP TABLE users;--.parquet")
 
 
-# SQL constructs the ORDER BY scanner cannot track. Each one is a way to hide
-# text from a hand-rolled quote-state walker, and each is named in the #657
-# rationale for replacing exactly this technique on the --where path.
+# SQL constructs the ORDER BY scanner cannot track: each hides text from a quote-state walker.
 UNSCANNABLE_QUERIES = [
     pytest.param("SELECT * FROM t -- keep order by x\n", id="line-comment"),
     pytest.param("SELECT * FROM t /* order by x */", id="block-comment"),
@@ -367,14 +358,9 @@ UNSCANNABLE_QUERIES = [
 
 
 class TestStripTrailingOrderByLeavesUnscannableQueriesAlone:
-    """The scanner must skip the optimization rather than guess.
+    """The scanner skips the optimization rather than guess, because it tracks only '' and "" state.
 
-    It tracks '' and "" state and nothing else. Before the guard, every query
-    below was truncated mid-construct: three into SQL that no longer parses
-    (recovered by the caller's fallback, losing the MB target), and the
-    E'' case into SQL that still parses but carries a *different* WHERE
-    clause — so the bytes-per-row estimate would silently come from a
-    different row set.
+    A truncated E'' query can still parse with a different WHERE clause and skew the estimate.
     """
 
     @pytest.mark.parametrize("query", UNSCANNABLE_QUERIES)
@@ -557,12 +543,7 @@ class TestWriteFromQuery:
 
 
 class TestWriteStrategiesNoGeometry:
-    """
-    Tests for write strategies when geometry_column is None.
-
-    Regression tests for issue #440: write strategies should write valid plain
-    Parquet (no geo metadata) when the table has no geometry column.
-    """
+    """With no geometry column, every strategy writes valid plain Parquet without geo metadata."""
 
     @pytest.fixture
     def non_geo_table(self):
@@ -896,20 +877,9 @@ def _write_points_geoparquet(path: Path, num_rows: int) -> str:
 
 
 class TestDiskRewriteRowGroupCoarsening:
-    """The metadata rewrite must be able to MERGE source row groups (#697).
+    """The metadata rewrite merges source row groups when the request is larger than they are.
 
-    ``_rewrite_with_metadata`` issued one ``write_table`` per source row group,
-    and each of those starts a new row group, so it could only ever make groups
-    smaller than the source's. A request larger than the source's groups came
-    back as the source's shape, silently.
-
-    These call the helper directly because it is the smallest thing that can
-    express the shape assertions. The defect is *not* helper-only: DuckDB's
-    ``ROW_GROUP_SIZE`` leaves small source groups alone, so the temporary file
-    the rewrite reads still arrives at 10 rows per group and
-    ``gpio extract geoparquet --write-strategy disk-rewrite --row-group-size``
-    ignored the request end to end. ``test_write_contract`` pins that direction
-    across all four strategies.
+    DuckDB's ``ROW_GROUP_SIZE`` leaves small source groups alone, so the rewrite has to merge them.
     """
 
     GEO_META = {
@@ -992,13 +962,9 @@ class TestDiskRewriteRowGroupCoarsening:
     def test_overshoot_is_carried_not_flushed_as_a_runt(
         self, tmp_path, source_rows, source_group, target, expected
     ):
-        """A batch that overshoots the target must not leave a runt behind it.
+        """A batch that overshoots the target leaves no undersized group behind it.
 
-        Flushing the whole over-full batch wrote one full group plus its
-        remainder, so 10-row sources at ``row_group_rows=25`` came back as
-        ``[25, 5, 25, 5, ...]`` -- more groups than asked for, half of them
-        undersized, and a worse layout than doing nothing. The remainder is
-        carried into the next group instead. Only the final group may be short.
+        The remainder is carried into the next group; only the final group may be short.
         """
         source = tmp_path / f"src_{source_group}_{target}.parquet"
         points = [struct.pack("<BI2d", 1, 1, float(i), float(i)) for i in range(source_rows)]
@@ -1051,11 +1017,7 @@ class TestDiskRewriteRowGroupCoarsening:
 
 
 class TestDiskRewriteRowGroupSizing:
-    """disk-rewrite must honour row-group sizing requests (issue #689).
-
-    The strategy accepted ``row_group_rows``/``row_group_size_mb`` and used
-    neither, so callers silently got DuckDB/PyArrow defaults.
-    """
+    """disk-rewrite honours ``row_group_rows`` and ``row_group_size_mb``."""
 
     def _row_group_sizes(self, path: str) -> list[int]:
         pf = pq.ParquetFile(path)
@@ -1113,9 +1075,7 @@ class TestDiskRewriteRowGroupSizing:
     def test_row_group_size_mb_splits_row_groups(self, duckdb_connection, tmp_path, output_file):
         """A small MB target produces more, smaller row groups than the default.
 
-        Never below one writer vector: the facade floors an MB-derived count at
-        2,048 rows on every strategy (#1215), where this one used to write
-        200-row groups and duckdb-kv 2,048 for the same target.
+        The facade floors an MB-derived count at 2,048 rows, one writer vector, on every strategy.
         """
         src = _write_points_geoparquet(tmp_path / "src.parquet", 10_000)
         strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DISK_REWRITE)
@@ -1163,13 +1123,9 @@ class TestDiskRewriteRowGroupSizing:
         assert len(sizes) == 4, f"expected 4 row groups of 10 rows, got {sizes}"
 
     def test_plain_parquet_query_honors_row_group_rows(self, duckdb_connection, output_file):
-        """Non-geo writes honour sizing too (they take a separate COPY path).
+        """Non-geo writes honour sizing too, at chunk scale.
 
-        This path is a bare DuckDB COPY, which flushes a row group per input
-        chunk (chunk size capped at 2048 rows), so a request finer than the
-        incoming chunks cannot be honored exactly. The assertion is therefore
-        made at chunk scale — the same resolution the duckdb-kv strategy gives
-        for non-geo writes.
+        A bare DuckDB COPY flushes a row group per input chunk of up to 2048 rows, so no finer.
         """
         strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DISK_REWRITE)
 
@@ -1252,12 +1208,9 @@ class TestDuckDBKVWriteConfiguration:
         return f"SELECT * FROM read_parquet('{path}')"
 
     def test_compression_level_reaches_the_writer(self, tmp_path):
-        """`--compression-level` must not be dropped on this path.
+        """`--compression-level` reaches the writer on this path.
 
-        `_build_copy_options` never emitted COMPRESSION_LEVEL, so every write
-        through this strategy silently fell back to DuckDB's ZSTD default of 3
-        while gpio's own default is 15 — materially larger files, with no
-        indication the option had been ignored.
+        Without COMPRESSION_LEVEL, DuckDB falls back to ZSTD 3 while gpio's default is 15.
         """
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
         from geoparquet_io.core.write_funnels import write_parquet_with_metadata
@@ -1284,13 +1237,9 @@ class TestDuckDBKVWriteConfiguration:
         )
 
     def test_session_settings_are_restored_after_a_write(self, tmp_path):
-        """The connection belongs to the caller, not to one write.
+        """The threads, insertion-order and memory settings are restored after a write.
 
-        The strategy clamps threads=1, preserve_insertion_order=false and
-        memory_limit for its own COPY. Leaving them behind meant one write
-        throttled every later query on a shared connection — partition loops
-        finalize N files on one connection, and the Python API holds a
-        connection across operations.
+        The connection belongs to the caller, so leftovers would throttle every later query on it.
         """
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
         from geoparquet_io.core.write_funnels import write_parquet_with_metadata
@@ -1361,16 +1310,9 @@ class TestCompressionLevelValidation:
 
 
 class TestDuckDBKVGeoarrowFieldMetadata:
-    """geoarrow.wkb carried in field metadata, not in the Arrow type (#727).
+    """geoarrow.wkb carried in field metadata, not in the Arrow type, is not wrapped again.
 
-    ``geoarrow.pyarrow`` registers its extension types process-globally on
-    import, so the same WKB column reaches the writer either as a resolved
-    ``geoarrow.wkb`` extension type or as plain ``large_binary`` whose *field*
-    metadata carries ``ARROW:extension:name``. DuckDB honours that metadata on
-    ``register()`` and presents the column as ``GEOMETRY`` either way, so the
-    ``ST_GeomFromWKB`` wrapper has to be skipped in both shapes -- wrapping a
-    GEOMETRY is a binder error, which is what ``Table.add_kdtree().write()``
-    used to hit.
+    DuckDB presents the column as GEOMETRY either way, and ``ST_GeomFromWKB`` on that is an error.
     """
 
     @staticmethod
@@ -1414,19 +1356,9 @@ class TestDuckDBKVGeoarrowFieldMetadata:
 
 
 class TestDuckDBArrowExtensionTypeMapping:
-    """Pin the Arrow -> DuckDB type mapping the writers infer rather than ask about.
+    """Pin the Arrow to DuckDB type mapping the writers infer from the extension name.
 
-    ``duckdb_kv.write_from_table`` and ``disk_rewrite.write_from_table`` decide
-    whether to wrap the geometry column in ``ST_GeomFromWKB`` by reading the
-    Arrow extension name themselves, mirroring what DuckDB does on
-    ``register()`` instead of asking DuckDB. That mirror is only correct while
-    the mapping below holds, and a silent change to it would turn back into the
-    binder error of #727 (wrapping a GEOMETRY) or its inverse (feeding raw WKB
-    bytes to a spatial function that wants GEOMETRY).
-
-    So assert the mapping directly, with the same field-metadata carrier shape
-    the writers see: an unresolved ``ARROW:extension:name``, which is what
-    arrives whenever nothing in the process registered ``geoarrow.pyarrow``.
+    If it changes, they wrap a GEOMETRY in ``ST_GeomFromWKB`` or pass raw WKB where GEOMETRY is due.
     """
 
     WKB_POINT = struct.pack("<BI2d", 1, 1, 1.0, 2.0)
@@ -1459,10 +1391,9 @@ class TestDuckDBArrowExtensionTypeMapping:
         assert self._duckdb_type_for("geoarrow.wkb", storage, [self.WKB_POINT]) == "GEOMETRY"
 
     def test_ogc_wkb_registers_as_blob(self):
-        """``ogc.wkb`` is NOT promoted, so it still needs the ST_GeomFromWKB wrapper.
+        """``ogc.wkb`` is not promoted, so it still needs the ST_GeomFromWKB wrapper.
 
-        This is why the writers compare against ``geoarrow.wkb`` exactly rather
-        than testing "has any WKB extension name".
+        The writers therefore compare against ``geoarrow.wkb`` exactly.
         """
         assert self._duckdb_type_for("ogc.wkb", pa.binary(), [self.WKB_POINT]) == "BLOB"
 
@@ -1480,10 +1411,6 @@ class TestDuckDBArrowExtensionTypeMapping:
         assert self._duckdb_type_for(None, pa.binary(), [self.WKB_POINT]) == "BLOB"
 
 
-# ---------------------------------------------------------------------------
-# Native Parquet GEOMETRY logical types (#764)
-# ---------------------------------------------------------------------------
-
 ALL_STRATEGIES = ["duckdb-kv", "in-memory", "streaming", "disk-rewrite"]
 NATIVE_VERSIONS = ["2.0", "parquet-geo-only"]
 
@@ -1491,8 +1418,7 @@ NATIVE_VERSIONS = ["2.0", "parquet-geo-only"]
 def _geometry_carriers(path: str) -> dict[str, str]:
     """Physical carrier per geometry column: "native" or the Parquet physical type.
 
-    Read without the spatial extension so the answer is the file's own schema,
-    not something DuckDB reconstructed.
+    Read without the spatial extension, so the answer is the file's own schema.
     """
     con = get_duckdb_connection(load_spatial=False)
     try:
@@ -1509,13 +1435,9 @@ def _geometry_carriers(path: str) -> dict[str, str]:
 
 
 def _failed_checks(path: str) -> list[str]:
-    """Validator failures, minus the one Windows fails for a platform reason.
+    """Validator failures, minus ``native_geo_stats_contains_data_*`` on win32.
 
-    On win32 ``native_geo_stats_contains_data_*`` reports every geometry as
-    outside its own column's geospatial statistics, for any native GEOMETRY
-    column written by any code path (#721, #748). Excused by name and only on
-    win32, exactly as ``tests/test_secondary_geometry_carriers.py`` does it, so
-    every other check stays enforced everywhere.
+    There it reports every geometry as outside its column's statistics, whatever wrote the file.
     """
     failed = sorted(
         {c.name for c in validate_geoparquet(path).checks if c.status.value == "failed"}
@@ -1546,13 +1468,7 @@ def _write_via_query(source: str, out: str, version: str, strategy: str, **kwarg
 class TestNativeGeometryTypeAcrossStrategies:
     """Every strategy gives a 2.0 / parquet-geo-only geometry column a native type.
 
-    Regression suite for #764. Three strategies branch on the target version and
-    build a native Parquet GEOMETRY logical type; ``disk-rewrite`` did not, so
-    its 2.0 output declared a version whose spec requires that type and carried
-    plain BYTE_ARRAY WKB -- two failures from gpio's own ``check spec``. Under
-    parquet-geo-only it was worse: the logical type is a column's only geometry
-    identity there, and the ``geo`` block the strategy wrote anyway carried
-    ``"version": null``, which DuckDB refuses to open at all.
+    The 2.0 spec requires it, and under parquet-geo-only it is the column's only geometry identity.
     """
 
     @pytest.mark.parametrize("strategy", ALL_STRATEGIES)
@@ -1572,11 +1488,9 @@ class TestNativeGeometryTypeAcrossStrategies:
 
     @pytest.mark.parametrize("strategy", ALL_STRATEGIES)
     def test_secondary_column_is_native_under_parquet_geo_only(self, strategy, tmp_path):
-        """parquet-geo-only writes no ``geo`` block, so every column needs the type (#706).
+        """parquet-geo-only writes no ``geo`` block, so every geometry column needs the native type.
 
-        The 2.0 half of this lives in ``tests/test_secondary_geometry_carriers.py``;
-        parquet-geo-only has nothing to name the secondary by afterwards, which is
-        why the names must reach the write as ``geometry_info``.
+        Nothing names the secondary afterwards, so ``geometry_info`` must carry its name.
         """
         source = str(tmp_path / "two_geom.parquet")
         wkb = [struct.pack("<BI2d", 1, 1, float(i), float(i)) for i in range(4)]
@@ -1636,8 +1550,7 @@ class TestNativeGeometryTypeAcrossStrategies:
         _write_via_query(source, out, "parquet-geo-only", "disk-rewrite")
 
         assert b"geo" not in (pq.read_schema(out).metadata or {})
-        # DuckDB's own reader refused the file this used to write, with
-        # "Geoparquet metadata does not have a version".
+        # DuckDB's own reader refuses a geo block with no version.
         con = duckdb.connect()
         try:
             count = fetch_one(con.execute(f"SELECT count(*) FROM read_parquet({sql_path(out)})"))
@@ -1659,12 +1572,7 @@ class TestNativeGeometryTypeAcrossStrategies:
 
     @pytest.mark.parametrize("strategy", ["disk-rewrite", "streaming"])
     def test_verbose_write_names_the_native_columns(self, strategy, tmp_path, caplog):
-        """The verbose branch of the native path is code too, and says which columns.
-
-        Both strategies build the native type from the same helper, and both log
-        what they are about to write; an f-string that only runs under
-        ``--verbose`` is exactly the kind of line that ships broken otherwise.
-        """
+        """The verbose branch of the native path runs, and says which columns it writes."""
         source = _write_points_geoparquet(tmp_path / "src.parquet", 3)
         out = str(tmp_path / f"verbose_{strategy}.parquet")
 
@@ -1676,26 +1584,17 @@ class TestNativeGeometryTypeAcrossStrategies:
         assert _geometry_carriers(out) == {"geometry": "native"}
 
     def test_verbose_write_leaves_no_open_parquet_handle(self, tmp_path, monkeypatch):
-        """disk-rewrite deletes its temp file, so nothing may still hold it open.
+        """When the write returns, every ParquetFile it opened is closed.
 
-        The verbose row-count peek at the DuckDB temp file kept a
-        ``pq.ParquetFile`` alive in the enclosing frame until ``write_from_query``
-        returned -- past the ``os.unlink`` of that very file. POSIX unlinks an
-        open file happily; Windows raises ``PermissionError: [WinError 32]``, so
-        every ``--verbose`` disk-rewrite write died there.
-
-        Asserted as the invariant rather than as the platform error, so this
-        fails on every OS: when the write returns, every ParquetFile it opened
-        is closed.
+        disk-rewrite deletes its temp file, and Windows refuses to unlink an open one.
         """
         opened = []
         real_parquet_file = pq.ParquetFile
 
         def tracking_parquet_file(source, *args, **kwargs):
             handle = real_parquet_file(source, *args, **kwargs)
-            # Only the strategy's own scratch directory: those are the files it
-            # deletes, and the only ones whose handles have to be closed by the
-            # time it returns.
+            # Only the strategy's own scratch directory holds files it deletes, so only their
+            # handles have to be closed when it returns.
             if "gpio_disk_rewrite_" in str(source):
                 opened.append(handle)
             return handle
@@ -1771,20 +1670,10 @@ class TestNativeWkbTypeHelpers:
         assert converted.storage.to_pylist() == [self.WKB_POINT]
 
 
-# ---------------------------------------------------------------------------
-# The native GEOMETRY type's CRS agrees with the geo block's (#848)
-# ---------------------------------------------------------------------------
-
-
 def _type_crs(path: str) -> dict[str, tuple[str, int] | None]:
-    """``(authority, code)`` carried by each geometry column's Parquet logical type.
+    """``(authority, code)`` of each geometry column's Parquet logical type, or None.
 
-    Read back through PyArrow with ``geoarrow.pyarrow`` imported, which is what
-    resolves a native GEOMETRY logical type into a typed field carrying its CRS.
-    ``None`` means the type carries no CRS, i.e. the file claims the spec default.
-
-    Not comparable by PyArrow type equality: ``WkbType.__eq__`` ignores the CRS,
-    so a CRS84 column and an EPSG:3857 one compare equal.
+    PyArrow type equality cannot compare these, because ``WkbType.__eq__`` ignores the CRS.
     """
     import geoarrow.pyarrow  # noqa: F401  -- registers the extension type
 
@@ -1846,31 +1735,13 @@ def _projected_source(tmp_path, *, secondary: bool) -> str:
 class TestNativeGeometryCrsAcrossStrategies:
     """Every strategy takes the logical type's CRS from the ``geo`` block it just built.
 
-    Regression suite for #848. At 2.0 the CRS lives in both the native Parquet
-    GEOMETRY logical type and the ``geo`` block, and ``gpio check spec`` requires
-    them to agree. ``duckdb-kv`` and (since #764) ``disk-rewrite`` read each
-    column's CRS out of the metadata built for that same file; the two Arrow-side
-    strategies built the type from the incoming Arrow field alone, so a write that
-    threads no ``input_crs`` -- the ordinary case, since only a reprojection
-    supplies one -- produced a bare Geometry type beside a block declaring
-    EPSG:3857, failing ``v2_crs_consistency_geometry`` and
-    ``v2_crs_in_parquet_type_geometry`` on gpio's own output.
-
-    Under parquet-geo-only there is no block to disagree with and nothing fails
-    those two checks -- the type is the column's only geometry identity, so
-    dropping the CRS silently relabels projected coordinates as CRS84. That is
-    the worse bug of the two, and it is ``coordinates_valid_for_crs`` that
-    catches it.
+    ``check spec`` requires agreement; under parquet-geo-only only the type carries a CRS.
     """
-
-    # The one-column reproducer is ``test_each_column_takes_its_own_crs``'s
-    # primary: the same projected column, the same assertions on it, beside a
-    # secondary with a CRS of its own.
 
     @pytest.mark.parametrize("strategy", ALL_STRATEGIES)
     @pytest.mark.parametrize("version", NATIVE_VERSIONS)
     def test_each_column_takes_its_own_crs(self, strategy, version, tmp_path):
-        """A secondary column's type carries *its* CRS, not the primary's (#706)."""
+        """A secondary column's type carries its own CRS, not the primary's."""
         source = _projected_source(tmp_path, secondary=True)
         out = str(tmp_path / f"{strategy}_{version}_two.parquet")
 
@@ -1895,11 +1766,9 @@ class TestNativeGeometryCrsAcrossStrategies:
 
     @pytest.mark.parametrize("strategy", ALL_STRATEGIES)
     def test_a_requested_crs_still_wins_over_the_source_crs(self, strategy, tmp_path):
-        """``input_crs`` is the output CRS when a caller threads one, on every strategy.
+        """``input_crs`` is the output CRS on every strategy, in the type and in the block.
 
-        The reprojection case, and the guard against fixing one disagreement into
-        another: the block applies ``input_crs``, so the type has to follow it
-        rather than the CRS the *source* declared.
+        It wins over the CRS the source declared, as a reprojection needs.
         """
         import pyproj
 
@@ -1915,12 +1784,7 @@ class TestNativeGeometryCrsAcrossStrategies:
     def test_an_explicit_default_input_crs_clears_a_projected_field_crs(self, tmp_path):
         """A requested spec-default CRS beats the CRS the Arrow field carries.
 
-        The in-memory table entry point with ``input_crs`` spelling out
-        OGC:CRS84: the geo block drops it (the default is declared by omission),
-        so the logical type has to come out bare too. Resurrecting the incoming
-        field's EPSG:3857 puts a projected CRS on the type beside a block
-        claiming the default -- ``v2_crs_consistency_geometry`` fails on gpio's
-        own output.
+        The geo block omits OGC:CRS84, so the logical type has to come out bare too.
         """
         import geoarrow.pyarrow as ga
         import pyproj
@@ -1944,9 +1808,8 @@ class TestNativeGeometryCrsAcrossStrategies:
             input_crs=pyproj.CRS.from_authority("OGC", "CRS84").to_json_dict(),
         )
 
-        # Probed on the physical logical type: PyArrow's read-back attaches the
-        # default OGC:CRS84 to a bare GEOMETRY type, so ``_type_crs`` cannot
-        # tell "bare" from "spelled out".
+        # Probed on the physical logical type: PyArrow's read-back attaches the default OGC:CRS84 to
+        # a bare GEOMETRY type, so ``_type_crs`` cannot tell the two apart.
         con = get_duckdb_connection(load_spatial=False)
         try:
             logical_types = dict(
@@ -1963,9 +1826,7 @@ class TestNativeGeometryCrsAcrossStrategies:
     def test_the_field_crs_fallback_survives_for_unresolved_columns(self):
         """A column no geo block has resolved keeps the CRS its Arrow field carries.
 
-        The guard against the opposite bug: with ``crs_resolved`` False (the
-        default), a missing ``input_crs`` must not clear a projected field CRS
-        -- that would silently relabel projected coordinates as CRS84.
+        Clearing it would silently relabel projected coordinates as CRS84.
         """
         import geoarrow.pyarrow as ga
         import pyproj
@@ -1982,15 +1843,9 @@ class TestNativeGeometryCrsAcrossStrategies:
         assert _crs_identity(processed.schema.field("geometry").type.crs) == ("EPSG", 3857)
 
     def test_streaming_table_entry_point_keeps_the_crs_with_no_geo_block(self, tmp_path):
-        """``Table.write()`` under parquet-geo-only: the type is the only identity left.
+        """``Table.write()`` under parquet-geo-only keeps the requested CRS on the logical type.
 
-        The streaming strategy builds a block for this version too and drops it
-        again, which is the only thing keeping a requested CRS on the column once
-        there is no ``geo`` key to read it back out of.
-
-        Asserted on the logical type alone: this entry point still lets the
-        *input's* carried ``geo`` key ride into the output, which is the separate
-        leak tracked in #773 and is not what this write path decides.
+        Only the type is checked, because this entry point can carry the input's ``geo`` key.
         """
         import pyproj
 

@@ -1,22 +1,5 @@
-"""One spatial-join predicate and one dedup decision (#1367 concept 16).
-
-``core/duckdb_utils.py`` owns the admin spatial join: the ON clause
-(:func:`build_spatial_join_condition`) and the query around it
-(:func:`build_spatial_join_query`), which keeps one match per input row: an
-input feature that intersects two target polygons comes out once. The three
-admin commands build their join only through it, so:
-
-* #543 -- a feature in the overlap of two admin polygons is assigned / counted
-  exactly once, to the polygon with the smallest admin code (the documented
-  tiebreak), in ``gpio add admin-divisions``, ``gpio partition admin`` and
-  ``gpio process aggregate admin``;
-* #942 / #935 -- every identifier in the join is quoted by the owner, so a bbox
-  column whose name needs quoting works on both the input and the admin side;
-* a guard pins ``ST_Intersects(`` SQL literals outside the owner.
-
-The admin boundaries are a network resource, so the tests substitute a local
-Overture-shaped file for it at ``AdminDatasetFactory.create``; everything else
-runs through the CLI.
+"""The three admin commands share one spatial join, which keeps one match per input row.
+In an overlap the smallest admin code wins. A local Overture-shaped file replaces the network.
 """
 
 from __future__ import annotations
@@ -95,9 +78,7 @@ def _write_points(path: Path, bbox_name: str | None = None) -> str:
 @pytest.fixture
 def local_admin(tmp_path, monkeypatch):
     """Point every admin command at a local Overture-shaped file.
-
-    Returns a function taking the admin bbox column name, so a test can give
-    the admin side a name that needs quoting.
+    Returns a function taking the admin bbox column name, so a test can use one needing quotes.
     """
 
     def install(bbox_name: str = "bbox") -> str:
@@ -185,12 +166,9 @@ def _aggregate_admin(tmp_path, input_file):
     return {r["admin_code"]: r["count"] for r in pq.read_table(out).to_pylist()}
 
 
-# --- #543: one assignment per feature ------------------------------------------
-
-
 class TestOneMatchPerInput:
     def test_native_polygon_overlap_does_not_multiply_with_input_size(self, tmp_path):
-        """No-bbox native polygons keep one assignment at both scales (#550, #543)."""
+        """No-bbox native polygons keep one assignment at both scales."""
         con = du.get_duckdb_connection(threads=1, memory_limit="512MB")
         con.execute("SET preserve_insertion_order=false")
         counts = []
@@ -284,8 +262,6 @@ class TestOneMatchPerInput:
         assert sum(counts.values()) == len(POINTS)
 
 
-# --- #942 / #935: identifiers that need quoting ----------------------------------
-
 ODD_NAME = 'b "box"'
 
 
@@ -323,8 +299,7 @@ class TestOwnerQuery:
         assert "PARTITION BY" not in sql and "QUALIFY" not in sql
 
     def test_there_is_no_all_matches_flag(self):
-        """One match per input is the only join (#1367 T1d ruling): a
-        one-value flag has no purpose."""
+        """One match per input is the only join, so no flag asks for it."""
         with pytest.raises(TypeError, match="one_match_per_input"):
             du.build_spatial_join_query(
                 input_relation="t_in",
@@ -409,9 +384,9 @@ def _literals_containing(source: str, needle: str) -> int:
 
 
 def test_admin_subquery_is_built_only_in_admin_datasets():
-    """The admin side's boundary-column projection (``<expr> as _col_<i>``) and
-    its reprojected bbox are spelled once, in ``admin_datasets.build_admin_subquery``
-    (#942)."""
+    """The admin side's boundary columns and reprojected bbox are spelled once.
+    The owner is ``admin_datasets.build_admin_subquery``.
+    """
     found = {}
     for path in sorted(PACKAGE.rglob("*.py")):
         rel = path.relative_to(PACKAGE).as_posix()
@@ -439,10 +414,9 @@ def _calls_named(source: str, name: str) -> list[ast.Call]:
 
 
 def test_admin_join_query_is_built_only_in_admin_datasets():
-    """``add admin-divisions``, ``partition admin`` and ``process aggregate
-    admin`` (a POINT join, under its own alias) all join through
-    ``admin_datasets.build_admin_join_query``; nothing else calls the generic
-    owner."""
+    """All three admin commands join through ``admin_datasets.build_admin_join_query``.
+    Nothing else calls the generic owner.
+    """
     found = {}
     for path in sorted(PACKAGE.rglob("*.py")):
         rel = path.relative_to(PACKAGE).as_posix()
@@ -517,15 +491,13 @@ def test_admin_join_connection_default_keeps_duckdb_threads(tmp_path, monkeypatc
         con.close()
 
 
-# --- the admin side of the join lives in admin_datasets (#1367 T1d audit 1-7, 12) ---
-
 ADMIN_CALLERS = (
     "core/add/admin_divisions.py",
     "core/partition/admin_hierarchical.py",
     "core/process/aggregate/by_admin.py",
 )
 
-#: What each admin caller used to spell for itself, and the owner that spells it now.
+#: What an admin caller must not spell for itself, and the owner that spells it.
 ADMIN_SIDE_LITERALS = {
     "MIN(ST_XMin(": "run_admin_join",
     "MIN({": "run_admin_join",
@@ -550,9 +522,7 @@ def admin_side_spellings(source: str) -> list[str]:
 
 
 def test_admin_callers_leave_the_admin_side_to_admin_datasets():
-    """The extent pre-filter, the boundary-column naming, the admin relation,
-    the reprojection decision and the connection are each decided once, in
-    admin_datasets; the three admin commands only call it."""
+    """The three admin commands leave the admin side's decisions to admin_datasets."""
     found = {}
     for rel in ADMIN_CALLERS:
         spelled = admin_side_spellings((PACKAGE / rel).read_text(encoding="utf-8"))
@@ -576,10 +546,9 @@ def _projected_points(tmp_path):
 
 
 def test_one_reprojection_rule_for_partition_and_add(tmp_path):
-    """A non-CRS84 input with no bbox, against an admin dataset with one: the
-    admin side is reprojected (it has a bbox to rebuild), never the input
-    (#525). partition used to reproject the input here; both commands now
-    build the join in run_admin_join."""
+    """A non-CRS84 input with no bbox, against an admin dataset with one.
+    The admin side is reprojected, never the input, in both commands.
+    """
     steps = []
     con = du.get_duckdb_connection(load_spatial=True)
     try:
@@ -648,9 +617,6 @@ def test_admin_join_connection_materialize_carries_the_memory_limit():
         admin_datasets.open_admin_join_connection(spill_to_cache=True, materialize=True)
 
 
-# --- one chain, one predicate, one resolver (#1367 T1d+T1e audit 2) -----------
-
-
 @pytest.mark.parametrize(
     ("source_crs", "admin_bbox_col", "expected"),
     [
@@ -663,7 +629,7 @@ def test_admin_join_connection_materialize_carries_the_memory_limit():
 def test_admin_input_reprojected_is_the_other_side_of_the_rule(
     source_crs, admin_bbox_col, expected
 ):
-    """A non-CRS84 input moves when the admin side cannot (no admin bbox, #525)."""
+    """A non-CRS84 input moves when the admin side cannot (no admin bbox)."""
     assert admin_datasets.admin_input_reprojected(source_crs, admin_bbox_col) is expected
     if source_crs:
         assert expected is not admin_datasets.admin_side_reprojected(source_crs, admin_bbox_col)
@@ -848,9 +814,6 @@ def test_a_single_source_dataset_refuses_a_per_level_source():
         dataset.get_source_for_level("country")
 
 
-# --- one strategy report, one source rule, one materialize (#1367 T1d+T1e audit 3)
-
-
 def _spy_admin_join_queries(monkeypatch) -> list[str]:
     queries: list[str] = []
     real = admin_datasets.build_admin_join_query
@@ -868,10 +831,9 @@ def _spy_admin_join_queries(monkeypatch) -> list[str]:
 def test_partition_reports_the_join_strategy_its_sql_runs(
     tmp_path, local_admin, monkeypatch, input_rewritten
 ):
-    """partition admin's verbose strategy line reads the owner's rule
-    (``spatial_join_strategy`` over ``admin_input_reprojected``), not the two
-    bbox columns: when the rule rewrites the input geometry the bbox
-    pre-filter leaves the SQL, and the line has to say so."""
+    """partition admin's verbose strategy line matches the SQL it runs.
+    When the input geometry is rewritten, the bbox pre-filter leaves both.
+    """
     from geoparquet_io.core.partition import admin_hierarchical
 
     local_admin()
@@ -929,10 +891,9 @@ def _functions_calling(path: Path, name: str) -> list[str]:
 
 
 def test_only_source_for_level_picks_a_per_level_source():
-    """``get_source_for_level if supports_per_level_sources() else <own>`` was
-    decided in run_admin_join and again in aggregate's ``_get_admin_ref``.
-    overview rollup reads Overture's country cache by name: it asks a
-    per-level dataset for one level and decides nothing."""
+    """Only ``source_for_level`` picks between a per-level source and the dataset's own.
+    overview rollup decides nothing: it asks a per-level dataset for one level.
+    """
     callers = []
     for path in sorted(PACKAGE.rglob("*.py")):
         callers += _functions_calling(path, "get_source_for_level")

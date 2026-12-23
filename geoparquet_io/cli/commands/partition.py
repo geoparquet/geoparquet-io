@@ -1,9 +1,4 @@
-"""``gpio partition`` - split GeoParquet files into partitioned datasets.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(partition)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio partition`` - split GeoParquet files into partitioned datasets."""
 
 import click
 

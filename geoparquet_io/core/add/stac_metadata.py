@@ -1,50 +1,5 @@
 #!/usr/bin/env python3
-"""Write the ``stac-geoparquet`` footer key into a Parquet file.
-
-A stac-geoparquet file is a Parquet file whose rows are STAC Items. The
-specification lets it carry the Collections those Items belong to in the
-file's own footer key-value metadata, under the key ``stac-geoparquet``, so a
-reader that has the file has the Collection too and does not need a catalog
-to interpret it.
-
-The value is a JSON object::
-
-    {"version": "1.1.0", "collections": {"<collection id>": { ...Collection... }}}
-
-``collections`` is a **map keyed by collection id**. ``version`` is the version
-of the *stac-geoparquet* specification, not of STAC or of GeoParquet, and the
-specification defines only ``1.0.0`` and ``1.1.0``.
-
-The 1.0.0 release defined a *singular* ``collection`` key holding one
-Collection; 1.1.0 replaced it with the ``collections`` map and deprecated the
-singular one. So a 1.1.0 payload never carries ``collection``, while a 1.0.0
-payload carries it (and the map beside it, which is what the reference
-``stac-geoparquet`` library writes under 1.0.0) -- and, since ``collection``
-can name only one, a 1.0.0 payload naming two Collections is refused.
-
-A file that already carries a ``stac-geoparquet`` key keeps every collection
-it already named -- in its ``collections`` map or in a 1.0.0 singular
-``collection`` -- and any other top-level field: the new call's Collection is
-unioned into the existing map (replacing its own id if that id was already
-there), rather than the whole key being overwritten. The map exists so one
-stac-geoparquet file can index Items from several Collections, and
-overwriting it on every call would throw that away. The declared ``version``
-always becomes the one this call asked for.
-
-The file path patches the footer in place and copies every page below it
-verbatim (``core/parquet_footer.py``, #1141), the same way ``add
-bbox-metadata`` does: adding one footer key does not need the data decoded, so
-the compression codec *and level*, the encodings, the bloom filters, the page
-index, the row-group boundaries and the row order all come out as they went
-in. The file is still copied once, byte for byte, to a staged file that
-replaces the original -- so it costs a sequential read and write and needs
-room for a second copy -- but nothing is decoded or re-encoded. A footer that
-cannot be patched falls back, after a warning, to the funnel's rewrite at the
-facade's codec and row groups, as every other footer write does
-(``parquet_footer.patch_or_rewrite``).
-
-Note: only local files. A remote URL is refused rather than downloaded.
-"""
+"""Write the ``stac-geoparquet`` footer key into a local Parquet file."""
 
 import functools
 import json
@@ -81,12 +36,7 @@ _INTERPRETED_FIELDS = ("version", "collection", "collections")
 
 
 def _validated_version(version: str) -> str:
-    """The stac-geoparquet spec version, or a refusal naming the ones that exist.
-
-    The gate lives here rather than only in the Click choice so that
-    ``ops.add_stac_metadata`` and ``Table.add_stac_metadata`` refuse exactly
-    what the CLI refuses, with the same sentence.
-    """
+    """The stac-geoparquet spec version, or a refusal naming the ones that exist."""
     if version in SUPPORTED_STAC_GEOPARQUET_VERSIONS:
         return version
     allowed = ", ".join(SUPPORTED_STAC_GEOPARQUET_VERSIONS)
@@ -99,16 +49,7 @@ def _validated_version(version: str) -> str:
 
 def load_collection(collection: "dict | str | Path") -> dict:
     """A STAC Collection as a dict, read from a path when one is given.
-
-    Args:
-        collection: The Collection itself, or a path to a JSON file holding it.
-
-    Returns:
-        dict: The parsed Collection.
-
-    Raises:
-        GeoParquetError: If the file cannot be read, is not JSON, or holds
-            something other than a JSON object.
+    Raises GeoParquetError if the file cannot be read or does not hold a JSON object.
     """
     if isinstance(collection, dict):
         return collection
@@ -134,13 +75,8 @@ def load_collection(collection: "dict | str | Path") -> dict:
 
 
 def _collection_id(collection: dict) -> str:
-    """The id the ``collections`` map is keyed by, or a refusal.
-
-    The spec: "the ID used as the key of the mapping must match the ID in the
-    Collection object". Taking the key from the object rather than from a
-    separate argument is what makes that true by construction. An Item's
-    ``collection`` field names this id, so a Collection without one cannot be
-    looked up and there is no key to file it under either.
+    """The id the ``collections`` map is keyed by, or a refusal when the Collection has none.
+    The spec requires the map key to match the Collection's own id.
     """
     identifier = collection.get("id")
     if isinstance(identifier, str) and identifier:
@@ -163,19 +99,8 @@ def stac_geoparquet_metadata(
     collection: "dict | str | Path",
     version: str = DEFAULT_STAC_GEOPARQUET_VERSION,
 ) -> dict:
-    """The value of the ``stac-geoparquet`` footer key, as a dict.
-
-    Args:
-        collection: A STAC Collection, or a path to a JSON file holding one.
-        version: The stac-geoparquet specification version to declare.
-
-    Returns:
-        dict: ``{"version": ..., "collections": {<id>: <collection>}}``. The
-        deprecated singular ``collection`` key is not written.
-
-    Raises:
-        GeoParquetError: If the version is not one the spec defines, or the
-            Collection cannot be read or has no ``id``.
+    """The value of the ``stac-geoparquet`` footer key, holding one Collection keyed by its id.
+    Raises GeoParquetError on an unknown spec version or an unreadable or id-less Collection.
     """
     version = _validated_version(version)
     parsed = load_collection(collection)
@@ -183,14 +108,8 @@ def stac_geoparquet_metadata(
 
 
 def _parsed_existing_payload(raw: bytes | None, source: str) -> dict | None:
-    """Any ``stac-geoparquet`` value `source` already carries, parsed -- or ``None``.
-
-    Shared by the file path and the in-memory path so a value neither of them
-    wrote is refused with the same sentence rather than silently discarded or
-    merged with: not valid JSON, not a JSON object, or a ``collections`` entry
-    that is itself not a JSON object (the one shape :func:`_merged_payload`
-    could merge into) are all refusals here, before `_merged_payload` ever
-    sees the value.
+    """Any ``stac-geoparquet`` value `source` already carries, parsed, or ``None``.
+    Raises on invalid JSON, a non-object, or a ``collections`` entry that is not an object.
     """
     if raw is None:
         return None
@@ -224,10 +143,7 @@ def _parsed_existing_payload(raw: bytes | None, source: str) -> dict | None:
 
 def _carried_collections(existing: dict) -> dict[str, Any]:
     """Every Collection an existing value names, keyed by id.
-
-    The ``collections`` map, plus a 1.0.0 singular ``collection`` under its own
-    id (the map's entry wins if both name it). Both shapes were validated by
-    :func:`_parsed_existing_payload`.
+    Includes a 1.0.0 singular ``collection``; the map's entry wins if both name the id.
     """
     collections: dict[str, Any] = {}
     singular = existing.get("collection")
@@ -239,24 +155,7 @@ def _carried_collections(existing: dict) -> dict[str, Any]:
 
 def _merged_payload(existing: dict | None, payload: dict) -> dict[str, Any]:
     """`payload`'s one collection, unioned into any ``collections`` map already there.
-
-    ``collections`` is a map precisely so one stac-geoparquet file can index
-    Items from more than one Collection -- replacing the whole key on every
-    call would throw that away and leave only the most recently added
-    Collection, silently. A new collection id is added alongside the ones
-    already present; a repeated id replaces its own entry, since writing the
-    same id again is what a caller asking to update it looks like.
-
-    A 1.0.0 singular ``collection`` already there is folded into the map under
-    its own id, so a file a 1.0.0 writer produced loses nothing. Any top-level
-    field this module does not interpret is carried through as it was.
-
-    `existing`'s ``version``, if it names a different one, does not survive:
-    ``version`` describes how to interpret the write being made right now, not
-    a property of any one collection, so a call that did not ask to change it
-    should get the version it asked for rather than whatever an earlier call
-    declared. Under 1.0.0 the singular ``collection`` is written too, and a
-    map of more than one Collection -- which 1.0.0 cannot express -- is refused.
+    A repeated id is replaced; under 1.0.0 more than one Collection is refused.
     """
     existing = existing or {}
     collections = {**_carried_collections(existing), **payload["collections"]}
@@ -278,11 +177,7 @@ def _merged_payload(existing: dict | None, payload: dict) -> dict[str, Any]:
 
 def _serialized(payload: dict) -> str:
     """`payload` as strict JSON, or a refusal.
-
-    ``allow_nan=False`` because ``NaN``/``Infinity`` are not JSON: Python's
-    encoder writes them, and strict readers (JavaScript, serde) then reject the
-    whole footer value. A dict Collection holding a non-JSON value (a
-    ``datetime``, say) is refused here too, rather than escaping as a TypeError.
+    ``NaN``/``Infinity`` are refused: strict readers would reject the whole footer value.
     """
     try:
         return json.dumps(payload, allow_nan=False)
@@ -291,11 +186,7 @@ def _serialized(payload: dict) -> str:
 
 
 def _warn_if_not_items(column_names: "list[str]", source: str) -> None:
-    """A warning when `source` lacks columns the spec requires of an Item row.
-
-    stac-geoparquet's rows are STAC Items; the spec does not oblige a writer to
-    check, and a partial file may be the point, so this informs, never refuses.
-    """
+    """Warn, never refuse, when `source` lacks columns the spec requires of an Item row."""
     missing = [name for name in REQUIRED_ITEM_COLUMNS if name not in column_names]
     if missing:
         warn(
@@ -319,29 +210,8 @@ def add_stac_metadata_table(
     *,
     version: str = DEFAULT_STAC_GEOPARQUET_VERSION,
 ) -> "pa.Table":
-    """Set the ``stac-geoparquet`` key on an in-memory Arrow table's schema.
-
-    The in-memory counterpart of :func:`add_stac_metadata`, and the single
-    implementation behind ``Table.add_stac_metadata`` and
-    ``ops.add_stac_metadata_table``, so the Python API refuses what the CLI
-    refuses. Every other schema metadata key the table carries -- ``geo``
-    first among them -- is kept.
-
-    A ``stac-geoparquet`` key the table already carries is merged with, not
-    replaced by, this call's Collection: see :func:`_merged_payload`.
-
-    Args:
-        table: Input Arrow table.
-        collection: A STAC Collection, or a path to a JSON file holding one.
-        version: The stac-geoparquet specification version to declare.
-
-    Returns:
-        pa.Table: A new table carrying the key. The columns are untouched.
-
-    Raises:
-        GeoParquetError: If the version or the Collection is refused, or the
-            table already carries a ``stac-geoparquet`` key that is not valid
-            JSON.
+    """Merge a Collection into an Arrow table's ``stac-geoparquet`` schema metadata key.
+    Raises GeoParquetError on a bad version or Collection, or an existing value that is not valid.
     """
     payload = stac_geoparquet_metadata(collection, version)
     schema_metadata = dict(table.schema.metadata) if table.schema.metadata else {}
@@ -366,21 +236,7 @@ def _refuse_remote(*paths: "str | None") -> None:
 
 def _existing_payload(parquet_file: str) -> "tuple[dict | None, list[str]]":
     """`parquet_file`'s current ``stac-geoparquet`` value, and its column names.
-
-    Read through the *effective* Arrow schema rather than the plain footer
-    entries directly: pyarrow keeps a second, base64'd copy of schema metadata
-    in the footer (``ARROW:schema``), and an Arrow reader -- ``pq.read_table``,
-    pandas, geopandas, the kind of reader most likely to read this value back
-    -- resolves metadata from that copy when the file carries one. Merging
-    against whichever copy an Arrow reader would see is what keeps both copies
-    in agreement once the footer patch has updated them (see
-    ``core/parquet_footer.py``'s ``_arrow_schema_in_step``).
-
-    The plain entry is read too: a file another tool patched at the Parquet
-    level (DuckDB's ``KV_METADATA``, an older gpio) can carry a value there that
-    the Arrow copy lacks, and the patch overwrites the plain entry. The two
-    copies' ``collections`` are unioned -- the Arrow copy winning an id both
-    name -- so neither copy's Collections are lost.
+    Unions the plain footer entry and the ``ARROW:schema`` copy; the Arrow copy wins an id.
     """
     key = STAC_GEOPARQUET_KEY.encode("utf-8")
     try:
@@ -413,27 +269,8 @@ def add_stac_metadata(
     overwrite: bool = False,
     verbose: bool = False,
 ) -> None:
-    """Write the ``stac-geoparquet`` key into a Parquet file's footer.
-
-    The payload is built and validated before anything is opened, so a refused
-    Collection or version leaves the input exactly as it was. A
-    ``stac-geoparquet`` key the input already carries is merged with, not
-    replaced by, this call's Collection: see :func:`_merged_payload`.
-
-    Args:
-        parquet_file: Path to a local Parquet file. Only read when
-            ``output_file`` names somewhere else.
-        collection: A STAC Collection, or a path to a JSON file holding one.
-        version: The stac-geoparquet specification version to declare.
-        output_file: Where to write the result instead of over the input.
-        overwrite: Replace ``output_file`` if it already exists.
-        verbose: Report the footer sizes and the payload.
-
-    Raises:
-        GeoParquetError: If a path is remote, the output exists and
-            ``overwrite`` was not given, the Collection or version is refused,
-            the input already carries a ``stac-geoparquet`` key that is not
-            valid JSON, or the file changed while it was being patched.
+    """Merge a Collection into a local file's ``stac-geoparquet`` footer key.
+    In place unless `output_file` is set; a refusal leaves the input untouched.
     """
     payload = stac_geoparquet_metadata(collection, version)
     _serialized(payload)  # refuse a non-JSON Collection before opening anything

@@ -1,9 +1,4 @@
-"""``gpio inspect`` - show GeoParquet metadata, previews and statistics.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(inspect)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio inspect`` - show GeoParquet metadata, previews and statistics."""
 
 import os
 
@@ -88,14 +83,7 @@ def inspect(ctx):
 
 
 def _validate_parquet_input(file_path: str) -> None:
-    """Validate that input file appears to be a Parquet file.
-
-    Args:
-        file_path: Path to the file (local or remote)
-
-    Raises:
-        click.ClickException: If file doesn't have .parquet extension
-    """
+    """Raise ``click.ClickException`` if the file doesn't have a .parquet extension."""
     # Skip validation for directories (partition paths)
     if os.path.isdir(file_path):
         return

@@ -1,8 +1,5 @@
-"""GeoParquet 2.0 writes of M/ZM data must not lose the geo metadata (gpio #589).
-
-DuckDB 1.5.4's V2 writer omits the `geo` key-value metadata when geometries
-have an M dimension (XY and XYZ are fine). gpio must guarantee the metadata
-regardless, or the output silently degrades to parquet-geo-only.
+"""GeoParquet 2.0 writes of M/ZM data must not lose the geo metadata.
+DuckDB 1.5.4's V2 writer omits the `geo` key when geometries have an M dimension.
 """
 
 import json
@@ -74,16 +71,8 @@ def test_repaired_metadata_matches_duckdb_shape(zm_source, tmp_path):
 
 
 def test_repair_preserves_lz4_codec_and_row_groups(zm_source, tmp_path):
-    """The repair must not change the codec or the row-group layout (todo 041).
-
-    Since #1177 the repair patches the footer instead of re-encoding, so the
-    layout is the one the COPY wrote -- and a bare DuckDB COPY rounds a
-    sub-vector ``--row-group-size`` up to its 2,048-row vector, which is exactly
-    what ``note_duckdb_copy_rounding`` warns about on every other fast-path
-    write. The pyarrow rewrite this replaced re-chunked to the requested 1 row
-    per group, which is how an XYM output came to have a different layout from
-    an XY one for the same command (see
-    ``tests/test_v2_zm_repair_patches_the_footer.py``).
+    """The repair must not change the codec or the row-group layout.
+    It patches the footer, so the layout is the COPY's, rounded up to 2,048-row vectors.
     """
     out = tmp_path / "out.parquet"
     convert_to_geoparquet(
@@ -104,11 +93,7 @@ def test_repair_preserves_lz4_codec_and_row_groups(zm_source, tmp_path):
 
 
 def test_rewrite_takes_the_facades_row_groups_when_unspecified(tmp_path):
-    """Unset ``row_group_rows`` is the facade's count, not the file's own layout.
-
-    The funnel's repairs always pass the count they wrote; a user file that
-    reached the fallback takes the facade's default like any other write.
-    """
+    """Unset ``row_group_rows`` is the facade's count, not the file's own layout."""
     import pyarrow as pa
 
     from geoparquet_io.core.parquet_writer import WriteOptions
@@ -146,12 +131,8 @@ def test_rewrite_preserves_lz4_codec_unit(tmp_path):
 
 @pytest.mark.parametrize("row_group_rows", [None, 10], ids=["default", "explicit"])
 def test_rewrite_streams_instead_of_reading_whole_file(tmp_path, monkeypatch, row_group_rows):
-    """The rewrite must never materialize the whole file in memory (#1155).
-
-    A memory-bounded 2.0 convert of a large XYM/XYZM input finishes the COPY
-    and then runs this rewrite; a full ``pq.read_table`` here is the one
-    remaining unbounded pass on that path. Both branches: the convert path
-    passes an explicit ``row_group_rows`` (49,152 by default).
+    """The rewrite must never materialize the whole file in memory.
+    Both branches run: ``row_group_rows`` given, as the convert path does, and unset.
     """
     import pyarrow as pa
 
@@ -214,16 +195,8 @@ print(json.dumps({"writes": len(peaks), "growth": max(peaks) - baseline if peaks
 
 
 def test_rewrite_memory_is_bounded_by_a_row_group(tmp_path):
-    """Peak Arrow memory during the rewrite stays near one row group (#1155).
-
-    Forbidding ``pq.read_table`` is not enough: with pyarrow's default
-    ``pre_buffer=True`` the explicit-``row_group_rows`` branch (``iter_batches``,
-    the default convert path) kept every column chunk it had read cached until
-    the file closed, so memory grew to the whole compressed file. The funnel's
-    repairs always pass their count, which is the case measured.
-
-    Measured in a subprocess: ``pa.total_allocated_bytes()`` is process-wide, so
-    inside a shared test worker another test's leftover threads made it flaky.
+    """Peak Arrow memory during the rewrite stays near one row group.
+    Runs in a subprocess, because ``pa.total_allocated_bytes()`` is process-wide.
     """
     import subprocess
     import sys
@@ -264,7 +237,7 @@ def test_repair_uses_real_primary_column_not_alphabetical(tmp_path):
     """With two geometry columns, the repair must honor the caller's primary
     column instead of picking the alphabetically-first one."""
     # The repair's two halves: derive_geo_from_file reads the block off the
-    # file, write_funnels attaches it (#1177).
+    # file, write_funnels attaches it.
     from geoparquet_io.core.write_funnels import _ensure_v2_geo_metadata
 
     path = tmp_path / "two_geoms.parquet"
@@ -288,12 +261,8 @@ def test_repair_uses_real_primary_column_not_alphabetical(tmp_path):
     assert geo["primary_column"] == "the_geom"
 
 
-# --- CRS must survive the repair, for every dimension and version (#785) ---
-#
-# The repair rebuilds the geo block from scratch, so anything it does not carry
-# over is *lost*, and a missing `crs` is not a gap: the spec reads it as the
-# OGC:CRS84 default. On M/ZM data in a projected CRS that silently relabelled
-# UTM metres as lon/lat while the Parquet logical type still said EPSG:25830.
+# The repair rebuilds the geo block from scratch, so it must carry the CRS over: a missing
+# `crs` means OGC:CRS84, which would relabel projected metres as lon/lat.
 
 _PROJECTED_WKT = {
     "XY": "POLYGON ((440000 4470000, 440010 4470000, 440010 4470010, 440000 4470000))",
@@ -412,9 +381,7 @@ def test_crs84_input_still_omits_the_crs_key(dim, version, tmp_path):
 
 def test_unresolvable_native_crs_becomes_explicit_null_not_the_default(tmp_path):
     """A CRS reference that resolves to no PROJJSON must not read as OGC:CRS84.
-
-    Omitting the key would *mean* the default; an explicit null says "unknown",
-    which is what the file actually tells us.
+    Omitting the key would *mean* the default; an explicit null says "unknown".
     """
     from geoparquet_io.core.derive_geo_from_file import _crs_from_geo_logical
 

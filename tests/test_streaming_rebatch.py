@@ -1,13 +1,5 @@
-"""One regrouper (``parquet_writer.regroup``) cuts every streamed write into row groups.
-
-The streaming writer, the disk-rewrite strategy and streaming simplify all cut
-their rows into groups of exactly ``rows``, the last taking the remainder.
-
-Each batch the streaming writer receives becomes one output row group. DuckDB
-1.5's ``fetch_record_batch(n)`` re-chunked a result to ``n`` rows; 2.0's
-``to_arrow_reader(batch_size=n)`` only caps a batch at ``n``, so a source
-written in small row groups streams back in those small batches and the output
-would keep them (``tests/test_write_contract.py::test_a2_row_group_coarsen_contract``).
+"""``parquet_writer.regroup`` cuts every streamed write into groups of exactly ``rows``.
+DuckDB 2.0's ``to_arrow_reader(batch_size=n)`` only caps a batch, so small ones must be merged.
 """
 
 from __future__ import annotations

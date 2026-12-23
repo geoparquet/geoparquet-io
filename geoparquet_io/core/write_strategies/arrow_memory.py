@@ -1,13 +1,4 @@
-"""
-Arrow in-memory write strategy.
-
-This strategy loads the entire dataset into memory as an Arrow table,
-applies GeoParquet metadata, and writes once to disk.
-
-Best for: Small to medium files that fit in memory
-Memory: O(n) - proportional to dataset size
-Speed: Fast for files that fit in RAM
-"""
+"""Arrow in-memory write strategy: load the whole dataset, then write once."""
 
 from __future__ import annotations
 
@@ -33,11 +24,9 @@ if TYPE_CHECKING:
 
 
 class ArrowMemoryStrategy(BaseWriteStrategy):
-    """
-    Write by loading full Arrow table in memory, then write once.
+    """Write by loading the full Arrow table in memory, then writing once.
 
-    This is the default strategy, optimized for small to medium files.
-    It provides the fastest writes when data fits in available memory.
+    Memory grows with the dataset, so use it only for files that fit in RAM.
     """
 
     name = "in-memory"
@@ -66,8 +55,7 @@ class ArrowMemoryStrategy(BaseWriteStrategy):
     ) -> None:
         """Write query results to GeoParquet using in-memory Arrow approach.
 
-        ``memory_limit`` bounds the query's materialization into Arrow; the
-        Parquet write after it is pyarrow's and runs no DuckDB.
+        ``memory_limit`` bounds only the query's materialization; pyarrow does the write.
         """
 
         configure_verbose(verbose)
@@ -99,9 +87,8 @@ class ArrowMemoryStrategy(BaseWriteStrategy):
         if verbose:
             debug("Fetching query results as Arrow table...")
 
-        # `.arrow()` is the Arrow C export, so a VARIANT column DuckDB 1.5 has
-        # no Arrow type for stops here; the guard names it instead of letting
-        # the bare OSError out (#1370).
+        # DuckDB 1.5 has no Arrow type for VARIANT, so `.arrow()` fails on one. The guard names
+        # the column instead of letting the bare OSError out.
         with (
             scoped_write_memory_limit(con, memory_limit, verbose),
             variant_export_guard(con, final_query, strategy=ArrowMemoryStrategy.name),
@@ -189,10 +176,8 @@ class ArrowMemoryStrategy(BaseWriteStrategy):
                 verbose=verbose,
             )
 
-        # The facade has the last word on the output's file-level keys. It sits
-        # after the `has_geometry` branch above, so a table whose geometry was
-        # projected away cannot skip it and write the carried `geo` key through
-        # under an explicit parquet-geo-only request (#773).
+        # Keep this after the `has_geometry` branch, so a table whose geometry was projected away
+        # cannot write a carried `geo` key under parquet-geo-only.
         table = apply_output_kv_metadata(table, geoparquet_version, extra_kv_metadata)
 
         write_arrow_table(

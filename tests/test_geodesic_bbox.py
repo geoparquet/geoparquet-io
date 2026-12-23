@@ -1,17 +1,6 @@
-"""The geodesic bounding box must contain the edges, not just the vertices (#1272).
+"""The geodesic bounding box contains the edges, not just the vertices.
 
-A planar min/max over the vertices does not bound a geodesic edge: a long
-east-west great-circle edge at high latitude bulges poleward. These tests hold
-``core/geodesic_bbox`` to the spec's reading of a GEOGRAPHY bounding box --
-canonical lon/lat ranges, ``xmin > xmax`` for an antimeridian wrap -- and to
-the property that makes a bbox usable for pruning at all: every point a
-reader would treat as part of the geometry is inside it.
-
-The ground truth is independent of the module under test: each edge is
-densified with ``pyproj.Geod.npts`` -- a sphere for SPHERICAL edges, the WGS84
-ellipsoid for the ellipsoidal algorithms -- and every sample must fall inside
-the box. A bound that pads, guesses or skips a branch fails here, not only a
-bound that is computed "the same way" as the expectation.
+Ground truth is independent: each edge is densified with ``pyproj.Geod.npts``.
 """
 
 from __future__ import annotations
@@ -304,9 +293,7 @@ class TestDegenerateEdges:
 class TestPoleEnclosure:
     """Which side of a ring is the interior decides whether a pole is in the box.
 
-    gpio's outputs usually carry no ``orientation``; the GeoParquet spec says
-    readers then typically take the smaller of the two regions a ring bounds.
-    A declared ``counterclockwise`` puts the interior on the left.
+    With no ``orientation`` it is the smaller region; ``counterclockwise`` puts it on the left.
     """
 
     NORTH_EAST = "POLYGON ((0 80, 90 80, 180 80, -90 80, 0 80))"
@@ -410,11 +397,9 @@ _CAP_LATS = [89.9, 89.99, 89.993, 89.995, 89.998, 89.999, 89.9995, 89.99999]
 
 
 class TestNearPoleConditioning:
-    """A fan anchored at a ring's antipodal pole loses its area to rounding.
+    """A cap a few metres across around one pole keeps that pole in its box.
 
-    A cap a few metres across around one pole made the fan anchored at the
-    other pole read just below -4 pi, so the cap looked like the larger half
-    and the box swapped the pole it holds for the opposite one.
+    A fan anchored at the antipodal pole loses the cap's area to rounding.
     """
 
     @pytest.mark.parametrize("count", [4, 8, 32, 128])

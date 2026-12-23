@@ -1,10 +1,6 @@
-"""`_patch_footer_file(geography=...)` retypes a GEOMETRY column GEOGRAPHY in the footer (#999).
+"""`_patch_footer_file(geography=...)` retypes a GEOMETRY column GEOGRAPHY in the footer.
 
-DuckDB writes a planar GEOMETRY whatever it read, and a GEOGRAPHY's data pages
-are the same WKB bytes, so the retype is a footer edit: the column's logical
-type, and the bounding box in each of its chunks' geospatial statistics. The
-oracle is the file: everything below the footer must stay byte for byte the
-same, and only the named top-level GEOMETRY leaf may change.
+Everything below the footer stays byte-identical; only the named top-level leaf may change.
 """
 
 import base64
@@ -147,7 +143,7 @@ def _geo_bbox(path, column: str) -> list:
 
 
 class TestGeographyBbox:
-    """``geography_bbox`` splices a correct box in instead of stripping it (#1272)."""
+    """``geography_bbox`` splices a correct box in instead of stripping it."""
 
     def test_a_supplied_bbox_replaces_the_planar_one(self, duckdb_file, tmp_path):
         out = tmp_path / "out.parquet"
@@ -180,7 +176,7 @@ class TestGeographyBbox:
         assert _geo_bbox(out, "geometry") == [(170.0, -170.0, 5.0, 9.0)] * 3
 
     def test_a_missing_entry_still_drops_that_row_groups_box(self, duckdb_file, tmp_path):
-        """None keeps #1254's behavior for the one row group nothing could bound."""
+        """None drops the box of the one row group nothing could bound."""
         out = tmp_path / "out.parquet"
         boxes = {"geometry": [(1.0, -2.0, 3.0, 4.0), None, (5.0, -6.0, 7.0, 8.0)]}
 

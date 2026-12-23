@@ -90,7 +90,7 @@ geoparquet_io/
 | `arrow_geo_metadata.py` | GeoParquet metadata for an Arrow table: work it out, attach it, write it. |
 | `arrow_types.py` | Reconciling Arrow types across tables that should share one schema. |
 | `aws_credentials.py` | Resolve AWS credentials through botocore's standard credential chain. |
-| `bbox_parse.py` | The one parser for a bounding box a user asks for (#1367, concept 15). |
+| `bbox_parse.py` | The one parser for a bounding box a user asks for. |
 | `bbox_structure.py` | Does this file carry a bbox covering column, and does its metadata say so? |
 | `benchmark.py` | Benchmark utilities for comparing GeoParquet conversion methods. |
 | `benchmark_report.py` | Report formatting for benchmark results. |
@@ -102,9 +102,9 @@ geoparquet_io/
 | `check_options.py` | The check-options object: what a check looks at and what its fix writes. |
 | `check_parquet_structure.py` |  |
 | `check_spatial_order.py` |  |
-| `check_verdict.py` | How bad a check result is, and what that does to the exit code (#1241). |
-| `column_selection.py` | Entry-level validation shared by every ``gpio extract`` backend. |
-| `common.py` | What is left of the old grab-bag after the split. |
+| `check_verdict.py` | How bad a check result is, and what that does to the exit code. |
+| `column_selection.py` | Column-name lookup, validation and exclusion shared by every ``gpio extract`` backend. |
+| `common.py` | Residue of a split module: Parquet metadata and computed columns. Add nothing here. |
 | `compression.py` | The one codec list and the one level policy every write path resolves through. |
 | `constants.py` | Shared constants for geoparquet-io. |
 | `convert.py` |  |
@@ -113,24 +113,24 @@ geoparquet_io/
 | `deprecation.py` | Process-wide deprecation warnings, attributed to the caller of gpio. |
 | `derive_geo_from_file.py` | Deriving a ``geo`` block from a Parquet file that was written without one. |
 | `duckdb_metadata.py` | DuckDB-based Parquet metadata extraction. |
-| `duckdb_utils.py` | DuckDB connection management utilities. |
+| `duckdb_utils.py` | DuckDB connection management utilities, importable without duckdb installed. |
 | `edges.py` | The ``edges`` field: one owner for its vocabulary, version gate and readers. |
 | `exceptions.py` | Framework-agnostic exceptions for geoparquet-io core modules. |
 | `extract.py` | Extract columns and rows from GeoParquet files. |
-| `extract_bigquery.py` | BigQuery extraction to GeoParquet. |
+| `extract_bigquery.py` | BigQuery extraction to GeoParquet, through DuckDB's BigQuery extension. |
 | `file_type.py` | What kind of geo-bearing Parquet file is this, and is a bbox column wanted? |
 | `file_utils.py` | File path utilities for GeoParquet files. |
-| `format_writers.py` | Writers for converting GeoParquet to various output formats. |
-| `geo_metadata.py` | GeoParquet metadata handling functions. |
+| `format_writers.py` | Writers for converting GeoParquet to other formats, as local files only. |
+| `geo_metadata.py` | GeoParquet metadata handling functions: the only decoders and composer of ``geo``. |
 | `geoarrow_compat.py` | Keep a ``srid:N`` type crs readable once ``geoarrow.pyarrow`` is loaded. |
 | `geoarrow_encoding.py` | GeoArrow field introspection, and WKB-to-native conversion for 1.1-geoarrow output. |
-| `geodesic_bbox.py` | Geodesic bounding boxes for GEOGRAPHY columns (#1272). |
+| `geodesic_bbox.py` | Geodesic bounding boxes for GEOGRAPHY columns. |
 | `geojson_datetimes.py` | GeoJSON dates and times parsed by DuckDB, not by the GDAL bundled with DuckDB spatial. |
 | `geojson_stream.py` | GeoJSON conversion for GeoParquet files. |
 | `geometry_detection.py` | Geometry column detection for GeoParquet files. |
-| `geometry_repair.py` | Invalid-geometry repair helpers (issue #506). |
+| `geometry_repair.py` | Invalid-geometry repair helpers and planar-math guards. |
 | `hilbert_order.py` |  |
-| `http_retry.py` | Shared HTTP request utilities with retry logic. |
+| `http_retry.py` | Shared HTTP request utilities and gpio's one retry policy for remote requests. |
 | `iceberg.py` | Catalog-free Apache Iceberg output: the version gate and the writer. |
 | `index_ops.py` | Shared drivers for spatial index enrichment and partitioning. |
 | `inspect.py` | Core inspect functionality for GeoParquet files. |
@@ -141,7 +141,7 @@ geoparquet_io/
 | `logging_config.py` | Logging configuration for geoparquet-io. |
 | `memory_limits.py` | DuckDB memory limits: the process's memory ceiling and the default drawn from it. |
 | `metadata_utils.py` | Utilities for extracting and formatting GeoParquet metadata. |
-| `optional_deps.py` | Lazy import shims for the optional feature dependencies (ADR-0007). |
+| `optional_deps.py` | Lazy import shims for the optional feature dependencies. |
 | `overture.py` | Overture Maps release utilities. |
 | `parquet_footer.py` | Rewrite a Parquet file's footer key-value metadata without touching the data. |
 | `parquet_schema.py` | Walking the flat Parquet schema listing returned by ``get_schema_info()``. |
@@ -149,10 +149,10 @@ geoparquet_io/
 | `pmtiles.py` | PMTiles generation with tylertoo or the optional tippecanoe subprocess. |
 | `pmtiles_chunks.py` | Chunked tiling: split a large file into a centroid grid, tile each part, join. |
 | `pmtiles_pyramid.py` | PMTiles pyramid generation: banded multi-level PMTiles archives. |
-| `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading (#1310). |
+| `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading. |
 | `remote.py` | Remote URL handling for S3, GCS, Azure, and HTTP/HTTPS. |
 | `reproject.py` | Core reprojection logic for GeoParquet files. |
-| `sizing.py` | Byte sizes as humans write them: the one parser and the one formatter (#1367). |
+| `sizing.py` | Byte sizes as humans write them: the one parser and the one formatter. |
 | `sort_by_column.py` |  |
 | `sort_common.py` | Shared dispatch, staging and writing for all four sorts. |
 | `sort_quadkey.py` |  |
@@ -350,7 +350,7 @@ measurement is in the `fail_under` comment). When you raise the floor,
 re-measure the combined number; don't convert from a line percentage.
 `uv run python scripts/coverage_floor.py` runs that measurement and proposes
 the floor; `--apply` moves `fail_under`, its dated comment and the prose
-echoes together (policy: ADR-0006). The diff-cover gate is passed
+echoes together (the floor trails the measured figure by two points and is never lowered). The diff-cover gate is passed
 `--branch-coverage`, so a partial branch on a changed line counts as
 uncovered there too.
 
@@ -384,8 +384,8 @@ lane, and locally they time out and read as a flaky docs lane.
 ## One owner per concept
 
 Ask these owners for policy; callers pass explicit inputs instead of keeping local
-copies or compatibility wrappers. The guard set is in ADR-0008 and
-`docs/contributing.md` (owner guards).
+copies or compatibility wrappers. The guard set is in
+`docs/development.md` (owner guards).
 
 | Concept | Owner module | Public entry points |
 |---|---|---|
@@ -417,9 +417,13 @@ copies or compatibility wrappers. The guard set is in ADR-0008 and
 
 **All handled by pre-commit.** See `.pre-commit-config.yaml` for full list.
 
+**Docstrings and comments: two lines at most, no history.** `scripts/check_comments.py`
+enforces it; the exceptions (Click help, one-line `Args:` entries in `api/`, lines with a
+URL) are in `docs/development.md`. Put rationale and history in the commit and PR body.
+
 | Stage | Hooks |
 |-------|-------|
-| commit | ruff, ruff-format, codespell, actionlint, zizmor, duckdb-antipatterns, no-click-echo, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, no-cwd-change-in-tests, check-api-for-cli, validate-claude-md, doc-sync, sync-dependencies (plus the stock whitespace/YAML/TOML/merge-conflict checks) |
+| commit | ruff, ruff-format, codespell, actionlint, zizmor, duckdb-antipatterns, no-click-echo, check-comments, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, no-cwd-change-in-tests, check-api-for-cli, validate-claude-md, doc-sync, sync-dependencies (plus the stock whitespace/YAML/TOML/merge-conflict checks) |
 | commit-msg | commitizen |
 | pre-push | xenon (complexity), import-linter, deptry, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, mypy, fast-tests |
 
@@ -514,15 +518,6 @@ bumped or tagged.
 3. [ ] Python API in `api/table.py` and `api/ops.py`; register it in `tests/parity_registry.py`
 4. [ ] Tests in `tests/`
 5. [ ] Docs in `docs/guide/`
-
----
-
-## Claude Hooks
-
-**Permissions**: See `.claude/settings.local.json`
-**Global hooks**: See `~/.claude/CLAUDE.md` (approve-variants.py, rtk-rewrite.sh)
-
-Dangerous patterns (command substitution `$(...)`, backticks) always rejected.
 
 ---
 

@@ -1,22 +1,5 @@
-"""A file that states two different CRSs must not be resolved silently.
-
-A GeoParquet 2.0 file says what its coordinates are in twice -- the ``geo``
-block's ``columns.<name>.crs`` and the Parquet ``GEOMETRY``/``GEOGRAPHY``
-logical type. ``crs_utils.crs_of`` prefers the first and falls
-back to the second, and since #993 every rewrite answers the output's CRS
-through it (``parquet_writer.resolve_input_crs``).
-
-When the two sources *disagree*, that preference is load-bearing in a way it was
-never asked to be. The input is self-contradictory and ``gpio check spec`` says
-so; the output is written with the winner's answer in **both** places and comes
-back clean. The coordinates never moved, so a loud, detectable inconsistency
-becomes a silent, clean-looking assertion -- gpio launders the contradiction
-rather than reporting it. Picking a winner is defensible; doing it with no
-signal is not, and the repo's rule (#883) is that an overridden metadata key
-gets named in a warning.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1004
-Refs: https://github.com/geoparquet/geoparquet-io/issues/993
+"""A file whose ``geo`` block and logical type state different CRSs must not be resolved silently.
+A rewrite writes the winner into both places, which hides the conflict, so a warning names it.
 """
 
 from __future__ import annotations
@@ -109,11 +92,6 @@ def _fresh_warning_cache():
     reset_crs_disagreement_warnings()
 
 
-# ---------------------------------------------------------------------------
-# Non-vacuity: the fixture really does contradict itself, and gpio can see it
-# ---------------------------------------------------------------------------
-
-
 def test_the_fixture_really_states_two_different_crss(disagreeing):
     assert geo_block_crs_id(disagreeing) == EPSG_3857
     assert logical_crs_id(disagreeing) == EPSG_5070
@@ -121,11 +99,6 @@ def test_the_fixture_really_states_two_different_crss(disagreeing):
         "`check spec` does not report the fixture as inconsistent; "
         "the warning under test would have nothing to be louder than"
     )
-
-
-# ---------------------------------------------------------------------------
-# The warning
-# ---------------------------------------------------------------------------
 
 
 def test_disagreeing_sources_warn_naming_both_and_the_winner(disagreeing, caplog):
@@ -162,11 +135,6 @@ def test_two_distinct_disagreeing_files_each_warn(disagreeing, tmp_path, _native
         crs_of(str(second))
 
     assert len(_disagreement_warnings(caplog.records)) == 2
-
-
-# ---------------------------------------------------------------------------
-# Silence everywhere else
-# ---------------------------------------------------------------------------
 
 
 def test_agreeing_sources_do_not_warn(agreeing, caplog):
@@ -206,16 +174,9 @@ def test_a_crs_less_file_does_not_warn(tmp_path, _native_rows, caplog):
     assert caplog.records == []
 
 
-# ---------------------------------------------------------------------------
-# Only one side names an authority id (#1014): pyproj decides
-# ---------------------------------------------------------------------------
-
-
 def _id_less_logical_file(tmp_path: Path, rows, *, logical_epsg: int, block_epsg: int) -> Path:
     """Logical type: ``logical_epsg``'s full PROJJSON with its ``id`` stripped.
-
-    The ``geo`` block names ``block_epsg`` with its ``id``, so exactly one side
-    carries an authority code.
+    The ``geo`` block names ``block_epsg`` with its ``id``, so only one side has a code.
     """
     import geoarrow.pyarrow as ga
 
@@ -279,24 +240,15 @@ def _id_less(epsg: int) -> dict:
     ],
 )
 def test_a_one_sided_id_warns_only_when_pyproj_proves_a_difference(block, native, disagree):
-    """A warning fails open where ``crs_equal`` fails closed (#1014)."""
+    """A warning fails open where ``crs_equal`` fails closed."""
     from geoparquet_io.core.crs_utils import _crs_sources_disagree
 
     assert _crs_sources_disagree(block, native) is disagree
 
 
-# ---------------------------------------------------------------------------
-# Two geometry columns: the comparison is about the primary one
-# ---------------------------------------------------------------------------
-
-
 def _two_column_file(tmp_path: Path, *, block_primary_epsg: int) -> Path:
     """``aux`` (EPSG:5070) ahead of the primary ``geometry`` (EPSG:3857) in schema order.
-
-    Both logical types carry their CRS; the ``geo`` block describes ``aux``
-    truthfully and says ``block_primary_epsg`` for ``geometry``. Passing 3857
-    makes a valid file; anything else makes the *primary* column disagree while
-    the non-primary one still agrees.
+    A ``block_primary_epsg`` other than 3857 makes only the *primary* column disagree.
     """
     import geoarrow.pyarrow as ga
 
@@ -336,11 +288,8 @@ def _two_column_file(tmp_path: Path, *, block_primary_epsg: int) -> Path:
 
 
 def test_a_valid_second_geometry_column_ahead_of_the_primary_does_not_warn(tmp_path, caplog):
-    """Both columns agree with themselves; only the schema order is unusual.
-
-    Comparing the block's *primary* CRS against the *first* logical type in the
-    schema accuses a valid file of contradicting itself and sends the user to
-    ``gpio check spec``, which finds nothing.
+    """A valid file does not warn when a second geometry column comes before the primary.
+    The block's primary CRS must not be compared with the *first* logical type in the schema.
     """
     path = _two_column_file(tmp_path, block_primary_epsg=3857)
     assert spec_problems(path) == [], "the fixture itself must be a valid file"
@@ -353,12 +302,7 @@ def test_a_valid_second_geometry_column_ahead_of_the_primary_does_not_warn(tmp_p
 
 
 def test_the_disagreement_is_judged_on_the_primary_column(tmp_path, caplog):
-    """The block misdescribes the primary column while the earlier ``aux`` is fine.
-
-    Matching the block's primary CRS against ``aux``'s logical type -- the first
-    one in the schema -- would find EPSG:5070 on both sides and stay silent over
-    a real disagreement.
-    """
+    """The block misstates the primary column while the earlier ``aux`` is fine: gpio warns."""
     path = _two_column_file(tmp_path, block_primary_epsg=5070)
 
     with caplog.at_level(logging.WARNING):
@@ -371,18 +315,8 @@ def test_the_disagreement_is_judged_on_the_primary_column(tmp_path, caplog):
     assert "logical type says EPSG:3857" in warnings[0]
 
 
-# ---------------------------------------------------------------------------
-# The write path the issue was filed about
-# ---------------------------------------------------------------------------
-
-
 def test_a_rewrite_of_a_disagreeing_input_says_so(disagreeing, tmp_path, caplog):
-    """``gpio add bbox`` writes the winner into both places; it must say which.
-
-    This is the shape #1004 describes: the output is internally consistent and
-    ``check spec`` passes it, while the coordinates are exactly the ones that
-    were ambiguous on the way in.
-    """
+    """``gpio add bbox`` writes the winning CRS into both places; it must say which."""
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli

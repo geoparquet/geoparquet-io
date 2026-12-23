@@ -1,11 +1,4 @@
-"""``Table.write`` with a geometry column the table does not have (#1176).
-
-Four strategies, four outcomes: duckdb-kv and disk-rewrite raised a bare
-``KeyError``, streaming invented a ``geo`` block naming a column the file does
-not contain, and in-memory wrote plain Parquet with no geometry metadata at all.
-#1163 fixed the one producer that handed ``Table`` a stale name; the write
-itself still has to say what is wrong.
-"""
+"""``Table.write`` with a geometry column the table does not have gives a clear error."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,9 +9,8 @@ from geoparquet_io.core.exceptions import InvalidParameterError
 
 STRATEGIES = ["duckdb-kv", "in-memory", "streaming", "disk-rewrite"]
 
-#: The other formats ``write()`` dispatches to. The GDAL writers re-detect the
-#: geometry themselves, so they ignored the stale name entirely while
-#: ``.parquet`` raised -- the per-path inconsistency the guard exists to remove.
+#: The other formats ``write()`` dispatches to. The GDAL writers re-detect the geometry, so only
+#: the guard makes them refuse a stale name as ``.parquet`` does.
 OTHER_FORMATS = ["gpkg", "geojson", "fgb", "csv", "shp"]
 
 

@@ -1,9 +1,4 @@
-"""
-Benchmark utilities for comparing GeoParquet conversion methods.
-
-Tests available converters and reports performance metrics.
-Includes EXPLAIN ANALYZE support for DuckDB query plan analysis.
-"""
+"""Benchmark utilities for comparing GeoParquet conversion methods."""
 
 from __future__ import annotations
 
@@ -93,12 +88,7 @@ def _check_ogr2ogr() -> bool:
 
 
 def detect_available_converters() -> tuple[list[str], list[str]]:
-    """
-    Detect which converters are available.
-
-    Returns:
-        Tuple of (available_converters, missing_converters)
-    """
+    """Return ``(available_converters, missing_converters)``."""
     available = []
     missing = []
 
@@ -243,16 +233,9 @@ def get_environment_info() -> dict[str, Any]:
 
 
 def benchmark_duckdb(input_path: Path, output_path: Path) -> tuple[float, float]:
-    """
-    Benchmark DuckDB conversion.
-
-    Returns:
-        Tuple of (elapsed_time_seconds, peak_memory_mb)
-    """
-    # Connect before the timer starts. Factory setup (extension install/load,
-    # session settings, ambient S3 config) is fixed overhead that the GeoPandas
-    # and pyogrio arms never pay, so timing it here would bias the comparison
-    # against DuckDB. Only the COPY is measured.
+    """Benchmark DuckDB conversion; return ``(elapsed_seconds, peak_memory_mb)``."""
+    # Connect before the timer starts: the other converters pay no such setup cost,
+    # so timing it would bias the comparison against DuckDB.
     conn = get_duckdb_connection(load_httpfs=False)
 
     tracemalloc.start()
@@ -277,12 +260,7 @@ def benchmark_duckdb(input_path: Path, output_path: Path) -> tuple[float, float]
 
 
 def benchmark_geopandas(input_path: Path, output_path: Path, *, engine: str) -> tuple[float, float]:
-    """
-    Benchmark Geopandas reading with ``engine`` ("fiona" or "pyogrio").
-
-    Returns:
-        Tuple of (elapsed_time_seconds, peak_memory_mb)
-    """
+    """Return ``(seconds, peak_memory_mb)`` for GeoPandas with ``engine`` "fiona" or "pyogrio"."""
     import geopandas as gpd
 
     tracemalloc.start()
@@ -303,12 +281,7 @@ def benchmark_geopandas(input_path: Path, output_path: Path, *, engine: str) -> 
 
 
 def benchmark_gdal(input_path: Path, output_path: Path) -> tuple[float, float]:
-    """
-    Benchmark GDAL ogr2ogr CLI tool.
-
-    Returns:
-        Tuple of (elapsed_time_seconds, peak_memory_mb)
-    """
+    """Benchmark the GDAL ogr2ogr CLI; return ``(elapsed_seconds, peak_memory_mb)``."""
     start = time.perf_counter()
 
     process = subprocess.Popen(
@@ -632,12 +605,7 @@ def run_benchmark(
     output_format: str = "table",
     quiet: bool = False,
 ) -> dict[str, Any]:
-    """
-    Run benchmark on input file with specified converters.
-
-    Returns:
-        Dictionary with benchmark results
-    """
+    """Run the benchmark on an input file with the specified converters."""
     input_path = Path(input_file)
 
     if not input_path.exists():
@@ -776,15 +744,7 @@ def _detect_row_group_skip(operators: list[dict]) -> bool:
 
 
 def parse_query_plan(plan: dict) -> dict:
-    """
-    Parse a DuckDB EXPLAIN ANALYZE JSON plan into a structured result.
-
-    Args:
-        plan: The JSON query plan from DuckDB profiling output.
-
-    Returns:
-        Dictionary with operators list, filter/skip detection, and total time.
-    """
+    """Parse a DuckDB EXPLAIN ANALYZE JSON plan into operators, pushdown flags and total time."""
     # DuckDB 2.0 nests the tree under "operator", a list of root operators.
     roots = plan["operator"] if isinstance(plan.get("operator"), list) else [plan]
     operators = [op for root in roots for op in _collect_operators(root)]
@@ -841,27 +801,14 @@ def _format_explain_table(parsed: dict) -> str:
 
 
 def format_explain_output(parsed: dict, output_format: str = "table") -> str:
-    """
-    Format explain results for display.
-
-    Args:
-        parsed: Parsed query plan from parse_query_plan().
-        output_format: Either "table" or "json".
-
-    Returns:
-        Formatted string.
-    """
+    """Format a parsed query plan as "table" or "json"."""
     if output_format == "json":
         return dumps_json(parsed, indent=2)
     return _format_explain_table(parsed)
 
 
 def _get_explain_connection(file_path: str) -> duckdb.DuckDBPyConnection:
-    """Create a DuckDB connection configured for EXPLAIN ANALYZE.
-
-    Uses the shared get_duckdb_connection helper to ensure consistent
-    handling of local files and remote URLs (S3, HTTP, etc.).
-    """
+    """Create a DuckDB connection configured for EXPLAIN ANALYZE of a local or remote file."""
     conn = get_duckdb_connection(
         load_spatial=True,
         load_httpfs=needs_httpfs(file_path),
@@ -874,9 +821,8 @@ def _get_explain_connection(file_path: str) -> duckdb.DuckDBPyConnection:
 def _build_explain_query(file_path: str, query: str | None) -> str:
     """Build the EXPLAIN ANALYZE query string."""
     if query:
-        # ``{file}`` is the whole sql_path literal, quotes included. The quoted
-        # spelling ``'{file}'`` the docs used to show is the same literal, so
-        # it is replaced first, as one unit.
+        # ``{file}`` becomes the whole sql_path literal, quotes included. The quoted spelling
+        # ``'{file}'`` means the same, so it is replaced first, as one unit.
         literal = sql_path(file_path)
         sql = query.replace("'{file}'", literal).replace("{file}", literal)
     else:
@@ -888,24 +834,9 @@ def explain_analyze(
     file_path: str,
     query: str | None = None,
 ) -> dict:
-    """
-    Run EXPLAIN ANALYZE on a DuckDB query against a Parquet file.
+    """Run EXPLAIN ANALYZE on a DuckDB query against a Parquet file.
 
-    Shows per-operator timing, estimated vs actual cardinality,
-    and detects filter pushdown and row group pruning.
-
-    Args:
-        file_path: Path to the input Parquet file (local path or URL).
-        query: Optional SQL query. ``{file}`` is replaced by the file path as a
-               quoted, escaped SQL string literal, so write
-               ``read_parquet({file})``; ``'{file}'`` means the same. Defaults
-               to SELECT * FROM read_parquet({file}).
-
-    Returns:
-        Parsed query plan dictionary with operators, timing, and analysis.
-
-    Raises:
-        ValueError: If the file does not exist or query fails.
+    ``{file}`` in ``query`` becomes a quoted, escaped path literal. Raises ValueError on failure.
     """
     conn = _get_explain_connection(file_path)
 

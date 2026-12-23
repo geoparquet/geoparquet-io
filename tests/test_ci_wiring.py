@@ -1,23 +1,6 @@
-"""Meta-tests for the CI wiring: the `all-checks` aggregator, the branch
-ruleset that requires it (G10).
+"""Meta-tests for the CI wiring: `all-checks` needs every job, and the branch ruleset requires it.
 
-Before `all-checks`, the branch ruleset named 13 contexts one by one
-(`lint`, `security`, `notebooks` and ten `test` cells) while
-`scripts/apply_branch_protection.sh` said 14. Every job added since --
-`embeddable-import`, `test-duckdb-2`, `docs-examples` -- could fail with the
-merge button still green, because nobody remembered to add its context to the
-ruleset. One aggregator job that `needs:` every other job, plus a ruleset that
-requires only that job and `pr-title`, makes a new job a gate the moment it is
-added to tests.yml, and these tests stop the aggregator's `needs:` list from
-drifting away from the job list.
-
-`pr-title` stays in its own workflow and its own required context: it must
-rerun when a title is edited (`pull_request: edited`), and re-triggering the
-whole suite on a title edit would let a trivially re-run `all-checks` overwrite
-the real one.
-
-These run in the fast lane: they only parse YAML and text, and the gate step
-test runs a short bash script.
+`pr-title` is its own required context, because it must rerun when a title is edited.
 """
 
 from __future__ import annotations
@@ -42,11 +25,8 @@ BRANCH_PROTECTION = PROJECT_ROOT / "scripts" / "apply_branch_protection.sh"
 
 AGGREGATOR = "all-checks"
 
-# Jobs whose `if:` skips them by design on some events (slow-tests runs on
-# push/schedule/dispatch or a labelled PR; network-tests never runs on a PR).
-# For these alone `skipped` counts as a pass; any other skipped job fails
-# `all-checks`, because a required job that silently stops running is exactly
-# the hole the aggregator exists to close.
+# Jobs whose `if:` skips them by design on some events. For these alone `skipped` counts as a
+# pass; any other skipped job fails `all-checks`.
 SKIPPABLE_JOBS = {"slow-tests", "network-tests"}
 
 # The only contexts the ruleset may require.
@@ -112,9 +92,8 @@ class TestAllChecksJob:
         )
 
     def test_no_other_job_depends_on_another(self, tests_jobs: dict[str, Any]):
-        # A `needs:` edge between two gated jobs would turn a failure upstream
-        # into a `skipped` downstream, which the gate step reads as a failure
-        # for most jobs but as a pass for SKIPPABLE_JOBS.
+        # A `needs:` edge between two gated jobs would turn an upstream failure into a downstream
+        # `skipped`, which the gate step reads as a pass for SKIPPABLE_JOBS.
         chained = {
             job_id: _needs(job)
             for job_id, job in tests_jobs.items()
@@ -274,12 +253,9 @@ class TestMatrix:
     """Which cells run on which event, and that each runs its own Python."""
 
     def test_cells_per_event(self, tests_jobs: dict[str, Any]):
-        """A pull request runs the 3.11 floor with coverage, 3.13, and Windows.
+        """A pull request runs 3.11 with coverage, 3.13, and Windows; macOS joins after merge.
 
-        macOS joins after merge: in the 30 days to 2026-12-14 no macOS fast
-        cell failed unless every cell failed. Python 3.10 reached EOL on
-        2026-10-04, so CI starts at 3.11. 3.12 runs on every pull request in
-        `test-duckdb-2`.
+        3.12 runs on every pull request in `test-duckdb-2`.
         """
         assert set(EXPECTED_CELLS) == set(EVENTS)
         for event, (test_cells, slow_oses) in EXPECTED_CELLS.items():
@@ -293,8 +269,7 @@ class TestMatrix:
     def test_cells_run_their_own_python(self, tests_jobs: dict[str, Any], tmp_path: Path):
         """UV_PYTHON picks the cell's version; the step after install proves it.
 
-        Without UV_PYTHON, a `.python-version` file would pin every cell to one
-        interpreter while the job names still claimed three.
+        Without UV_PYTHON, a `.python-version` file would pin every cell to one interpreter.
         """
         for job_id in MATRIX_PYTHON_JOBS:
             job = tests_jobs[job_id]

@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""
-Create benchmark data subsets from public GeoParquet sources.
-
-This script creates standardized benchmark files at various sizes for
-performance testing. Files are saved locally and can be uploaded to source.coop.
-
-Usage:
-    python scripts/create_benchmark_data.py [--output-dir ./benchmark-data]
+"""Create benchmark data subsets of various sizes from public GeoParquet sources.
+Usage: python scripts/create_benchmark_data.py [--output-dir ./benchmark-data]
 """
 
 import argparse

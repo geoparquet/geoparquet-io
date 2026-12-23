@@ -1,22 +1,5 @@
-"""Invariants the vectorized simplify path must not change (#1300).
-
-``_simplify_values`` and ``_accumulate_stats`` (since replaced by the stats
-owner's per-batch measure) used to walk every geometry in Python -- to build
-``idx``, to scatter the output WKB back into a list, to fold the geometry-type
-set, and to invert the empty mask. On inputs with many small
-geometries those loops, not the Rust kernel, dominated: ``coarsen._core`` was
-7% of a 1M-building profile.
-
-Replacing them is a pure refactor, so these tests characterize the behaviour
-rather than the implementation. The oracle for the geometry itself is shapely
-(the same oracle the #1195 benchmark used to confirm byte-identity across
-1,091,914 geometries), and the rest pins the footer stats, the null and empty
-handling, and the chunk shapes that the Python loops happened to flatten.
-
-``tests/test_process_simplify.py`` already covers the single-chunk happy paths;
-what is here is the edge of the fold -- empty and all-null columns, several
-chunks, Z geometries, mixed types, and the interaction between ``drop_empty``
-and nulls.
+"""The vectorized simplify path matches shapely and keeps the footer stats right.
+Covers empty and all-null columns, several chunks, Z, mixed types, and ``drop_empty``.
 """
 
 from importlib.util import find_spec
@@ -144,11 +127,7 @@ class TestByteIdenticalToShapely:
 @requires_coarsen
 class TestFooterStats:
     """The ``geo`` block the streaming fold produces: the type set and the bbox.
-
-    These go through ``simplify_file``, not ``simplify_table``: the in-memory
-    path hands the stats to the write funnel, and the per-batch merge only
-    runs while streaming. ``simplify_table``
-    strips the stale stats and returns a block with neither key.
+    Uses ``simplify_file``, because the per-batch merge only runs while streaming.
     """
 
     def _geo_of_file(self, tmp_path, wkb, tolerance=0.05, **kwargs):
@@ -221,14 +200,8 @@ class TestFooterStats:
         assert geo["geometry_types"] == []
 
     def test_streamed_drop_empty_with_nulls_keeps_the_footer_honest(self, tmp_path, monkeypatch):
-        """The one line where three index spaces meet: ``geoms = geoms[keep[idx]]``.
-
-        A batch with a null *before* a dropped row makes ``idx`` differ from
-        ``arange``, so a scatter mistake (``keep`` applied without ``idx``, or
-        the line dropped) either IndexErrors or leaks a dropped row's type into
-        the footer. Three 3-row batches with different types also pin the
-        cross-batch union of ``geometry_types`` and the running bbox, which no
-        single-batch test can.
+        """A null before a dropped row neither raises nor leaks that row's type to the footer.
+        Three batches of different types also pin the cross-batch union and the running bbox.
         """
         import json
 
@@ -328,14 +301,8 @@ class TestChunkedInput:
 
 @requires_coarsen
 class TestRowBoundsLandOnTheirOwnRow:
-    """The per-row bounds scatter, which a declared covering column exposes.
-
-    ``_row_bounds`` writes into ``bounds[idx]``, so a bug here does not raise
-    and loses no rows -- it silently files row *k*'s box against row *j*. A
-    covering column that no longer bounds its own geometry is a reader-visible
-    data error (a query pruning on it skips matching rows), and nulls are what
-    make ``idx`` differ from ``arange``, so they have to be interleaved for the
-    difference to show.
+    """Each row's covering box bounds its own geometry.
+    Nulls are interleaved, because only they expose a box filed against the wrong row.
     """
 
     def _covering_table(self, wkb, chunks=1):
@@ -386,9 +353,8 @@ class TestRowBoundsLandOnTheirOwnRow:
         shapely = _shapely()
         from geoparquet_io.core.process.simplify import simplify_table
 
-        # Spread far apart, so a box filed against the wrong row cannot
-        # accidentally still contain it. With chunks > 1 the per-chunk bounds
-        # must land back on their own rows after np.concatenate.
+        # Spread far apart, so a box filed against the wrong row cannot accidentally still contain
+        # it, including after the per-chunk bounds are concatenated.
         wkb = [
             None if i % 3 == 1 else shapely.to_wkb(_jagged(i * 100.0, i * 50.0)) for i in range(9)
         ]
@@ -419,11 +385,7 @@ class TestRowBoundsLandOnTheirOwnRow:
 
 @requires_coarsen
 class TestCoverageMode:
-    """Coverage mode needs every geometry at once, chunked or not.
-
-    It is the only caller that concatenates the column, so a chunked input is
-    the case where "just take the first chunk" would quietly drop rows.
-    """
+    """Coverage mode needs every geometry at once, chunked or not."""
 
     def _coverage_grid(self, cells=9):
         """Cells sharing jagged edges -- a valid polygonal coverage."""
@@ -474,11 +436,8 @@ class TestCoverageMode:
         assert out.num_rows == 0
 
     def test_chunked_coverage_never_concatenates_at_the_arrow_level(self, monkeypatch):
-        """``pa.concat_arrays`` on a ``binary`` column past 2 GiB of WKB
-        overflows its int32 offsets (ArrowInvalid), and below that it holds a
-        second full copy of the column -- the hazard #1285 fixed in
-        ``hilbert_order``. The chunked column goes to the kernel via per-chunk
-        numpy conversion instead, so a concat call here is a regression.
+        """Chunked coverage never calls ``pa.concat_arrays``.
+        On a ``binary`` column past 2 GiB it overflows int32 offsets; below, it copies the column.
         """
         shapely = _shapely()
         from geoparquet_io.core.process.simplify import simplify_table
@@ -496,15 +455,8 @@ class TestCoverageMode:
 
 @requires_coarsen
 class TestCoverageWkbShortcut:
-    """Coverage mode may feed coarsen's WKB kernel directly (#1223, rebuilt from #1294).
-
-    ``coarsen.simplify_wkb`` is the same coverage kernel ``coverage_simplify``
-    wraps, minus the wrapper's ``to_wkb`` pass over the inputs -- and its output
-    bytes can land in the result column without a second serialization. Taking
-    it must change nothing observable: byte-identical output, the same
-    TypeError for non-polygonal input, and a quiet fallback to the wrapped
-    kernel when a ``--simplify-crs`` transform rewrote the geometries or the
-    installed coarsen does not export the symbol (it is not documented API).
+    """Feeding coarsen's WKB kernel directly changes nothing observable.
+    It falls back under ``--simplify-crs`` or when coarsen lacks the undocumented ``simplify_wkb``.
     """
 
     def _grid_wkb(self, cells=6):
@@ -581,11 +533,7 @@ class TestCoverageWkbShortcut:
     @staticmethod
     def _hide_shortcut(monkeypatch):
         """Make gpio's coarsen lookup see no ``simplify_wkb``.
-
-        ``delattr`` on the module would be the obvious simulation, but
-        ``coverage_simplify`` itself calls the module-global ``simplify_wkb``,
-        so deleting it breaks the wrapper we are falling back to. A proxy
-        hides the symbol from gpio alone.
+        A proxy, because deleting the symbol would also break ``coverage_simplify``, which calls it.
         """
         coarsen = pytest.importorskip("coarsen")
         from geoparquet_io.core.process import simplify as simplify_mod
@@ -608,9 +556,7 @@ class TestCoverageWkbShortcut:
         assert out.column("geometry").to_pylist() == self._wrapped_reference(wkb)
 
     def test_falls_back_under_a_simplify_crs_transform(self, monkeypatch):
-        """A ``--simplify-crs`` transform rewrites the geometries, so the
-        column's original WKB is no longer the kernel's input: the shortcut
-        must stand down rather than simplify untransformed bytes."""
+        """The shortcut stands down under ``--simplify-crs``, which rewrites the geometries."""
         coarsen = pytest.importorskip("coarsen")
         if not hasattr(coarsen, "simplify_wkb"):
             pytest.skip("this coarsen does not export simplify_wkb")
@@ -637,11 +583,7 @@ class TestCoverageWkbShortcut:
 
     @pytest.mark.parametrize("drop_symbol", [False, True])
     def test_non_polygonal_input_keeps_the_wrapper_error(self, monkeypatch, drop_symbol):
-        """The kernel refuses a Point with its own ValueError; the wrapper (and
-        therefore gpio, before and after the shortcut) raises
-        ``TypeError('One of the Geometry inputs is of incorrect geometry
-        type.')``. The shortcut pre-checks the parsed types so the message is
-        the same whichever path runs."""
+        """A Point raises the wrapper's ``TypeError``, whichever path runs."""
         pytest.importorskip("coarsen")
         shapely = _shapely()
         from geoparquet_io.core.process.simplify import simplify_table
@@ -660,10 +602,7 @@ class TestDropEmpty:
 
     def _collapsing(self, x=0.0):
         """A sliver simplify empties at a coarse tolerance.
-
-        Only with ``preserve_topology=False``: with it on, GEOS refuses to
-        collapse the ring and the row is never marked empty, so every test
-        here passes that off explicitly.
+        Only with ``preserve_topology=False``; otherwise GEOS refuses to collapse the ring.
         """
         shapely = _shapely()
         return shapely.Polygon([(x, 0), (x + 0.001, 0), (x + 0.001, 0.001), (x, 0)])
@@ -719,13 +658,7 @@ class TestDropEmpty:
 
 
 class TestBatchStatsMerge:
-    """The streaming fold: each batch measured by the owner, then merged.
-
-    ``_accumulate_stats`` used to fold shapely type ids and bounds itself; the
-    streaming writer now measures each written batch with
-    ``geo_metadata.geometry_stats_of`` and merges them with
-    ``merged_geometry_stats`` (#1367 concept 5).
-    """
+    """The streaming fold: each batch measured by ``geometry_stats_of``, then merged."""
 
     def test_many_rows_few_types(self):
         shapely = _shapely()
@@ -763,13 +696,7 @@ class TestBatchStatsMerge:
 
 
 class TestArrowHelpers:
-    """``_first_wkb_of``, which replaced the to_pylist sample scan.
-
-    Unit-tested because its branches are reached from only one caller --
-    the ``--simplify-crs`` sample scan -- so going through the commands
-    leaves the shapes that matter (no chunks, one chunk, several, an empty
-    leading chunk) unexercised.
-    """
+    """``_first_wkb_of`` on no chunks, one chunk, several, and an empty leading chunk."""
 
     def test_first_wkb_of_a_plain_array(self):
         from geoparquet_io.core.process.simplify import _first_wkb_of
@@ -809,9 +736,7 @@ class TestArrowHelpers:
         assert _first_wkb_of(pa.chunked_array([], type=pa.binary())) is None
 
     def test_first_wkb_of_a_chunk_mixing_nulls_and_values(self):
-        # The mixed case is the one where a filtered copy (drop_null) would
-        # have been built just to read one element; the index kernel must
-        # land on the same sample.
+        # The mixed case checks that the index kernel skips the nulls to the first real sample.
         from geoparquet_io.core.process.simplify import _first_wkb_of
 
         assert _first_wkb_of(pa.array([None, b"b", b"c"], type=pa.binary())) == b"b"

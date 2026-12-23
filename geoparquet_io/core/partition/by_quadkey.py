@@ -38,23 +38,8 @@ def partition_by_quadkey(
     target_rows: int = 100000,
     max_partitions: int = 10000,
 ) -> None:
-    """
-    Partition a GeoParquet file by quadkey cells.
-
-    Supports Arrow IPC streaming for input:
-    - Input "-" reads from stdin (output is always a directory)
-
-    Auto-resolution mode:
-    - Use --auto to automatically calculate optimal zoom level based on data size
-    - Specify --target-rows to control partition size (default: 100,000 rows)
-    - Specify --max-partitions to limit total partition count (default: 10,000)
-
-    Args:
-        auto: Automatically calculate optimal resolution (default: False)
-        target_rows: Target rows per partition for auto mode (default: 100000)
-        max_partitions: Maximum partitions for auto mode (default: 10000)
-        resolution: Quadkey resolution for column. Required unless auto is enabled.
-        partition_resolution: Prefix length for partitioning. Required unless auto is enabled.
+    """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by quadkey cells.
+    Both resolutions are required unless ``auto``; ``partition_resolution`` is a prefix length.
     """
     write = WriteOptions.pick(locals())
     return partition_index(

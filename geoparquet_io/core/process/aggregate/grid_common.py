@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Shared grid-cell aggregation engine for `gpio process aggregate <grid>`.
-
-A :class:`GridScheme` captures the few SQL fragments and parameters that differ
-between discrete global grid systems (a5, h3, ...). Everything else -- reading the
-source, geometry-type detection, the GROUP BY + metric + breakdown assembly, the
-NULL-cell guard, unassigned logging, and writing -- is shared here so each scheme
-module stays a thin descriptor.
-"""
+"""Shared grid-cell aggregation engine for `gpio process aggregate <grid>`."""
 
 from __future__ import annotations
 
@@ -85,24 +78,8 @@ from geoparquet_io.core.write_funnels import (
 
 @dataclass(frozen=True)
 class GridScheme:
-    """Per-grid SQL fragments and parameters for the shared aggregation engine.
-
-    Templates use ``str.format`` placeholders:
-
-    - ``key_template``: ``{pt}`` (a POINT GEOMETRY expression), ``{res}`` -> cell id
-    - ``boundary_template``: ``{cell}`` -> the cell's GEOMETRY polygon, with the
-      longitudes exactly as the grid library reports them (see
-      :data:`_NEEDS_SEAM_REPAIR`); the shared builder owns everything after that
-    - ``latlng_template``: ``{cell}`` -> per-row centroid intermediate
-    - ``centroid_wkb_template``: ``{ll}`` (centroid intermediate alias) -> WKB point
-    - ``cell_area_template``: ``{cell}``, ``{res}`` -> the cell's area in square
-      metres, which ``--metric pct_cell:<column>`` divides by (#1181). An
-      equal-area grid uses only ``{res}``; one whose cells vary in size must use
-      ``{cell}`` so each cell is divided by its own area. Empty means the grid
-      exposes no area function and ``pct_cell`` is refused for it.
-
-    ``name`` doubles as the ``calculate_auto_resolution`` index type and the noun
-    used in log messages.
+    """Per-grid SQL fragments (``str.format`` templates) and parameters for the shared engine.
+    ``cell_area_template`` is in square metres; empty means ``pct_cell`` is refused.
     """
 
     name: str
@@ -115,29 +92,8 @@ class GridScheme:
     cell_area_template: str = ""
 
 
-# Cell rings and the antimeridian
-# -------------------------------
-# A cell ring is a closed curve on the sphere; drawing it in the plane forces a
-# choice of where to cut. The two grid libraries make opposite ones, and both
-# need repairing:
-#
-# - ``h3_cell_to_boundary_wkb`` wraps every vertex into [-180, 180], so a cell
-#   straddling the antimeridian comes back with vertices at both +179.x and
-#   -179.x. Read as a planar ring that is a cell spanning 359 degrees, which a
-#   renderer draws as a band across the whole map.
-# - ``a5_cell_to_boundary`` keeps the ring contiguous but lets longitudes run
-#   past the valid range (267.0 is a real value it returns), which fails
-#   GeoParquet's coordinate-range check for a geographic CRS.
-#
-# The repair below is shared by every scheme so the invariant is stated once:
-# **the polygon written for a cell is contiguous, simple, and lies inside
-# [-180, 180]**, as a MultiPolygon cut at the antimeridian when it has to be
-# (RFC 7946 section 3.1.9).
-#
-# It is skipped entirely for the rings that are already fine -- the overwhelming
-# majority -- because a torn ring necessarily has a segment jumping more than
-# 180 degrees of longitude, which forces the planar width past 180. So a ring no
-# wider than 180 degrees and inside the valid range needs nothing done to it.
+# h3 wraps vertices into [-180, 180], tearing cells at the antimeridian; a5 runs past the range.
+# Invariant: the written polygon is contiguous, simple and inside [-180, 180].
 _NEEDS_SEAM_REPAIR = (
     "(ST_XMax({g}) - ST_XMin({g}) > 180.0 OR ST_XMin({g}) < -180.0 OR ST_XMax({g}) > 180.0)"
 )
@@ -148,11 +104,8 @@ _CELL_RING = (
     "lambda p: [ST_X(p.geom), ST_Y(p.geom)]), 1, -2)"
 )
 
-# Cumulative unwrapping: each vertex is placed relative to the PREVIOUS one, and
-# the 360-degree steps accumulate along the ring. Unwrapping relative to the
-# first vertex instead is only correct while every vertex stays within 180
-# degrees of it, which polar rings do not -- there the `> 180` test fires on
-# vertices that were never wrapped and tears a ring that was intact.
+# Unwrap each vertex relative to the PREVIOUS one. Relative to the first, a polar ring that
+# was intact would be torn.
 _UNWRAP_STEPS = (
     "list_transform({r}, lambda p, i: CASE WHEN i = 1 THEN 0.0 "
     "WHEN p[1] - {r}[i - 1][1] > 180.0 THEN -360.0 "
@@ -160,10 +113,8 @@ _UNWRAP_STEPS = (
 )
 _UNWRAP_RING = "list_transform({r}, lambda p, i: [p[1] + list_sum(list_slice({s}, 1, i)), p[2]])"
 
-# Longitude winding of the closed ring, as a multiple of 360. Zero for an
-# ordinary cell -- the unwrapped ring closes on itself. Plus or minus 360 for a
-# ring that encircles a pole: it genuinely spans every longitude, so no amount
-# of unwrapping closes it and it needs an explicit seam instead.
+# Longitude winding of the closed ring, as a multiple of 360. Zero for an ordinary cell;
+# plus or minus 360 for a ring around a pole, which needs an explicit seam.
 _RING_WINDING = "(360.0 * round((({u})[-1][1] - ({u})[1][1]) / 360.0))"
 
 _RING_LONS = "list_transform({r}, lambda p: p[1])"
@@ -172,19 +123,16 @@ _RING_LON_SPAN = "(list_max(" + _RING_LONS + ") - list_min(" + _RING_LONS + "))"
 # The pole a ring encircles is the one its vertices sit next to.
 _RING_POLE = "CASE WHEN list_avg(list_transform({r}, lambda p: p[2])) > 0 THEN 90.0 ELSE -90.0 END"
 
-# Explicit seam for a pole-enclosing ring: carry on past the last vertex to
-# where the first one comes round again, run up to the pole, back along it, and
-# down to the first vertex. That closes the ring in the plane with the polar cap
-# included, and the cut below then splits it at the antimeridian.
+# Explicit seam for a pole-enclosing ring: run up to the pole, back along it, and down to
+# the first vertex, so the ring closes in the plane with the polar cap included.
 _POLE_SEAM_RING = (
     "list_concat({u}, [[{u}[1][1] + {w}, {u}[1][2]], "
     "[{u}[1][1] + {w}, " + _RING_POLE.format(r="{u}") + "], "
     "[{u}[1][1], " + _RING_POLE.format(r="{u}") + "], {u}[1]])"
 )
 
-# Slide the finished ring by whole turns so its westmost vertex lands in
-# [-180, 180). Everything east of it is then below +540, which is what lets the
-# cut below need only the one eastern box.
+# Slide the ring by whole turns so its westmost vertex lands in [-180, 180). Everything else
+# is then below +540, so the cut needs only one eastern box.
 _NORMALIZE_RING = (
     "list_transform({r}, lambda p: "
     "[p[1] - 360.0 * floor((list_min(" + _RING_LONS + ") + 180.0) / 360.0), p[2]])"
@@ -194,9 +142,8 @@ _MAKE_RING_POLYGON = (
     "ST_MakePolygon(ST_MakeLine(list_transform({r}, lambda p: ST_Point(p[1], p[2]))))"
 )
 
-# RFC 7946 section 3.1.9: a polygon crossing the antimeridian is cut at it and
-# written as a MultiPolygon. ST_CollectionExtract(..., 3) drops the degenerate
-# line/point pieces a cut can leave when a ring only grazes the seam.
+# RFC 7946 section 3.1.9: cut at the antimeridian into a MultiPolygon. ST_CollectionExtract
+# (..., 3) drops the line/point pieces left when a ring only grazes the seam.
 _CUT_AT_ANTIMERIDIAN = (
     "ST_CollectionExtract(ST_Union("
     "ST_Intersection({g}, ST_MakeEnvelope(-180.0, -90.0, 180.0, 90.0)), "
@@ -204,10 +151,8 @@ _CUT_AT_ANTIMERIDIAN = (
     "), 3)"
 )
 
-# Internal column aliases used while building the aggregation. Any input column
-# with one of these names is dropped from the SELECT * passthrough so a generated
-# column can never be shadowed by a same-named user column. ("__geom" is kept
-# reserved for inputs that carry a stale column from earlier gpio versions.)
+# Internal column aliases. Input columns with these names are dropped from the SELECT *
+# passthrough, so a user column can never shadow a generated one.
 _RESERVED_INTERNAL = (
     "__geom",
     "__pt",
@@ -236,17 +181,11 @@ def _without(columns: set[str], hidden) -> set[str]:
 def build_exclude_clause(
     con: duckdb.DuckDBPyConnection, relation: str, columns: tuple[str, ...]
 ) -> str:
-    """Return an `` EXCLUDE (...)`` clause dropping the ``columns`` that actually
-    exist in ``relation``; empty string when none do.
-
-    Checking existence keeps the clause safe for inputs that lack a column —
-    e.g. attribute+bbox-only files with no geometry column at all (#567).
-    """
+    """An `` EXCLUDE (...)`` clause for the ``columns`` that exist in ``relation``, else empty."""
     cols = _relation_columns(con, relation)
     drop: list[str] = []
     for name in columns:
-        # Every spelling that folds to the name: a reserved ``__pt`` is not
-        # shadowable by an input column ``__PT`` (#1109).
+        # Every spelling that folds to the name: an input ``__PT`` must not shadow ``__pt``.
         for col in sorted(c for c in cols if same_column(c, name)):
             if col not in drop:
                 drop.append(col)
@@ -320,16 +259,8 @@ def bucket_point_expr(
     bbox_column: str | None,
     edges: Mapping[str, str] | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    """Build the keying-point expression for a source relation.
-
-    Returns ``(pt_expr, exclude_columns)``. ``pt_expr`` is ``index_ops.index_point``,
-    the lon/lat POINT the ``add`` cell keys take (reprojected from a non-CRS84
-    ``source_crs``, #525): a geometry's representative point for its column's
-    ``edges`` (#1293), or a bbox row's antimeridian-aware midpoint. In ``bbox`` and
-    point-column modes the main geometry column is excluded from the passthrough
-    SELECT so Parquet projection pushdown never reads its column chunks (#567).
-    The bbox/point column is validated against ``relation`` so a typo fails with
-    a clear error instead of a late binder error.
+    """Build ``(pt_expr, exclude_columns)``, the lon/lat keying point for a source relation.
+    Bbox and point modes exclude the geometry column, so its chunks are never read.
     """
     _validate_bucket_point_args(bucket_point, bbox_column)
     if bucket_point == BUCKET_POINT_GEOMETRY:
@@ -355,19 +286,7 @@ def bucket_point_expr(
 
 def cell_area_expr(scheme: GridScheme, resolution: int, cell_expr: str) -> str | None:
     """The grid's own area for a cell, in square metres, or None if it has none.
-
-    ``cell_expr`` names the cell id where the expression will sit -- the GROUP
-    BY key of an aggregation (``__key``) or of a rollup (``__parent``). The
-    NULL-cell bucket that collects features with no keying point is not a cell
-    and has no area, so it is excluded here rather than left to divide by an
-    unrelated constant.
-
-    The two grids answer this differently, and the difference matters: a5 is
-    equal-area by construction, so ``a5_cell_area(resolution)`` is one constant
-    per resolution (r7 = 2,075.46 km², matching geodesic measurement to better
-    than 0.1%), while h3 cells vary by roughly a quarter with latitude, so each
-    one is divided by its own measured area. Neither goes through
-    ``ST_Area_Spheroid``, which returns NaN on these cell polygons (#1181).
+    Do not use ``ST_Area_Spheroid``: it returns NaN on these cell polygons.
     """
     if not scheme.cell_area_template:
         return None
@@ -380,18 +299,8 @@ def needed_source_columns(
     breakdown: str | None,
     breakdown_spec: MetricSpec | None,
 ) -> tuple[str, ...]:
-    """The input columns an aggregation actually reads, besides its keying point.
-
-    One aggregated row holds the bucket id, a count, the ``--metric`` rollups
-    and the ``--breakdown`` pivots -- nothing else from the input survives the
-    GROUP BY, so nothing else needs to be read (#1179). ``--where`` columns are
-    deliberately absent: the filter sits on the same SELECT as this projection,
-    and SQL evaluates WHERE before the select list, so a filtered column is
-    still read without being projected.
-
-    Names are returned as the user spelled them; ``source_select_list`` resolves
-    them against the relation. A name that collides with an internal alias is
-    dropped, exactly as the ``SELECT *`` passthrough dropped it.
+    """The input columns an aggregation reads, besides its keying point, as the user spelled them.
+    ``--where`` columns are absent: SQL evaluates WHERE before the select list.
     """
     wanted = [m.column for m in metrics]
     if breakdown:
@@ -408,12 +317,7 @@ def needed_source_columns(
 
 def _resolve_column_names(available: set[str], wanted: tuple[str, ...]) -> list[str]:
     """``wanted`` as the relation spells them, dropping names it does not have.
-
-    DuckDB folds identifiers case-insensitively over ASCII, so ``sum:HEIGHT``
-    binds to a ``Height`` column; projecting the column's own name keeps the
-    output identical to the ``SELECT *`` passthrough. A name with no match is
-    left out rather than projected: the caller validates against the full
-    column set and reports it as missing, which reads better than a binder error.
+    DuckDB folds identifiers over ASCII; the caller reports the missing names.
     """
     resolved: list[str] = []
     for name in wanted:
@@ -427,16 +331,7 @@ def source_select_list(
     con, relation: str, keep_columns: tuple[str, ...] | None, exclude: tuple[str, ...] = ()
 ) -> str:
     """The passthrough part of an aggregation's source SELECT, ending in ``", "``.
-
-    ``keep_columns`` None keeps every column but ``exclude`` -- the relation as
-    it was before #1179, still what a caller handing the relation on unchanged
-    needs. A sequence projects only those columns, so DuckDB's Parquet reader
-    is asked for nothing else and a ``CREATE TEMP TABLE`` over this relation
-    materializes nothing else. An empty sequence projects nothing at all: an
-    aggregation with no metrics and no breakdown reads only its keying point.
-
-    ``exclude`` is honoured either way, so a column the relation hides stays
-    hidden however it was asked for.
+    ``keep_columns`` None keeps every column but ``exclude``; an empty sequence projects nothing.
     """
     if keep_columns is None:
         return f"*{build_exclude_clause(con, relation, exclude)}, "
@@ -457,24 +352,8 @@ def read_grid_source_sql(
     keep_columns: tuple[str, ...] | None = None,
     edges: Mapping[str, str] | None = None,
 ) -> str:
-    """Source relation exposing the original columns plus a keying POINT ``__pt``.
-
-    Detects whether the input geometry column is read as GEOMETRY (real GeoParquet)
-    or BLOB (plain WKB) so it works on both. Grid keying expects lon/lat, so a
-    non-CRS84 ``source_crs`` is reprojected to OGC:CRS84 before keying (#525); a
-    CRS-less / already-CRS84 input is left untouched.
-
-    ``where`` is applied to this source scan, so keying, metrics, and breakdowns
-    all see only the filtered rows (#568). The caller validates the clause. Hive
-    partition columns are visible to it (#612); see
-    :func:`aggregate_source_relation`.
-
-    ``bucket_point`` selects where ``__pt`` comes from: the geometry centroid
-    (default), the center of a bbox covering column, or an existing point column
-    (#567) -- the latter two skip reading the geometry column entirely.
-
-    ``keep_columns`` (from :func:`needed_source_columns`) narrows the passthrough
-    to the columns the aggregation reads; None keeps the full-width relation.
+    """Source relation exposing the original columns plus a keying POINT ``__pt`` in lon/lat.
+    A non-CRS84 ``source_crs`` is reprojected. The caller validates ``where``.
     """
     read_rel = aggregate_source_relation(input_url)
     pt_expr, exclude = bucket_point_expr(
@@ -500,33 +379,20 @@ def build_grid_query(
     source_columns: set[str] | None = None,
 ) -> str:
     """Build the full grid aggregation SQL from a source relation exposing ``__pt``.
-
-    ``breakdown_spec`` is the parsed ``--breakdown-metric`` (see
-    :func:`parse_breakdown_metric`); None keeps the pivots as counts.
-
-    ``source_columns`` is the *input's* full column set, which a narrowed
-    ``source_sql`` (see :func:`source_select_list`) no longer exposes. It is
-    what a missing metric/breakdown column is reported against, so the error
-    still names every column the user could have asked for; None falls back to
-    describing ``source_sql`` itself.
+    ``source_columns`` is the input's full column set, for reporting a missing column.
     """
     bd_metric = breakdown_spec
     validate_breakdown_metric(breakdown, bd_metric)
     metrics, nodata_values = validate_metric_nodata(metric, metric_nodata, bd_metric)
     if metrics or breakdown or bd_metric:
-        # Fail with a clear message (not a DuckDB binder error) when a requested
-        # metric/breakdown column doesn't exist -- especially `--metric count`,
-        # which is a no-op request since count is always emitted. Runs before the
-        # type resolution below so a missing column reports as missing, not as a
-        # non-numeric metric.
+        # Fail clearly, not with a DuckDB binder error, when a requested column does not exist.
+        # Runs before type resolution so it reports as missing, not as non-numeric.
         cols = source_columns
         if cols is None:
             cols = {name for name, _ in describe_query(con, source_sql)}
         validate_agg_columns(cols, metrics, breakdown, bd_metric)
-    # Resolve metric column types so sentinel literals match the column's actual
-    # precision (REAL vs DOUBLE, #613) and non-numeric columns fail up-front.
-    # A pct_cell metric divides by an area, so its column's type is needed too
-    # even without sentinels (#1181).
+    # Resolve metric column types so sentinel literals match the column's precision (REAL vs
+    # DOUBLE) and non-numeric columns, `pct_cell` included, fail up front.
     typed = metrics + ([bd_metric] if bd_metric else [])
     needs_types = bool(nodata_values) or any(m.func == PCT_CELL_FUNC for m in metrics)
     column_types = resolve_metric_column_types(con, source_sql, typed) if needs_types else None
@@ -534,11 +400,8 @@ def build_grid_query(
     key_expr = scheme.key_template.format(pt="__pt", res=resolution)
     keyed_sql = f"SELECT *, {key_expr} AS __key FROM ({source_sql})"
 
-    # Materialize the keyed relation once when a breakdown is requested so that
-    # resolve_breakdown_values and the aggregation both read from the same temp
-    # table rather than re-running the key-assignment expression twice. The
-    # keying point is spent once the cell id exists, so it is dropped here: the
-    # table is one row per input feature, and a POINT per row is pure weight.
+    # Materialize the keyed relation once, so resolve_breakdown_values and the aggregation do
+    # not key twice. The point is dropped: it is dead weight once the cell id exists.
     if breakdown:
         drop_pt = build_exclude_clause(con, f"({keyed_sql})", ("__pt",))
         con.execute(f"CREATE TEMP TABLE __agg_keyed AS SELECT *{drop_pt} FROM ({keyed_sql})")
@@ -586,12 +449,7 @@ def _cell_boundary_sql(inner_sql: str, scheme: GridScheme, qcol: str) -> str:
 
 def _seam_repair_sql(base_sql: str) -> str:
     """Add the seam-repair intermediates for the rings that need one.
-
-    Three nested projections rather than one expression, so each step is named
-    and DuckDB evaluates it only for the rows the previous CASE selected: cells
-    whose ring is already contiguous and in range keep a NULL ``__ring`` and
-    never pay for any of this. See the module comment above
-    :data:`_NEEDS_SEAM_REPAIR` for what the steps mean.
+    Rings already contiguous and in range keep a NULL ``__ring`` and skip the work.
     """
     ring = (
         f"SELECT *, CASE WHEN {_NEEDS_SEAM_REPAIR.format(g='__bnd')} "
@@ -601,9 +459,8 @@ def _seam_repair_sql(base_sql: str) -> str:
         f"SELECT *, {_UNWRAP_RING.format(r='__ring', s=_UNWRAP_STEPS.format(r='__ring'))} "
         f"AS __uring FROM ({ring})"
     )
-    # Unwrapping is applied only when it narrows the ring. A polar ring spans
-    # more than 180 degrees for real, and shifting its vertices would widen it
-    # towards 360 -- there the original ring was right all along.
+    # Unwrap only when it narrows the ring: a polar ring spans more than 180 degrees for real,
+    # and shifting its vertices would widen it.
     guarded = (
         f"CASE WHEN {_RING_LON_SPAN.format(r='__uring')} < {_RING_LON_SPAN.format(r='__ring')} "
         f"THEN __uring ELSE __ring END"
@@ -636,16 +493,8 @@ def _repaired_poly_wkb() -> str:
 def wrap_grid_geometry(
     agg_sql: str, scheme: GridScheme, cell_column: str, out_geometry: str
 ) -> str:
-    """Add geometry/centroid columns derived from the grid cell id.
-
-    Rows whose cell id is NULL (features with empty/NULL geometry that could not be
-    assigned a cell) get NULL geometry throughout.
-
-    The polygon is antimeridian-safe: contiguous, simple, and inside [-180, 180],
-    as a MultiPolygon where the cell crosses the seam. The centroid comes from the
-    scheme's own cell-centre function, which reports lon/lat in range, so polygon
-    and centroid share one frame -- see the module comment above
-    :data:`_NEEDS_SEAM_REPAIR`.
+    """Add geometry/centroid columns derived from the grid cell id; a NULL cell gets NULLs.
+    The polygon stays inside [-180, 180], as a MultiPolygon where the cell crosses the seam.
     """
     if out_geometry == "none":
         return agg_sql
@@ -684,9 +533,7 @@ def _resolve_resolution(
     where: str | None = None,
 ):
     """Resolve the explicit or auto resolution and validate against scheme bounds.
-
-    ``where`` is forwarded to the auto-resolution sizing so --auto picks the grid
-    from the *filtered* row count, not the raw file size (#568).
+    ``where`` makes auto size the grid from the filtered row count.
     """
     from geoparquet_io.core.partition import auto_resolution as _auto_resolution
 
@@ -711,12 +558,7 @@ def _resolve_bbox_column_for_file(
     input_parquet: str, bbox_column: str | None, verbose: bool
 ) -> str:
     """Return the bbox covering column to key from, auto-detecting when not given.
-
-    Detection answers for the PRIMARY geometry column only: its own
-    ``covering.bbox`` metadata first, then the one self-evident conventional
-    name ``bbox`` as the no-provenance fallback (see ``check_bbox_structure``).
-    A secondary geometry column's bbox struct is the *secondary*'s envelope, so
-    neither its name nor its own covering may be keyed from here (#1171).
+    PRIMARY geometry only: a secondary's bbox struct must never be keyed from here.
     """
     if bbox_column:
         return bbox_column
@@ -748,11 +590,7 @@ def _validate_bbox_column_in_table(table, bbox_column: str) -> None:
 
 def _resolve_bbox_column_for_table(table, bbox_column: str | None) -> str:
     """Table-path variant of bbox column resolution (Arrow schema detection).
-
-    Same rule as :func:`_resolve_bbox_column_for_file`, read off the table's own
-    schema metadata: the PRIMARY column's ``covering.bbox`` first, then the one
-    self-evident conventional name ``bbox``, and a secondary geometry column's
-    bbox struct never (#1171).
+    PRIMARY geometry only: a secondary's bbox struct must never be keyed from here.
     """
 
     if bbox_column:
@@ -769,13 +607,8 @@ def _resolve_bbox_column_for_table(table, bbox_column: str | None) -> str:
 
 
 def _warn_files_missing_column(con, input_path: str, column: str) -> None:
-    """Warn when a glob input has files that lack the keying ``column``.
-
-    With ``union_by_name=true`` those files' rows get NULL for the column, so
-    all of their features silently land in the unassigned bucket. Detection
-    (and up-front validation) only sees the merged schema, hence this check.
-
-    ``input_path`` is a RAW path: this function does its own escaping (#718).
+    """Warn when a glob input has files that lack the keying ``column``; ``input_path`` is RAW.
+    ``union_by_name`` NULLs it there, so those features silently land in the unassigned bucket.
     """
     if not has_glob_pattern(input_path):
         return
@@ -799,11 +632,7 @@ def _warn_files_missing_column(con, input_path: str, column: str) -> None:
 
 def _reject_folded_duplicates(con, input_parquet: str, requested: tuple[str, ...]) -> None:
     """Refuse a requested column that two physical columns of one file fold to.
-
-    DuckDB renames the second of ``height``/``HEIGHT`` to ``HEIGHT_1`` on read
-    and then binds *both* spellings to the first, so ``--metric sum:HEIGHT``
-    summed ``height`` with no warning and no later check could see why: the
-    relation no longer shows the clash. The file's own schema still does (#1109).
+    DuckDB binds both spellings to the first, so only the file's own schema shows the clash.
     """
     if not requested:
         return
@@ -828,14 +657,8 @@ def _validate_keying_columns_for_file(
     verbose: bool,
     requested: tuple[str, ...] = (),
 ) -> None:
-    """Validate the bbox/point keying column against the file schema up front.
-
-    Runs before any expensive work (the --auto probe, grid extension install,
-    admin dataset setup) so a typo'd or wrongly-shaped column fails immediately
-    with a clear error rather than a late binder error. Also warns when a glob
-    input is heterogeneous (some files lack the keying column). ``requested`` is
-    every metric/breakdown column the run reads, checked for a case-clash in the
-    file's own schema (:func:`_reject_folded_duplicates`).
+    """Validate the bbox/point keying column against the file schema, before expensive work.
+    Also warns when some files of a glob lack it, and refuses case-clashing ``requested`` columns.
     """
     if bucket_point == BUCKET_POINT_GEOMETRY and not requested:
         return
@@ -858,9 +681,7 @@ def _validate_keying_columns_for_file(
 
 def _unassigned_reason(bucket_point: str, bbox_column: str | None) -> str:
     """Describe why rows had no keying point, per bucket-point mode.
-
-    When keying came from a bbox or point column, the geometry itself may be
-    perfectly intact -- do not blame it.
+    In bbox and point modes the geometry may be intact, so do not blame it.
     """
     if bucket_point == BUCKET_POINT_BBOX:
         return f"NULL '{bbox_column}' bbox value"
@@ -879,10 +700,7 @@ def _validate_out_geometry(out_geometry: str) -> None:
 
 def _result_geo_bbox(con, result) -> list[float] | None:
     """RFC 7946 bbox for a finished grid result, or None if it cannot be taken.
-
-    A cell cut at the antimeridian puts parts at both -180 and +180, and a plain
-    min/max over that reads as global coverage. Best-effort: a bbox is metadata,
-    so a failure here leaves it to the writer rather than losing the output.
+    A plain min/max over a cell cut at the antimeridian would read as global coverage.
     """
     # Measured on the caller's connection, under its memory settings.
     con.register("__agg_result", result)
@@ -967,11 +785,8 @@ def aggregate_grid_file(
         load_index(con, scheme.spec, feature=f"{scheme.name} aggregation")
         con.execute("SET geometry_always_xy = true")
 
-        # The columns a user may name in --metric/--breakdown: everything the
-        # input has except the ones the source relation hides (the geometry in
-        # bbox/point keying modes, and the internal aliases). The narrowed
-        # source no longer exposes them, so they are collected here -- a
-        # missing column must still be reported against the whole input.
+        # The columns a user may name in --metric/--breakdown. The narrowed source hides them, and
+        # a missing column must be reported against the whole input.
         read_rel = aggregate_source_relation(input_url)
         _, hidden = bucket_point_expr(
             con, read_rel, geom_col, source_crs, options.bucket_point, options.bbox_column
@@ -1005,9 +820,8 @@ def aggregate_grid_file(
         if show_sql or verbose:
             debug(final_sql)
         result = con.sql(final_sql).arrow().read_all()
-        # The cells are keyed in lon/lat, so the output is always geographic --
-        # whatever the input CRS was -- which is what makes the wrap form
-        # readable (see `geo_metadata.bounds_of`).
+        # The cells are keyed in lon/lat, so the output is geographic whatever the input CRS was,
+        # and the antimeridian wrap form of the bbox is valid.
         geo_bbox = None if options.out_geometry == "none" else _result_geo_bbox(con, result)
     finally:
         con.close()

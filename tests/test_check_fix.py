@@ -1,11 +1,5 @@
 """Tests for check --fix functionality.
-
-Every test that produces a file also hands it to
-:func:`tests.fix_output_oracle.assert_fix_output_is_sound` (WP-1 of #1018). The
-per-fix assertion -- "the compression is ZSTD now", "there is a bbox column now"
--- only proves the fix did the one thing it advertises; the oracle proves it did
-not break anything else on the way, which is the promise ``--fix`` actually
-makes.
+Every produced file also goes through :func:`tests.fix_output_oracle.assert_fix_output_is_sound`.
 """
 
 import os
@@ -158,11 +152,7 @@ class TestCheckFixRowGroups:
     """Tests for check row-group --fix command."""
 
     def test_fix_row_groups_single_large_group(self, places_test_file, temp_output_dir):
-        """Test that small files with single row group are considered optimal.
-
-        Small files (<64 MB) with a single row group don't need row group optimization,
-        so the fix rewrites nothing: --fix-output gets a verbatim copy (#1252).
-        """
+        """A file under 64 MB with one row group is optimal: --fix-output gets a verbatim copy."""
         # Create file with single row group
         poor_file = os.path.join(temp_output_dir, "poor_groups.parquet")
         table = pq.read_table(places_test_file)
@@ -216,9 +206,8 @@ class TestCheckFixSpatial:
         )
 
         assert result.exit_code == 0
-        # The places fixture has one row group, under the footer check's
-        # eight, so the verdict is withheld — which is not "already ordered", so the requested fix
-        # still sorts into the named output (#755, #1098).
+        # With one group the verdict is withheld, which is not "already ordered": the requested
+        # fix still sorts into the named output.
         assert "Spatial ordering not judged" in result.output
         assert "No fix needed" not in result.output, "a withheld verdict is not a pass"
         assert "Applying Hilbert spatial ordering" in result.output
@@ -263,9 +252,8 @@ class TestCheckFixAll:
 
         bbox_result = check_metadata_and_bbox(fixed_file, verbose=False, return_results=True)
         assert bbox_result["has_bbox_column"] is True
-        # `check all` names the output version from its own checks, so a 1.0
-        # input is repaired as 1.0 rather than upgraded behind the user -- and
-        # 1.0 has no `covering` key to carry.
+        # `check all` repairs a 1.0 input as 1.0 rather than upgrading it, and 1.0 has no `covering`
+        # key to carry.
         assert_places_output_is_sound(fixed_file, version="1.0", covering=False)
 
     def test_fix_all_with_backup(self, places_test_file, temp_output_dir):

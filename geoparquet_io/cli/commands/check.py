@@ -1,19 +1,5 @@
 """``gpio check`` - check GeoParquet files for best practices.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(check)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-
-``MultiFileCheckRunner`` below is the group's own progress/summary helper. It is
-used by exactly this group, so it lives here rather than in ``cli/_shared.py``.
-
-Exit codes are one contract across the group (#1241): a failure exits 1, a
-warning exits 0 unless ``--strict``, and an input that matches no files exits 1
-(#1091). A check that could not run is a failure (#624). Severity -- per result
-and per issue, including "could not run" -- is stated by the core checks and
-read through :mod:`geoparquet_io.core.check_verdict`; the runner keeps each
-file's verdict and :meth:`MultiFileCheckRunner.finish` settles the exit code,
-so no subcommand decides it on its own.
+Exits 1 on a failure, a check that could not run or no matching file; on a warning if --strict.
 """
 
 import os
@@ -112,10 +98,7 @@ _CHECK_GLYPHS = {
 
 def exit_for_verdict(verdict: Verdict, *, strict: bool) -> None:
     """Exit with the code :func:`~geoparquet_io.core.check_verdict.exit_code` gives.
-
-    A failure has already been reported by the check that found it; a warning
-    that exits 1 only because of ``--strict`` says so on stderr, since nothing
-    on stdout looks like a reason to stop.
+    A warning that exits 1 only because of ``--strict`` says so on stderr.
     """
     code = exit_code(verdict, strict=strict)
     if not code:
@@ -132,9 +115,7 @@ def quiet_recheck(check_func: Callable[..., dict], *args, **kwargs) -> Callable[
 
 class _VerifyCapture:
     """The two checks ``check all --fix`` re-runs on its output, keeping their results.
-
-    ``verify_fixes`` already re-reads the fixed file; judging it from those
-    results plus the spec spares a third read of the same bytes.
+    This spares a third read of the fixed file.
     """
 
     def __init__(self) -> None:
@@ -228,9 +209,7 @@ class MultiFileCheckRunner:
 
     def _record_issue(self, file_path: str, verdict: Verdict, message: str, *, always=False):
         """Record an issue and print it if under the limit, labelled by its own verdict.
-
-        ``always`` prints it whatever the limit and ``--verbose``: a check that
-        could not run has no detailed output of its own to say so.
+        ``always`` prints it whatever the limit and ``--verbose``, for a check that could not run.
         """
         level = "error" if verdict is Verdict.FAILURE else "warning"
         self.issues.append((file_path, level, message))
@@ -252,19 +231,14 @@ class MultiFileCheckRunner:
             click.echo(click.style(f"{'=' * 60}", fg="bright_black"))
 
     def record_result(self, file_path: str, result: dict):
-        """Record the result of checking a file; its verdict settles the exit code.
-
-        The verdict is the result's own (:func:`result_verdict`): a check that
-        could not run says so itself. Each issue is printed at its own level.
-        """
+        """Record the result of checking a file; its own verdict settles the exit code."""
         verdict = result_verdict(result)
         self.verdicts[file_path] = verdict
         could_not = result.get(COULD_NOT_RUN_KEY) or []
         if could_not:
             self.check_errors.append((file_path, "; ".join(could_not)))
         if verdict is Verdict.PASS:
-            # A withheld spatial verdict found no failure, but claiming a pass
-            # the check never gave misled every multi-file summary (#774).
+            # A withheld verdict found no failure, but the check never gave a pass either.
             if spatial_verdict_withheld(result):
                 self.not_judged += 1
             else:
@@ -288,10 +262,7 @@ class MultiFileCheckRunner:
 
     def recheck(self, file_path: str, output_path: str, check: Callable[[str], dict]) -> None:
         """Judge a fixed file by what ``--fix`` wrote, replacing its earlier verdict.
-
-        A check that could not run on the input stays a failure (#624): the fix
-        cannot vouch for a check that never ran. A re-check that cannot run is
-        a failure too.
+        A check that could not run, on the input or on the output, stays a failure.
         """
         result = self._attempt(partial(check, output_path), "Re-check", gate=True)
         for line in (result.get(COULD_NOT_RUN_KEY) or []) if is_could_not_run(result) else []:
@@ -304,10 +275,7 @@ class MultiFileCheckRunner:
         self, file_path: str, applied: tuple[str, str | None], success: str, action: str
     ) -> None:
         """What ``--fix`` wrote, judged by its re-check -- never "success" for a file that fails.
-
-        A fix can repair one thing and leave another: ``check bbox --fix`` adds
-        a missing covering but cannot recompute wrong values. Then it says what
-        it did, that the file still fails, each failure, and the repair to run.
+        A file that still fails gets each failure and the repair to run.
         """
         output_path, backup_path = applied
         still_fails = self.verdicts.get(file_path) is Verdict.FAILURE
@@ -351,13 +319,7 @@ class MultiFileCheckRunner:
 
     def _guard(self, file_path: str, call: Callable[[], T], stage: str) -> T | None:
         """Run one per-file fix step; in a multi-file run a failure is recorded, not fatal.
-
-        A single-file run keeps its old shape -- the exception propagates with
-        its message. Click's own exceptions always propagate: a declined
-        prompt or a bad parameter is a verdict on the invocation, not on this
-        file. So does an interrupt: DuckDB raises Ctrl-C as an
-        ``InterruptException`` or a plain ``RuntimeError``, and treating that as "this file failed, next"
-        would keep rewriting files after the user asked it to stop.
+        Click exceptions and interrupts always propagate, so Ctrl-C stops the rewriting.
         """
         try:
             return call()
@@ -384,12 +346,7 @@ class MultiFileCheckRunner:
         self, file_path: str, check_call: Callable[[], dict], stage: str = "Check"
     ) -> dict | None:
         """The check stage for one file, or None when it gave no result to act on.
-
-        A file that is not GeoParquet at all fails here, before any check or
-        fix runs on it: every ``check`` subcommand answers that the same way.
-        So does a check that could not run -- one that raised, in a single-file
-        run as in a multi-file one, or one whose result says so -- recorded as
-        the failure it is rather than a traceback.
+        A non-GeoParquet file or a check that could not run is a recorded failure, not a traceback.
         """
         refused = not_geoparquet_result(file_path)
         if refused is not None:
@@ -403,23 +360,13 @@ class MultiFileCheckRunner:
 
     def run_stage(self, file_path: str, call: Callable[[], T], stage: str) -> T | dict:
         """One check of several on a file: its result, or why it could not run.
-
-        ``check all`` is a report, so one check that dies must not take the
-        others with it (#1082). A check that raises comes back as
-        :func:`~geoparquet_io.core.check_verdict.could_not_run`'s failure, and
-        is printed with the file's other issues.
+        A check that raises becomes a failure, so the other checks still run.
         """
         return self._attempt(call, stage)
 
     def _attempt(self, call: Callable[[], T], stage: str, *, gate: bool = False) -> T | dict:
         """``call()``, or a could-not-run failure naming ``stage`` when it raises.
-
-        Click exceptions and interrupts propagate, as in :meth:`_guard`. So,
-        for a ``gate`` stage in a single-file run, does an error the CLI's
-        boundary renders itself -- gpio's own errors and the DuckDB failures an
-        input file causes get their ``Error:`` line there, and ``--verbose``
-        its traceback (#983). Anything else is this check not running: never a
-        traceback, and under ``--verbose`` the traceback is still printed.
+        Click exceptions and interrupts propagate, and so do known errors of a single-file ``gate``.
         """
         try:
             return call()
@@ -438,12 +385,7 @@ class MultiFileCheckRunner:
 
     def _raise_if_interrupt(self, error: Exception) -> None:
         """Turn ``error`` into ``KeyboardInterrupt`` when it is Ctrl-C.
-
-        DuckDB reports a SIGINT as ``InterruptException`` or as a plain
-        ``RuntimeError("Query interrupted")``. Either one means stop, never
-        "this check failed, carry on and --fix the file". Raised as
-        ``KeyboardInterrupt``, Click ends the run with "Aborted!" instead of a
-        traceback.
+        DuckDB reports one as ``InterruptException`` or ``RuntimeError("Query interrupted")``.
         """
         if is_interrupt(error):
             self._on_interrupt()
@@ -465,11 +407,7 @@ class MultiFileCheckRunner:
 
     def no_fix(self, file_path: str, result: dict, already_fine: str, *, show: bool) -> None:
         """``--fix`` had nothing to apply: say why, and still write ``--fix-output``.
-
-        "No fix needed" only for a file that passed; a warning or failure that
-        no fix covers says so, with the check's own hint. A pipeline that names
-        ``--fix-output`` expects that file, so a file with nothing to repair is
-        copied there -- unless it failed, which no copy makes usable.
+        A file that failed is not copied there, since no copy makes it usable.
         """
         verdict = self.verdicts.get(file_path, result_verdict(result))
         if show:
@@ -489,11 +427,8 @@ class MultiFileCheckRunner:
             click.echo(f"Nothing to fix; copied to {output}")
 
     def apply_fix(self, file_path: str, fix_call: Callable[[], tuple[str, str | None] | None]):
-        """Run one file's fix, recording it -- or its failure -- and carrying on (#1041).
-
-        Returns ``(output_path, backup_path)`` for a file that was rewritten,
-        None when it needed nothing or could not be fixed; the exit code is
-        settled at the end by :meth:`raise_if_any_fix_failed`.
+        """Run one file's fix, recording it -- or its failure -- and carrying on.
+        Returns ``(output_path, backup_path)``, or None when nothing was rewritten.
         """
         outcome = self._guard(file_path, fix_call, "Fix")
         if outcome is None:
@@ -503,9 +438,7 @@ class MultiFileCheckRunner:
 
     def fix_file(self, file_path: str, fix_func, *, verbose: bool, recheck: Callable[[str], dict]):
         """Fix one file with this run's ``--fix-output``/``--no-backup``/``--overwrite``.
-
-        ``recheck`` re-runs the check on the written file, so a repaired
-        failure exits 0 and a repair that left something behind does not.
+        ``recheck`` re-runs the check on the written file, and that settles the exit code.
         """
         outcome = self.apply_fix(
             file_path,
@@ -538,16 +471,8 @@ class MultiFileCheckRunner:
         raise click.exceptions.Exit(1)
 
     def _print_fix_summary(self):
-        """List what ``--fix`` rewrote.
-
-        In multi-file mode the per-file "Optimized file:" lines are suppressed,
-        so a run that rewrote every file in a partition in place used to end on
-        a summary that mentioned only the checks. Naming the files is the
-        minimum a mass in-place rewrite owes the user.
-
-        Every one of them, not the first ``max_issues_shown``: an issue list is
-        a sample of a diagnosis the user can re-run for, while this list is the
-        only record of which of their files were overwritten (#1041).
+        """List every file ``--fix`` rewrote, not only the first ``max_issues_shown``.
+        In a multi-file run this list is the only record of what was overwritten.
         """
         if not self.fixed:
             return
@@ -624,13 +549,8 @@ def _copy_to_fix_output(file_path: str, output: str, overwrite: bool) -> str:
 
 
 def refuse_shared_fix_output(files_to_check: list[str], fix: bool, fix_output: str | None) -> None:
-    """Refuse a ``--fix-output`` that cannot hold one output per input.
-
-    A single file path for several inputs, or a directory in which two inputs
-    would land on one name (``k=1/part-0.parquet`` and ``k=2/part-0.parquet``),
-    writes every repair to the same place in turn and keeps the last. Both are
-    a :class:`click.UsageError` (exit 2) before the first file is checked, so
-    nothing has been rewritten when it is refused.
+    """Refuse a ``--fix-output`` that cannot hold one output per input, before any file is checked.
+    That is one file path for several inputs, or a directory where two inputs share a name.
     """
     if not (fix and fix_output) or len(files_to_check) <= 1:
         return
@@ -661,11 +581,8 @@ def refuse_shared_fix_output(files_to_check: list[str], fix: bool, fix_output: s
 
 
 def refuse_no_parquet_match(path: str) -> None:
-    """Exit 1 for a local glob or directory that holds no parquet files (#1091).
-
-    For the subcommands that take one file (``check spec``): the runner ones
-    refuse an empty match in :func:`begin_check_run`. A plain path is left to
-    the check, which reports a file it cannot read.
+    """Exit 1 for a local glob or directory that holds no parquet files.
+    For subcommands that take one file; a plain path is left to the check.
     """
     from geoparquet_io.core.file_utils import is_partition_path
     from geoparquet_io.core.partition.reader import select_files_to_check
@@ -697,17 +614,7 @@ def begin_check_run(
     strict: bool = False,
 ) -> MultiFileCheckRunner:
     """Resolve the input to files and build the runner every ``check`` command shares.
-
-    The repair selection arrives whole, as the one ``CheckOptions`` the command
-    was handed (#1436); only the three CLI-only facts -- which files of a
-    dataset to read, and how loud to be -- are still named one by one, because
-    they are not check options (see ``core.check_options``).
-
-    An input that matched no parquet files -- a glob that resolves to nothing,
-    an empty directory -- is an error (exit 1), with or without ``--fix``: a
-    script fixing ``"data/*.parquet"`` against a mistyped path must not be told
-    it succeeded (#1091). A ``--fix-output`` that cannot take one output per
-    input is refused here, before any file is checked.
+    No matching parquet file is an error (exit 1), and so is an unusable ``--fix-output``.
     """
     from geoparquet_io.core.partition.reader import select_files_to_check
 
@@ -752,15 +659,7 @@ def run_single_stage_check(
     fixed_line: str,
     fixed_action: str,
 ) -> None:
-    """Run one check over the run's files, and ``--fix`` each file that offers a repair.
-
-    ``check compression`` and ``check row-group`` are the same loop -- run one
-    check, record its verdict, and if ``--fix`` was asked and the check offers a
-    repair, apply it and report what was rewritten. They each carried their own
-    copy of it, which the duplicate-pair guard caught once the option
-    boilerplate above them was shared (#1436); the four lines of text they
-    differ by are arguments now.
-    """
+    """Run one check over the run's files, and ``--fix`` each file that offers a repair."""
     kwargs = check_kwargs or {}
     for file_path in runner.files:
         runner.start_file(file_path)
@@ -1050,11 +949,7 @@ def _spatial_with_pushdown(file_path, random_sample_size, limit_rows, verbose, *
 
 def _echo_spatial_order(result: dict) -> None:
     """One verdict line, led by the absolute cost where the footer judged.
-
-    A withheld verdict prints its reason and the statistics, never a check
-    mark. The sampling fallback never judges: it names its method and reports
-    the distance ratio as a statistic, because it measures consecutive-feature
-    distance, not row-group pruning.
+    A withheld verdict prints its reason and the statistics, never a check mark.
     """
     ratio = result.get("ratio")
     if ratio is None and "judged" not in result:
@@ -1082,9 +977,7 @@ def _echo_spatial_order(result: dict) -> None:
 
 def _echo_withheld_spatial_order(result: dict, cost: str, efficiency_text: str) -> None:
     """The reason a spatial verdict was withheld, then the statistics it rests on.
-
-    Information, not a warning: the check found no failure, it only declines
-    to certify one way or the other.
+    This is information, not a warning.
     """
     for line in result.get("warnings") or ["Spatial ordering not judged"]:
         click.echo(click.style(f"ℹ️  {line}", fg="cyan"))
@@ -1400,8 +1293,8 @@ def check_bbox_cmd(
 
             if check.fix:
                 if not result.get("fix_available", False):
-                    # Not "optimal" unless it passed: `--fix` declines a covering
-                    # whose repair rewrites the column, not the metadata (#1035).
+                    # Not "optimal" unless it passed: `--fix` declines a covering whose repair
+                    # rewrites the column, not the metadata.
                     runner.no_fix(file_path, result, "bbox is optimal!", show=show_output)
                     continue
 

@@ -1,8 +1,4 @@
-"""Core inspect functionality for GeoParquet files.
-
-This module contains the business logic for inspecting GeoParquet files,
-including summary, preview (head/tail), statistics, and metadata operations.
-"""
+"""Core inspect functionality for GeoParquet files."""
 
 from geoparquet_io.core.duckdb_metadata import get_compression_stats, get_usable_columns
 from geoparquet_io.core.duckdb_utils import (
@@ -37,15 +33,7 @@ from geoparquet_io.core.remote import (
 
 
 def _build_columns_info(usable_columns: list[dict], primary_geom_col: str | None) -> list[dict]:
-    """Build columns info list with geometry flag.
-
-    Args:
-        usable_columns: List of column metadata dicts from get_usable_columns
-        primary_geom_col: Name of the primary geometry column
-
-    Returns:
-        List of column info dicts with name, type, and is_geometry flag
-    """
+    """Build a list of column info dicts with name, type and is_geometry flag."""
     return [
         {
             "name": col["name"],
@@ -64,15 +52,9 @@ def inspect_summary(
     check_all_files: bool = False,
     profile: str | None = None,
 ) -> dict:
-    """Get summary information for a GeoParquet file.
+    """Get a file's file_info, geo_info and columns_info.
 
-    Args:
-        parquet_file: Path to the parquet file or partition directory
-        check_all_files: For partitioned data, aggregate info from all files
-        profile: AWS profile name for S3 operations
-
-    Returns:
-        Dict with file_info, geo_info, columns_info, and optionally partition_summary
+    ``check_all_files`` adds a partition_summary aggregated over a partitioned dataset.
     """
 
     validate_profile_for_urls(profile, parquet_file)
@@ -87,8 +69,8 @@ def inspect_summary(
         partition_summary = extract_partition_summary(all_files, verbose=False)
         first_file = partition_info["first_file"]
 
-        # load_spatial=None: metadata-only connection, spatial only where
-        # DuckDB's core lacks GEOMETRY (#1353).
+        # load_spatial=None: metadata-only connection, spatial only where DuckDB's core lacks
+        # GEOMETRY.
         con = get_duckdb_connection(load_spatial=None, load_httpfs=needs_httpfs(first_file))
         try:
             geo_info = extract_geo_info(first_file, con=con)
@@ -114,8 +96,8 @@ def inspect_summary(
             "Use --check-all to aggregate all files."
         )
 
-    # load_spatial=None: metadata-only connection, spatial only where DuckDB's
-    # core lacks GEOMETRY (#1353).
+    # load_spatial=None: metadata-only connection, spatial only where DuckDB's core lacks
+    # GEOMETRY.
     con = get_duckdb_connection(load_spatial=None, load_httpfs=needs_httpfs(file_to_inspect))
     try:
         file_info = extract_file_info(file_to_inspect, con=con)
@@ -140,16 +122,7 @@ def format_summary_output(
     json_output: bool = False,
     markdown_output: bool = False,
 ) -> str | None:
-    """Format summary result for output.
-
-    Args:
-        result: Dict from inspect_summary
-        json_output: Output as JSON
-        markdown_output: Output as Markdown
-
-    Returns:
-        Formatted string for json/markdown, or None for terminal (prints directly)
-    """
+    """Return the summary as JSON or Markdown, or print it to the terminal and return None."""
     if result.get("is_partition") and "partition_summary" in result:
         if json_output:
             return format_partition_json_output(
@@ -187,17 +160,7 @@ def inspect_preview(
     mode: str = "head",
     profile: str | None = None,
 ) -> dict:
-    """Get preview data (head or tail) for a GeoParquet file.
-
-    Args:
-        parquet_file: Path to the parquet file
-        count: Number of rows to preview
-        mode: "head" or "tail"
-        profile: AWS profile name for S3 operations
-
-    Returns:
-        Dict with file_info, geo_info, columns_info, preview_table, preview_mode
-    """
+    """Get preview data for a GeoParquet file; ``mode`` is "head" or "tail"."""
 
     validate_profile_for_urls(profile, parquet_file)
 
@@ -209,8 +172,8 @@ def inspect_preview(
         file_to_inspect = partition_info["first_file"]
         partition_notice = f"Previewing first file (of {partition_info['file_count']} total)."
 
-    # load_spatial=None: metadata-only connection, spatial only where DuckDB's
-    # core lacks GEOMETRY (#1353).
+    # load_spatial=None: metadata-only connection, spatial only where DuckDB's core lacks
+    # GEOMETRY.
     con = get_duckdb_connection(load_spatial=None, load_httpfs=needs_httpfs(file_to_inspect))
     try:
         file_info = extract_file_info(file_to_inspect, con=con)
@@ -243,17 +206,9 @@ def format_preview_output(
     max_columns: int | None = None,
     no_truncate: bool = False,
 ) -> str | None:
-    """Format preview result for output.
+    """Return the preview as JSON or Markdown, or print it to the terminal and return None.
 
-    Args:
-        result: Dict from inspect_preview
-        json_output: Output as JSON
-        markdown_output: Output as Markdown
-        max_columns: Maximum number of columns to display (terminal only)
-        no_truncate: Show all columns and full values (terminal only)
-
-    Returns:
-        Formatted string for json/markdown, or None for terminal (prints directly)
+    ``max_columns`` and ``no_truncate`` apply to the terminal only.
     """
     if json_output:
         return format_json_output(
@@ -291,15 +246,7 @@ def inspect_stats(
     parquet_file: str,
     profile: str | None = None,
 ) -> dict:
-    """Get column statistics for a GeoParquet file.
-
-    Args:
-        parquet_file: Path to the parquet file
-        profile: AWS profile name for S3 operations
-
-    Returns:
-        Dict with file_info, geo_info, columns_info, statistics
-    """
+    """Get a file's file_info, geo_info, columns_info and column statistics."""
 
     validate_profile_for_urls(profile, parquet_file)
 
@@ -313,8 +260,8 @@ def inspect_stats(
             f"Showing stats for first file (of {partition_info['file_count']} total)."
         )
 
-    # load_spatial=None: metadata-only connection, spatial only where DuckDB's
-    # core lacks GEOMETRY (#1353).
+    # load_spatial=None: metadata-only connection, spatial only where DuckDB's core lacks
+    # GEOMETRY.
     con = get_duckdb_connection(load_spatial=None, load_httpfs=needs_httpfs(file_to_inspect))
     try:
         file_info = extract_file_info(file_to_inspect, con=con)
@@ -344,16 +291,7 @@ def format_stats_output(
     json_output: bool = False,
     markdown_output: bool = False,
 ) -> str | None:
-    """Format stats result for output.
-
-    Args:
-        result: Dict from inspect_stats
-        json_output: Output as JSON
-        markdown_output: Output as Markdown
-
-    Returns:
-        Formatted string for json/markdown, or None for terminal (prints directly)
-    """
+    """Return the stats as JSON or Markdown, or print them to the terminal and return None."""
     compression_stats = result.get("compression_stats")
 
     if json_output:
@@ -399,14 +337,7 @@ def display_metadata(
 ) -> None:
     """Display metadata for a GeoParquet file.
 
-    Args:
-        parquet_file: Path to the parquet file
-        parquet: Show only Parquet file metadata
-        geoparquet: Show only GeoParquet 'geo' metadata
-        parquet_geo: Show only Parquet geospatial metadata
-        row_groups: Number of row groups to display (None = 1 for metadata, all for --geo-stats)
-        json_output: Output as JSON
-        geo_stats: Show per-row-group geo_bbox statistics
+    ``row_groups=None`` shows one row group, or all of them with ``geo_stats``.
     """
 
     if geo_stats:

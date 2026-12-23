@@ -45,11 +45,7 @@ def _has_glob_characters(text: str) -> bool:
 def has_glob_pattern(path: str) -> bool:
     """Whether *path* is a glob pattern rather than the name of one file.
 
-    A local path that exists as a regular file names that file, whatever
-    characters it holds: ``[`` is legal in file names and common in names
-    decoded from Shift_JIS ZIPs, and such a file is not a dataset (#1243).
-    Remote URLs are classified by their characters alone; gpio does not stat
-    an object store to ask.
+    An existing local file is never a glob, even with ``[`` in its name. URLs are judged by text.
     """
     if not _has_glob_characters(path):
         return False
@@ -59,9 +55,7 @@ def has_glob_pattern(path: str) -> bool:
 def http_url_path(path: str) -> str:
     """The part of *path* that names the object: an http(s) URL's path, any other *path* whole.
 
-    An http URL's authority (an IPv6 ``[::1]``), query and fragment are neither a
-    glob nor a hive key. For an object store DuckDB reads ``?`` as a glob wildcard,
-    so its URL is scanned as written, as is a malformed http URL (``http://[bad/x``).
+    An object-store URL stays whole because DuckDB reads ``?`` in it as a glob wildcard.
     """
     if not is_http_url(path):
         return path
@@ -119,13 +113,9 @@ def resolve_partition_path(path: str, hive_partitioning: bool | None = None) -> 
 
 
 def _remote_glob_matches(pattern: str) -> list[str]:
-    """Every object a remote glob matches, as DuckDB's ``glob()`` lists it.
+    """Every object a remote glob matches, sorted, without dot-named objects.
 
-    The one remote listing (#1367 T2e): the first-file read, the all-files read,
-    a partition's info and the GeoJSON footer sweep all come here. Sorted, and
-    dot-named objects skipped as a local glob skips them. Without it a "first
-    file" read of ``s3://b/part-*.parquet`` handed DuckDB the whole pattern,
-    which read every matched footer and merged row groups across files (#1332).
+    Never hand DuckDB the whole pattern for a "first file" read: it reads every matched footer.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection_for_s3
 
@@ -140,9 +130,7 @@ def _remote_glob_matches(pattern: str) -> list[str]:
 def glob_matches(pattern: str) -> list[str]:
     """Every path a glob *pattern* matches, sorted, whatever its suffix.
 
-    Local patterns go to :mod:`glob` (``**`` recursive); an object-store
-    pattern is listed once by :func:`_remote_glob_matches`. An HTTP(S) URL
-    cannot be listed and comes back as given.
+    An HTTP(S) URL cannot be listed and comes back as given.
     """
     if is_remote_url(pattern):
         return _remote_glob_matches(pattern) if needs_httpfs(pattern) else [pattern]
@@ -154,11 +142,9 @@ def _parquet_glob_matches(pattern: str) -> list[str]:
 
 
 def get_first_parquet_file(partition_path: str) -> str | None:
-    """The one file a metadata read of *partition_path* should open.
+    """The first ``.parquet`` file of a directory or glob, local or in an object store.
 
-    A directory or a glob resolves to its first ``.parquet`` file, local or
-    in an object store (``s3``, ``gcs``, ``azure``). An HTTP(S) URL cannot be
-    listed and is returned as given, as is any other single path.
+    An HTTP(S) URL cannot be listed and is returned as given, as is any other single path.
     """
     if is_remote_url(partition_path):
         if has_glob_pattern(partition_path) and needs_httpfs(partition_path):
@@ -177,10 +163,7 @@ def get_first_parquet_file(partition_path: str) -> str | None:
 def get_all_parquet_files(partition_path: str, *, recursive: bool = True) -> list[str]:
     """Every ``.parquet`` file under a directory or matched by a glob, sorted.
 
-    The one listing rule (#1367 HANDOFFS row 74): dotfiles and dot-directories
-    are not data. An object-store glob is listed (:func:`glob_matches`); any
-    other remote URL cannot be listed and is returned as given.
-    ``recursive=False`` lists a directory's own files only.
+    Skips dotfiles and dot-directories. A remote URL that is not a glob is returned as given.
     """
     if is_remote_url(partition_path):
         if has_glob_pattern(partition_path) and needs_httpfs(partition_path):
@@ -188,9 +171,8 @@ def get_all_parquet_files(partition_path: str, *, recursive: bool = True) -> lis
         return [partition_path]
 
     if os.path.isdir(partition_path):
-        # Dotfiles and dot-directories are skipped, as the glob branch below
-        # already does: macOS AppleDouble `._x.parquet` sidecars and an
-        # orphaned `.gpio-stage-*` staging directory are not data.
+        # Skip dotfiles and dot-directories: macOS `._x.parquet` sidecars and an orphaned
+        # `.gpio-stage-*` staging directory are not data.
         parquet_files = []
         for root, dirs, files in os.walk(partition_path):
             dirs[:] = [d for d in dirs if not d.startswith(".")] if recursive else []
@@ -241,10 +223,7 @@ def validate_parquet_extension(output_file: str, any_extension: bool = False) ->
 def _match_path_segments(pattern: tuple[str, ...], path: tuple[str, ...]) -> bool:
     """True when ``path``'s segments satisfy glob ``pattern``'s segments.
 
-    Segment-aware on purpose: :func:`fnmatch.fnmatch` on whole paths lets a
-    single ``*`` swallow separators, which would call ``parts/sub/out.parquet``
-    a match for ``parts/*.parquet`` -- a pattern DuckDB does not read
-    recursively. Only ``**`` spans segments, and it spans zero or more.
+    Not :func:`fnmatch.fnmatch`, whose ``*`` spans separators. Only ``**`` may, as in DuckDB.
     """
     if not pattern:
         return not path
@@ -259,10 +238,7 @@ def _match_path_segments(pattern: tuple[str, ...], path: tuple[str, ...]) -> boo
 def _absolute_glob_segments(pattern: str) -> tuple[str, ...]:
     """Absolute segments of a glob, its magic-free prefix symlink-resolved.
 
-    Only the leading directories can be resolved: ``Path.resolve()`` on a
-    pattern would treat ``*`` as a literal directory name, and the answer has
-    to be comparable with a resolved output path (``/var`` vs ``/private/var``
-    on macOS is exactly this trap).
+    Resolving the whole pattern would treat ``*`` as a literal directory name.
     """
     parts = PurePath(pattern).parts
     first_magic = next((i for i, p in enumerate(parts) if _has_glob_characters(p)), len(parts))
@@ -278,31 +254,9 @@ def _output_is_read_as_input(input_path: str, output_path: str) -> bool:
 
 
 def guard_output_not_read_as_input(input_path: str | None, output_path: str | None) -> None:
-    """Refuse an output the *next* run would read back as part of its input.
+    """Refuse an output inside a directory or glob input, even if it does not exist yet.
 
-    A directory or glob input is re-expanded on every run, so an output written
-    inside it joins the dataset. The second run then reads its own first output
-    back and every row it holds is counted twice -- exit 0, no warning, and the
-    counts merely grow (#867). ``--overwrite`` is no defence either: the stale
-    output is read before it is replaced.
-
-    Nothing downstream can notice, because the read genuinely succeeds. So the
-    write is refused up front, before the first run creates the file that
-    poisons the dataset -- which is why this runs whether or not the output
-    already exists.
-
-    Single-file inputs are not this guard's business: they name exactly one
-    file, and :func:`handle_output_overwrite`'s equality check already covers
-    writing over it. Remote paths are skipped -- gpio does not enumerate them
-    here, so there is nothing local to compare.
-
-    Args:
-        input_path: The RAW input path the user gave (file, directory or glob)
-        output_path: The output path the command is about to write
-
-    Raises:
-        GeoParquetError: When the output lies inside the input directory, or
-            matches the input glob.
+    The next run would read it back as input and silently count its rows twice.
     """
 
     if not input_path or not output_path or "-" in (input_path, output_path):
@@ -322,19 +276,9 @@ def guard_output_not_read_as_input(input_path: str | None, output_path: str | No
 
 
 def is_same_file_path(first: str | None, second: str | None) -> bool:
-    """Whether two paths name one file.
+    """Whether two paths name one file, through relative spellings and symlinks.
 
-    ``./a.parquet``, ``a.parquet``, an absolute spelling of either and a symlink
-    alias are all the same file, and every caller that decides "am I about to
-    write back over my own input?" has to agree on that. Comparing the raw
-    strings instead is what let an aliased ``--fix-output`` slip past a caller's
-    in-place branch and then get refused by this module's ``resolve()``-based
-    guard -- reproducing the very failure the in-place path exists to avoid
-    (#941, #959).
-
-    Remote URLs are compared under their store spelling (``canonical_store_url``,
-    the one ``copy_file`` writes through), so ``s3a://b/k`` is ``s3://b/k``;
-    there is no local filesystem to resolve them against.
+    Never compare raw strings for this. Remote URLs compare under ``canonical_store_url``.
     """
     if not first or not second:
         return False
@@ -345,25 +289,20 @@ def is_same_file_path(first: str | None, second: str | None) -> bool:
         return canonical_store_url(first) == canonical_store_url(second)
     try:
         if os.path.exists(first) and os.path.exists(second):
-            # The inode is the truth once both exist: it also catches a
-            # case-only alias on macOS/Windows and a hard link, which
-            # ``resolve()`` reads as two files.
+            # Compare inodes once both exist: this also catches a case-only alias on macOS/Windows
+            # and a hard link, which ``resolve()`` reads as two files.
             return os.path.samefile(first, second)
         return Path(first).resolve() == Path(second).resolve()
     except (OSError, ValueError):
-        # ValueError is a Windows path shape -- a malformed drive spec or an
-        # embedded NUL. "I cannot tell" answers no: the callers use this to
-        # decide whether they are about to overwrite their own input, and the
-        # safe direction is to take the not-in-place branch.
+        # ValueError is a malformed Windows drive or an embedded NUL. When unsure answer no: the
+        # not-in-place branch is the safe one.
         return False
 
 
 def output_is_kept(output_path: str, overwrite: bool) -> bool:
     """Whether a re-run leaves an existing output in place instead of writing it.
 
-    The resume half of the overwrite policy, for the per-partition files a
-    partition run writes: an existing one is skipped, not refused, unless
-    *overwrite* is set.
+    For per-partition files, which are skipped, not refused, unless *overwrite* is set.
     """
     return not overwrite and os.path.exists(output_path)
 
@@ -389,34 +328,14 @@ def handle_output_overwrite(
     *,
     flag: str = "--overwrite",
 ) -> None:
-    """The one overwrite policy: what a command does about an output that exists.
+    """Refuse an output that exists (without *overwrite*), or that is or lies inside the input.
 
-    Every command calls this before it writes (#1367). An output inside, or
-    matched by, a directory or glob input is refused whether or not it exists
-    yet (:func:`guard_output_not_read_as_input`); an existing output that is
-    the input itself is refused; any other existing output is refused unless
-    *overwrite* is set. A remote output cannot be looked up; the one existing
-    remote output gpio knows of is the input itself, and replacing it in place
-    is refused unless *overwrite* is set (:func:`remote_in_place_error`).
-
-    Args:
-        output_path: The output the command is about to write
-        overwrite: The caller's overwrite switch
-        input_path: The RAW input, when the command has one
-        flag: How the caller spells the switch, for the refusal's hint
-            (``--force`` for the tile and overview commands, ``overwrite=True``
-            for the Python API)
-
-    Existing outputs remain in place until the writer replaces them on success.
-
-    Raises:
-        GeoParquetError: When the output may not be written.
+    Every command calls this before it writes. It never deletes; a remote output is not looked up.
     """
     if not output_path:
         return
 
-    # Before the existence check: on the FIRST run the offending file does not
-    # exist yet, and creating it is what breaks every later run (#867).
+    # Before the existence check: on the FIRST run the offending file does not exist yet.
     guard_output_not_read_as_input(input_path, output_path)
 
     if is_remote_url(output_path):
@@ -436,28 +355,9 @@ def handle_output_overwrite(
 
 
 def guard_input_not_inside_output_dir(input_path: str | None, output_dir: str | None) -> None:
-    """Refuse an input that lives inside a DIRECTORY output about to be replaced.
+    """Refuse an input inside a DIRECTORY output that is about to be replaced.
 
-    The mirror of :func:`guard_output_not_read_as_input`, for a writer whose
-    output is a whole tree it owns and replaces wholesale
-    (:func:`replacing_output_dir`). :func:`handle_output_overwrite`'s
-    equality check only catches an input that *is* the output; an input
-    *inside* it passes, and moving that directory out of the way then takes
-    the writer's own source with it -- so the write fails and both the input
-    and the output are gone. A single rmtree destroying the only copy of the
-    data is the worst outcome either of these guards exists to prevent, so
-    it is refused up front rather than detected afterwards.
-
-    A glob input is checked as written as well as expanded: every file the
-    pattern can match lies under the pattern's own literal parents, which
-    catches it even when the glob currently matches nothing.
-
-    Args:
-        input_path: The RAW input path the user gave (file, directory or glob)
-        output_dir: The directory output the command is about to replace
-
-    Raises:
-        GeoParquetError: When the input lies inside (or is) the output directory.
+    Moving that directory aside would take the source with it and lose both input and output.
     """
     if not input_path or not output_dir or "-" in (input_path, output_dir):
         return
@@ -482,43 +382,9 @@ def guard_input_not_inside_output_dir(input_path: str | None, output_dir: str | 
 
 @contextlib.contextmanager
 def replacing_output_dir(output_path: str, overwrite: bool) -> Iterator[None]:
-    """Clear a directory output for a writer with no resume, keeping the old tree until success.
+    """Clear a directory output for its writer; the old tree is restored if the block raises.
 
-    :func:`handle_output_overwrite` only validates *permission* to
-    overwrite -- it is file-only and never deletes anything; a single-file
-    output is instead replaced by the writer itself, typically through
-    :func:`atomic_write`. A directory-shaped external writer that owns its
-    own tree and has no append or in-place-replace mode (DuckDB's Iceberg
-    COPY is the first caller) needs its target cleared first, or a second
-    write leaves two generations' worth of files behind with only the
-    newest named by whatever manifest the writer re-emits.
-
-    So the existing tree is *moved* into a fresh ``.gpio-stage-*`` directory
-    beside it -- the same filesystem, so it is one rename -- and only
-    deleted once the block has succeeded. If the block raises (a
-    ``KeyboardInterrupt`` included), whatever the writer managed to create
-    is removed and the previous tree is renamed back, so an output that
-    could not be replaced is left exactly as it was: the contract
-    :func:`handle_output_overwrite` documents ("Existing outputs remain in
-    place until the writer replaces them on success"). Only the block's own
-    work is covered -- a caller doing something *after* it (rewriting the
-    written tree's internals, uploading it) is past the point where the
-    previous tree could be restored without discarding the new one, and owns
-    that step's own recovery.
-
-    Enter this only once every refusal the caller has already passed --
-    ``handle_output_overwrite`` itself, plus anything specific to the writer
-    (a version gate, a missing-geometry or non-planar-input refusal) -- so a
-    refusal never costs even the rename.
-
-    The staging directory is removed only once it is empty of that previous
-    tree: a restore that itself fails leaves the tree inside it and says
-    where, rather than taking the cleanup down with it. Deleting a stage that
-    still holds the only copy of an output is the one failure this function
-    must not have.
-
-    A remote ``output_path`` is left alone: gpio has no delete-tree
-    primitive for one.
+    Enter only after every refusal has passed. A remote ``output_path`` is left alone.
     """
     # Resolved, so `.name` is a real directory name: `'.'` or a trailing
     # slash would otherwise make the staged path the staging directory itself.
@@ -558,10 +424,7 @@ _UNLINK_WAITS = (0.1, 0.2, 0.3)
 def unlink_released_file(path: str | os.PathLike | None) -> None:
     """Delete a scratch file, waiting for Windows to release its handle.
 
-    The one scratch cleanup (#1367 concept 11): a missing file or ``None`` is
-    nothing to do. Windows refuses to unlink a file another handle still holds,
-    and a reader gpio just closed can keep it briefly. Three tries, then give
-    up quietly: this is cleanup of a temporary file, never a write path.
+    Gives up quietly after three tries. A missing file or ``None`` is nothing to do.
     """
     import time
 
@@ -613,9 +476,8 @@ def _spill_base_lock(base: str | os.PathLike):
     except ImportError:
         yield
         return
-    # Lock the base directory itself: a sidecar lock would outlive every spill
-    # and violate callers' scratch cleanup guarantees. This also works when
-    # the base is read-only (scanning it still must be best effort).
+    # Lock the base directory itself: a sidecar lock would outlive every spill. This also
+    # works when the base is read-only.
     descriptor = os.open(base, os.O_RDONLY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -626,11 +488,9 @@ def _spill_base_lock(base: str | os.PathLike):
 
 @contextlib.contextmanager
 def _staging_directory_owner(path: Path, *, wait: bool = True):
-    """Wait for ownership, coordinating directory creation with collectors.
+    """Hold ownership of a staging directory while coordinating with collectors.
 
-    Never wait while holding the base lock: the current owner may need it to
-    publish a stage. Reopen after contention because that owner can delete the
-    directory (and its marker) before releasing ownership. No-op on Windows.
+    Never wait while holding the base lock: the owner may need it to publish. No-op on Windows.
     """
     while True:
         try:
@@ -652,16 +512,13 @@ def _staging_directory_owner(path: Path, *, wait: bool = True):
 def _process_is_alive(pid: int) -> bool:
     """Whether ``pid`` is still running. Answers True whenever it cannot tell.
 
-    Only ever used to decide *not* to delete something, so the unsure answer has
-    to be "alive": a false "dead" would take a running sibling's scratch space
-    away mid-query, while a false "alive" merely leaves one more directory for
-    the next run (or the OS tmp reaper) to collect.
+    A false "dead" would delete a running sibling's scratch space mid-query.
     """
     try:
         import psutil
 
         return psutil.pid_exists(pid)
-    except Exception:  # psutil is optional on vendored hosts (#1330): unsure means alive
+    except Exception:  # psutil is optional on vendored hosts: unsure means alive
         return True
 
 
@@ -672,13 +529,9 @@ def sweep_orphaned_dirs(
     *,
     dry_run: bool = False,
 ) -> list[str]:
-    """Shared collector: enumerate under the base lock, hold ownership through deletion.
+    """Collect orphaned directories, taking the base lock before probing any marker.
 
-    A None PID means no process identity is available; on Windows these
-    directories have no concurrency protection.
-
-    Probing a marker before taking the base lock can steal it from a creator
-    between open() and flock(), leaving that live creator without protection.
+    Probing first can steal a marker from a live creator. Windows has no concurrency protection.
     """
     removed = []
     try:
@@ -714,8 +567,7 @@ def sweep_orphaned_dirs(
 def sweep_orphaned_staging_dirs(base_dir: Path, *, dry_run: bool = False) -> list[str]:
     """Collect stages older than a day, only while holding their ownership lock.
 
-    Reuse spill ownership across PID namespaces; age alone cannot protect a slow
-    live writer. Legacy stages without an owner identity are left untouched.
+    Age alone cannot protect a slow live writer. Stages without an owner identity are left.
     """
 
     def candidates() -> Iterator[tuple[str, int]]:
@@ -741,40 +593,9 @@ def atomic_write(
     mode_from: str | None = None,
     reclaim_staging: bool = False,
 ) -> Iterator[str]:
-    """The path a write goes to, moved over *destination* once the block succeeds.
+    """Yield a staged path, moved over *destination* only if the block succeeds.
 
-    The one staging rule for every gpio output written where a reader may be
-    looking (#1367 concept 11). The writer gets a path in a fresh
-    ``.gpio-stage-*`` directory beside the destination -- the same filesystem,
-    so publishing is one ``os.replace`` -- named after the destination's stem
-    plus *suffix*, so a writer that derives a layer name from the file sees the
-    output's. On success the staged file is moved over the destination; on any
-    failure, a ``KeyboardInterrupt`` included, the staging directory is removed
-    and the destination is exactly as it was (#1076). The original is never
-    unlinked or truncated first, and the move happens only after the block has
-    closed its writer and every reader it opened: Windows refuses to rename
-    over a path a handle holds open (#1032, #959). A block that writes nothing
-    publishes nothing.
-
-    A symlinked destination is written through: the link's target is the file
-    replaced, and the link stays a link (#1076). The published file takes the
-    destination's mode when it replaces one, else *mode_from*'s when given (a
-    footer patch's copy takes its input's), else the umask's -- never a temp
-    file's 0600. Replacing an existing file strictly advances its whole-second
-    modification time, so timestamp-validating readers see the new version.
-
-    *sidecar_suffixes* publishes a set of files that share the output's stem (a
-    Shapefile's ``.shp``/``.shx``/``.dbf``/``.prj``/...): every file the writer
-    leaves in the staging directory lands beside the output, and an old
-    ``<stem><suffix>`` for a listed suffix the new set lacks is removed, so a
-    stale ``.cpg`` cannot outlive an overwrite. A multi-file publish is atomic
-    per file, not as a set.
-
-    ``reclaim_staging`` opts cache writers into age-guarded orphan collection.
-    If the parent cannot be locked, the stage uses the legacy, uncollected name.
-
-    A remote destination is staged locally and uploaded after the block closes
-    its readers. The staging caller scopes credentials with ``uses_aws_profile``.
+    The block must close its writer and readers, or Windows refuses the rename. Follows symlinks.
     """
     if is_remote_url(str(destination)):
         from geoparquet_io.core.remote import upload_if_remote
@@ -840,10 +661,7 @@ def atomic_write(
 def scratch_path(suffix: str = ".parquet", *, prefix: str = "gpio_") -> str:
     """A fresh path in the temp directory for a scratch file that outlives a block.
 
-    For a copy whose lifetime crosses a function boundary -- returned to the
-    caller (stdin's spool), held by a strategy until its upload -- where
-    :func:`scratch_file` cannot own it. The file is not created; whoever holds
-    the path removes it with :func:`unlink_released_file`.
+    The file is not created; the holder must remove it with :func:`unlink_released_file`.
     """
     return os.path.join(tempfile.gettempdir(), f"{prefix}{uuid.uuid4().hex}{suffix}")
 
@@ -852,15 +670,9 @@ def scratch_path(suffix: str = ".parquet", *, prefix: str = "gpio_") -> str:
 def scratch_file(
     suffix: str = ".parquet", *, prefix: str = "gpio_", directory: str | None = None
 ) -> Iterator[str]:
-    """A path for a scratch file that is read back and never published.
+    """Yield a path in a private (0700) directory for a scratch file that is never published.
 
-    The one temp-naming rule for an intermediate copy (a pass between two
-    writes, a spooled input, an in-memory table a file-based call reads). The
-    path is in a fresh private directory (0700) under the temp directory, so
-    the copy of the user's data is no one else's to read, and the file is not
-    created -- the writer makes it. ``directory`` stages beside a final output
-    when the intermediate must stay on its volume. The directory and everything in it are
-    removed when the block exits, whatever the outcome.
+    The file is not created. The directory is removed when the block exits.
     """
     with scratch_dir(prefix=prefix, directory=directory) as scratch:
         yield str(Path(scratch) / f"scratch{suffix}")
@@ -881,15 +693,11 @@ def scratch_dir(*, prefix: str = "gpio_", directory: str | None = None) -> Itera
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-# copy_file resolves the s3, gcs and azure families to a configured object store
-# under remote.STORE_SCHEME_FOR_FAMILY, the spelling upload() reads too.
-# Anything else is refused by name, rather than dying inside a filesystem
-# library on a dependency gpio does not ship (#810). The abfs[s]:// and azure://
-# spellings are refused rather than mis-parsed as account-first (#864).
+# copy_file resolves only the s3, gcs and azure families to an object store. Any other
+# scheme, abfs[s]:// and azure:// included, is refused by name.
 
-# _setup_store_and_kwargs() folds this into the upload kwargs it returns alongside
-# the store. A streamed copy does not use those kwargs, so this only satisfies the
-# signature; obstore's own default is the same number.
+# Only satisfies _setup_store_and_kwargs()'s signature: a streamed copy does not use the
+# upload kwargs it returns.
 _COPY_CHUNK_CONCURRENCY = 12
 
 
@@ -923,19 +731,9 @@ def _check_copyable_scheme(param_name: str, url: str, writing: bool) -> None:
 
 
 def _copy_http_source(url: str, dest_path: str, dest_is_remote: bool) -> None:
-    """Stream an http(s) copy source with a plain GET of the URL exactly as given.
+    """Stream an http(s) copy source with one GET of the URL **verbatim**, query included.
 
-    The URL is requested **verbatim** -- query string included, nothing
-    re-encoded -- matching the contract of :func:`resolve_file_url` for reads:
-    a URL already is its percent-encoded form (#825), and a presigned URL is
-    only valid with its signature attached. An object store gains nothing here;
-    gpio's store configuration is S3-endpoint plumbing, so HTTP(S) bypasses it.
-
-    The destination is not opened until the server has answered with a success
-    status, so a 404 cannot leave a truncated or empty output behind. This is
-    one attempt over gpio's shared HTTP client; :func:`copy_file` runs it under
-    the one retry policy (``core/http_retry``), and a failed attempt's partial
-    local file is removed by :func:`_copy_destination` before the next.
+    The destination opens only after a success status, so a 404 leaves no truncated output.
     """
     from geoparquet_io.core.http_retry import get_shared_http_client
 
@@ -951,12 +749,7 @@ def _copy_http_source(url: str, dest_path: str, dest_is_remote: bool) -> None:
 def _copy_destination(dest_path: str, dest_is_remote: bool):
     """Yield a writable handle for a copy destination, committing only on success.
 
-    Closing an obstore writer **commits** whatever it buffered. Doing that on a
-    failure path would replace a good object at the destination key with a
-    truncated one, so the writer is closed -- committed -- only when the copy
-    body ran to completion. On failure the remote writer is dropped
-    un-committed, and local copies publish through ``atomic_write`` only on
-    success, so either destination keeps its previous version.
+    Closing an obstore writer **commits** its buffer, so on failure it must be dropped unclosed.
     """
     if not dest_is_remote:
         with atomic_write(dest_path) as staged, open(staged, "wb") as handle:
@@ -972,28 +765,9 @@ def _copy_destination(dest_path: str, dest_is_remote: bool):
 
 
 def resolve_object_store(url: str) -> tuple[object, str]:
-    """Resolve a remote URL to the ``(obstore store, key)`` pair gpio should use.
+    """Resolve a remote URL to ``(obstore store, key)``, honouring gpio's S3 settings.
 
-    S3 stores are built by :func:`geoparquet_io.core.upload._setup_store_and_kwargs`
-    from the ambient S3 config, so a copy honours ``--s3-endpoint``,
-    ``--s3-region``, ``--s3-no-ssl`` and ``--aws-profile`` exactly as every other
-    remote write in gpio does (#810). Azure stores are built from the account and
-    container in the ``az://`` URL, with credentials still read from the
-    ``AZURE_STORAGE_*`` environment (#864). GCS goes through obstore's own
-    ``from_url``, which needs no extra dependency. HTTP(S) never reaches this
-    function: it carries a full URL, not a store plus key, and is streamed
-    verbatim by :func:`_copy_http_source` instead.
-
-    Args:
-        url: Remote URL of an object-store family; an alias spelling
-            (``s3a://``, ``gcs://``) is read under ``remote.STORE_SCHEME_FOR_FAMILY``
-            via ``canonical_store_url``
-
-    Returns:
-        Tuple of (obstore store, key within that store)
-
-    Raises:
-        InvalidParameterError: If the scheme has no configured store
+    InvalidParameterError if the scheme has no store. HTTP(S) URLs must not come here.
     """
     _check_copyable_scheme("path", url, writing=False)
     canonical = canonical_store_url(url)
@@ -1017,27 +791,9 @@ def resolve_object_store(url: str) -> tuple[object, str]:
 
 
 def copy_file(source_path: str, dest_path: str, verbose: bool = False) -> None:
-    """
-    Copy a file byte-for-byte, from and to local paths or remote URLs.
+    """Copy a file byte-for-byte, streamed, from and to local paths or remote URLs.
 
-    Used when a command's requested end state is already satisfied by its input,
-    so the output it was asked for is a verbatim copy rather than a rewrite
-    (``gpio add bbox`` on a file that already has a bbox column, #728).
-
-    A remote s3://, s3a://, gs:// or gcs:// side is read or written through the
-    object store :func:`resolve_object_store` builds, which is the store gpio is
-    configured to use -- not a filesystem assembled from ambient credentials. An
-    http(s):// source is streamed with a plain GET of the URL exactly as given
-    (:func:`_copy_http_source`). Either way the bytes are streamed rather than
-    held in memory.
-
-    Args:
-        source_path: Local path or remote URL to read
-        dest_path: Local path or remote URL to write
-        verbose: Whether to log debug info
-
-    Raises:
-        InvalidParameterError: If either side is a remote URL gpio cannot copy
+    Raises InvalidParameterError if either side is a remote URL gpio cannot copy.
     """
     import shutil
 
@@ -1059,9 +815,8 @@ def copy_file(source_path: str, dest_path: str, verbose: bool = False) -> None:
     if dest_is_remote:
         _check_copyable_scheme("dest_path", dest_path, writing=True)
 
-    # An http(s) source is a full URL, not a store plus key: it is streamed with
-    # a plain GET of the URL verbatim, so a presigned query string survives and
-    # nothing is percent-encoded a second time (#825).
+    # An http(s) source is a full URL, not a store plus key: GET it verbatim, so a presigned
+    # query string survives and nothing is encoded twice.
     if source_is_remote and is_http_url(source_path):
         from geoparquet_io.core.http_retry import (
             DEFAULT_CREDENTIALS_HINT,
@@ -1094,9 +849,8 @@ def copy_file(source_path: str, dest_path: str, verbose: bool = False) -> None:
         source_handle = open(source_path, "rb")
 
     try:
-        # _copy_destination commits the write (closes the writer) only if the
-        # stream ran to completion; a mid-copy failure leaves the destination
-        # as it was rather than committing a truncated object.
+        # Commits only if the stream ran to completion; a mid-copy failure leaves the
+        # destination as it was.
         with _copy_destination(dest_path, dest_is_remote) as dest_handle:
             shutil.copyfileobj(source_handle, dest_handle)
     finally:
@@ -1105,40 +859,14 @@ def copy_file(source_path: str, dest_path: str, verbose: bool = False) -> None:
 
 
 def resolve_file_url(file_path, verbose=False):
-    """
-    Validate a path and resolve it to the URL readers should open.
+    """Resolve a path to the URL readers open, checking that a local path exists.
 
-    A remote URL is passed through **verbatim**: per RFC 3986 a URL already *is*
-    the percent-encoded form, so gpio takes the one the user pasted as-is rather
-    than encoding it again. Encoding here used to turn a browser-copied
-    ``my%20file.parquet`` into ``my%2520file.parquet`` and 404 (#825); ``%20``
-    (an encoded space) and ``%2520`` (a name containing ``%20``) cannot be told
-    apart from the string, so -- as with SQL escaping (#718) -- the value is
-    transformed exactly once, at the boundary where its state is known. What an
-    un-encoded URL (raw space, bracket) does is no longer defined by gpio but
-    by the underlying reader -- today's HTTP stacks happen to encode a raw
-    space themselves -- so encode it yourself rather than rely on that.
-
-    Local paths are checked for existence. Nothing here escapes the result for
-    SQL, which is what makes it the right resolver for both cases: hand the
-    result to anything that opens the file directly (fsspec, pyarrow, metadata
-    helpers), or to :func:`~geoparquet_io.core.duckdb_utils.sql_path`, which is
-    the single point at which a path becomes a SQL literal (#802).
-
-    Args:
-        file_path: Local path or remote URL
-        verbose: Whether to log debug info
-
-    Returns:
-        str: Resolved, unescaped file path/URL
+    A remote URL passes through **verbatim**: do not encode it. The result is not escaped for SQL.
     """
 
     if is_remote_url(file_path):
-        # Azure reads are not supported: gpio never loads DuckDB's azure
-        # extension, so an az:// input would die deep in the metadata probe
-        # with a misleading "not a valid GeoParquet file". Name the actual
-        # limitation here, before anything is opened. (az:// still works as a
-        # write destination -- uploads and copies go through obstore.)
+        # Azure reads are not supported: gpio never loads DuckDB's azure extension. az:// still
+        # works as a write destination.
         if is_azure_url(file_path):
             raise InvalidParameterError(
                 "path",

@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 
-"""
-Add S2 cell ID column to GeoParquet files.
-
-Uses DuckDB's geography extension to compute S2 cell IDs from geometry centroids.
-S2 (Google's Spherical Geometry library) provides a hierarchical spatial index
-that divides Earth's surface into cells at various levels (0-30).
-"""
+"""Add S2 cell ID column to GeoParquet files, using DuckDB's geography extension."""
 
 from __future__ import annotations
 
@@ -97,20 +91,7 @@ def add_s2_table(
     level: int = SPEC.default_resolution,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add an S2 cell ID column to an Arrow Table.
-
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        s2_column_name: Name for the S2 column (default: 's2_cell')
-        level: S2 level (0-30). Default: 13 (~1.2 km² cells)
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        New table with S2 column added
-    """
+    """Add an S2 cell ID column (level 0-30) to an Arrow Table."""
     return add_index_table(SPEC, table, s2_column_name, level, geometry_column)
 
 
@@ -130,33 +111,8 @@ def add_s2_column(
     overwrite: bool = False,
     memory_limit: str | None = None,
 ) -> None:
-    """
-    Add an S2 cell ID column to a GeoParquet file.
-
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Computes S2 cell IDs based on geometry centroids using Google's S2
-    hierarchical spherical grid system. The cell ID is stored as a
-    token (hex string) for maximum portability.
-
-    Args:
-        input_parquet: Path to the input parquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        s2_column_name: Name for the S2 column (default: 's2_cell')
-        s2_level: S2 level (0-30)
-                  Level 8: ~1,250 km², Level 13: ~1.2 km², Level 18: ~4,500 m²
-                  Default: 13 (good balance for most use cases)
-        dry_run: Whether to print SQL commands without executing them
-        verbose: Whether to print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
+    """Add an S2 cell ID column (hex token, from geometry centroids) to a GeoParquet file.
+    "-" reads stdin or writes stdout; an output of None streams when stdout is piped.
     """
     write = WriteOptions.pick(locals())
     return add_index_column(

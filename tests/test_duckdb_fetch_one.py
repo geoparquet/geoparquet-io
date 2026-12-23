@@ -1,13 +1,5 @@
 """``fetch_one`` reads one row from an ``execute()`` result and leaves no result open.
-
-On DuckDB 2.0 a result read with a bare ``fetchone()`` stays open until a fetch
-returns no rows, and while it is open ``con.sql()``, ``con.register()``,
-``create_function`` and every relation read on that connection raise
-``ResourceInUseException``. A one-row query (a count, a ``LIMIT 1``, a
-``current_setting``) is exactly the case that hits it: the single ``fetchone()``
-gets the row and never sees the end. On 1.5 the next statement silently
-replaced the result, so these tests pass trivially there; the DuckDB 2.0 CI leg
-is the one that holds them.
+An open result blocks the connection on DuckDB 2.0 only, so these pass trivially on 1.5.
 """
 
 from __future__ import annotations

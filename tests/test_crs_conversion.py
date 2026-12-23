@@ -1,21 +1,6 @@
-"""
-Tests for CRS-aware conversions between GeoParquet formats.
+"""CRS survives conversion between GeoParquet formats, in the geo metadata and the native type.
 
-Tests verify that CRS metadata is properly preserved and converted:
-- Parquet native geo type CRS (Geometry(crs={...}))
-- GeoParquet metadata CRS (columns.<geom>.crs)
-
-CRS Priority Rules:
-1. User-specified --crs always wins
-2. Auto-detect from input file
-3. Default EPSG:4326
-
-Test Matrix:
-- parquet-geo-only → GeoParquet 2.0: CRS in both locations
-- parquet-geo-only → GeoParquet 1.1: CRS in geo metadata only
-- parquet-geo-only → parquet-geo-only: CRS in Parquet type only
-- GPKG with non-default CRS → GeoParquet 2.0: CRS preserved
-- Default CRS should NOT trigger extra rewrite
+Priority: --crs, then the input file, then EPSG:4326.
 """
 
 import json
@@ -42,15 +27,7 @@ from tests.geo_schema_helpers import parse_geometry_type_from_schema
 
 
 def get_parquet_type_crs(parquet_file):
-    """
-    Extract CRS from Parquet native geo type schema.
-
-    Args:
-        parquet_file: Path to the parquet file
-
-    Returns:
-        dict: PROJJSON CRS dict, or None if not found
-    """
+    """The PROJJSON CRS dict from the Parquet native geo type, or None."""
     pf = pq.ParquetFile(parquet_file)
     schema = pf.schema_arrow
     parquet_schema_str = str(pf.metadata.schema)
@@ -64,15 +41,7 @@ def get_parquet_type_crs(parquet_file):
 
 
 def get_geoparquet_crs(parquet_file):
-    """
-    Extract CRS from GeoParquet metadata.
-
-    Args:
-        parquet_file: Path to the parquet file
-
-    Returns:
-        dict: PROJJSON CRS dict, or None if not found
-    """
+    """The PROJJSON CRS dict from the GeoParquet metadata, or None."""
     pf = pq.ParquetFile(parquet_file)
     metadata = pf.schema_arrow.metadata
 
@@ -104,18 +73,7 @@ def has_native_geo_types(parquet_file):
 
 
 def assert_crs_equivalent(crs1, crs2):
-    """
-    Compare two CRS by EPSG code.
-
-    Handles both PROJJSON dicts and EPSG strings.
-
-    Args:
-        crs1: First CRS (dict or string)
-        crs2: Second CRS (dict or string)
-
-    Returns:
-        bool: True if CRS are equivalent
-    """
+    """Whether two CRS (PROJJSON dicts or EPSG strings) have the same EPSG code."""
     id1 = _extract_crs_identifier(crs1)
     id2 = _extract_crs_identifier(crs2)
 
@@ -377,12 +335,7 @@ class TestCRSOverride:
     """Test --crs parameter behavior."""
 
     def test_crs_flag_errors_on_non_csv_files(self, runner, fields_5070_file, temp_output_file):
-        """
-        Test: --crs flag should error when used with non-CSV files.
-
-        The --crs option is only valid for CSV/TSV files because other formats
-        (Parquet, GeoPackage, Shapefile) already have CRS metadata embedded.
-        """
+        """--crs is an error on non-CSV files, whose formats carry CRS metadata."""
         result = runner.invoke(
             cli,
             [
@@ -442,7 +395,7 @@ class TestCRSHelperFunctions:
         """Test that EPSG:4326 is recognized as default."""
         assert is_default_crs({"id": {"authority": "EPSG", "code": 4326}})
         assert is_default_crs(None)
-        # An empty object names no CRS: unknown, not the default (#1267).
+        # An empty object names no CRS: unknown, not the default.
         assert not is_default_crs({})
 
     def test_is_default_crs_non_default(self):
@@ -680,7 +633,7 @@ class TestCRSDetectionHelpers:
         assert geom_col == "geom"
 
     def test_primary_geometry_column_of_a_table_never_guesses_the_literal(self):
-        """No metadata and no standard name: no column (#1367), not a guessed 'geometry'."""
+        """No metadata and no standard name: no column, not a guessed 'geometry'."""
         import pyarrow as pa
 
         schema = pa.schema([pa.field("some_geom", pa.binary())])
@@ -690,13 +643,7 @@ class TestCRSDetectionHelpers:
         assert geom_col is None
 
     def test_primary_geometry_column_of_a_table_handles_invalid_json(self):
-        """Undecodable metadata falls back to the schema, not to the literal 'geometry'.
-
-        This asserted ``"geometry"`` until #887's review: the table's only
-        column is ``geom``, so answering ``"geometry"`` names a column that is
-        not there, and every reader downstream then reports the CRS as absent
-        and reprojects or grid-keys the data as if it were lon/lat.
-        """
+        """Undecodable metadata falls back to the schema's column, not to the literal 'geometry'."""
         import pyarrow as pa
 
         schema = pa.schema([pa.field("geom", pa.binary())]).with_metadata({b"geo": b"invalid json"})
@@ -828,7 +775,7 @@ class TestCRSDetectionHelpers:
 
 
 class TestReprojectBboxPreservation:
-    """Tests for bbox column preservation during reproject (fixes #409)."""
+    """Reproject preserves the bbox column."""
 
     def test_reproject_preserves_bbox_column(self, runner, temp_output_file, places_test_file):
         """Test that reproject regenerates bbox column with transformed coordinates."""

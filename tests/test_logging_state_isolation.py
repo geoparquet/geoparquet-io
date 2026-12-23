@@ -1,36 +1,6 @@
-"""Every test must start from a known-clean ``geoparquet_io`` logger.
+"""Every test starts from a known-clean ``geoparquet_io`` logger, not a restored snapshot.
 
-``--verbose`` raises that logger to DEBUG as the flag is parsed
-(:func:`geoparquet_io.cli.decorators.enable_verbose_logging`, #995) and
-:func:`~geoparquet_io.core.logging_config.configure_verbose` is deliberately
-one-way, so nothing lowers it again. That is right for a CLI -- one command per
-process -- and wrong under pytest, where a whole file of tests shares one xdist
-worker process: the first ``--verbose`` invocation, or the first core call made
-with ``verbose=True``, leaves DEBUG on for every test that follows it on that
-worker.
-
-The victim is any test that asserts on the *absence* of debug output.
-``ErrorBoundaryGroup.invoke`` logs "Converted a low-level failure to an error
-line" at DEBUG with ``exc_info``, so a leaked DEBUG level -- together with a
-leaked stream handler -- puts a traceback in ``result.output`` and
-``tests/test_cli_error_boundary.py`` fails on ``assert "Traceback" not in
-result.output``.
-
-Two shapes of that leak are pinned below, because the first fix only handled
-one of them:
-
-* **Left behind by an earlier test**, which a snapshot/restore fixture catches.
-* **Already in place before the fixture can look** -- a module- or
-  session-scoped fixture is set up *before* any function-scoped one, so
-  ``test_add.py``'s ``bbox_optioned_run`` (a module-scoped fixture that runs
-  ``gpio add bbox --verbose``) had raised the level before the snapshot was
-  taken. Putting that snapshot back after every test made the poison permanent
-  for the rest of the worker rather than fixing it (#1016).
-
-So ``tests/conftest.py`` sets a known state rather than restoring what it
-found. These tests pin that distinction: a restore-only fixture fails
-:class:`TestAPoisonedWorkerStillStartsClean`, which is poisoned from a
-module-scoped fixture exactly as ``test_add.py`` poisons a real worker.
+A module-scoped fixture that runs ``--verbose`` raises the level before a snapshot is taken.
 """
 
 from __future__ import annotations
@@ -57,12 +27,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _boundary_result():
-    """Invoke a throwaway ``ErrorBoundaryGroup`` that fails the way #983 did.
+    """Invoke a throwaway ``ErrorBoundaryGroup`` whose command fails.
 
-    A throwaway group rather than the real ``cli`` on purpose: ``cli``'s own
-    callback calls ``setup_cli_logging``, which resets the level on every
-    invocation and hides the leak. The two tests that actually went red are the
-    two that build their own group, and this is why.
+    The real ``cli`` would hide the leak: its callback resets the level on every invocation.
     """
 
     @click.group(cls=ErrorBoundaryGroup)
@@ -78,27 +45,14 @@ def _boundary_result():
     return CliRunner().invoke(root, ["boom"])
 
 
-# =============================================================================
-# The guard itself
-# =============================================================================
-
-
 class TestTheGuardSetsAKnownState:
-    """What it puts in place, and why those are the pieces.
+    """What the guard puts in place: level, handlers and ``propagate``.
 
-    Read off ``core/logging_config.py`` rather than guessed: ``setup_cli_logging``
-    assigns the level, clears ``handlers`` in place and installs its own, and
-    sets ``propagate``; ``configure_verbose`` raises the level and may add a
-    handler through ``_bootstrap_default_handler``. No module-level flag records
-    verbosity -- the logger's level *is* the state.
+    No module-level flag records verbosity; the logger's level is the state.
     """
 
     def test_a_raised_level_is_gone_on_entry_not_merely_on_exit(self):
-        """The difference from a snapshot: entering cleans, it does not record.
-
-        This is the whole bug in #1016. A fixture that only restores hands back
-        whatever a module-scoped fixture already did.
-        """
+        """Entering the guard cleans the level; it does not record it."""
         configure_verbose(True)
         assert PACKAGE_LOGGER.level == logging.DEBUG
 
@@ -124,12 +78,7 @@ class TestTheGuardSetsAKnownState:
             assert child.propagate is True
 
     def test_a_root_level_that_would_switch_debug_back_on_is_clamped(self):
-        """The package loggers sit at ``NOTSET``, so they inherit from the root.
-
-        A root left at DEBUG would re-enable every gpio debug record through
-        that inheritance, which is the one way a snapshot of *our* loggers can
-        still be wrong.
-        """
+        """The package loggers sit at ``NOTSET``, so a root left at DEBUG would re-enable them."""
         ROOT_LOGGER.setLevel(logging.DEBUG)
         try:
             with pristine_package_logging():
@@ -162,24 +111,11 @@ class TestTheGuardSetsAKnownState:
         assert PACKAGE_LOGGER.handlers == []
 
 
-# =============================================================================
-# The leak, in the shape that reached CI
-# =============================================================================
-
-
 @pytest.fixture(scope="module", autouse=True)
 def _poison_before_any_test_in_this_module():
-    """Poison the loggers from a *module-scoped* fixture, as ``test_add.py`` does.
+    """Poison the package and root loggers from a module-scoped fixture, then undo it.
 
-    Module-scoped setup runs before every function-scoped fixture, so this is
-    in place before the autouse guard in ``tests/conftest.py`` gets to look --
-    the exact ordering that made #1016's snapshot/restore fixture re-apply the
-    poison after every test instead of clearing it. Both the package logger
-    (DEBUG plus a live stream handler, which is what ``gpio ... --verbose``
-    leaves) and the root logger are poisoned, so neither route is left untested.
-
-    Undone afterwards so the poisoning cannot escape this module if the guard
-    under test is ever removed.
+    Module-scoped setup runs before the autouse guard in ``tests/conftest.py``.
     """
     root_level = ROOT_LOGGER.level
     setup_cli_logging(verbose=True, use_colors=False)  # DEBUG + a stream handler
@@ -202,13 +138,7 @@ class TestAPoisonedWorkerStillStartsClean:
         assert PACKAGE_LOGGER.handlers == []
 
     def test_the_boundary_still_answers_with_an_error_line_and_no_traceback(self):
-        """The failure from CI run 34683461451, reproduced by construction.
-
-        With a snapshot/restore guard this fails with
-        ``assert 'Traceback' not in 'Converted a low-level failure to an error
-        line\\nTraceback (most recent call last): ...'`` -- the boundary's own
-        DEBUG record, in a test that never passed ``--verbose``.
-        """
+        """The error boundary gives one error line, no traceback, on a poisoned worker."""
         result = _boundary_result()
 
         assert result.exit_code == 1
@@ -222,29 +152,16 @@ def test_this_test_did_not_inherit_a_raised_level():
     assert PACKAGE_LOGGER.getEffectiveLevel() > logging.DEBUG
 
 
-# =============================================================================
-# The same thing end to end, in the order that failed
-# =============================================================================
-
-
 @pytest.mark.integration
 def test_the_poisoning_orders_no_longer_fail_the_error_boundary_tests():
-    """Both measured orders, run for real in a subprocess.
+    """The error-boundary tests pass after the tests that poison the loggers.
 
-    ``tests/test_add.py`` before ``tests/test_cli_error_boundary.py`` is the CI
-    failure itself: two module-scoped ``--verbose`` fixtures in ``test_add.py``
-    poison the worker, and the two boundary tests that build their own group --
-    rather than invoking ``cli``, whose callback resets the level -- go red. The
-    three-node order is the minimal form of the same leak.
-
-    A subprocess is what makes the order deterministic: under ``-n auto`` the
-    scheduler, not this file, decides which tests share a worker.
+    A subprocess fixes the order; under ``-n auto`` the scheduler decides it.
     """
     boundary = "tests/test_cli_error_boundary.py"
     orders = [
-        # `TestAddBboxCLI` is the smallest real poisoner: its module-scoped
-        # `bbox_optioned_run` runs `gpio add bbox --verbose`, which leaves DEBUG
-        # and a live stream handler behind before any function-scoped fixture runs.
+        # `TestAddBboxCLI` is the smallest real poisoner: its module-scoped fixture runs `gpio add
+        # bbox --verbose` before any function-scoped fixture.
         [
             "tests/test_add.py::TestAddBboxCLI",
             f"{boundary}::TestTheRootGroupIsTheBoundary"

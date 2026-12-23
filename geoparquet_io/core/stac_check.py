@@ -25,10 +25,8 @@ def _not_stac_json_error(stac_path: str) -> ValueError:
 
 def _load_stac_json(stac_path: str) -> dict:
     """Load STAC JSON file."""
-    # A .parquet argument is the data file, and a directory is partitioned
-    # GeoParquet output — neither is the STAC JSON: say so up front rather
-    # than reporting it missing, undecodable, or (for a directory) letting
-    # open() raise a platform-dependent OSError.
+    # A .parquet argument is the data file and a directory is partitioned output; neither is
+    # the STAC JSON, and open() on a directory raises a platform-dependent OSError.
     if stac_path.lower().endswith(".parquet") or Path(stac_path).is_dir():
         raise _not_stac_json_error(stac_path)
     try:
@@ -150,27 +148,8 @@ def _validate_geometry_bbox(stac_dict: dict, results: dict) -> None:
 
 
 def validate_stac_file(stac_path: str, verbose: bool = False) -> dict:
-    """
-    Validate STAC JSON file for compliance and best practices.
-
-    Checks:
-    - STAC spec compliance (via pystac.validation)
-    - Required fields present
-    - Asset hrefs resolve (if local)
-    - Best practices
-
-    Args:
-        stac_path: Path to STAC JSON file
-        verbose: Print verbose output
-
-    Returns:
-        Dict with validation results:
-        {
-            "valid": bool,
-            "errors": list[str],
-            "warnings": list[str],
-            "info": dict
-        }
+    """Validate a STAC JSON file: compliance, required fields, local asset hrefs, best practices.
+    Returns a dict with ``valid``, ``errors``, ``warnings`` and ``info``.
     """
     results = {"valid": True, "errors": [], "warnings": [], "info": {}}
 
@@ -224,19 +203,7 @@ def _should_raise_error(results: dict) -> bool:
 
 
 def check_stac(stac_path: str, verbose: bool = False) -> Verdict:
-    """
-    CLI-friendly STAC validation function.
-
-    Validates STAC file and prints results.
-
-    Args:
-        stac_path: Path to STAC JSON file
-        verbose: Print verbose output
-
-    Returns:
-        The run's :class:`~geoparquet_io.core.check_verdict.Verdict`
-        (:func:`stac_verdict`); the caller turns it into an exit code.
-    """
+    """Validate a STAC file, print the results, and return the verdict."""
     if verbose:
         debug(f"Validating STAC file: {stac_path}\n")
 
@@ -247,9 +214,7 @@ def check_stac(stac_path: str, verbose: bool = False) -> Verdict:
 
 def stac_verdict(results: dict) -> Verdict:
     """The verdict of :func:`validate_stac_file`'s results.
-
-    A real error fails; what is left -- advice, or a validator that could not
-    run because jsonschema is missing -- is a warning.
+    An error fails; advice, or a validator that could not run without jsonschema, warns.
     """
     if _should_raise_error(results):
         return Verdict.FAILURE

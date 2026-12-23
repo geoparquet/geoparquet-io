@@ -1,13 +1,4 @@
-"""
-Disk rewrite write strategy.
-
-This strategy writes with DuckDB first (fast but no geo metadata), then reads
-and rewrites the file row-group by row-group with PyArrow to add geo metadata.
-
-Best for: Maximum compatibility, fallback when other strategies fail
-Memory: O(row_group_size) - one row group at a time
-Speed: Slower (reads file twice, writes twice)
-"""
+"""Disk rewrite write strategy: DuckDB COPY, then a PyArrow pass that adds geo metadata."""
 
 from __future__ import annotations
 
@@ -63,9 +54,7 @@ if TYPE_CHECKING:
 def _native_geometry_schema(schema: pa.Schema, native_crs: dict[str, dict | None]) -> pa.Schema:
     """Retype the given geometry columns as ``geoarrow.wkb``, leaving the rest alone.
 
-    ``pa.schema`` starts with no metadata, so the source's is reattached: the
-    caller reads the carried KV keys straight off the returned schema, and
-    dropping them here would make the metadata a function of the target version.
+    ``pa.schema`` starts with no metadata, so reattach the source's: callers read KV keys off it.
     """
     fields = [
         pa.field(field.name, native_wkb_type(native_crs[field.name]), nullable=field.nullable)
@@ -79,11 +68,7 @@ def _native_geometry_schema(schema: pa.Schema, native_crs: dict[str, dict | None
 def _to_native_geometry(column: pa.ChunkedArray, target_type) -> pa.ChunkedArray:
     """Encode one WKB column as ``target_type``, chunk by chunk.
 
-    ``to_geoarrow_column`` (shared with the streaming strategy) takes a single
-    array; a row group read back through PyArrow -- and anything the row-group
-    coarsening concatenates -- arrives as a ChunkedArray. Passing ``target_type``
-    on is what keeps a zero-chunk column (an empty row group) typed, and what
-    restores the CRS on chunks whose own type dropped it.
+    Passing ``target_type`` on keeps a zero-chunk column typed and restores a dropped CRS.
     """
     return pa.chunked_array(
         [to_geoarrow_column(chunk, target_type) for chunk in column.chunks], type=target_type
@@ -106,12 +91,9 @@ def _conform_row_group(table: pa.Table, schema: pa.Schema, native_crs: dict[str,
 
 
 class DiskRewriteStrategy(BaseWriteStrategy):
-    """
-    Write with DuckDB, then read/rewrite entire file with PyArrow for metadata.
+    """Write with DuckDB, then rewrite the file with PyArrow to add geo metadata.
 
-    This is the most reliable fallback strategy. It writes to disk first using
-    DuckDB's fast COPY TO, then rewrites row-group by row-group to add geo
-    metadata. Memory usage is bounded by one row group.
+    Memory usage is bounded by one row group.
     """
 
     name = "disk-rewrite"
@@ -140,19 +122,14 @@ class DiskRewriteStrategy(BaseWriteStrategy):
     ) -> None:
         """Write query results to GeoParquet using DuckDB COPY then PyArrow rewrite.
 
-        ``memory_limit`` bounds every DuckDB statement of phase one (the
-        row-group sample, the stats scan, the COPY, the geometry-type scans); the
-        row-group rewrite after it is pyarrow's and runs no DuckDB.
+        ``memory_limit`` bounds every DuckDB statement; the rewrite is pyarrow's.
         """
 
         configure_verbose(verbose)
         self._validate_output_path(output_path)
 
-        # DuckDB COPY TO sizes row groups by row count, so translate any MB target
-        # into rows before it can take effect on this strategy (fixes #689 — both
-        # sizing options were accepted and then ignored entirely).
-        # An MB target samples the query, which the plain path below and the geo
-        # path's scope would otherwise leave unbounded.
+        # DuckDB COPY TO sizes row groups by row count, so translate an MB target into rows. That
+        # samples the query, which must be memory-bounded too.
         resolved_row_group_rows = resolve_row_group_rows_for_write(
             con, query, row_group_rows, row_group_size_mb, memory_limit, verbose
         )
@@ -196,15 +173,12 @@ class DiskRewriteStrategy(BaseWriteStrategy):
                 if verbose:
                     debug(f"Writing via DuckDB COPY TO with {codec.name} compression...")
 
-                # Phase one is a COPY of the whole, possibly sorted query; it used
-                # to run at DuckDB's own 80%-of-host default (#1174).
+                # Phase one is a COPY of the whole, possibly sorted query, so bound its memory.
                 con.execute(copy_query)
 
                 if verbose:
-                    # Closed before leaving the block: this file is `os.unlink`ed a
-                    # few lines below, and Windows refuses to delete a file with an
-                    # open handle -- `--verbose` disk-rewrite writes died there with
-                    # `PermissionError: [WinError 32]` while POSIX cleaned up fine.
+                    # Close before leaving the block: the file is `os.unlink`ed below, and Windows
+                    # refuses to delete a file with an open handle.
                     with pq.ParquetFile(temp_path) as pf:
                         debug(
                             f"DuckDB wrote {pf.metadata.num_rows:,} rows, "
@@ -214,9 +188,8 @@ class DiskRewriteStrategy(BaseWriteStrategy):
                 stats = geometry_stats_of(temp_path, geometry_column)
                 bbox, geometry_types = stats.bbox, stats.geometry_types
 
-                # The composer declares a conventional bbox column the output
-                # carries (and drops a carried covering over an illegal struct)
-                # before the #954 gate, for every column, as every write path does.
+                # The composer declares a conventional bbox column the output carries, and drops a
+                # carried covering over an illegal struct.
                 measured = {"geometry_types": geometry_types}
                 if bbox is not None:
                     measured["bbox"] = bbox
@@ -235,13 +208,8 @@ class DiskRewriteStrategy(BaseWriteStrategy):
                     ),
                 )
 
-            # 2.0 and parquet-geo-only require a native Parquet GEOMETRY logical
-            # type; 1.0/1.1 require plain BYTE_ARRAY WKB and forbid it. Every
-            # other strategy branches on the version here -- this one did not, so
-            # its 2.0 output declared a version whose own spec its bytes violated
-            # (#764). parquet-geo-only additionally writes no `geo` block: the
-            # one built above is still what the native types are keyed off, but
-            # it names a null version, which DuckDB refuses to open.
+            # 2.0 and parquet-geo-only require a native Parquet GEOMETRY type; 1.x forbids it.
+            # parquet-geo-only must drop the block: DuckDB refuses its null version.
             native_crs = native_geometry_crs(
                 geoparquet_version, geo_meta, geometry_column, geometry_info
             )
@@ -287,19 +255,12 @@ class DiskRewriteStrategy(BaseWriteStrategy):
         configure_verbose(verbose)
         self._validate_output_path(output_path)
 
-        # The facade has the last word on the output's file-level keys, and it
-        # runs before the non-geo early return below -- which is exactly the
-        # return that wrote a carried `geo` key through under an explicit
-        # parquet-geo-only request (#773).
-        # Read before the facade below, which drops `geo` under parquet-geo-only.
-        # It is still the witness for which columns are geometry, and without it
-        # a secondary lost its native type and kept its dictionary (#1122).
+        # Read before the facade below, which drops `geo` under parquet-geo-only: this is what
+        # says which columns are geometry. The facade must run before the non-geo early return.
         carried_geo = sanitized_carried_geo(table.schema.metadata)
         table = apply_output_kv_metadata(table, geoparquet_version, extra_kv_metadata)
 
-        # Handle non-geo tables: write plain Parquet without geo metadata,
-        # through the facade's one pyarrow table write, which decides the row
-        # count, codec, statistics, format version and dictionary policy.
+        # Non-geo tables: write plain Parquet without geo metadata.
         if geometry_column is None:
             with remote_write_context(output_path, is_directory=False, verbose=verbose) as (
                 local_path,
@@ -330,10 +291,8 @@ class DiskRewriteStrategy(BaseWriteStrategy):
         try:
             register_arrow(con, "input_table", table)
 
-            # Convert WKB bytes to GEOMETRY for proper spatial processing: the
-            # owner's view decodes a BLOB in place and leaves a column that
-            # already registers as GEOMETRY (a geoarrow.wkb field, in either
-            # shape its extension name arrives in, #727) as it is.
+            # The view decodes a WKB BLOB to GEOMETRY and leaves a column that already registers
+            # as GEOMETRY as it is.
             source = create_geometry_view(con, "input_table", geometry_column)
             query = f"SELECT * FROM {source}"
 
@@ -342,9 +301,8 @@ class DiskRewriteStrategy(BaseWriteStrategy):
                 query,
                 locals(),
                 geoparquet_version=effective_version,
-                # This entry point gets no `geometry_info`, so the table's own
-                # schema is what names a block-less table's secondaries (#1175)
-                # and what says the primary's native encoding (#1438).
+                # The table's own schema names a block-less table's secondaries and the
+                # primary's native encoding.
                 geometry_info=with_declared_primary_encoding(
                     table_geometry_info(table, geometry_column, carried_geo),
                     geometry_column,
@@ -367,9 +325,7 @@ class DiskRewriteStrategy(BaseWriteStrategy):
     ) -> None:
         """Write plain Parquet (no geo metadata) from a query.
 
-        The codec and level resolve through the owner like every other COPY, so
-        an unset ZSTD level is 15 here too, not DuckDB's 3 (#1335). DuckDB takes
-        a level for ZSTD only; GZIP and BROTLI write at DuckDB's level for them.
+        DuckDB takes a compression level for ZSTD only; GZIP and BROTLI use DuckDB's own.
         """
         codec = resolve_codec(compression, compression_level, context="write")
 
@@ -404,33 +360,9 @@ class DiskRewriteStrategy(BaseWriteStrategy):
         row_group_rows: int | None = None,
         native_geometry_crs: dict[str, dict | None] | None = None,
     ) -> None:
-        """Rewrite file with proper geo metadata, row group by row group.
+        """Rewrite a file with geo metadata, regrouping rows to ``row_group_rows``.
 
-        ``geo_meta`` is ``None`` for parquet-geo-only output, which carries its
-        geometry typing in the Parquet schema and must declare no GeoParquet
-        version at all -- writing the block built for it put ``"version": null``
-        in the file, which DuckDB's reader rejects outright (#764).
-
-        ``native_geometry_crs`` names the geometry columns that must reach the
-        writer as a native Parquet GEOMETRY logical type (2.0 and
-        parquet-geo-only), each with the CRS its ``geo`` entry declares. Empty at
-        1.0/1.1, where the same columns stay plain BYTE_ARRAY WKB.
-
-        ``row_group_rows`` is the already-resolved rows-per-group request. The
-        DuckDB COPY that produced ``input_path`` was given the same value, but it
-        does not always honour it: DuckDB leaves tiny source groups alone, so a
-        400-row file of 10-row groups reaches this method still shaped 40x10.
-
-        Writing one ``write_table`` per *source* row group starts a new row group
-        each time, so the rewrite could only ever make groups smaller than the
-        source's: that file with ``row_group_rows=100`` came back as 40 groups of
-        10, silently ignoring the request (#697).
-
-        Source groups are therefore accumulated until the target is reached, and
-        the target is sliced off and written whole. The remainder is *carried*
-        into the next group rather than flushed with it -- flushing it turns
-        every over-full batch into a full group plus a runt, which is how a
-        request of 25 against 10-row sources produced ``[25, 5, 25, 5, ...]``.
+        ``geo_meta`` must be None for parquet-geo-only: DuckDB rejects a block with a null version.
         """
         native_crs = native_geometry_crs or {}
 
@@ -468,10 +400,8 @@ class DiskRewriteStrategy(BaseWriteStrategy):
 
         schema = _native_geometry_schema(pf.schema_arrow, native_crs)
 
-        # The facade's rule, as on every other Arrow-side write: no serialized
-        # descriptor of the input's schema, and under parquet-geo-only (no
-        # `geo_meta`) no `geo` key either. A built block replaces the carried one
-        # before the merge; generated geo wins over a caller's explicit geo.
+        # No serialized descriptor of the input's schema, and no `geo` key without `geo_meta`.
+        # Generated geo wins over a caller's explicit geo.
         metadata = dict(schema.metadata or {})
         if geo_meta is not None:
             metadata = with_geo_key(metadata, geo_meta)
@@ -488,8 +418,6 @@ class DiskRewriteStrategy(BaseWriteStrategy):
         writer_kwargs = resolve_codec(
             compression, compression_level, context="write"
         ).pyarrow_kwargs()
-        # Imported here, not at the top, to keep this hunk clear of the module's
-        # import block (#1281 edits that line).
         from geoparquet_io.core.parquet_writer import without_geometry_dictionary
 
         # parquet-geo-only has no block, so `native_crs` is what names its columns.

@@ -1,16 +1,5 @@
-"""``check spec`` validates a GEOGRAPHY bounding box (#1272).
-
-Two new checks: the row-group statistics of a GEOGRAPHY column must stay in
-the canonical ranges the Parquet spec gives them (X in [-180, 180], Y in
-[-90, 90], ``xmin > xmax`` legal as the antimeridian wrap), and a box that is
-only the vertex extent -- it does not contain the geodesic edge bulge -- is
-worth a warning, because a reader pruning row groups by it can skip rows that
-really match.
-
-The second check is judged per row group, against an oracle independent of the
-writer: each sampled geometry's edges densified with ``pyproj.Geod``. A box
-that is wrong in one row group must not hide behind a file-wide union that
-happens to cover it (#1286 review).
+"""``check spec`` validates a GEOGRAPHY bounding box, per row group.
+Out-of-range bounds fail; a box that misses the geodesic edge bulge (``pyproj.Geod``) warns.
 """
 
 from __future__ import annotations
@@ -77,7 +66,7 @@ class TestCanonicalRanges:
         assert "wrap" in (check.details or "").lower() or "ymin" in (check.details or "")
 
     def test_a_geography_without_boxes_is_skipped(self, tmp_path):
-        path = _geography_file(tmp_path, "POINT (10 20)")  # no boxes: #1254's drop
+        path = _geography_file(tmp_path, "POINT (10 20)")  # has no boxes
         check = _check(path, "geography_stats_bbox_geometry")
         assert check.status == CheckStatus.SKIPPED
 

@@ -1,8 +1,6 @@
-"""``classify_failure``: exception type and structured fields -> failure kind.
+"""``classify_failure`` maps exception type and structured fields to a failure kind.
 
-The table is the contract WFS, Carto and ArcGIS share. Message text is never
-read, which the last group pins directly: the same text on a different type
-classifies differently, and a misleading message on the right type is ignored.
+WFS, Carto and ArcGIS share this contract. Message text is never read.
 """
 
 from __future__ import annotations
@@ -116,11 +114,6 @@ def test_a_misleading_message_on_the_right_type_is_ignored():
     assert classify_failure(httpx.ConnectError("XML parse error 404 timeout")) == FailureClass(U)
 
 
-# ---------------------------------------------------------------------------
-# One status-to-message mapping (WFS, ArcGIS and Carto used to carry three)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("status", "needle"),
     [
@@ -143,11 +136,6 @@ def test_other_statuses_have_no_fatal_message(status):
     from geoparquet_io.core.exceptions import fatal_status_message
 
     assert fatal_status_message(status, subject="x", credentials="y") is None
-
-
-# ---------------------------------------------------------------------------
-# Sanitizing happens once, at the owner
-# ---------------------------------------------------------------------------
 
 
 def test_a_gpio_error_arrives_sanitized():
@@ -341,11 +329,6 @@ def test_click_error_for_sanitizes_any_exception():
     assert "SECRET" not in err.message and "hunter2" not in err.message
 
 
-# ---------------------------------------------------------------------------
-# DuckDB's text, read in one opt-in place with the user's own text cut out
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("message", "expected"),
     [
@@ -363,7 +346,7 @@ def test_duckdb_io_text_is_read_in_one_place(message, expected):
 
 
 def test_a_path_or_url_named_forbidden_cannot_decide_the_verdict():
-    """#1020: the user's own text inside the message is cut out before it is read."""
+    """The user's own text inside the message is cut out before the message is read."""
     exc = duckdb.IOException(
         "IO Error: Could not open GDAL dataset at: https://h/forbidden/timeout?q=%27404%20not%20found%27"
     )

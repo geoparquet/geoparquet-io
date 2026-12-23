@@ -38,9 +38,8 @@ SAMPLE_PLAN_JSON = {
 }
 
 
-# DuckDB 2.0 nests the operator tree under "operator" (a list of roots), names
-# an operator by "type" and its output rows by "intermediate_rows", keeps
-# extra_info a dict, and reports row groups as fields of the scan itself.
+# DuckDB 2.0 nests the operator tree under "operator" (a list of roots), names an operator by
+# "type" and its rows by "intermediate_rows", and reports row groups as fields of the scan.
 SAMPLE_PLAN_JSON_V2 = {
     "query": {"sql": "SELECT ...", "total_time": 0.0012},
     "operator": [
@@ -198,12 +197,7 @@ class TestParseQueryPlanDuckDB2:
 
 
 class TestExplainAnalyzeReadsTheRealPlan:
-    """Against the installed DuckDB: the scan is found with its rows and time.
-
-    A layout change in DuckDB's profile (2.0 moved the tree under "operator")
-    once parsed to a single UNKNOWN node with no timing, which the shape-only
-    tests above still accepted.
-    """
+    """Against the installed DuckDB, the scan is found with its rows and time."""
 
     def test_the_scan_reports_rows_and_time(self):
         result = explain_analyze(file_path=str(PARQUET_FILE))
@@ -434,13 +428,7 @@ class TestExplainCLI:
 
 
 class TestExplainFilePlaceholder:
-    """``{file}`` is replaced by the whole ``sql_path`` literal (#1367 T1e audit 2, finding 4).
-
-    It used to take ``sql_path(...)[1:-1]`` -- the escape with its quotes cut
-    off -- and rely on the user's template to put them back. The quoted
-    spelling ``'{file}'`` that the docs used keeps working: it is the same
-    literal.
-    """
+    """``{file}`` becomes the whole ``sql_path`` literal; a quoted ``'{file}'`` works too."""
 
     def test_bare_placeholder_takes_the_quoted_literal(self):
         from geoparquet_io.core.benchmark import _build_explain_query

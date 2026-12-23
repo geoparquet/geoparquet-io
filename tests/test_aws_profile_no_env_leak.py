@@ -1,10 +1,5 @@
-"""A ``profile=`` / ``aws_profile=`` argument must not leak into ``os.environ`` (#1055).
-
-The old ``setup_aws_profile_if_needed`` wrote ``AWS_PROFILE`` into the process
-environment and never put it back, so one Python API call with a profile changed
-the credentials of every later call. The profile now travels in the ambient S3
-config (:func:`~geoparquet_io.core.duckdb_utils.s3_config_scope`), which DuckDB's
-``credential_chain`` secret and the obstore store both read explicitly.
+"""A ``profile=`` / ``aws_profile=`` argument must not leak into ``os.environ``.
+It travels in :func:`~geoparquet_io.core.duckdb_utils.s3_config_scope` instead.
 """
 
 import http.server
@@ -105,7 +100,7 @@ def test_uses_aws_profile_without_profile_keeps_outer_scope():
 
 
 def test_uses_aws_profile_reads_the_profile_off_the_write_options():
-    """A driver that takes ``write: WriteOptions`` is scoped by ``write.profile`` (#1367)."""
+    """A driver that takes ``write: WriteOptions`` is scoped by ``write.profile``."""
     from geoparquet_io.core.parquet_writer import WriteOptions
 
     @uses_aws_profile
@@ -183,15 +178,8 @@ def test_connection_secret_gets_the_resolved_settings(monkeypatch):
     ]
 
 
-# =============================================================================
-# The S3 secret is built from the fully resolved config (review of #1274)
-# =============================================================================
-#
-# A ``credential_chain`` secret carries its own endpoint and region, and DuckDB
-# reads those over ``SET s3_endpoint`` / ``SET s3_region``. So the secret has to
-# be built from the same resolved values, or a profile sends a MinIO/R2 read to
-# AWS and the profile's region beats ``--s3-region``. Everything below uses fake
-# credentials in temp AWS files and a loopback server, so no test touches AWS.
+# DuckDB reads a ``credential_chain`` secret's endpoint and region over ``SET s3_endpoint`` /
+# ``SET s3_region``, so the secret must be built from the same resolved values.
 
 _FAKE_STATIC_KEY = "AKIAFAKESTATIC000001"
 _FAKE_ENV_KEY = "AKIAFAKEENVKEY000001"
@@ -212,11 +200,8 @@ needs_aws_extension = pytest.mark.skipif(
     not _aws_extension_available(), reason="DuckDB aws extension is not installable here"
 )
 
-# These tests point the AWS SDK at fake files and keys with monkeypatch.setenv.
-# On Windows the aws extension has its own C runtime, which keeps the env it saw
-# when the DLL loaded (at collection, in _aws_extension_available), so a
-# variable set later in the same process never reaches the SDK. A real user sets
-# the env before gpio starts, so this only affects the test, not the feature.
+# On Windows the aws extension's C runtime keeps the env it saw when the DLL loaded, so a
+# variable set later with monkeypatch.setenv never reaches the SDK. Only the tests hit this.
 needs_runtime_env_in_aws_sdk = pytest.mark.skipif(
     sys.platform == "win32",
     reason="the aws extension does not see env vars set after it loads on Windows",
@@ -287,9 +272,7 @@ def fake_s3_endpoint():
 
 def _secret_string(con) -> str:
     """The one secret gpio made on ``con``, as DuckDB prints it (key redacted).
-
-    DuckDB 2.0's aws extension also registers ``lazy`` default secrets when it
-    loads; they are DuckDB's, not gpio's, so they are left out of the count.
+    DuckDB 2.0's aws extension registers its own ``lazy`` default secrets, which are left out.
     """
     rows = con.execute(
         "SELECT secret_string FROM duckdb_secrets() WHERE provider <> 'lazy'"
@@ -503,10 +486,7 @@ def test_public_admin_datasets_read_anonymously(dataset_name):
 @pytest.mark.usefixtures("fake_aws_files")
 class TestExportedProfileFollowsSdkPrecedence:
     """Env keys beat an exported ``AWS_PROFILE``. Only an explicit profile beats env keys.
-
-    That is the AWS CLI and SDK order. ``resolve_s3_config`` folds an exported
-    ``AWS_PROFILE`` into the scope, so the secret has to tell it apart from
-    ``--aws-profile`` or the ``profile=`` argument.
+    That is the AWS CLI and SDK order.
     """
 
     @staticmethod

@@ -1,9 +1,4 @@
-"""``gpio convert`` - convert between formats and coordinate systems.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(convert)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio convert`` - convert between formats and coordinate systems."""
 
 from pathlib import Path
 
@@ -43,24 +38,8 @@ from geoparquet_io.core.reproject import reproject as reproject_core
 
 
 class ConvertDefaultGroup(click.Group):
-    """
-    Custom Group for convert command with format auto-detection.
-
-    Auto-detects output format from file extension when no subcommand is specified.
-    Falls back to 'geoparquet' if extension is not recognized.
-
-    Supported auto-detection:
-    - .parquet -> geoparquet
-    - .gpkg -> geopackage
-    - .fgb -> flatgeobuf
-    - .csv -> csv
-    - .shp -> shapefile
-    - .geojson, .json -> geojson
-
-    Examples:
-    - gpio convert input.parquet output.gpkg -> auto-detects 'geopackage'
-    - gpio convert input.parquet output.fgb -> auto-detects 'flatgeobuf'
-    - gpio convert geopackage input.parquet output.gpkg -> explicit subcommand
+    """Convert group that picks the subcommand from the output file extension when none is given.
+    Falls back to 'geoparquet' if the extension is not recognized.
     """
 
     # Extension to subcommand mapping (the subcommands are named after the formats)
@@ -81,11 +60,7 @@ class ConvertDefaultGroup(click.Group):
         return super().parse_args(ctx, [subcommand] + args)
 
     def _detect_format_from_args(self, args):
-        """Extract output file from args and detect format from extension.
-
-        Scans backwards through args to find the output file (last positional argument).
-        This approach correctly handles options with values interspersed with positional args.
-        """
+        """Detect the format from the output file, the last positional argument in *args*."""
         # Scan backwards to find first argument with a recognized extension
         # Skip tokens starting with "-" to avoid treating option values as file paths
         for arg in reversed(args):
@@ -950,11 +925,8 @@ def convert_shapefile(
         )
 
 
-# ParquetInputCommand, not SingleFileCommand: this command DOES read a quoted
-# glob (DuckDB reads the matches as one relation), so a shell-expanded glob
-# must get the "use quotes to pass the pattern to gpio" advice rather than
-# SingleFileCommand's "consolidate with gpio extract first", which would send
-# a user away from an input that works.
+# ParquetInputCommand, not SingleFileCommand: this command reads a quoted glob, so a
+# shell-expanded one must get the "use quotes" advice.
 @convert.command(name="iceberg", cls=ParquetInputCommand)
 @click.argument("input_file")
 @click.argument("output_dir")
@@ -1057,12 +1029,8 @@ def convert_iceberg(
             overwrite=overwrite,
             verbose=verbose,
             location=location,
-            # `write` is this command's three write flags, packed by
-            # `pack_write_options` like every other write leaf's -- but only
-            # three of them: an Iceberg table is written by DuckDB's own COPY,
-            # not through gpio's write funnel, so there is nothing here for
-            # the output version, the write strategy, a row-group ROW count or
-            # `--write-memory` to mean, and none of those is offered.
+            # Only three write flags apply: DuckDB's own COPY writes an Iceberg table, not gpio's
+            # write funnel.
             compression=write.compression,
             compression_level=write.compression_level,
             row_group_size_mb=write.row_group_size_mb,

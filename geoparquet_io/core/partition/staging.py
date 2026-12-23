@@ -1,20 +1,6 @@
 #!/usr/bin/env python3
 
-"""Shared single-pass partitioning primitives (issue #478).
-
-Both ``partition_by_column`` (``common.py``) and
-``partition_by_admin_hierarchical`` (``admin_hierarchical.py``) drive the same
-two-phase write:
-
-1. One streaming DuckDB ``COPY ... PARTITION_BY`` routes every input row into a
-   staging directory (``run_partitioned_copy``) — the input is read exactly once.
-2. Each (small) staging partition is rewritten into its final file with correct
-   per-partition metadata (``finalize_partition_file``).
-
-These helpers are the public seam between the two partition drivers; keeping them
-here (rather than reaching into another module's underscore-private names) makes
-the shared contract explicit and lets ``import-linter`` reason about it.
-"""
+"""Shared single-pass partitioning: one partitioned COPY, then a rewrite per partition."""
 
 from __future__ import annotations
 
@@ -47,9 +33,8 @@ from geoparquet_io.core.parquet_writer import WriteOptions
 from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
-# Internal alias used to drive the single-pass PARTITION_BY split. DuckDB drops
-# the PARTITION_BY column from the written files, so using a dedicated alias lets
-# callers keep or drop the *original* column independently.
+# DuckDB drops the PARTITION_BY column from the written files, so a dedicated alias
+# lets callers keep or drop the *original* column.
 PARTITION_ALIAS = "__gpio_part"
 
 
@@ -57,51 +42,7 @@ PARTITION_ALIAS = "__gpio_part"
 class PartitionWriteOptions:
     """Per-partition write settings forwarded to ``write_parquet_with_metadata``.
 
-    Replaces an opaque ``**write_kwargs`` passthrough so both partition drivers
-    forward exactly the same, type-checked set of options to every partition.
-
-    ``geoparquet_version`` is expected to be **already resolved** by the driver,
-    through ``parquet_writer.resolve_output_geoparquet_version``, rather than
-    left as ``None`` for each partition write to resolve for itself. A partition
-    write sees only the staging file, and staging is always written
-    ``GEOPARQUET_VERSION 'NONE'`` (see :func:`run_partitioned_copy`), so a write
-    that resolved auto mode from what it reads would call every input
-    native-geo-only. Resolving once, from the real input, is both correct and
-    the only way every partition of one run agrees (#600).
-    ``test_write_facade_version_owner.py`` checks every construction site obeys
-    this, because an invariant with an exempt site is a comment.
-
-    "The real input" means the file whose rows the partition write will read.
-    ``partition string`` and ``partition admin`` hand the resolver the file the
-    user named; the index-adding drivers (quadkey, h3, s2, a5, kdtree) hand it
-    the scratch file their ``add <index>`` step wrote, and that is correct
-    *because* the scratch write is now lossless: it carries the same
-    ``input_file`` witness, so it preserves the user's version, native geometry
-    type and CRS (#993). Until it did, resolving here from the scratch file
-    called every input native-geo-only and the five drivers wrote 1.1 WKB, while
-    pointing them at the user's file instead would have fixed the version and
-    imported ``sort quadkey``'s wrong-CRS defect -- the *data* still coming from
-    a scratch file that had lost the CRS. Fixing the scratch write is what made
-    both correct at once. ``test_write_facade_version_owner.py`` measures every
-    driver's output against the user's file, in the ``geo`` block and the Parquet
-    logical type separately.
-
-    ``input_file`` is that same file, handed on to every partition write as its
-    witness. The version is not the only fact that lives in the input's schema
-    and nowhere in the staging file: a native-geo-only input states its CRS only
-    in the Parquet logical type, and a ``GEOGRAPHY``'s spherical edges are gone
-    from staging altogether, because DuckDB reads a ``GEOGRAPHY`` as a planar
-    ``GEOMETRY``. Without the witness both could come only from the input's
-    ``geo`` block, which this input class does not have -- so a 1.1 partition
-    declared no CRS (read as ``OGC:CRS84``) and every partition dropped
-    ``edges`` (#1233, #1234). A staging partition holds a subset of that file's
-    rows with the same geometry, so it is a truthful witness for each one
-    (#1005). ``test_partition_schema_witness.py`` checks every construction site
-    names it.
-
-    Remote witnesses read KV and native geometry declarations through DuckDB
-    once per run. Each finalization uses a local metadata-only witness; its
-    non-geometry fields are placeholders, never used to read data.
+    Set ``geoparquet_version`` (resolved) and ``input_file`` from the real input: staging lacks geo.
     """
 
     #: The resolved output version; it replaces ``write.geoparquet_version``
@@ -153,9 +94,7 @@ class PartitionWriteOptions:
 def make_partition_aliases(count: int, existing_columns) -> list[str]:
     """Return ``count`` PARTITION_BY alias names guaranteed not to collide.
 
-    The aliases must not clash with any real input column (a column literally
-    named ``__gpio_part`` would otherwise produce an ambiguous ``SELECT *, ...``)
-    nor with each other. For a single level the base name is used when free.
+    They must not match a real input column, which would make ``SELECT *, ...`` ambiguous.
     """
     existing = set(existing_columns)
     aliases: list[str] = []
@@ -166,13 +105,9 @@ def make_partition_aliases(count: int, existing_columns) -> list[str]:
 
 
 def check_output_collision(seen_outputs: dict, output_filename: str, partition_value) -> None:
-    """Guard against two distinct partition values mapping to one output file.
+    """Raise if two distinct partition values map to one output file; records the mapping.
 
-    Filename sanitization is lossy (e.g. ``"a b"`` and ``"a_b"`` both →
-    ``a_b.parquet``), so distinct staging partitions can resolve to the same
-    final path. Writing both would silently drop or overwrite rows, so raise
-    instead and tell the user which values clashed (issue #480). Records the
-    mapping so the next collision is detected.
+    Filename sanitization is lossy (``"a b"`` and ``"a_b"``), so writing both would lose rows.
     """
     prior = seen_outputs.get(output_filename)
     if prior is not None and str(prior) != str(partition_value):
@@ -187,10 +122,7 @@ def check_output_collision(seen_outputs: dict, output_filename: str, partition_v
 def create_staging_dir(output_dir: str) -> str:
     """Create a unique staging directory as a *sibling* of ``output_dir``.
 
-    Sibling (not child) so the staging tree can never be swept into a recursive
-    upload of ``output_dir`` even if cleanup fails; unique name so two partition
-    jobs targeting the same output folder don't clobber each other's staging.
-    Same parent volume as the output keeps the finalize rewrite on one device.
+    Not a child: a recursive upload of ``output_dir`` must never include it if cleanup fails.
     """
     parent = os.path.dirname(os.path.abspath(output_dir))
     os.makedirs(parent, exist_ok=True)
@@ -198,19 +130,9 @@ def create_staging_dir(output_dir: str) -> str:
 
 
 def run_partitioned_copy(con, select_sql, partition_cols, staging_dir, verbose, memory_limit=None):
-    """Run a single DuckDB ``COPY ... PARTITION_BY`` into ``staging_dir``.
+    """Run a single DuckDB ``COPY ... PARTITION_BY`` into ``staging_dir``, reading the input once.
 
-    This reads the input exactly once and routes every row to its partition
-    writer (issue #478). Staging files use native geometry + SNAPPY (fast,
-    transient); the final files are rewritten with the requested settings and
-    correct per-partition metadata by the caller.
-
-    The COPY runs inside ``scoped_write_memory_limit`` (#1156): ``memory_limit``
-    is the user's ``--write-memory``, and without one the ceiling-based default
-    applies, so a large partition inside a batch job spills instead of being
-    OOM-killed. ``threads = 1`` (one file per partition) holds only for the
-    COPY; the connection belongs to the caller, which goes on finalizing every
-    partition on it, so all three settings are restored afterwards.
+    The memory limit and ``threads = 1`` cover the COPY only and are restored for the caller.
     """
     part_cols = ", ".join(partition_cols)
     # Staging files are rewritten by finalize, so a fast codec is enough here.
@@ -232,9 +154,7 @@ def run_partitioned_copy(con, select_sql, partition_cols, staging_dir, verbose, 
 def iter_staging_partitions(staging_dir):
     """Yield ``(values, partition_dir)`` for each leaf partition in staging.
 
-    ``values`` is the list of decoded partition values (one per PARTITION_BY
-    level), recovered from DuckDB's Hive-encoded ``alias=value`` directory
-    names. Supports nested (multi-level) partitioning.
+    ``values`` holds one decoded value per PARTITION_BY level, from the ``alias=value`` directories.
     """
 
     def _walk(current_dir, prefix):
@@ -267,30 +187,17 @@ def finalize_partition_file(
     verbose,
     options: PartitionWriteOptions,
 ):
-    """Rewrite one staging partition into its final file with correct metadata.
+    """Rewrite one staging partition into its final file; False if skipped as already existing.
 
-    Reads the (small) staging partition via a glob so a partition that DuckDB
-    split across files still collapses into one output file. Recomputes the
-    tight per-partition ``bbox``/``geometry_types`` by invalidating the
-    inherited ones — ``metadata`` describes the whole input, so on a partition
-    holding a fraction of its rows they are at best far too wide and, when the
-    input was itself a glob, only the first file's. Returns ``True`` when a file
-    was written, ``False`` when skipped (exists and not overwrite).
-
-    The invalidation is left to ``write_parquet_with_metadata`` rather than done
-    here: only it knows which column it will recompute, and a secondary geometry
-    column that loses ``geometry_types`` without one lands in the output missing
-    a key GeoParquet 1.1 requires (#934).
+    ``metadata`` describes the whole input: the writer, not this function, invalidates its stats.
     """
     if output_is_kept(output_filename, overwrite):
         if verbose:
             debug(f"Output file {output_filename} already exists, skipping...")
         return False
 
-    # hive_partitioning=false: the staging path is ``__gpio_part=value/`` (the
-    # PARTITION_BY alias), and DuckDB would otherwise auto-detect that and re-add
-    # the dropped alias as a data column, leaking ``__gpio_part`` into every
-    # output file.
+    # hive_partitioning=false: DuckDB would otherwise detect ``__gpio_part=value/`` in the path
+    # and add the dropped alias back as a data column.
     staging_glob = os.path.join(partition_dir, "*.parquet")
     query = f"SELECT * FROM read_parquet({sql_path(staging_glob)}, hive_partitioning=false)"
     with options.write_kwargs() as write_kwargs:

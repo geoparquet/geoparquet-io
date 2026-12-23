@@ -28,84 +28,26 @@ from geoparquet_io.core.metadata_utils import has_parquet_geo_row_group_stats
 from geoparquet_io.core.parquet_writer import DEFAULT_ROW_GROUP_ROWS
 from geoparquet_io.core.sizing import bytes_to_mb, format_size
 
-#: What a file with no row groups can be told about its compression: nothing.
-#: Shared with ``check_optimization`` so both checks word it the same way (#823).
+#: Shared with ``check_optimization`` so both checks word it the same way.
 _NO_COMPRESSION_INFO = "No compression information available (file has no row groups)"
 
-#: The band ``check row-group`` passes or fails a file on.
-#:
-#: It is deliberately wide, because a *verdict* has to accept the layouts the
-#: writers people actually use produce at their own defaults: DuckDB writes
-#: 122,880 rows per group, gpio's own general write default lands at 100,352
-#: (100,000 rounded up to a multiple of 2,048), and ``gpio sort`` writes 49,152.
-#: A pass/fail band that excludes all of those is reporting on the ecosystem
-#: rather than on the file in front of it.
-#:
-#: Be honest about how firm the endpoints are: that argument justifies an upper
-#: bound somewhere *above* DuckDB's 122,880, not 200,000 specifically. 200,000
-#: is the value this check has always used, kept deliberately so no published
-#: file changes status -- inherited, not derived. Only SPATIAL_ROW_COUNT_RANGE
-#: below has a measurement behind it.
+#: The band ``check row-group`` passes or fails a file on. Deliberately wide: it must
+#: accept mainstream writers' defaults, such as DuckDB's 122,880 rows per group.
 GENERAL_ROW_COUNT_RANGE = (10_000, 200_000)
 
-#: The narrower band that makes *spatial* filters prune, which the check gives
-#: as advice rather than as a verdict.
-#:
-#: A row group is the unit a spatial predicate skips, so fewer rows per group
-#: means tighter per-group bounding boxes and less of the file read. Measured on
-#: nine published catalogue files (#775), moving from 100,000 to 50,000 rows per
-#: group cut the share of the file a query window covering 10% of each dimension
-#: must read from 43-100% down to 10-28%. Nothing measures the top of
-#: GENERAL_ROW_COUNT_RANGE the same way, so where the two bands disagree this is
-#: the one with evidence behind it -- it is what ``gpio sort`` aims at, what
-#: ``gpio check optimization`` scores (it imports this constant rather than
-#: repeating the numbers), and what docs/guide/check.md and docs/guide/sort.md
-#: quote.
-#:
-#: Both endpoints are stated in requested rows, and no file can have either of
-#: them: the Parquet writer emits row groups in whole 2,048-row vectors. That
-#: is the writer's job to reconcile, not this band's -- ``gpio sort`` snaps its
-#: request to a whole vector (``align_to_writer_vector``), which maps 10,000 to
-#: 10,240 and 50,000 to 49,152, both inside the band. Before #961 it asked for
-#: 50,000 and the writer rounded that *up* to 51,200, so ``check optimization``
-#: failed a file ``gpio sort`` had just written. The band did not move; the
-#: request did.
-#:
-#: ``align_to_writer_vector`` keeps its own copy of this band's top, because
-#: this module imports ``parquet_writer`` and so it cannot import back.
-#: ``tests/test_sort_row_group_default.py`` asserts the two agree.
-#:
-#: The two bands are not rival answers to one question (#795): a file can sit
-#: inside the general band and still prune badly, so the messages below say
-#: which band they are talking about instead of calling one of them "optimal"
-#: full stop.
+#: The narrower band, in requested rows, that makes *spatial* filters prune: advice, not a
+#: verdict. ``align_to_writer_vector`` keeps its own copy of the top; the two must agree.
 SPATIAL_ROW_COUNT_RANGE = (10_000, 50_000)
 
 
 class CheckProfile(str, Enum):  # noqa: UP042 - Preserve str(member) in public messages.
-    """
-    Profiles for checking parquet file structure
-    based on specific use cases
-
-    Attributes:
-        web: Parquet file will be queried from the browser directly
-    """
+    """Use cases to judge a file against; ``web`` means queried directly from the browser."""
 
     web = "web"
 
 
 def get_row_group_stats(parquet_file):
-    """
-    Get basic row group statistics from a parquet file.
-
-    Returns:
-        dict: Statistics including:
-            - num_groups: Number of row groups
-            - total_rows: Total number of rows
-            - avg_rows_per_group: Average rows per group
-            - total_size: Total file size in bytes
-            - avg_group_size: Average group size in bytes
-    """
+    """Get row group counts, row totals and average group size (in bytes) from a parquet file."""
 
     return get_row_group_stats_summary(parquet_file)
 
@@ -113,15 +55,7 @@ def get_row_group_stats(parquet_file):
 def assess_row_group_size(
     avg_group_size_bytes, total_size_bytes, profile: CheckProfile | None = None
 ):
-    """
-    Assess if row group size is optimal.
-
-    Returns:
-        tuple: (status, message, color) where status is one of:
-            - "optimal"
-            - "suboptimal"
-            - "poor"
-    """
+    """Return ``(status, message, color)``; status is "optimal", "suboptimal" or "poor"."""
     avg_group_size_mb = bytes_to_mb(avg_group_size_bytes)
     total_size_mb = bytes_to_mb(total_size_bytes)
 
@@ -173,9 +107,7 @@ def assess_row_group_size(
 def _is_small_single_group(total_size_bytes=None, num_groups=None) -> bool:
     """A sub-64 MB file already written as one row group.
 
-    Any row count is fine there and no rewrite can improve it -- splitting one
-    group of a small file only costs metadata -- so both the verdict and the
-    ``--fix`` trigger exempt it, from this one definition.
+    No rewrite can improve it, so both the verdict and the ``--fix`` trigger exempt it.
     """
     if total_size_bytes is None or num_groups is None:
         return False
@@ -183,38 +115,9 @@ def _is_small_single_group(total_size_bytes=None, num_groups=None) -> bool:
 
 
 def row_count_fix_available(avg_rows, total_size_bytes=None, num_groups=None) -> bool:
-    """Whether ``check row-group --fix`` has anything to do to this file.
+    """Whether a rewrite would move the file into ``SPATIAL_ROW_COUNT_RANGE``.
 
-    Deliberately **not** ``assess_row_count(...) != "optimal"``, which is what
-    it used to be. The two answer different questions and #972 is the gap
-    between them:
-
-    * the *verdict* is ``GENERAL_ROW_COUNT_RANGE``, settled that way on purpose
-      (#795, #958) -- a file laid out the way mainstream writers lay files out
-      is not wrong, and calling it wrong would fail most published GeoParquet;
-    * ``--fix`` writes ``DEFAULT_ROW_GROUP_ROWS``, which comes from
-      ``SPATIAL_ROW_COUNT_RANGE`` -- the narrower band, and the one
-      ``check optimization`` scores.
-
-    Triggering off the verdict meant a 100,352-row-group file was "optimal", so
-    ``gpio check row-group --fix`` printed "No fix needed" while
-    ``gpio check optimization`` on the same file printed ``[fail] Row Group
-    Size`` -- #972's transcript, which survived the write-side half of the fix.
-    It also made the outcome depend on which subcommand you asked: ``check
-    spatial --fix``, ``check compression --fix`` and ``check bbox --fix`` each
-    forced a rewrite for their own reasons and so fixed the row groups by
-    accident, while the subcommand named after the problem did not.
-
-    So the trigger follows the band ``--fix`` writes into. The verdict does not
-    move.
-
-    Args:
-        avg_rows: Average rows per row group
-        total_size_bytes: Total file size in bytes (optional)
-        num_groups: Number of row groups (optional)
-
-    Returns:
-        True if a rewrite would move the file into SPATIAL_ROW_COUNT_RANGE
+    Not the same as a non-optimal verdict, which uses the wider ``GENERAL_ROW_COUNT_RANGE``.
     """
     if _is_small_single_group(total_size_bytes, num_groups):
         return False
@@ -223,27 +126,9 @@ def row_count_fix_available(avg_rows, total_size_bytes=None, num_groups=None) ->
 
 
 def assess_row_count(avg_rows, total_size_bytes=None, num_groups=None):
-    """
-    Assess if average row count per group is optimal.
+    """Return ``(status, message, color)`` for the average row count per group.
 
-    Args:
-        avg_rows: Average rows per row group
-        total_size_bytes: Total file size in bytes (optional, for small file leniency)
-        num_groups: Number of row groups (optional, for single group leniency)
-
-    Returns:
-        tuple: (status, message, color) where status is one of:
-            - "optimal"
-            - "suboptimal"
-            - "poor"
-
-    Note:
-        The verdict is GENERAL_ROW_COUNT_RANGE; SPATIAL_ROW_COUNT_RANGE is
-        narrower and is advice. A file inside the first but outside the second
-        is still "optimal" -- it is laid out the way mainstream writers lay
-        files out -- but the message says so rather than claiming the file has
-        nothing left to gain, which is what made the verdict contradict the
-        guidelines printed under it (#795).
+    The verdict is ``GENERAL_ROW_COUNT_RANGE``; ``SPATIAL_ROW_COUNT_RANGE`` is only advice.
     """
     general_low, general_high = GENERAL_ROW_COUNT_RANGE
     spatial_low, spatial_high = SPATIAL_ROW_COUNT_RANGE
@@ -284,12 +169,7 @@ def assess_row_count(avg_rows, total_size_bytes=None, num_groups=None):
 
 
 def get_compression_info(parquet_file, column_name=None):
-    """
-    Get compression information for specified column(s).
-
-    Returns:
-        dict: Mapping of column names to their compression algorithms
-    """
+    """Return a mapping of column names to their compression algorithms."""
 
     return duckdb_get_compression_info(parquet_file, column_name)
 
@@ -301,23 +181,9 @@ def check_row_groups(
     quiet=False,
     profile: CheckProfile | None = None,
 ):
-    """Check row group optimization and print results.
+    """Check row group optimization and print results, unless ``quiet``.
 
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return structured results dict instead of only printing
-        quiet: If True, suppress all output (for multi-file batch mode)
-        profile: Check row groups for specific use case
-
-    Returns:
-        dict if return_results=True, containing:
-            - passed: bool
-            - stats: dict with file statistics
-            - size_status: str (optimal/suboptimal/poor)
-            - row_status: str (optimal/suboptimal/poor)
-            - issues: list of issue descriptions
-            - recommendations: list of recommendations
+    Returns a dict of results only when ``return_results`` is True.
     """
     stats = get_row_group_stats(parquet_file)
 
@@ -346,15 +212,14 @@ def check_row_groups(
             f"Target {GENERAL_ROW_COUNT_RANGE[0]:,}-{GENERAL_ROW_COUNT_RANGE[1]:,} rows per group"
         )
 
-    # We fix by row count, not size, and --fix writes DEFAULT_ROW_GROUP_ROWS
-    # -- so the trigger is the spatial band, not the verdict's general one (#972).
+    # --fix writes DEFAULT_ROW_GROUP_ROWS, so its trigger is the spatial band, not the
+    # verdict's general one.
     fix_available = row_count_fix_available(
         stats["avg_rows_per_group"], stats["total_size"], stats["num_groups"]
     )
     spatial_band = f"{SPATIAL_ROW_COUNT_RANGE[0]:,}-{SPATIAL_ROW_COUNT_RANGE[1]:,}"
-    # A file inside the general band but outside the spatial one passes, and
-    # still has a fix waiting. Say so, rather than reporting "optimal" and then
-    # silently rewriting the file.
+    # A file inside the general band but outside the spatial one passes and still has a
+    # fix waiting. Say so, rather than report "optimal" and then rewrite the file.
     fix_but_optimal = fix_available and row_status == "optimal"
     if fix_but_optimal:
         recommendations.append(
@@ -492,13 +357,8 @@ def _check_geoparquet_v2(parquet_file, file_type_info, verbose, return_results, 
     issues = []
     recommendations = []
 
-    # `covering` is not in the 2.0 spec text -- it was introduced in 1.1 and
-    # dropped in 2.0 in favour of the native statistics -- but 2.0 readers must
-    # tolerate unknown fields, and opengeospatial/geoparquet#302 proposes
-    # reinstating it (still open). Since files carrying one exist and the
-    # motivation holds (native stats prune row groups, a covering also prunes
-    # pages within one), a declared bbox column is not a defect here. An
-    # *undeclared* one is: it costs bytes and no reader can use it (#738).
+    # 2.0 has no `covering`, but its readers must tolerate unknown fields, so a declared bbox
+    # column is fine. An *undeclared* one costs bytes and no reader can use it.
     undeclared_bbox = bbox_info["has_bbox_column"] and not bbox_info["has_bbox_metadata"]
     if undeclared_bbox:
         issues.append(
@@ -555,12 +415,9 @@ def _check_geoparquet_v2(parquet_file, file_type_info, verbose, return_results, 
 
 
 def _geo_block(parquet_file, geo_meta):
-    """The file's ``geo`` block: the caller's, when it already read it.
+    """The file's ``geo`` block: the caller's when already read, else read here.
 
-    ``check all`` runs several checks over one file and two of them want the
-    same block, so it reads once and hands the answer down. A file with no
-    ``geo`` key reads as None either way, which is why None can double as "not
-    supplied" without changing any verdict.
+    None can mean "not supplied", because a file with no ``geo`` key also reads as None.
     """
     return raw_geo_of_file(parquet_file).block if geo_meta is None else geo_meta
 
@@ -571,17 +428,8 @@ def _check_geoparquet_v1(
     """Check GeoParquet 1.x file (existing logic, bbox IS recommended)."""
 
     geo_meta = _geo_block(parquet_file, geo_meta)
-    # The raw reader's `.block` is the object or None: a block that is not a
-    # JSON object used to arrive here verbatim and crash with `'list' object has
-    # no attribute 'get'` (#968). A validation reader guards and reports the
-    # truth rather than sanitizing: a block that declares no version has none,
-    # which is what "0.0.0" says and what the outdated-version issue below reports.
-    #
-    # A version that is not a *string* is the same answer, and has to be: the
-    # comparison two lines down is `version < "1.1.0"`, which a number cannot
-    # make (#979). That crash sat behind the `detect_geoparquet_file_type` one
-    # `check bbox` hit a frame earlier, so it only becomes reachable once that
-    # is guarded -- fix one without the other and the traceback just moves.
+    # Report, do not sanitize: a block that is not an object, or a version that is not a string,
+    # reads as "0.0.0". The comparison below needs a string.
     version = declared_version(geo_meta, default="0.0.0", source=str(parquet_file))
     bbox_info = check_bbox_structure(parquet_file, verbose)
 
@@ -594,11 +442,8 @@ def _check_geoparquet_v1(
         recommendations.append("Upgrade to version 1.1.0+")
 
     needs_bbox_column = not bbox_info["has_bbox_column"]
-    # 'covering' is 1.1-only, so a 1.0 file with a bbox column is not missing anything
-    # it is allowed to have — the "outdated version" issue above is the actionable one.
-    # A covering this struct cannot legally carry is reported as the problem
-    # (declared already, or the one `--fix` would otherwise add); the repair is
-    # a schema rewrite, which `gpio add bbox --force` does (#1035).
+    # 'covering' is 1.1-only, so a 1.0 file with a bbox column is not missing one. A struct
+    # that cannot legally carry one needs a schema rewrite: `gpio add bbox --force`.
     covering_problem = bbox_info.get("covering_problem") if bbox_info["has_bbox_column"] else None
     cannot_declare_covering = bool(covering_problem)
     needs_bbox_metadata = (
@@ -638,8 +483,7 @@ def _check_geoparquet_v1(
         and not needs_bbox_metadata
         and not cannot_declare_covering
     )
-    # Everything above is advice except a covering the file *declares* and the
-    # spec rejects: a pre-1.1 covering, or one over an illegal struct (#1241).
+    # Everything above is advice except a covering the file *declares* and the spec rejects.
     declares_rejected_covering = has_illegal_covering or (
         cannot_declare_covering and bbox_info["has_bbox_metadata"] and covering_supported(version)
     )
@@ -707,8 +551,7 @@ def _check_geoparquet_v1(
             "bbox_column_name": bbox_info.get("bbox_column_name"),
             "needs_bbox_column": needs_bbox_column,
             "needs_bbox_metadata": needs_bbox_metadata,
-            # There is something wrong and `--fix` declines to touch it: the
-            # repair is a schema rewrite (#1035).
+            # A real problem that `--fix` does not touch: the repair is a schema rewrite.
             "cannot_declare_covering": cannot_declare_covering,
             "covering_problem": covering_problem,
             "issues": issues,
@@ -720,33 +563,9 @@ def _check_geoparquet_v1(
 def check_metadata_and_bbox(
     parquet_file, verbose=False, return_results=False, quiet=False, geo_meta=None
 ):
-    """Check GeoParquet metadata version and bbox structure (version-aware).
+    """Check GeoParquet metadata version and bbox structure; a dict when ``return_results``.
 
-    Handles three file types differently:
-    - GeoParquet 1.x: Bbox column is recommended for spatial filtering
-    - GeoParquet 2.0: Bbox column is NOT recommended (native geo types provide stats)
-    - Parquet-geo-only: Bbox column is NOT recommended (native geo types provide stats)
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output (for multi-file batch mode)
-        geo_meta: The file's parsed ``geo`` block, when the caller already read
-            it; read here when not supplied (see :func:`_geo_block`)
-
-    Returns:
-        dict if return_results=True, containing:
-            - passed: bool
-            - file_type: str (geoparquet_v1, geoparquet_v2, parquet_geo_only, unknown)
-            - has_geo_metadata: bool
-            - version: str (for v1/v2)
-            - has_bbox_column: bool
-            - bbox_column_name: str or None
-            - issues: list of issue descriptions
-            - recommendations: list of recommendations
-            - fix_available: bool
-            - needs_bbox_removal: bool (for v2/parquet-geo-only with bbox)
+    A bbox column is recommended for 1.x, but not for native geo types, which have statistics.
     """
     # Detect file type first
     file_type_info = detect_geoparquet_file_type(parquet_file, verbose)
@@ -785,29 +604,7 @@ def check_cover_encoding(
 ):
     """A declared ``covering`` must carry the ``bbox`` encoding, the only one defined.
 
-    Separate from :func:`check_metadata_and_bbox` because it is not a question
-    about the bbox *column*: the broken files (#954, written by gpio 1.6 and
-    earlier) carry a ``covering`` whose only members are gpio's own index
-    entries, and most of them have no bbox column at all. ``check bbox --fix``
-    adds or removes a column; the repair here is the metadata-only
-    :func:`geoparquet_io.core.check_fixes.fix_bboxless_cover`, so the two
-    verdicts stay separate rather than one answering for the other.
-
-    Version-agnostic, like the write gate it mirrors: ``covering`` is a 1.1 key,
-    and a file at any version is better off without one no reader can use.
-    ``check spec`` is the gated half -- it judges coverings at 1.1+ only.
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output (for multi-file batch mode)
-        geo_meta: The file's parsed ``geo`` block, when the caller already read
-            it; read here when not supplied (see :func:`_geo_block`)
-
-    Returns:
-        dict if return_results=True, with ``passed``, ``issues``,
-        ``recommendations``, ``bboxless_covering_columns`` and ``fix_available``
+    Applies at any version, even without a bbox column; ``fix_bboxless_cover`` is the repair.
     """
     columns = bboxless_covering_columns(_geo_block(parquet_file, geo_meta))
 
@@ -844,24 +641,7 @@ def check_bbox(
 ):
     """``gpio check bbox``: the bbox column and metadata, a usable covering, and the values.
 
-    :func:`check_metadata_and_bbox`, :func:`check_cover_encoding` and -- when
-    ``verify_rows`` or ``all_rows`` asks for it -- the row-by-row comparison of
-    each bbox with its geometry (:mod:`~geoparquet_io.core.check_bbox_values`),
-    judged together, each issue keeping its own check's severity: a covering
-    with no ``bbox`` member fails the file here as it does in ``check all``, an
-    undersized bbox fails it, an oversized one is a warning.
-
-    The comparison is off by default because everything else here is answered
-    from the footer: ``check all`` is a metadata pass, and decoding geometry is
-    a data scan that belongs to the command that asked for it. The keys are
-    :func:`check_metadata_and_bbox`'s, so ``--fix`` still repairs the bbox
-    column only; the covering's repair is ``check all --fix``'s, and wrong
-    values need ``gpio add bbox --force`` -- which is why the comparison leaves
-    ``fix_available`` alone.
-
-    Args:
-        verify_rows: Rows whose bbox is compared with their geometry; 0 skips it
-        all_rows: Compare every row rather than ``verify_rows`` of them
+    Comparing values (``verify_rows`` or ``all_rows``) scans data, and ``--fix`` cannot repair it.
     """
     geo_meta = raw_geo_of_file(parquet_file).block
     bbox = check_metadata_and_bbox(
@@ -910,22 +690,7 @@ def check_bbox(
 
 
 def check_compression(parquet_file, verbose=False, return_results=False, quiet=False):
-    """Check compression settings for geometry column.
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output (for multi-file batch mode)
-
-    Returns:
-        dict if return_results=True, containing:
-            - passed: bool
-            - current_compression: str
-            - geometry_column: str
-            - issues: list of issue descriptions
-            - recommendations: list of recommendations
-    """
+    """Check the geometry column's compression; returns a dict when ``return_results``."""
     primary_col = primary_geometry_column(parquet_file, verbose=verbose)
     if not primary_col:
         if not quiet:
@@ -944,10 +709,8 @@ def check_compression(parquet_file, verbose=False, return_results=False, quiet=F
 
     compression = get_compression_info(parquet_file, primary_col).get(primary_col)
     if compression is None:
-        # A file with no row groups -- a zero-row result of a spatial filter, say --
-        # has no column chunks, so parquet_metadata() reports no codec for any
-        # column. Say so instead of indexing blind (#823). Nothing is wrong with
-        # the file and there is nothing to re-compress, so this passes.
+        # A file with no row groups has no column chunks, so parquet_metadata() reports no
+        # codec. There is nothing to re-compress, so this passes.
         if not quiet:
             progress("\nCompression Analysis:")
             info(f"ℹ️  {_NO_COMPRESSION_INFO}")
@@ -994,25 +757,9 @@ def check_compression(parquet_file, verbose=False, return_results=False, quiet=F
 
 
 def check_bloom_filters(parquet_file, verbose=False, return_results=False, quiet=False):
-    """Check bloom filter presence on columns.
+    """Report which columns have bloom filters; a dict when ``return_results``.
 
-    Bloom filters enable efficient point lookups on low-cardinality columns
-    (city names, land use types, integer ranges). DuckDB 1.5+ automatically
-    writes bloom filters for eligible columns.
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output (for multi-file batch mode)
-
-    Returns:
-        dict if return_results=True, containing:
-            - passed: bool (always True, bloom filters are informational)
-            - has_bloom_filters: bool
-            - columns_with_bloom_filters: list of column names
-            - columns_without_bloom_filters: list of column names
-            - bloom_filter_details: list of per-column bloom filter info
+    Informational only: ``passed`` is always True.
     """
     from geoparquet_io.core.duckdb_metadata import get_bloom_filter_info
 
@@ -1071,24 +818,12 @@ def check_all(
     quiet=False,
     profile: CheckProfile | None = None,
 ):
-    """Run all structure checks.
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return aggregated results dict
-        quiet: If True, suppress all output (for multi-file batch mode)
-
-    Returns:
-        dict if return_results=True, containing results from all checks
-    """
+    """Run all structure checks; returns an aggregated dict when ``return_results``."""
     row_groups_result = check_row_groups(
         parquet_file, verbose, return_results=True, quiet=quiet, profile=profile
     )
-    # Read once, judge twice: both checks below ask the same file for the same
-    # `geo` block. Not cached on `raw_geo_of_file` itself -- `check all --fix`
-    # rewrites files in place, so a path-keyed cache would answer from the
-    # version before the repair.
+    # Read once for both checks below. Never cache raw_geo_of_file by path: --fix rewrites
+    # files in place, and the cache would answer from before the repair.
     geo_meta = raw_geo_of_file(parquet_file).block
     bbox_result = check_metadata_and_bbox(
         parquet_file, verbose, return_results=True, quiet=quiet, geo_meta=geo_meta

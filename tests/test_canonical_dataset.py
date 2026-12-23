@@ -1,17 +1,6 @@
-"""Meta-tests for the canonical sample dataset in ``tests/data/canonical/``.
+"""Pin the shape of the canonical sample dataset in ``tests/data/canonical/``.
 
-The canonical dataset exists to be the one shared input for the docs-as-tests
-harness, the end-to-end journey tests, and the ``examples/`` notebooks. Those
-consumers land separately and will pin placeholder names (``input.parquet``,
-``places.parquet``, ``buildings.parquet``, ``input.geojson``, ...) to these
-files, at which point a silent change here would quietly change the meaning of
-every one of them. These tests are what stops that.
-
-These tests pin the shape of the dataset: row counts, exact column lists,
-GeoParquet metadata, clean spec validation, cross-representation consistency,
-the ``examples/data/`` mirror, and the size budget. Regenerate the dataset with
-``uv run python tests/data/canonical/generate_canonical.py`` and update the
-constants here deliberately if the dataset is ever meant to change.
+Regenerate it with ``uv run python tests/data/canonical/generate_canonical.py``.
 """
 
 from __future__ import annotations
@@ -81,10 +70,8 @@ MIRRORED_FILES = (
 # so the budget covers both copies - that is what a clone actually pays for.
 MAX_CANONICAL_BYTES = 1_000_000
 
-# The one check the validator legitimately cannot run on these files: neither
-# declares a winding order, so there is nothing for it to compare the data
-# against. Pinned by name because "no failures" alone is satisfied just as well
-# by a validator that silently stopped running its checks.
+# The one check that cannot run here: neither file declares a winding order. Pinned by name,
+# because "no failures" is also satisfied by a validator that stopped running its checks.
 EXPECTED_SKIPPED_CHECKS = {"orientation_matches_data_geometry"}
 MIN_PASSED_CHECKS = 28
 
@@ -113,10 +100,7 @@ def _sha256(path: Path) -> str:
 def _drift_diagnosis(names: list[str], regenerated_dir: Path) -> str:
     """Explain a byte mismatch, separating gpio's output from its writer's stamp.
 
-    DuckDB writes its own version into every parquet footer's ``created_by``, so
-    a patch bump changes the bytes of a file whose data and geo metadata are
-    untouched. Both cases mean "regenerate and commit", but only one of them is
-    a change in gpio, and the failure message should not accuse the wrong one.
+    DuckDB writes its version into every footer's ``created_by``, so a patch bump changes the bytes.
     """
     lines = []
     for name in names:
@@ -192,9 +176,7 @@ def test_parquet_passes_spec_validation(path):
     assert not problems, f"{path.name} failed spec validation: {problems}"
     assert result.detected_version.startswith("1.1")
 
-    # "Nothing failed" is cheap to satisfy by not checking anything, so pin what
-    # ran. A check that quietly turns SKIPPED - because a metadata key it keys
-    # off went missing, say - would otherwise leave this test green.
+    # "Nothing failed" also holds when nothing was checked, so pin what ran.
     skipped = {check.name for check in result.checks if check.status is CheckStatus.SKIPPED}
     assert skipped == EXPECTED_SKIPPED_CHECKS, (
         f"{path.name}: unexpected set of skipped checks {sorted(skipped)}; a check "
@@ -284,12 +266,7 @@ def test_examples_mirror_is_byte_identical(name):
 
 
 def test_mirror_list_matches_what_the_generator_writes():
-    """The mirror tests are parametrized over MIRRORED_FILES, so it must be complete.
-
-    A fifth output added to the generator without a matching entry here would be
-    written into ``examples/data/`` and then checked by nothing: the byte-identity
-    test above only iterates the names this module already knows about.
-    """
+    """MIRRORED_FILES names every output the generator writes into ``examples/data/``."""
     produced = set(_load_generator().OUTPUT_FILENAMES)
     assert produced == set(MIRRORED_FILES), (
         f"generator writes {sorted(produced)} but this module mirrors "
@@ -304,11 +281,7 @@ def test_existing_sample_parquet_is_preserved():
 
 
 def test_canonical_dataset_stays_small():
-    """Keep the committed dataset well under a megabyte, mirror included.
-
-    Budgeting only ``tests/data/canonical/`` would understate the cost by half:
-    every file here is committed twice, and a clone pays for both.
-    """
+    """The committed dataset stays well under a megabyte, mirror included."""
     copies = [*DATA_FILES, *(EXAMPLES_DATA_DIR / name for name in MIRRORED_FILES)]
     total = sum(path.stat().st_size for path in copies)
     assert total < MAX_CANONICAL_BYTES, (
@@ -335,11 +308,7 @@ def test_generator_output_dir_elsewhere_skips_the_mirror(tmp_path):
 def test_generator_never_resolves_gpio_from_path():
     """The generator must run the checkout's gpio, not an installed one.
 
-    `uv tool install geoparquet-io` leaves a global console script that does
-    not track the working tree. If the generator preferred it, the slow
-    reproducibility test below would compare bytes produced by that stale
-    install against the committed files — passing while the repo's own output
-    had drifted, which is precisely the silent failure it exists to catch.
+    A global `uv tool install` does not track the working tree, so its output would hide drift.
     """
     module = _load_generator()
 
@@ -347,9 +316,8 @@ def test_generator_never_resolves_gpio_from_path():
     assert command[0] == sys.executable, command
     assert command[1:] == ["-m", "geoparquet_io.cli.main"], command
 
-    # Inspect the CODE, not the source text: the function's own docstring
-    # legitimately explains why a PATH lookup is forbidden, so a plain
-    # substring check would trip over its own documentation.
+    # Inspect the code, not the source text: the docstring itself mentions the forbidden PATH
+    # lookup.
     tree = ast.parse(inspect.getsource(module._gpio_command))
     calls = [
         node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
@@ -364,12 +332,7 @@ def test_generator_never_resolves_gpio_from_path():
 
 @pytest.mark.slow
 def test_regeneration_reproduces_the_committed_files(tmp_path):
-    """The committed dataset is still what the generator produces today.
-
-    Without this, a change in gpio's sort, bbox, GeoJSON or compression output
-    would leave the committed files stale and the generator's promise of
-    reproducibility quietly false - discovered only by whoever next reran it.
-    """
+    """The committed dataset is still what the generator produces."""
     module = _load_generator()
     examples_before = {name: (EXAMPLES_DATA_DIR / name).read_bytes() for name in MIRRORED_FILES}
 

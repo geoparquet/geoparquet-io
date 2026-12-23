@@ -1,28 +1,6 @@
 #!/usr/bin/env python3
-"""Fail when a built page's table of contents holds an unclosed tag (#1329).
-
-Zensical removes any ``id=`` text it finds in a heading's table-of-contents
-entry, from ``id=`` up to the next ``>``. The heading
-``add_quadkey(column_name='quadkey', resolution=13, use_centroid=False)``
-became ``<code>add_quadkey(..., use_centro>`` in the TOC. The ``</code>`` went
-with the cut, and the browser carried the open ``<code>`` into every later
-element. The Python API page then rendered all its text in monospace, with the
-TOC drawn over the content.
-
-The check runs in two places:
-
-* ``main`` reads a built site and reports every TOC entry whose tags do not
-  balance. The docs workflow runs it after ``zensical build``, so any trigger
-  fails the pull request, not only ``id=``.
-* ``headings_with_trigger`` reads the Markdown sources for the one trigger we
-  know, so a test catches it before a site build.
-
-To keep ``id=`` in a heading, write the ``d`` as ``&#100;`` inside raw
-``<code>`` tags. The anchor and the rendered text stay the same.
-
-Usage::
-
-    uv run python scripts/check_toc_html.py site
+"""Fail when a page of a built site has an unclosed tag in its table of contents.
+Zensical cuts ``id=`` text from headings; write the ``d`` as ``&#100;`` in raw ``<code>`` tags.
 """
 
 from __future__ import annotations

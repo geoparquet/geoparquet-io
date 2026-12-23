@@ -1,11 +1,5 @@
-"""Tests for metadata performance optimizations (Issue #232).
-
-These tests verify:
-1. PyArrow is used for local file metadata reads (fast path)
-2. DuckDB is still used for remote files (S3, HTTP)
-3. Connection reuse in detect_geoparquet_file_type()
-4. Lazy spatial extension loading
-5. LRU caching for detect_geoparquet_file_type()
+"""Metadata reads stay cheap: PyArrow for local files, DuckDB for remote ones.
+Also covers connection reuse, lazy spatial loading and the file-type LRU cache.
 """
 
 import time
@@ -270,11 +264,8 @@ class TestDetectGeoparquetFileTypeCache:
 
 
 class TestGeoArrowPyArrowCRSExtraction:
-    """Test CRS extraction works when geoarrow-pyarrow is imported.
-
-    When geoarrow-pyarrow is imported, it registers custom extension types
-    that change how PyArrow exposes geometry metadata. The CRS is available
-    via field.type.crs instead of field.metadata['ARROW:extension:metadata'].
+    """CRS extraction works when geoarrow-pyarrow is imported.
+    Its registered types expose the CRS as field.type.crs, not in the field metadata.
     """
 
     def test_pyarrow_schema_info_extracts_crs_with_geoarrow(self, fields_5070_file):

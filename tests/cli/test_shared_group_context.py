@@ -1,11 +1,4 @@
-"""Unit tests for :func:`geoparquet_io.cli._shared.init_group_context`.
-
-Every ``gpio`` subgroup opened with the same three lines. The two behaviours
-worth pinning are that ``ctx.obj`` is primed even when the root ``gpio``
-callback never ran -- which is what a ``CliRunner().invoke(add, ...)`` in a test
-does -- and that ``--timestamps``, set by the root callback, reaches
-``setup_cli_logging``.
-"""
+"""``init_group_context`` sets ``ctx.obj`` with no root callback and passes on ``--timestamps``."""
 
 from __future__ import annotations
 
@@ -22,11 +15,8 @@ from geoparquet_io.cli.main import cli
 
 @pytest.fixture
 def logging_spy():
-    # `patch.object`, not the dotted string form: `geoparquet_io/__init__.py`
-    # does `from geoparquet_io.cli.main import cli`, which rebinds the name
-    # `geoparquet_io.cli` to the Click Group. On Python 3.10 mock resolves the
-    # target by walking that name and gets `AttributeError: 'Group' object has
-    # no attribute '_shared'`. The module object imported above is unambiguous.
+    # Not the dotted string form: `geoparquet_io.cli` is rebound to the Click Group, and mock on
+    # Python 3.10 resolves the target by walking that name.
     with mock.patch.object(_shared, "setup_cli_logging") as spy:
         yield spy
 
@@ -65,10 +55,8 @@ GROUPS_USING_THE_HELPER = [
 
 @pytest.mark.parametrize("group", GROUPS_USING_THE_HELPER)
 def test_group_invoked_standalone_does_not_crash(group):
-    # A group object reached without the root callback has ctx.obj None, so the
-    # group callback is the first thing that touches it (cf. #922). ``--help``
-    # on a *subcommand* is used rather than on the group, because Click prints
-    # a group's own help during parsing, before the callback ever runs.
+    # `--help` goes on a subcommand: Click prints a group's own help during parsing, before the
+    # group callback runs.
     command = cli.commands[group]
     subcommand = sorted(command.commands)[0]
 

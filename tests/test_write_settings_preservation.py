@@ -1,14 +1,4 @@
-"""
-Tests for compression and row group settings preservation across write operations.
-
-Verifies that:
-- Compression settings are preserved through all write paths
-- Row group sizes are maintained correctly
-- Settings are consistent across DuckDB, PyArrow, and geoarrow-pyarrow paths
-
-DuckDB 1.5+ writes CRS natively via ST_SetCRS() during COPY TO, so
-settings only need to be consistent in the single DuckDB write pass.
-"""
+"""Compression and row-group settings are preserved across write operations."""
 
 import os
 
@@ -21,12 +11,7 @@ from geoparquet_io.core.convert import convert_to_geoparquet
 
 
 def get_compression_info(parquet_file):
-    """
-    Extract compression codec from Parquet file.
-
-    Returns:
-        str: Compression codec name (e.g., 'ZSTD', 'SNAPPY', 'GZIP')
-    """
+    """Return the file's compression codec name (e.g., 'ZSTD', 'SNAPPY', 'GZIP')."""
     pf = pq.ParquetFile(parquet_file)
     # Get compression from first row group, first column
     if pf.metadata.num_row_groups > 0:
@@ -44,12 +29,7 @@ def get_row_group_count(parquet_file):
 
 
 def get_row_group_sizes(parquet_file):
-    """
-    Get the number of rows in each row group.
-
-    Returns:
-        list: List of row counts per row group
-    """
+    """Return the number of rows in each row group."""
     pf = pq.ParquetFile(parquet_file)
     return [pf.metadata.row_group(i).num_rows for i in range(pf.metadata.num_row_groups)]
 
@@ -170,10 +150,8 @@ class TestRowGroupPreservation:
         row_group_sizes = get_row_group_sizes(temp_output_file)
         total_rows = get_total_rows(temp_output_file)
 
-        # DuckDB's ROW_GROUP_SIZE is a soft limit - it doesn't actively split small files
-        # into smaller row groups. For very small row_group_rows values with small test files,
-        # DuckDB may create fewer (larger) row groups than requested.
-        # Skip strict assertions when row_group_rows is small relative to total rows.
+        # DuckDB's ROW_GROUP_SIZE is a soft limit: for very small values it may write fewer, larger
+        # groups than requested, so skip the strict assertions.
         is_small_row_group = row_group_rows < 25
 
         if not is_small_row_group and len(row_group_sizes) > 1:
@@ -355,12 +333,7 @@ class TestCompressionLevel:
     @pytest.mark.parametrize("version", ["2.0"])
     @pytest.mark.parametrize("level", [1, 7, 15, 22])
     def test_compression_level_accepted(self, geojson_input, temp_output_file, version, level):
-        """
-        Test that various compression levels are accepted.
-
-        Note: We can't easily verify the actual level from the file,
-        but we can verify the conversion succeeds with different levels.
-        """
+        """Conversion succeeds at various compression levels; the file does not record the level."""
         convert_to_geoparquet(
             geojson_input,
             temp_output_file,
@@ -375,12 +348,7 @@ class TestCompressionLevel:
         assert get_compression_info(temp_output_file) == "ZSTD"
 
     def test_v2_with_crs_preserves_compression_level(self, fields_5070_file, temp_output_file):
-        """
-        Test that v2.0 with CRS preserves compression level through dual-write.
-
-        While we can't directly verify the level from the file, we ensure
-        the dual-write path uses the same level for both writes.
-        """
+        """Conversion of a v2.0 file with a CRS accepts a compression level."""
         convert_to_geoparquet(
             fields_5070_file,
             temp_output_file,

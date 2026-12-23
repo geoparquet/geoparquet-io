@@ -29,12 +29,7 @@ class TestAddCommands:
     """Test suite for add commands."""
 
     def test_add_bbox_to_places_copies_existing(self, places_with_covering_file, temp_output_file):
-        """Existing bbox column: copy the input to OUTPUT_FILE and say so (#728).
-
-        The requested end state -- a file at OUTPUT_FILE carrying a bbox column --
-        is already satisfiable from the input, so gpio satisfies it by copying
-        instead of leaving the caller with no output file at all.
-        """
+        """Existing bbox column: copy the input to OUTPUT_FILE and say so."""
         runner = CliRunner()
         result = runner.invoke(add, ["bbox", places_with_covering_file, temp_output_file])
         assert result.exit_code == 0
@@ -70,7 +65,7 @@ class TestAddCommands:
     def test_add_bbox_copies_when_covering_metadata_missing(
         self, places_v11_file, temp_output_file
     ):
-        """Bbox column without covering metadata: still write OUTPUT_FILE (#728)."""
+        """Bbox column without covering metadata: still write OUTPUT_FILE."""
         runner = CliRunner()
         result = runner.invoke(add, ["bbox", places_v11_file, temp_output_file])
         assert result.exit_code == 0
@@ -93,13 +88,7 @@ class TestAddCommands:
     def test_add_bbox_copy_to_s3_uses_the_configured_endpoint(
         self, places_with_covering_file, monkeypatch, tmp_path, isolated_aws
     ):
-        """--s3-endpoint reaches the copy, not only the recompute path (#810).
-
-        The copy that answers an input which already has a bbox opened its own
-        fsspec filesystem, so a MinIO endpoint was ignored and the bytes went to
-        AWS. It now goes through the same configured object store as every other
-        remote write in gpio.
-        """
+        """--s3-endpoint reaches the copy made for an input that already has a bbox."""
         from unittest.mock import patch
 
         from geoparquet_io.cli.main import cli
@@ -137,12 +126,7 @@ class TestAddCommands:
     def test_add_bbox_custom_name_alongside_existing_writes_output(
         self, places_with_covering_file, temp_output_file, monkeypatch
     ):
-        """A different --bbox-name is not a conflict, so it is computed (#728).
-
-        Copying the input would not satisfy this request -- the input has no
-        'bounds' column -- so the column is computed and OUTPUT_FILE written,
-        with the same "2 bbox columns" warning --force gives.
-        """
+        """A different --bbox-name computes the column, with a "2 bbox columns" warning."""
         runner = CliRunner()
         result = runner.invoke(
             add, ["bbox", places_with_covering_file, temp_output_file, "--bbox-name", "bounds"]
@@ -158,9 +142,8 @@ class TestAddCommands:
         assert "bbox" in column_names  # existing column left alone
         assert "bounds" in column_names  # the requested column was computed
 
-        # The covering must point at the column gpio actually computed, not at the
-        # pre-existing one it left alone: a covering asserts a relationship gpio
-        # can only vouch for when it did the computation (docs/guide/add.md).
+        # The covering must point at the column gpio computed, not the pre-existing one, which gpio
+        # cannot vouch for.
         geo = _read_geo_metadata(temp_output_file)
         primary = geo["primary_column"]
         assert geo["columns"][primary]["covering"]["bbox"]["xmin"][0] == "bounds"
@@ -196,13 +179,7 @@ class TestAddCommands:
     def test_add_bbox_explicit_write_option_beats_the_copy(
         self, places_test_file, temp_output_file
     ):
-        """An explicitly requested write option is not discarded by the copy path.
-
-        The input already has a bbox column, so the default run copies it. But a
-        byte-for-byte copy cannot honour --geoparquet-version/--compression/
-        --compression-level/--row-group-size, so when one of those is asked for,
-        the column is recomputed into a file that has it.
-        """
+        """An explicit write option forces a recompute, because a verbatim copy cannot honour it."""
         runner = CliRunner()
         result = runner.invoke(
             add,
@@ -225,13 +202,7 @@ class TestAddCommands:
         assert "bbox_1" not in column_names
 
     def test_add_bbox_on_a_1_0_input_is_rewritten_at_1_1(self, places_test_file, temp_output_file):
-        """No write option, but a copy would keep 1.0 where auto mode writes 1.1.
-
-        Approved change 7 of #1367: ``add bbox`` follows the common version rule
-        like every other command, so the existing column is recomputed and the
-        output declares 1.1 (copies of inputs already at 1.1 stay copies:
-        tests/test_output_version_table.py).
-        """
+        """A 1.0 input with a bbox column is recomputed as 1.1 rather than copied."""
         runner = CliRunner()
         result = runner.invoke(add, ["bbox", places_test_file, temp_output_file])
         assert result.exit_code == 0, result.output
@@ -257,13 +228,7 @@ class TestAddCommands:
     def test_add_bbox_stdin_to_file_passthrough_declares_no_covering(
         self, places_test_file, tmp_path, monkeypatch, caplog
     ):
-        """stdin -> file must honour the same contract as file -> file (#798 review).
-
-        The input already carries a bbox column gpio did not compute, so the
-        stream is passed through rather than recomputed. Its version is the
-        facade's: the 1.0 input writes 1.1 (approved change 7 of #1367), where
-        the writer treats the conventional ``bbox`` column as any 1.1 write does.
-        """
+        """stdin -> file passes an existing bbox column through and writes a 1.0 input as 1.1."""
         import io
         import logging
         import sys
@@ -300,7 +265,7 @@ class TestAddCommands:
     def test_add_bbox_streaming_does_not_duplicate_existing_bbox(
         self, places_test_file, monkeypatch, caplog
     ):
-        """Streaming to stdout must not silently append a second bbox column (#728)."""
+        """Streaming to stdout must not silently append a second bbox column."""
         import io
         import logging
         import sys
@@ -354,7 +319,7 @@ class TestAddCommands:
     def test_add_bbox_without_output_path_still_only_reports(
         self, places_with_covering_file, monkeypatch, caplog
     ):
-        """No OUTPUT_FILE: behaviour is unchanged -- report only, copy nothing (#728)."""
+        """No OUTPUT_FILE: report only, copy nothing."""
         import logging
         import sys
         from unittest import mock
@@ -417,13 +382,7 @@ class TestAddCommands:
         assert "nonexistent.parquet" in result.output
 
     def test_add_bbox_metadata_on_v10_file_with_bbox_errors(self, temp_output_dir):
-        """add bbox-metadata refuses a 1.0 file, whose version cannot carry covering.
-
-        places_test.parquet declares GeoParquet 1.0.0 and has a bbox column but no
-        covering. This used to "succeed" by writing the 1.1-only covering key into a
-        1.0 file, producing output that `gpio check spec` rejects (gpio #686). The
-        1.1 success path is covered by tests/test_v10_covering_gate.py.
-        """
+        """add bbox-metadata refuses a 1.0 file, whose version cannot carry covering."""
         import shutil
 
         # Use places file which has a bbox column
@@ -443,11 +402,7 @@ class TestAddCommands:
             assert fh.read() == original.read()
 
     def test_add_bbox_metadata_no_bbox_column(self, buildings_test_file):
-        """add bbox-metadata fails when there is no bbox column to describe.
-
-        This used to print the error and still exit 0, the same "reports failure,
-        exits 0" shape as gpio #713.
-        """
+        """add bbox-metadata exits non-zero when there is no bbox column to describe."""
         runner = CliRunner()
         result = runner.invoke(add, ["bbox-metadata", buildings_test_file])
         assert result.exit_code != 0
@@ -489,13 +444,7 @@ def h3_default_run(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def _h3_optioned_invocation(tmp_path_factory):
-    """The one `gpio add h3` run with every option this subcommand has set at once.
-
-    One run rather than one per option: each option is read back off the output
-    separately below, so a dropped option still fails on its own assertion. The
-    two fixtures underneath split what that run produced, so the path fixture
-    keeps the same shape as its siblings above.
-    """
+    """The one `gpio add h3` run with every option this subcommand has set at once."""
     output = tmp_path_factory.mktemp("add_h3_options") / "output.parquet"
     result = CliRunner().invoke(
         add,
@@ -530,14 +479,7 @@ def h3_optioned_verbose_output(_h3_optioned_invocation):
 
 
 class TestAddBboxCLI:
-    """`gpio add bbox` on an input with no bbox column, asserted off two shared runs.
-
-    The interesting `add bbox` behaviour -- the #728 copy path, ``--force``,
-    the streaming forms, ``--dry-run`` -- stays in ``TestAddCommands``, where
-    each case is a genuinely different outcome. What lived here instead was six
-    runs of the *same* plain invocation, one per property being read back
-    (#666, item 5).
-    """
+    """`gpio add bbox` on an input with no bbox column, asserted off two shared runs."""
 
     def test_adds_a_bbox_struct_keeping_every_row_and_column(self, bbox_default_run):
         conn = duckdb.connect()
@@ -571,12 +513,7 @@ class TestAddBboxCLI:
         assert covering["bbox"]["xmin"][0] == "bounds"
 
     def test_azure_input_is_refused_by_name_not_at_the_metadata_probe(self, tmp_path):
-        """An ``az://`` INPUT gets an early, named refusal (write destinations only).
-
-        gpio never loads DuckDB's azure extension, so an az:// input used to die
-        at the metadata probe with a misleading "not a valid GeoParquet file".
-        The limitation is named before anything is probed instead.
-        """
+        """An ``az://`` input is refused by name: gpio never loads DuckDB's azure extension."""
         runner = CliRunner()
         result = runner.invoke(
             add,
@@ -590,18 +527,7 @@ class TestAddBboxCLI:
 
 
 class TestAddH3CLI:
-    """`gpio add h3` plumbing, asserted off two shared runs (#666, item 5).
-
-    H3 *semantics* -- what the column holds, which resolutions are legal, what
-    the metadata survives -- are asserted once against the core functions
-    ``add_h3_table`` and ``add_h3_column`` in the per-index family suite:
-    ``tests/test_add_h3.py`` today, ``tests/test_spatial_index_family.py`` once
-    #830 folds the per-index files into it. What only the CLI layer can get
-    wrong is whether each option reaches core at all, so this class runs the
-    command twice -- once on defaults, once with every option set -- and asserts
-    both outputs many times over, instead of paying a DuckDB + h3-extension run
-    per assertion.
-    """
+    """Each `gpio add h3` option reaches core, from one default run and one with all of them."""
 
     @staticmethod
     def _h3_connection():
@@ -644,13 +570,7 @@ class TestAddH3CLI:
         assert resolutions == [(9,)]
 
     def test_default_run_writes_no_bboxless_covering(self, h3_default_run):
-        """The buildings input has no bbox column, so no covering is written (#954).
-
-        A covering whose only member is the h3 entry has no ``bbox`` key, which
-        the spec defines as the only covering encoding and which geopandas
-        indexes unguarded. The h3 entry is recorded only beside a bbox member
-        (see tests/test_spatial_index_covering.py).
-        """
+        """An input with no bbox column gets no covering: ``bbox`` is the spec's only encoding."""
         col_meta = _read_geo_metadata(h3_default_run)["columns"]["geometry"]
         assert "covering" not in col_meta, col_meta.get("covering")
 
@@ -669,9 +589,6 @@ class TestAddH3CLI:
         assert "h3_building" in column_names
         assert "h3_cell" not in column_names
 
-        # The bbox-less input gets no covering at all (#954); the "covering
-        # names the written column" contract lives in
-        # tests/test_spatial_index_covering.py against a bbox-bearing input.
         assert "covering" not in _read_geo_metadata(h3_optioned_run)["columns"]["geometry"]
 
     def test_verbose_option_reaches_the_extension_loader(self, h3_optioned_verbose_output):
@@ -701,11 +618,7 @@ class TestAddH3CLI:
         ],
     )
     def test_refuses_bad_input(self, input_file, extra_args, message, tmp_path):
-        """Each of these must fail loudly rather than write a file (#666, item 5).
-
-        The message is asserted too: a non-zero exit says only that *something*
-        went wrong, which an unrelated failure would satisfy just as well.
-        """
+        """Each of these must fail loudly, with its own message, rather than write a file."""
         output = tmp_path / "out.parquet"
         result = CliRunner().invoke(add, ["h3", input_file, str(output), *extra_args])
 
@@ -716,11 +629,7 @@ class TestAddH3CLI:
     def test_core_function_rejects_an_out_of_range_resolution(
         self, buildings_test_file, temp_output_file
     ):
-        """``add_h3_column`` validates for itself, not only behind Click.
-
-        The file-centric core function is reachable from the Python API, so its
-        own guard has to hold when the CLI's ``IntRange`` is not in the way.
-        """
+        """``add_h3_column`` validates the resolution itself, not only Click's ``IntRange``."""
         from geoparquet_io.core.add.h3 import add_h3_column
         from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -836,7 +745,7 @@ class TestAddCommandErrorHandling:
 
 
 class TestAddBboxCoveringMetadata:
-    """Tests for bbox covering metadata (fixes #412)."""
+    """Tests for bbox covering metadata."""
 
     def test_add_bbox_includes_covering_metadata_for_v2(
         self, buildings_test_file, temp_output_file
@@ -934,22 +843,16 @@ class TestAddBboxCoveringMetadata:
 
 
 class TestAddBboxMetadataPreservesFileProperties:
-    """Tests for issue #433: bbox-metadata must preserve bloom filters and GEOMETRY type."""
+    """bbox-metadata must preserve bloom filters and GEOMETRY type."""
 
     def test_preserves_bloom_filters_and_geometry_type(self, tmp_path):
-        """Test that add bbox-metadata preserves bloom filters and native GEOMETRY logical type.
-
-        Regression test for issue #433: gpio add bbox-metadata was using PyArrow
-        read_table/write_table which destroys bloom filters and drops the native
-        GEOMETRY logical type from GeoParquet 2.0 files.
-        """
+        """add bbox-metadata preserves bloom filters and the native GEOMETRY logical type."""
         import json
 
         import pyarrow.parquet as pq
 
-        # Create a GeoParquet 2.0 file with DuckDB
-        # - 5000+ rows triggers bloom filter creation on VARCHAR columns
-        # - GEOPARQUET_VERSION 'V2' writes native GEOMETRY logical type
+        # 5000+ rows make DuckDB add a bloom filter on VARCHAR columns, and GEOPARQUET_VERSION 'V2'
+        # writes the native GEOMETRY logical type.
         test_file = str(tmp_path / "test_v2_with_bloom.parquet")
 
         conn = duckdb.connect()
@@ -1027,7 +930,6 @@ class TestAddBboxMetadataPreservesFileProperties:
         )[0]
         conn.close()
 
-        # These assertions will FAIL on current code (issue #433)
         assert bloom_after, "AFTER: Bloom filter on 'name' column was destroyed!"
         assert schema_after is not None, "AFTER: GEOMETRY logical type was dropped!"
         assert "Geometry" in str(schema_after), f"AFTER: Expected GeometryType, got {schema_after}"
@@ -1041,11 +943,8 @@ class TestAddBboxMetadataPreservesFileProperties:
         assert "bbox" in covering, "covering.bbox should exist in geo metadata"
 
     def test_preserves_existing_kv_metadata(self, tmp_path):
-        """Test that add bbox-metadata preserves non-geo KV metadata.
-
-        Regression test: DuckDB KV_METADATA replaces all metadata, so we must
-        explicitly preserve existing keys like 'pandas', 'ARROW:schema', and
-        custom application metadata.
+        """add bbox-metadata preserves non-geo KV metadata.
+        DuckDB's KV_METADATA replaces all metadata, so existing keys must be carried explicitly.
         """
         import json
 
@@ -1077,9 +976,8 @@ class TestAddBboxMetadataPreservesFileProperties:
         )
         geo_meta_value = geo_meta_row[0].decode("utf-8") if geo_meta_row else "{}"
 
-        # DuckDB's 'V1' declares GeoParquet 1.0.0, which cannot carry the 1.1-only
-        # covering key (gpio #686). This test is about KV preservation during the
-        # rewrite, so declare 1.1.0 to keep the rewrite reachable.
+        # DuckDB's 'V1' declares 1.0.0, which cannot hold the 1.1-only covering key, so say 1.1.0
+        # to keep the rewrite reachable.
         geo_meta_value = geo_meta_value.replace('"version":"1.0.0"', '"version":"1.1.0"').replace(
             '"version": "1.0.0"', '"version": "1.1.0"'
         )
@@ -1159,14 +1057,7 @@ class TestAddBboxMetadataPreservesFileProperties:
         assert "bbox" in covering, "covering.bbox should exist in updated geo metadata"
 
     def test_preserves_kv_key_containing_colon(self, tmp_path):
-        """A sidecar key containing ':' must not break the rewrite (#756).
-
-        ``add bbox-metadata`` built its own KV_METADATA clause with unquoted key
-        names, so any key with a ':' in it -- ``stac:collection``, pyarrow's
-        ``ARROW:schema`` -- made DuckDB's parser reject the whole COPY with
-        "syntax error at or near \":\"". It now shares
-        ``build_kv_metadata_clause()``, which quotes and escapes both halves.
-        """
+        """A key containing ':' (``stac:collection``, ``ARROW:schema``) survives the rewrite."""
         import json
 
         test_file = str(tmp_path / "colon_key.parquet")
@@ -1267,9 +1158,7 @@ class TestAddBboxMetadataPreservesFileProperties:
 
 
 class TestStreamingGeometryColumnFallback:
-    """`prepare_streaming_bbox` on a source with no geometry column refuses it
-    with the shared error rather than guessing the literal 'geometry' (#1367).
-    """
+    """`prepare_streaming_bbox` refuses a source with no geometry column with the shared error."""
 
     def test_refuses_a_source_with_no_geometry_column(self):
         import duckdb
@@ -1285,9 +1174,7 @@ class TestStreamingGeometryColumnFallback:
 
 
 class TestPreviewCopyWithoutOutputPath:
-    """`gpio add bbox --dry-run` with no OUTPUT_FILE must report only, and must
-    not try to describe a copy that has no destination (#798 diff-cover gap).
-    """
+    """`gpio add bbox --dry-run` with no OUTPUT_FILE reports only and describes no copy."""
 
     def test_dry_run_without_output_reports_only(self, places_with_covering_file):
         """Covers the 'nothing to preview' branch when output_parquet is None."""

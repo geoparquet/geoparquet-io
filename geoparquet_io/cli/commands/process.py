@@ -1,9 +1,4 @@
-"""``gpio process`` - transform or reduce GeoParquet data.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(process)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio process`` - transform or reduce GeoParquet data."""
 
 import click
 import duckdb
@@ -39,13 +34,9 @@ from geoparquet_io.core.process.overview.detect import VALID_SCHEMES
 from geoparquet_io.core.process.overview.run import create_overview_file
 from geoparquet_io.core.process.simplify import simplify_file as simplify_file_impl
 
-# =============================================================================
-# Process Commands (aggregate, ...)
-# =============================================================================
-
 
 def _where_hint(where: str | None) -> str | None:
-    """Name ``--where`` as the likely culprit of a DuckDB binder/parser error (gpio #612)."""
+    """Name ``--where`` as the likely culprit of a DuckDB binder/parser error."""
     if not where:
         return None
     return (
@@ -544,7 +535,7 @@ def process_simplify(
         raise click.UsageError(
             "--simplify-boundary/--no-simplify-boundary only applies with --coverage."
         )
-    # Parsed here, once: the core takes MB as a number (HANDOFFS row 78).
+    # Parsed here, once: the core takes MB as a number.
     with activate_remote(ctx):
         try:
             simplify_file_impl(
@@ -638,7 +629,7 @@ def process_polygonize(
     from geoparquet_io.core.process.raster.polygonize import polygonize_file
 
     value_list = _parse_float_csv(values, "--values")
-    # Parsed here, once: the core takes MB as a number (HANDOFFS row 78).
+    # Parsed here, once: the core takes MB as a number.
     with activate_remote(ctx):
         try:
             polygonize_file(
@@ -737,7 +728,7 @@ def process_contour(
     from geoparquet_io.core.process.raster.contour import contour_file
 
     level_list = _parse_float_csv(levels, "--levels")
-    # Parsed here, once: the core takes MB as a number (HANDOFFS row 78).
+    # Parsed here, once: the core takes MB as a number.
     with activate_remote(ctx):
         try:
             contour_file(
