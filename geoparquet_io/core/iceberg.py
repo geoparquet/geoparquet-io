@@ -19,6 +19,8 @@ happened, so :func:`require_iceberg_write_support` gates on
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import shutil
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -30,6 +32,7 @@ from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import crs_equal, crs_of
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
+    describe_query,
     duckdb_capabilities,
     get_duckdb_connection,
     quote_identifier,
@@ -50,7 +53,7 @@ from geoparquet_io.core.geometry_detection import (
     require_geometry_column,
 )
 from geoparquet_io.core.geometry_repair import require_planar_export_file
-from geoparquet_io.core.logging_config import success, warn
+from geoparquet_io.core.logging_config import info, success, warn
 from geoparquet_io.core.memory_limits import scoped_write_memory_limit
 from geoparquet_io.core.optional_deps import require_fastavro
 from geoparquet_io.core.partition.reader import require_single_file
@@ -469,6 +472,134 @@ def _require_the_crs_was_carried(input_path: str, geometry_column: str, output_d
     )
 
 
+#: The DuckDB type a uint64 is cast to, by ``uint64_as``. Iceberg has no
+#: unsigned type, and DuckDB's Iceberg writer refuses UBIGINT ("Column type
+#: UBIGINT is not a valid Iceberg Type"), while it widens UTINYINT, USMALLINT
+#: and UINTEGER to int and long itself. DECIMAL(20,0) holds every value from 0
+#: to 2^64-1 exactly, and it is the type Spark reads a Parquet UINT_64 as. A
+#: string holds every value too, and a reader that maps a decimal to a float
+#: (icebird gives a JS number) cannot round it.
+_UINT64_TARGETS = {"decimal": "DECIMAL(20,0)", "string": "VARCHAR"}
+
+#: The Iceberg type each DuckDB target is written as, for the log line.
+_UINT64_TARGET_LABELS = {"DECIMAL(20,0)": "decimal(20, 0)", "VARCHAR": "string"}
+
+#: A quoted identifier, kept whole, or a UBIGINT in a type position: one
+#: followed by ``[``, ``,``, ``)`` or the end. DuckDB prints a field *named*
+#: UBIGINT unquoted (``STRUCT(UBIGINT UBIGINT)``), and a space follows a name.
+_UBIGINT_IN_TYPE = re.compile(r'"(?:[^"]|"")*"|(?<!\w)UBIGINT(?=[\[,)]|$)')
+
+#: DuckDB's two wordings (2.0.1) of "this column type has no Iceberg type".
+_NOT_AN_ICEBERG_TYPE = re.compile(r"(?:Column type|Type) (.+?) is not a valid Iceberg Type")
+
+#: A quoted identifier or an enum value in a DuckDB type string, each with its quote doubled.
+_QUOTED_IN_TYPE = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'")
+
+
+def _uint64_target(uint64_as: str) -> str:
+    """The DuckDB type for ``uint64_as`` (``"decimal"`` or ``"string"``)."""
+    target = _UINT64_TARGETS.get(uint64_as)
+    if target is None:
+        raise InvalidParameterError(
+            "uint64_as", f"must be 'decimal' or 'string', got {uint64_as!r}"
+        )
+    return target
+
+
+def _uint64_cast(duckdb_type: str, target: str) -> str | None:
+    """``duckdb_type`` with every UBIGINT in it made ``target``; ``None`` if it has none.
+
+    Nested types included (``STRUCT(id UBIGINT)``, ``UBIGINT[]``, a MAP key):
+    DuckDB accepts the rewritten string back as a CAST target, on 1.5 and 2.0.
+    """
+    rewritten = _UBIGINT_IN_TYPE.sub(
+        lambda match: match.group(0) if match.group(0).startswith('"') else target,
+        duckdb_type,
+    )
+    return None if rewritten == duckdb_type else rewritten
+
+
+def _iceberg_select(
+    con, input_path: str, uint64_target: str = _UINT64_TARGETS["decimal"]
+) -> tuple[str, list[tuple[str, str]], list[str]]:
+    """The COPY's SELECT, the input's described columns, and the uint64 columns it casts.
+
+    Every column holding a UBIGINT is cast to ``uint64_target`` in place
+    (``SELECT * REPLACE``), so the column order and every other column stay as
+    they are.
+    """
+    source = sql_path(input_path)
+    described = describe_query(con, f"SELECT * FROM {source}")
+    casts: list[str] = []
+    cast_columns: list[str] = []
+    for name, duckdb_type in described:
+        target = _uint64_cast(duckdb_type, uint64_target)
+        if target is not None:
+            column = quote_identifier(name)
+            casts.append(f"CAST({column} AS {target}) AS {column}")
+            cast_columns.append(name)
+    replace = f" REPLACE ({', '.join(casts)})" if casts else ""
+    return f"SELECT *{replace} FROM {source}", described, cast_columns
+
+
+def _columns_holding(described: list[tuple[str, str]], type_name: str) -> list[str]:
+    """The columns whose DuckDB type is or contains ``type_name`` in a type position.
+
+    As for UBIGINT, a field *named* ``type_name`` is followed by a space, so it does not match.
+    """
+    pattern = re.compile(rf"(?<!\w){re.escape(type_name)}(?=[\[,)]|$)")
+    return [
+        name
+        for name, duckdb_type in described
+        if pattern.search(_QUOTED_IN_TYPE.sub('""', duckdb_type))
+    ]
+
+
+def _refuse_a_type_iceberg_cannot_hold(
+    exc: Exception, input_path: str, described: list[tuple[str, str]]
+) -> None:
+    """Re-raise DuckDB's "not a valid Iceberg Type" error with the columns named.
+
+    DuckDB names the type only, so a user with a wide table cannot tell which
+    column to drop. Any other error is left for the caller to re-raise.
+    """
+    match = _NOT_AN_ICEBERG_TYPE.search(str(exc))
+    if match is None:
+        return
+    type_name = match.group(1)
+    columns = _columns_holding(described, type_name)
+    if not columns:
+        raise GeoParquetError(
+            f"Cannot write {input_path} as Iceberg: a column holds {type_name}, "
+            "which has no Iceberg type. Drop that column first with "
+            "`gpio extract --exclude-cols`, then convert the result."
+        ) from exc
+    refusal = (
+        f"Cannot write {input_path} as Iceberg: {_columns_phrase(columns)} "
+        f"{type_name}, which has no Iceberg type. Drop {'it' if len(columns) == 1 else 'them'} "
+    )
+    if any("," in name or name != name.strip() for name in columns):
+        # --exclude-cols splits on commas and strips each name, so it cannot spell these.
+        raise GeoParquetError(
+            f"{refusal}first. `gpio extract --exclude-cols` cannot name a column with a comma "
+            "or with spaces at its ends. Rename the column, then drop it and convert the result."
+        ) from exc
+    raise GeoParquetError(
+        f"{refusal}first, for example:\n"
+        f"  gpio extract {shlex.quote(input_path)} without.parquet "
+        f"--exclude-cols {shlex.quote(','.join(columns))}\n"
+        "then convert without.parquet instead. DuckDB reports one refused type at a time, "
+        "so another column can still hold a type that Iceberg refuses."
+    ) from exc
+
+
+def _columns_phrase(columns: list[str]) -> str:
+    """``"column a holds"`` or ``"columns a, b hold"``."""
+    if len(columns) == 1:
+        return f"column {columns[0]} holds"
+    return f"columns {', '.join(columns)} hold"
+
+
 def write_iceberg_table(
     input_path: str,
     output_dir: str,
@@ -480,6 +611,7 @@ def write_iceberg_table(
     compression_level: int | None = None,
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
+    uint64_as: str = "decimal",
 ) -> None:
     """Write ``input_path`` as a catalog-free, static Apache Iceberg v3 table.
 
@@ -560,6 +692,10 @@ def write_iceberg_table(
             same reason as ``row_group_size_mb``. ``None`` writes one data
             file, so the manifest holds one bounds entry for the whole table
             and a spatial sort of the input buys no file-level pruning.
+        uint64_as: The Iceberg type a uint64 column (DuckDB ``UBIGINT``) is
+            written as, top-level or nested: ``"decimal"`` (``decimal(20, 0)``,
+            the default) or ``"string"``. Both hold every value exactly. A
+            reader that maps a decimal to a float rounds a value above 2^53.
         location: If given, :func:`relocate_iceberg_table` is run against
             ``output_dir`` immediately after the write, rewriting every
             absolute path the write baked in to point at this URL/path
@@ -570,7 +706,8 @@ def write_iceberg_table(
         GeoParquetError: On any of the refusals above, with ``output_dir``
             untouched -- including the post-COPY CRS refusal, which removes
             the table it wrote and restores the previous one.
-            A failure from the underlying COPY is **not**
+            A column type Iceberg cannot hold is refused from the COPY's own
+            error, with the columns named. Any other COPY failure is **not**
             translated: DuckDB's own exception propagates to a Python API
             caller (the CLI's ``error_boundary`` turns it into a clean
             message), and whatever the COPY left behind at ``output_dir``
@@ -578,8 +715,9 @@ def write_iceberg_table(
         OptionalDependencyError: ``location`` was given and ``fastavro`` is
             not installed -- raised up front, before any side effect.
         InvalidParameterError: An unknown codec or an out-of-range level
-            (:func:`~geoparquet_io.core.compression.resolve_codec`), or a
-            non-positive size.
+            (:func:`~geoparquet_io.core.compression.resolve_codec`), a
+            non-positive size, or a ``uint64_as`` other than ``"decimal"`` or
+            ``"string"``.
     """
     _require_local_output_dir(output_dir)
     _reject_stdin_input(input_path, "Iceberg", "iceberg", "table_dir/")
@@ -603,6 +741,7 @@ def write_iceberg_table(
         row_group_size_mb=row_group_size_mb,
         target_file_size_mb=target_file_size_mb,
     )
+    uint64_target = _uint64_target(uint64_as)
     if location is not None:
         # Before handle_output_overwrite and the COPY: relocation is the last
         # step, but its prerequisites are cheap and failing either after the
@@ -631,8 +770,9 @@ def write_iceberg_table(
         property_clause = "".join(
             f", {quote_identifier(key)} {sql_literal(value)}" for key, value in properties.items()
         )
+        select_sql, described, uint64_columns = _iceberg_select(con, input_path, uint64_target)
         copy_sql = (
-            f"COPY (SELECT * FROM {sql_path(input_path)}) TO {sql_path(output_dir)} "
+            f"COPY ({select_sql}) TO {sql_path(output_dir)} "
             f'(FORMAT iceberg, "format-version" 3{property_clause})'
         )
         # Every refusal above has passed: only now is a pre-existing table
@@ -642,6 +782,11 @@ def write_iceberg_table(
             try:
                 with scoped_write_memory_limit(con, None, verbose):
                     con.execute(copy_sql)
+            except Exception as exc:
+                # Raised inside the scope, so an overwrite caller's previous
+                # table is put back. A type refusal comes before any file is written.
+                _refuse_a_type_iceberg_cannot_hold(exc, input_path, described)
+                raise
             finally:
                 # Closed here, inside the scope, because everything that can
                 # unlink or rename what the COPY wrote happens next: the CRS
@@ -662,6 +807,13 @@ def write_iceberg_table(
     if location is not None:
         relocate_iceberg_table(output_dir, location)
 
+    if uint64_columns:
+        label = _UINT64_TARGET_LABELS[uint64_target]
+        info(
+            f"Wrote uint64 values as {label}: {_columns_phrase(uint64_columns)} "
+            "uint64 (DuckDB UBIGINT), at the top level or nested. Iceberg has no "
+            f"unsigned integer type, and {label} holds every uint64 value exactly."
+        )
     _report_written_table(output_dir, location)
 
 

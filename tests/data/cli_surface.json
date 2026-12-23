@@ -5322,6 +5322,22 @@
        "type": "text"
       },
       {
+       "default": "'decimal'",
+       "hidden": false,
+       "is_flag": false,
+       "metavar": null,
+       "multiple": false,
+       "name": "uint64_as",
+       "nargs": 1,
+       "opts": [
+        "--uint64-as"
+       ],
+       "param_type": "Option",
+       "required": false,
+       "secondary_opts": [],
+       "type": "choice[decimal|string,case_sensitive=True]"
+      },
+      {
        "default": "False",
        "hidden": false,
        "is_flag": true,
