@@ -141,7 +141,7 @@ geoparquet_io/
 | `logging_config.py` | Logging configuration for geoparquet-io. |
 | `memory_limits.py` | DuckDB memory limits: the process's memory ceiling and the default drawn from it. |
 | `metadata_utils.py` | Utilities for extracting and formatting GeoParquet metadata. |
-| `optional_deps.py` | Lazy import shims for the optional feature dependencies (ADR-0007). |
+| `optional_deps.py` | Lazy import shims for the optional feature dependencies. |
 | `overture.py` | Overture Maps release utilities. |
 | `parquet_footer.py` | Rewrite a Parquet file's footer key-value metadata without touching the data. |
 | `parquet_schema.py` | Walking the flat Parquet schema listing returned by ``get_schema_info()``. |
@@ -350,7 +350,7 @@ measurement is in the `fail_under` comment). When you raise the floor,
 re-measure the combined number; don't convert from a line percentage.
 `uv run python scripts/coverage_floor.py` runs that measurement and proposes
 the floor; `--apply` moves `fail_under`, its dated comment and the prose
-echoes together (policy: ADR-0006). The diff-cover gate is passed
+echoes together (the floor trails the measured figure by two points and is never lowered). The diff-cover gate is passed
 `--branch-coverage`, so a partial branch on a changed line counts as
 uncovered there too.
 
@@ -384,8 +384,8 @@ lane, and locally they time out and read as a flaky docs lane.
 ## One owner per concept
 
 Ask these owners for policy; callers pass explicit inputs instead of keeping local
-copies or compatibility wrappers. The guard set is in ADR-0008 and
-`docs/contributing.md` (owner guards).
+copies or compatibility wrappers. The guard set is in
+`docs/development.md` (owner guards).
 
 | Concept | Owner module | Public entry points |
 |---|---|---|
@@ -417,9 +417,13 @@ copies or compatibility wrappers. The guard set is in ADR-0008 and
 
 **All handled by pre-commit.** See `.pre-commit-config.yaml` for full list.
 
+**Docstrings and comments: two lines at most, no history.** `scripts/check_comments.py`
+enforces it; the exceptions (Click help, one-line `Args:` entries in `api/`, lines with a
+URL) are in `docs/development.md`. Put rationale and history in the commit and PR body.
+
 | Stage | Hooks |
 |-------|-------|
-| commit | ruff, ruff-format, codespell, actionlint, zizmor, duckdb-antipatterns, no-click-echo, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, no-cwd-change-in-tests, check-api-for-cli, validate-claude-md, doc-sync, sync-dependencies (plus the stock whitespace/YAML/TOML/merge-conflict checks) |
+| commit | ruff, ruff-format, codespell, actionlint, zizmor, duckdb-antipatterns, no-click-echo, check-comments, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, no-cwd-change-in-tests, check-api-for-cli, validate-claude-md, doc-sync, sync-dependencies (plus the stock whitespace/YAML/TOML/merge-conflict checks) |
 | commit-msg | commitizen |
 | pre-push | xenon (complexity), import-linter, deptry, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, mypy, fast-tests |
 

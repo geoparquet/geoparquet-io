@@ -416,22 +416,22 @@ def sync_skill_md(project_root: Path, update: bool, check: bool) -> tuple[bool, 
     return True, messages
 
 
-def sync_contributing_md(project_root: Path, update: bool, check: bool) -> tuple[bool, list[str]]:
-    """Sync contributing.md generated sections.
+def sync_development_md(project_root: Path, update: bool, check: bool) -> tuple[bool, list[str]]:
+    """Sync development.md generated sections.
 
     Returns:
         Tuple of (changed, messages).
     """
-    contrib_md = project_root / "docs" / "contributing.md"
+    development_md = project_root / "docs" / "development.md"
     pyproject = project_root / "pyproject.toml"
 
-    if not contrib_md.exists():
-        return False, ["ERROR: docs/contributing.md not found"]
+    if not development_md.exists():
+        return False, ["ERROR: docs/development.md not found"]
 
     if not pyproject.exists():
         return False, ["ERROR: pyproject.toml not found"]
 
-    original = contrib_md.read_text(encoding="utf-8")
+    original = development_md.read_text(encoding="utf-8")
     updated = original
 
     sections = {
@@ -442,12 +442,12 @@ def sync_contributing_md(project_root: Path, update: bool, check: bool) -> tuple
         updated = update_section(updated, name, content)
 
     if updated == original:
-        return False, ["contributing.md: up to date"]
+        return False, ["development.md: up to date"]
 
     messages = []
     for name in sections:
         if f"<!-- BEGIN GENERATED: {name} -->" not in original:
-            messages.append(f"contributing.md: would ADD {name}")
+            messages.append(f"development.md: would ADD {name}")
         else:
             pattern = (
                 rf"<!-- BEGIN GENERATED: {re.escape(name)} -->"
@@ -457,11 +457,11 @@ def sync_contributing_md(project_root: Path, update: bool, check: bool) -> tuple
             old_match = re.search(pattern, original, re.DOTALL)
             new_match = re.search(pattern, updated, re.DOTALL)
             if old_match and new_match and old_match.group() != new_match.group():
-                messages.append(f"contributing.md: would UPDATE {name}")
+                messages.append(f"development.md: would UPDATE {name}")
 
     if update:
-        contrib_md.write_text(updated, encoding="utf-8")
-        messages = ["contributing.md: updated"]
+        development_md.write_text(updated, encoding="utf-8")
+        messages = ["development.md: updated"]
 
     return True, messages
 
@@ -497,9 +497,9 @@ def main() -> int:
         any_changed = any_changed or changed
         all_messages.extend(messages)
 
-    # Sync contributing.md
+    # Sync development.md
     if not args.claude and not args.skill:
-        changed, messages = sync_contributing_md(project_root, args.update, args.check)
+        changed, messages = sync_development_md(project_root, args.update, args.check)
         any_changed = any_changed or changed
         all_messages.extend(messages)
 

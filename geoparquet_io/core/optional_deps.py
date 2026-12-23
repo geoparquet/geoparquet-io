@@ -1,4 +1,4 @@
-"""Lazy import shims for the optional feature dependencies (ADR-0007).
+"""Lazy import shims for the optional feature dependencies.
 
 The ``simplify`` and ``raster`` extras back ``gpio process simplify`` /
 ``polygonize`` / ``contour``. Each ``require_*`` function imports the package

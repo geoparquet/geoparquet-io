@@ -299,10 +299,10 @@ repos:
 
       - id: doc-sync
         name: doc-sync
-        description: Auto-update generated doc sections (CLAUDE.md, SKILL.md, contributing.md)
+        description: Auto-update generated doc sections (CLAUDE.md, SKILL.md, development.md)
         entry: uv run python scripts/doc_sync.py --update
         language: system
-        files: ^(geoparquet_io/cli/main\.py|geoparquet_io/cli/commands/.*\.py|geoparquet_io/cli/decorators\.py|pyproject\.toml|geoparquet_io/core/.*\.py|scripts/doc_sync\.py|docs/contributing\.md)$
+        files: ^(geoparquet_io/cli/main\.py|geoparquet_io/cli/commands/.*\.py|geoparquet_io/cli/decorators\.py|pyproject\.toml|geoparquet_io/core/.*\.py|scripts/doc_sync\.py|docs/development\.md)$
         pass_filenames: false
 
       - id: sync-dependencies

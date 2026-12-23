@@ -54,8 +54,8 @@ DATED = re.compile(r"\((?P<measured>\d+\.\d+)% on (?P<date>\d{4}-\d{2}-\d{2}),")
 # group; ``--apply`` rewrites it and ``--check`` asserts it equals the home.
 # Keep this list short: prose that can say "the floor" without a number should.
 ECHOES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("docs/contributing.md", re.compile(r"sets `fail_under = (?P<value>\d+)`")),
-    ("docs/contributing.md", re.compile(r"\((?P<value>\d+) at the time of writing\)")),
+    ("docs/development.md", re.compile(r"sets `fail_under = (?P<value>\d+)`")),
+    ("docs/development.md", re.compile(r"\((?P<value>\d+) at the time of writing\)")),
 )
 
 

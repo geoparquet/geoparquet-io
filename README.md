@@ -103,7 +103,7 @@ uv sync --all-extras
 uv run pytest
 ```
 
-See [Contributing Guide](https://geoparquet.io/contributing/) for details.
+See the [development guide](https://geoparquet.io/development/) for details, and the [contributing guide](https://geoparquet.io/contributing/) before you open a pull request.
 
 ## License
 
