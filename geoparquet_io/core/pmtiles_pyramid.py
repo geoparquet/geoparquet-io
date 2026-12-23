@@ -22,7 +22,11 @@ from geoparquet_io.core.file_utils import (
     scratch_dir,
     sweep_orphaned_staging_dirs,
 )
-from geoparquet_io.core.geo_metadata import geometry_types_of
+from geoparquet_io.core.geo_metadata import (
+    geoarrow_primary_encoding,
+    geometry_types_of,
+    raw_geo_of_file,
+)
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
 from geoparquet_io.core.geometry_detection import (
     GeometryColumnNotFoundError,
@@ -270,6 +274,9 @@ def _default_top_zoom(info: AggregateInfo, last: Band) -> int:
 
 
 def _holds_only_points(path: str) -> bool:
+    # A GeoArrow column is coordinates, not WKB, so no types can be read from its rows.
+    if geoarrow_primary_encoding(raw_geo_of_file(path).value) in ("point", "multipoint"):
+        return True
     types = {name.split()[0] for name in geometry_types_of(path, resolve_geometry_column(path))}
     return bool(types) and types <= {"Point", "MultiPoint"}
 

@@ -216,15 +216,20 @@ def test_cells_are_uncapped_and_features_are_capped(tmp_path):
         assert len(cells(output, tmp_path, zoom)) == count
     assert len(set(decoded(output, tmp_path, 15)["name0"])) < count
     tiles = all_tiles(MemorySource(output.read_bytes()))
-    assert max(len(tile) for (zoom, _, _), tile in tiles if zoom == 15) <= 500 * 1024
+    fullest = max(len(tile) for (zoom, _, _), tile in tiles if zoom == 15)
+    assert 400 * 1024 < fullest <= 500 * 1024
 
 
-@pytest.mark.parametrize("kind", ["points", "multipoints", "polygons", "mixed"])
+@pytest.mark.parametrize(
+    "kind", ["points", "multipoints", "polygons", "mixed", "geoarrow", "geoarrow multipoints"]
+)
 def test_only_point_features_are_kept_from_the_first_zoom(regions, tmp_path, kind):
     count = 2000
     near = shapely.points([[2 + (i % 50) / 500, 48 + (i // 50) / 500] for i in range(count)])
     shapes = {
-        "points": near,
+        "points": shapely.force_3d(near, 5.0),
+        "geoarrow": near,
+        "geoarrow multipoints": [shapely.multipoints([point]) for point in near],
         "multipoints": [
             shapely.multipoints([point]) if i else point for i, point in enumerate(near)
         ],
@@ -236,6 +241,12 @@ def test_only_point_features_are_kept_from_the_first_zoom(regions, tmp_path, kin
         source = tmp_path / "parts"
         source.mkdir()
         (tmp_path / "f.parquet").rename(source / "part.parquet")
+    if kind.startswith("geoarrow"):  # its coordinate columns hold no WKB to read types from
+        native = tmp_path / "native.parquet"
+        command = ["convert", "geoparquet", str(source), str(native)]
+        result = CliRunner().invoke(cli, [*command, "--geoparquet-version", "1.1-geoarrow"])
+        assert result.exit_code == 0, result.output
+        source = native
     output, alone = tmp_path / "out.pmtiles", tmp_path / "alone.pmtiles"
     ops.create_pmtiles_pyramid(
         regions, output, include_features=True, features_source=source, **STATED
@@ -243,7 +254,7 @@ def test_only_point_features_are_kept_from_the_first_zoom(regions, tmp_path, kin
     ops.create_pmtiles(source, alone, min_zoom=3, max_zoom=14)
     for zoom in (3, 8):
         kept, default = (decoded(path, tmp_path, zoom)["id"] for path in (output, alone))
-        if kind in ("points", "multipoints"):
+        if kind not in ("polygons", "mixed"):
             assert set(kept) == set(range(count)) and len(set(default)) < count
         else:
             assert sorted(kept) == sorted(default)
@@ -408,6 +419,21 @@ def test_a_layer_tylertoo_cannot_name_is_refused(regions, tmp_path, stem):
         ops.create_pmtiles_pyramid(
             regions, f"{tmp_path}/{stem}.pmtiles", layer_mode="single", **STATED
         )
+    pyramid._check_names("tippecanoe", "single", "in.parquet", None, f"{stem}.pmtiles")
+
+
+def test_only_tylertoo_takes_a_url_with_shell_characters():
+    url, local = "https://host/a.parquet?x=1&y=2", "a&b.parquet"
+    pyramid._check_names("tylertoo", "group", url, url, "out.pmtiles")
+    for names in (
+        ("tippecanoe", "group", url, None, "out.pmtiles"),
+        ("tippecanoe", "group", "in.parquet", url, "out.pmtiles"),
+        ("tylertoo", "group", local, None, "out.pmtiles"),
+        ("tylertoo", "group", url, local, "out.pmtiles"),
+        ("tylertoo", "group", url, None, "a&b.pmtiles"),
+    ):
+        with pytest.raises(ValueError, match="dangerous character"):
+            pyramid._check_names(*names)
 
 
 def test_backend_and_levelled_input_are_checked(regions, tmp_path, monkeypatch):
@@ -470,7 +496,8 @@ def test_sort_advice_is_hidden_but_other_warnings_are_not(monkeypatch):
     pyramid._warn_about_bands(advice)
     gap = "WARN  tylertoo] no band covers z3-4"
     pyramid._warn_about_bands(f"{advice}\n[00:01Z {gap}\n[00:02Z {gap}\n[00:02Z WARN  t] other")
-    assert shown == [f"[00:01Z {gap}\n[00:02Z WARN  t] other"]
+    pyramid._warn_about_bands("no prefix\nanother")
+    assert shown == [f"[00:01Z {gap}\n[00:02Z WARN  t] other", "no prefix\nanother"]
 
 
 @pytest.mark.parametrize("how", ["flag", "env", "api", "query"])
