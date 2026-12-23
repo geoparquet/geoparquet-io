@@ -32,10 +32,11 @@ class TestSkillsPackage:
             for row in get_skill_content().splitlines()
             if row.startswith("| `gpio ")
         }
-        assert set(rows) == {f"`gpio {name}`" for name in cli.commands}
-        for name, command in cli.commands.items():
-            for subcommand in getattr(command, "commands", ()):
-                assert subcommand in rows[f"`gpio {name}`"]
+        visible = {name: cmd for name, cmd in cli.commands.items() if not cmd.hidden}
+        assert set(rows) == {f"`gpio {name}`" for name in visible}
+        for name, command in visible.items():
+            listed = rows[f"`gpio {name}`"].split("|")[2].strip()
+            assert listed == ", ".join(sorted(getattr(command, "commands", ())))
 
     def test_examples_and_options_come_from_the_cli(self):
         """Each inspect and check subcommand has a line, and no placeholder is left."""
@@ -45,7 +46,8 @@ class TestSkillsPackage:
                 assert f"gpio {group} {subcommand} <file>" in content
         params = cli.commands["convert"].commands["geoparquet"].params
         compression = next(param for param in params if param.name == "compression")
-        assert f"| `--compression` | {compression.help} |" in content
+        values = ", ".join(compression.type.choices)
+        assert f"| `--compression` | {values} | {compression.help} |" in content
         assert "{{" not in content
 
 
