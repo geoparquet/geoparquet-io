@@ -135,9 +135,8 @@ feature properties.
 A Table still viewing its source tiles that file; a derived Table writes its rows
 to a temporary GeoParquet first. File input is required: save stdin before tiling.
 Levelled overview files are refused; use `tylertoo export-pmtiles` to respect
-their levels. Empty input is an error with tylertoo; tippecanoe writes an empty
-archive. A failed or interrupted run preserves the previous archive
-and removes staged files; a killed run's stage is collected by a later run into
+their levels. Empty input is an error. A failed or interrupted run preserves the
+previous archive and removes staged files; a killed run's stage is collected by a later run into
 the same directory once it is a day old. Use `--force` / `force=True` to replace
 an existing output. An output, or a native option's file, that is also an input
 is refused.
@@ -151,15 +150,14 @@ using its size valve, which can merge lines/polygons and drop features. These
 are targets: some tiles can remain over the caps with warnings. Features dropped
 by the caps are always reported, for example `113187 tile feature(s) dropped by
 the size valve`; pass `--no-tile-size-limit` to lift both caps. Low zooms are
-still thinned; `-- --verbatim` keeps every feature at every zoom. Native
-`--verbatim` disables thinning, simplification and density reduction, and removes
-the default caps. See `python -m tylertoo tiles --help` for the native controls.
+still thinned; `-- --verbatim` disables thinning, simplification and density
+reduction, and removes the default caps. See `python -m tylertoo tiles --help`
+for the native controls.
 
 `--maximum-tile-bytes` / `maximum_tile_bytes` sets the compressed cap in bytes.
 The 2 MiB raw cap still applies, so to raise the limit well above the default
-also pass `--no-tile-size-limit`.
-`--no-tile-size-limit` / `no_tile_size_limit=True` removes both caps (an explicit
-compressed cap takes precedence). `--tile-size-limit` keeps native limits.
+also pass `--no-tile-size-limit` / `no_tile_size_limit=True`; your
+compressed cap still applies. `--tile-size-limit` keeps native limits.
 `--no-simplification-of-shared-nodes` preserves shared polygon borders;
 `--simplification-of-shared-nodes` matches tylertoo's default. GPIO options left
 as `None` in Python use the chosen backend's defaults.
