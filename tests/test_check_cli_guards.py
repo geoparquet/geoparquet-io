@@ -332,8 +332,8 @@ class TestPmtilesGeneration:
                 ],
             )
 
-        # The failure is reported per file and the run still exits cleanly.
-        assert result.exit_code == 0, result.output
+        # The other files still run, and the exit code says an archive is missing.
+        assert result.exit_code == 1, result.output
         assert f"PMTiles failed for {places_test_file}: tippecanoe blew up" in result.output
         # The PMTiles step failed; the fixed parquet it was handed is still good.
         assert_places_output_is_sound(fixed, version="1.0", covering=False)

@@ -1014,6 +1014,7 @@ def check_all(
                     )
                     click.echo(click.style(f"{PASS_GLYPH} Generated {output_pmtiles}", fg="green"))
                 except Exception as e:
+                    runner.verdicts[file_path] = Verdict.FAILURE
                     click.echo(
                         click.style(
                             f"{FAILURE_GLYPH} PMTiles failed for {file_path}: {error_text(e)}",

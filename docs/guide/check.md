@@ -42,7 +42,9 @@ Runs all validation checks:
 summary. `--pmtiles` requires `--fix` and uses the bundled tylertoo backend:
 it writes a PMTiles archive
 next to each file it fixed, with the same name and a `.pmtiles` extension. A
-file that needed no fix, or whose fix failed, gets no archive.
+file that needed no fix, or whose fix failed, gets no archive. If an archive
+cannot be made, the run exits 1. The file stays fixed, so a second
+`check --fix --pmtiles` skips it: use `gpio pmtiles create` to try again.
 
 ## Exit Codes
 
@@ -56,6 +58,7 @@ can gate a CI build:
 | Warnings only (advice) | `0` | `1` |
 | A check failed | `1` | `1` |
 | A check could not run | `1` | `1` |
+| A `--pmtiles` archive could not be made | `1` | `1` |
 | The input matched no files | `1` | `1` |
 
 A **failure** is a defect: a spec violation, a file that is not GeoParquet at
