@@ -200,11 +200,13 @@ def test_child_environment_and_diagnostic_redaction(points, tmp_path, monkeypatc
 
     for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
         monkeypatch.setenv(key, "ambient-secret")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:9")
     real_popen = subprocess.Popen
 
     def fail_with_diagnostic(command, **kwargs):
         env = kwargs["env"]
         assert env["AWS_PROFILE"] == "chosen"
+        assert "AWS_ENDPOINT_URL_S3" not in env
         assert Path(env["TMPDIR"]).parent == tmp_path
         assert f"--spill-dir={env['TMPDIR']}" in command
         assert not any(
@@ -456,8 +458,8 @@ def test_sort_hint_names_a_signed_url_input(tmp_path):
 
     scattered = shapely.points([[i * 7919 % 100, i * 104729 % 80] for i in range(1000)])
     source = write_geo(tmp_path / "points.parquet", scattered, {"id": list(range(1000))})
-    with fake_s3({"bucket/points.parquet": source.read_bytes()}) as (endpoint, _seen):
-        url = f"http://{endpoint}/bucket/points.parquet"
+    with fake_s3({"bucket/a/b/points.parquet": source.read_bytes()}) as (endpoint, _seen):
+        url = f"http://{endpoint}/bucket/a/b/points.parquet"
         result = create(f"{url}?sig=secret", tmp_path / "o.pmtiles", "--max-zoom=0", "--where=true")
     assert result.exit_code == 0, result.output
     hint = f"gpio sort hilbert '{url}' '{url.removesuffix('.parquet')}-hilbert.parquet'"

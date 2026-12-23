@@ -34,7 +34,7 @@ from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT, refuse_extent_outs
 from geoparquet_io.core.geometry_detection import resolve_geometry_column
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import debug, info, success, warn
-from geoparquet_io.core.remote import display_path, is_remote_url
+from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.streaming import is_stdin
 
 
@@ -122,12 +122,12 @@ def scratch_env(scratch: str) -> dict[str, str]:
     from geoparquet_io.core.aws_credentials import aws_profile_env
 
     env = {**os.environ, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
+    # tylertoo would prefer this one; gpio does not read it.
+    env.pop("AWS_ENDPOINT_URL_S3", None)
     s3 = get_active_s3_config()
     if s3.get("s3_endpoint"):
         plain = s3.get("s3_use_ssl") is False
         env["AWS_ENDPOINT_URL"] = f"http{'' if plain else 's'}://{s3['s3_endpoint']}"
-        # tylertoo's client prefers this one; gpio does not read it.
-        env.pop("AWS_ENDPOINT_URL_S3", None)
         # tylertoo's S3 client refuses a plain-HTTP endpoint without this.
         env["AWS_ALLOW_HTTP"] = str(plain).lower()
     if s3.get("s3_region"):
@@ -745,9 +745,11 @@ def _create_with_tylertoo(
         if src_crs or declared_crs or bbox or where or include_cols or hive:
             source = str(Path(private) / "scratch.parquet")
             # The second covers a name tylertoo derives, as in its "gpio sort" hint.
+            # Not display_path, which shortens a deep path to one that does not exist.
+            shown = redact_credentials(input_path) if is_remote_url(input_path) else input_path
             names = {
-                source: display_path(input_path),
-                source.removesuffix(".parquet"): display_path(input_path).removesuffix(".parquet"),
+                source: shown,
+                source.removesuffix(".parquet"): shown.removesuffix(".parquet"),
             }
             commands = _build_gpio_commands(
                 input_path,
