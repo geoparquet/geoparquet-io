@@ -203,7 +203,7 @@ def test_an_archive_with_no_tiles_from_a_non_empty_input_is_an_error(tmp_path, f
     src = _lonlat_points(tmp_path)
     out = tmp_path / "out.pmtiles"
     fake_tippecanoe["tiles"] = 0
-    result = _run("pmtiles", "create", src, out)
+    result = _run("pmtiles", "create", src, out, "--backend", "tippecanoe")
     assert result.exit_code != 0, result.output
     assert "no tiles" in result.output.lower()
     assert "--src-crs" in result.output
@@ -214,7 +214,7 @@ def test_an_archive_with_tiles_is_kept(tmp_path, fake_tippecanoe):
     src = _lonlat_points(tmp_path)
     out = tmp_path / "out.pmtiles"
     fake_tippecanoe["tiles"] = 1
-    result = _run("pmtiles", "create", src, out)
+    result = _run("pmtiles", "create", src, out, "--backend", "tippecanoe")
     assert result.exit_code == 0, result.output
     assert out.exists()
 
@@ -224,6 +224,6 @@ def test_an_empty_input_still_makes_an_empty_archive(tmp_path, fake_tippecanoe):
     src = write_with_geo(tmp_path / "empty.parquet", table, geo_block())
     out = tmp_path / "out.pmtiles"
     fake_tippecanoe["tiles"] = 0
-    result = _run("pmtiles", "create", src, out)
+    result = _run("pmtiles", "create", src, out, "--backend", "tippecanoe")
     assert result.exit_code == 0, result.output
     assert out.exists()

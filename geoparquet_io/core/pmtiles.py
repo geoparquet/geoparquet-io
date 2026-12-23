@@ -1,8 +1,4 @@
-"""PMTiles generation using tippecanoe subprocess.
-
-Orchestrates a streaming pipeline: GeoParquet → gpio commands → tippecanoe → PMTiles.
-Requires tippecanoe to be installed and available in PATH.
-"""
+"""PMTiles generation with tylertoo or the optional tippecanoe subprocess."""
 
 import io
 import json
@@ -12,16 +8,19 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import IO
 
 from geoparquet_io.core.column_selection import split_column_list
-from geoparquet_io.core.exceptions import InvalidParameterError
-from geoparquet_io.core.file_utils import handle_output_overwrite
+from geoparquet_io.core.duckdb_utils import uses_aws_profile
+from geoparquet_io.core.exceptions import InvalidParameterError, redact_credentials
+from geoparquet_io.core.file_utils import atomic_write, handle_output_overwrite, scratch_file
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
 from geoparquet_io.core.geometry_repair import require_planar_export_file
-from geoparquet_io.core.logging_config import debug, success
+from geoparquet_io.core.logging_config import debug, info, success
+from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.streaming import is_stdin
 
 
@@ -51,7 +50,7 @@ def _validate_path(path: str) -> None:
     for char in dangerous_chars:
         if char in path:
             raise ValueError(
-                f"Path contains dangerous character '{char}': {path}\n"
+                f"Path contains dangerous character '{char}': {redact_credentials(path)}\n"
                 "File paths must not contain shell metacharacters."
             )
 
@@ -120,13 +119,15 @@ def _build_gpio_commands(
     profile: str | None,
     src_crs: str | None,
     repair_geometry: bool = True,
+    parquet_output: str | None = None,
 ) -> list[list[str]]:
     """
     Build the gpio command(s) for GeoJSON conversion.
 
     Returns a list of commands to be piped together.
 
-    The chain always ends with ``gpio convert geojson``, which repairs invalid
+    With ``parquet_output``, write the reproject/extract chain to GeoParquet.
+    Otherwise the chain ends with ``gpio convert geojson``, which repairs invalid
     geometry by default — so the geometry tippecanoe receives is valid (issue
     #506). When ``repair_geometry`` is False we propagate ``--no-repair-geometry``
     to that final step so opt-out reaches the pipeline.
@@ -177,6 +178,13 @@ def _build_gpio_commands(
 
             commands.append(extract_cmd)
             next_input = "-"
+
+        if parquet_output is not None:
+            if needs_extract:
+                commands[-1].append(parquet_output)
+            else:
+                commands[-1][4] = parquet_output
+            return commands
 
         convert_cmd = [gpio_exe, "convert", "geojson", next_input, "--precision", str(precision)]
 
@@ -614,62 +622,200 @@ def _refuse_tileless_archive(input_path: str, output_path: str) -> None:
     )
 
 
+def _run_file_commands(
+    commands: list[list[str]], env: dict[str, str], verbose: bool = False
+) -> None:
+    """Run a file-writing pipeline, draining diagnostics to disk and reaping on cancellation."""
+    processes: list[subprocess.Popen] = []
+    with ExitStack() as stack:
+        diagnostics = []
+        try:
+            for command in commands:
+                stderr = stack.enter_context(tempfile.TemporaryFile(dir=env["TMPDIR"]))
+                diagnostics.append(stderr)
+                proc = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdin=processes[-1].stdout if processes else None,
+                    stdout=subprocess.PIPE
+                    if len(processes) < len(commands) - 1
+                    else subprocess.DEVNULL,
+                    stderr=stderr,
+                )
+                if processes and processes[-1].stdout:
+                    processes[-1].stdout.close()
+                processes.append(proc)
+            errors = []
+            for proc, stderr in zip(processes, diagnostics, strict=True):
+                proc.wait()
+                stderr.seek(0)
+                diagnostic = stderr.read()
+                if proc.returncode:
+                    errors.append(redact_credentials(_format_proc_error(proc, diagnostic)))
+                elif verbose and diagnostic:
+                    info(redact_credentials(diagnostic.decode(errors="replace").strip()))
+            if errors:
+                raise RuntimeError("\n\n".join(errors))
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in processes:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+@uses_aws_profile
+def _create_with_tylertoo(
+    input_path: str,
+    output_path: str,
+    *,
+    scratch: str,
+    profile: str | None,
+    bbox: str | None,
+    where: str | None,
+    include_cols: str | None,
+    src_crs: str | None,
+    layer: str | None,
+    layer_by_column: str | None,
+    min_zoom: int | None,
+    max_zoom: int | None,
+    attribution: str | None,
+    maximum_tile_bytes: int | None,
+    no_tile_size_limit: bool | None,
+    no_simplification_of_shared_nodes: bool | None,
+    verbose: bool,
+    tylertoo_args: list[str] | None,
+) -> None:
+    """Keep gpio's CRS/filter semantics, then let tylertoo own native tiling policy."""
+    from geoparquet_io.core.aws_credentials import aws_profile_env
+    from geoparquet_io.core.crs_utils import source_crs_string
+    from geoparquet_io.core.duckdb_metadata import get_kv_metadata
+    from geoparquet_io.core.geo_metadata import is_levelled_overview
+
+    if is_levelled_overview(get_kv_metadata(input_path)):
+        raise InvalidParameterError(
+            "input_path", "Levelled overviews must be tiled with `tylertoo export-pmtiles`"
+        )
+    if src_crs is None:
+        src_crs = source_crs_string(input_path, verbose=verbose)
+    env = aws_profile_env(profile, scratch_env(scratch))
+    with ExitStack() as stack:
+        if src_crs or bbox or where or include_cols:
+            staged = stack.enter_context(scratch_file(directory=scratch))
+            commands = _build_gpio_commands(
+                input_path,
+                bbox,
+                where,
+                include_cols,
+                6,
+                verbose,
+                profile,
+                src_crs,
+                parquet_output=staged,
+            )
+            _run_file_commands(commands, env, verbose)
+            input_path = staged
+        building = stack.enter_context(atomic_write(output_path, suffix=".pmtiles"))
+        command = [
+            sys.executable,
+            "-m",
+            "tylertoo",
+            "tiles",
+            input_path,
+            building,
+            "--spill-dir",
+            scratch,
+        ]
+        if layer_by_column:
+            command.extend(["--layer-column", layer_by_column])
+        else:
+            command.extend(["--layer-name", layer or Path(output_path).stem])
+        command.extend(
+            [
+                "--attribution",
+                attribution
+                if attribution is not None
+                else '<a href="https://geoparquet.io/" target="_blank">geoparquet-io</a>',
+            ]
+        )
+        for flag, value in (("--min-zoom", min_zoom), ("--max-zoom", max_zoom)):
+            if value is not None:
+                command.extend([flag, str(value)])
+        if maximum_tile_bytes is not None:
+            command.extend(["--max-compressed-tile-size", str(maximum_tile_bytes)])
+        elif no_tile_size_limit:
+            command.extend(["--max-compressed-tile-size", "0"])
+        if no_tile_size_limit:
+            command.extend(["--max-tile-size", "0"])
+        if no_simplification_of_shared_nodes:
+            command.append("--no-simplification-of-shared-nodes")
+        if verbose:
+            command.append("--verbose")
+        command.extend(tylertoo_args or [])
+        _run_file_commands([command], env, verbose)
+
+
 def create_pmtiles_from_geoparquet(
     input_path: str,
     output_path: str,
     *,
+    backend: str = "tylertoo",
+    tylertoo_args: list[str] | None = None,
     layer: str | None = None,
     min_zoom: int | None = None,
     max_zoom: int | None = None,
     bbox: str | None = None,
     where: str | None = None,
     include_cols: str | None = None,
-    precision: int = 6,
+    precision: int | None = None,
     verbose: bool = False,
     profile: str | None = None,
     src_crs: str | None = None,
     attribution: str | None = None,
     layer_by_column: str | None = None,
-    simplify_only_low_zooms: bool = True,
-    no_simplification_of_shared_nodes: bool = True,
-    no_tile_size_limit: bool = True,
-    drop_densest_as_needed: bool = True,
+    simplify_only_low_zooms: bool | None = None,
+    no_simplification_of_shared_nodes: bool | None = None,
+    no_tile_size_limit: bool | None = None,
+    drop_densest_as_needed: bool | None = None,
     maximum_tile_bytes: int | None = None,
     force: bool = False,
-    repair_geometry: bool = True,
+    repair_geometry: bool | None = None,
     temporary_directory: str | None = None,
     chunks: str | None = None,
 ) -> None:
     """
-    Create PMTiles using gpio streaming + tippecanoe subprocess.
+    Create PMTiles with tylertoo or the legacy gpio → tippecanoe pipeline.
 
-    Orchestrates subprocesses to:
-    1. Reproject if needed (gpio convert reproject)
-    2. Filter/transform if needed (gpio extract)
-    3. Stream GeoJSON from GeoParquet (gpio convert geojson)
-    4. Generate PMTiles using tippecanoe
+    Reprojection and filtering use gpio. tylertoo reads GeoParquet directly;
+    tippecanoe receives a GeoJSON stream. None options use backend defaults.
 
     Args:
         input_path: Path to input GeoParquet file
         output_path: Path for output PMTiles file
+        backend: tylertoo (default, pre-1.0) or tippecanoe (legacy defaults).
+        tylertoo_args: Native tylertoo arguments, appended unchanged; no extra positional paths.
         layer: Layer name in PMTiles (defaults to output filename)
         min_zoom: Minimum zoom level (optional)
-        max_zoom: Maximum zoom level (optional, auto-detected if not set)
+        max_zoom: Maximum zoom (tylertoo: 14; tippecanoe: auto-detected when omitted)
         bbox: Bounding box filter as "minx,miny,maxx,maxy"
         where: SQL WHERE clause for filtering
         include_cols: Comma-separated list of columns to include
-        precision: Coordinate decimal precision (default: 6)
+        precision: Tippecanoe-only coordinate precision (None resolves to 6).
         verbose: Enable verbose output
         profile: AWS profile name for S3 files
         src_crs: Source CRS for reprojection to WGS84
         attribution: Attribution HTML for the tiles
         layer_by_column: Split tiles into layers grouped by values of this column
-        simplify_only_low_zooms: Pass --simplify-only-low-zooms (default: True)
+        simplify_only_low_zooms: Tippecanoe only (None resolves to True).
         no_simplification_of_shared_nodes: Pass --no-simplification-of-shared-nodes (default: True)
         no_tile_size_limit: Pass --no-tile-size-limit, removing the tile size
             cap (default: True). Set False to respect tippecanoe's size limit so
             that drop_densest_as_needed actually drops features on dense data.
-        drop_densest_as_needed: Pass --drop-densest-as-needed (default: True).
+        drop_densest_as_needed: Tippecanoe only (None resolves to True).
             Only drops features to bring a tile back under the size limit, so it
             has no effect while no_tile_size_limit is True.
         maximum_tile_bytes: Set an explicit per-tile byte cap via
@@ -693,7 +839,23 @@ def create_pmtiles_from_geoparquet(
         ValueError: If paths contain shell metacharacters or the user supplied an invalid layer_by_column
         RuntimeError: If any subprocess fails
     """
-    _validate_path(input_path)
+    if backend not in ("tylertoo", "tippecanoe"):
+        raise InvalidParameterError("backend", "Choose tylertoo or tippecanoe")
+    if backend == "tippecanoe" and tylertoo_args:
+        raise InvalidParameterError("tylertoo_args", "Native arguments require --backend tylertoo")
+    if backend == "tylertoo":
+        for name, value in {
+            "precision": precision,
+            "repair_geometry": False if repair_geometry is False else None,
+            "simplify_only_low_zooms": simplify_only_low_zooms,
+            "drop_densest_as_needed": drop_densest_as_needed,
+            "chunks": chunks,
+        }.items():
+            if value is not None:
+                raise InvalidParameterError(name, "This option requires --backend tippecanoe")
+    # Signed URL queries are argv data, never shell commands.
+    if backend == "tippecanoe" or not is_remote_url(input_path):
+        _validate_path(input_path)
     _validate_path(output_path)
     if is_stdin(input_path):
         raise InvalidParameterError(
@@ -717,12 +879,46 @@ def create_pmtiles_from_geoparquet(
     # --force; refused here, before any tiling work, when the flag is absent.
     handle_output_overwrite(output_path, force, flag="--force")
 
-    if not _check_tippecanoe():
+    if backend == "tippecanoe" and not _check_tippecanoe():
         raise TippecanoeNotFoundError()
 
     # Check the source before an extract/reproject child can lose its edge
     # declaration, and before tippecanoe can create or overwrite an archive.
     require_planar_export_file(input_path, target=GEOJSON_EXPORT, profile=profile)
+
+    if backend == "tylertoo":
+        if layer_by_column and cols and layer_by_column not in cols:
+            cols.append(layer_by_column)
+        _create_with_tylertoo(
+            input_path,
+            output_path,
+            scratch=scratch,
+            profile=profile,
+            bbox=bbox,
+            where=where,
+            include_cols=",".join(cols) if cols else include_cols,
+            src_crs=src_crs,
+            layer=layer,
+            layer_by_column=layer_by_column,
+            min_zoom=min_zoom,
+            max_zoom=max_zoom,
+            attribution=attribution,
+            maximum_tile_bytes=maximum_tile_bytes,
+            no_tile_size_limit=no_tile_size_limit,
+            no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
+            verbose=verbose,
+            tylertoo_args=tylertoo_args,
+        )
+        return
+
+    precision = 6 if precision is None else precision
+    repair_geometry = True if repair_geometry is None else repair_geometry
+    simplify_only_low_zooms = True if simplify_only_low_zooms is None else simplify_only_low_zooms
+    no_simplification_of_shared_nodes = (
+        True if no_simplification_of_shared_nodes is None else no_simplification_of_shared_nodes
+    )
+    no_tile_size_limit = True if no_tile_size_limit is None else no_tile_size_limit
+    drop_densest_as_needed = True if drop_densest_as_needed is None else drop_densest_as_needed
 
     if chunks:
         # Deferred: pmtiles_chunks tiles each chunk through this function.

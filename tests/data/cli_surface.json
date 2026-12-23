@@ -11249,6 +11249,22 @@
        "type": "text"
       },
       {
+       "default": "'tylertoo'",
+       "hidden": false,
+       "is_flag": false,
+       "metavar": null,
+       "multiple": false,
+       "name": "backend",
+       "nargs": 1,
+       "opts": [
+        "--backend"
+       ],
+       "param_type": "Option",
+       "required": false,
+       "secondary_opts": [],
+       "type": "choice[tylertoo|tippecanoe,case_sensitive=True]"
+      },
+      {
        "default": "<unset>",
        "hidden": false,
        "is_flag": false,
@@ -11281,7 +11297,7 @@
        "type": "text"
       },
       {
-       "default": "True",
+       "default": "None",
        "hidden": false,
        "is_flag": true,
        "metavar": null,
@@ -11429,7 +11445,7 @@
        "type": "integer"
       },
       {
-       "default": "True",
+       "default": "None",
        "hidden": false,
        "is_flag": true,
        "metavar": null,
@@ -11447,7 +11463,7 @@
        "type": "boolean"
       },
       {
-       "default": "True",
+       "default": "None",
        "hidden": false,
        "is_flag": true,
        "metavar": null,
@@ -11481,7 +11497,7 @@
        "type": "path[exists=False,file_okay=True,dir_okay=True,writable=False,readable=True,resolve_path=False]"
       },
       {
-       "default": "6",
+       "default": "None",
        "hidden": false,
        "is_flag": false,
        "metavar": null,
@@ -11497,7 +11513,7 @@
        "type": "integer"
       },
       {
-       "default": "True",
+       "default": "None",
        "hidden": false,
        "is_flag": true,
        "metavar": null,
@@ -11515,7 +11531,7 @@
        "type": "boolean"
       },
       {
-       "default": "True",
+       "default": "None",
        "hidden": false,
        "is_flag": true,
        "metavar": null,
@@ -11564,6 +11580,22 @@
        "required": false,
        "secondary_opts": [],
        "type": "path[exists=True,file_okay=False,dir_okay=True,writable=True,readable=True,resolve_path=True]"
+      },
+      {
+       "default": "<unset>",
+       "hidden": false,
+       "is_flag": false,
+       "metavar": null,
+       "multiple": false,
+       "name": "tylertoo_args",
+       "nargs": -1,
+       "opts": [
+        "tylertoo_args"
+       ],
+       "param_type": "Argument",
+       "required": false,
+       "secondary_opts": [],
+       "type": "text"
       },
       {
        "default": "False",

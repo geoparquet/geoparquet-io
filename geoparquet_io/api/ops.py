@@ -2955,55 +2955,59 @@ def create_pmtiles(
     input_path: str | Path,
     output_path: str | Path,
     *,
+    backend: str = "tylertoo",
+    tylertoo_args: list[str] | None = None,
     layer: str | None = None,
     min_zoom: int | None = None,
     max_zoom: int | None = None,
     bbox: str | None = None,
     where: str | None = None,
     include_cols: str | None = None,
-    precision: int = 6,
+    precision: int | None = None,
     verbose: bool = False,
     profile: str | None = None,
     src_crs: str | None = None,
     attribution: str | None = None,
     layer_by_column: str | None = None,
-    simplify_only_low_zooms: bool = True,
-    no_simplification_of_shared_nodes: bool = True,
-    no_tile_size_limit: bool = True,
-    drop_densest_as_needed: bool = True,
+    simplify_only_low_zooms: bool | None = None,
+    no_simplification_of_shared_nodes: bool | None = None,
+    no_tile_size_limit: bool | None = None,
+    drop_densest_as_needed: bool | None = None,
     maximum_tile_bytes: int | None = None,
     force: bool = False,
-    repair_geometry: bool = True,
+    repair_geometry: bool | None = None,
     temporary_directory: str | Path | None = None,
     chunks: str | None = None,
 ) -> None:
     """
-    Create PMTiles from a GeoParquet file using tippecanoe.
+    Create PMTiles using bundled tylertoo (default) or optional tippecanoe.
 
-    Streams GeoParquet through gpio and tippecanoe to generate PMTiles.
-    Requires tippecanoe to be installed and available in PATH.
+    tylertoo reads GeoParquet directly, after gpio preprocessing when needed.
+    Select backend="tippecanoe" for the historical streaming pipeline (requires PATH).
 
     Args:
         input_path: Path to input GeoParquet file
         output_path: Path for output PMTiles file
+        backend: tylertoo (default, pre-1.0) or tippecanoe (legacy defaults).
+        tylertoo_args: Native tylertoo arguments, appended unchanged; no extra positional paths.
         layer: Layer name in PMTiles (defaults to output filename)
         min_zoom: Minimum zoom level (optional)
-        max_zoom: Maximum zoom level (optional, auto-detected if not set)
+        max_zoom: Maximum zoom (tylertoo: 14; tippecanoe: auto-detected when omitted)
         bbox: Bounding box filter as "minx,miny,maxx,maxy"
         where: SQL WHERE clause for filtering
         include_cols: Comma-separated list of columns to include
-        precision: Coordinate decimal precision (default: 6)
+        precision: Tippecanoe-only coordinate precision (None resolves to 6).
         verbose: Enable verbose output
         profile: AWS profile name for S3 files
         src_crs: Source CRS for reprojection to WGS84
         attribution: Attribution HTML for the tiles
         layer_by_column: Split tiles into layers grouped by the values of this column
-        simplify_only_low_zooms: Pass --simplify-only-low-zooms (default: True)
+        simplify_only_low_zooms: Tippecanoe only (None resolves to True).
         no_simplification_of_shared_nodes: Pass --no-simplification-of-shared-nodes (default: True)
         no_tile_size_limit: Pass --no-tile-size-limit, removing the tile size
             cap (default: True). Set False to respect tippecanoe's size limit so
             that drop_densest_as_needed actually drops features on dense data.
-        drop_densest_as_needed: Pass --drop-densest-as-needed (default: True).
+        drop_densest_as_needed: Tippecanoe only (None resolves to True).
             Only takes effect when there is a tile size limit to drop against.
         maximum_tile_bytes: Set an explicit per-tile byte cap via
             --maximum-tile-bytes. Takes precedence over no_tile_size_limit.
@@ -3041,6 +3045,8 @@ def create_pmtiles(
     create_pmtiles_from_geoparquet(
         input_path=input_path,
         output_path=output_path,
+        backend=backend,
+        tylertoo_args=tylertoo_args,
         layer=layer,
         min_zoom=min_zoom,
         max_zoom=max_zoom,

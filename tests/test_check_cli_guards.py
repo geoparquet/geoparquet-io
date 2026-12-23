@@ -111,7 +111,7 @@ class TestEmptyInputGuard:
 
 
 class TestPmtilesGuards:
-    """``--pmtiles`` needs ``--fix`` and it needs tippecanoe."""
+    """``--pmtiles`` needs ``--fix``; the default tiler is bundled."""
 
     def test_pmtiles_without_fix_is_a_usage_error(self, places_test_file):
         runner = CliRunner()
@@ -122,20 +122,19 @@ class TestPmtilesGuards:
         assert "--pmtiles requires --fix to generate PMTiles from fixed files" in result.output
         impl.assert_not_called()
 
-    def test_pmtiles_without_tippecanoe_is_refused(self, places_test_file):
+    def test_pmtiles_without_tippecanoe_starts_checks(self, places_test_file):
         runner = CliRunner()
         with (
             mock.patch.object(core_pmtiles, "_check_tippecanoe", return_value=False) as probe,
-            mock.patch.object(cli_check, "check_structure_impl") as impl,
+            mock.patch.object(
+                cli_check, "check_structure_impl", side_effect=RuntimeError("checked")
+            ) as impl,
         ):
             result = runner.invoke(cli, ["check", "all", places_test_file, "--pmtiles", "--fix"])
 
-        assert result.exit_code == 1, result.output
-        assert "--pmtiles requires tippecanoe." in result.output
-        assert "brew install tippecanoe" in result.output
-        probe.assert_called_once()
-        # Refused up front, before the first file is checked.
-        impl.assert_not_called()
+        assert "requires tippecanoe" not in result.output
+        probe.assert_not_called()
+        impl.assert_called_once()
 
 
 class TestMultiFileFixOutputValidation:

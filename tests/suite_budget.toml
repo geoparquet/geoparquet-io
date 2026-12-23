@@ -301,6 +301,7 @@ slow_mark_sites = [
   "test_pmtiles.py::TestPMTilesIntegration.test_with_zoom_levels",
   "test_pmtiles_pyramid.py::test_pyramid_end_to_end_grouped",
   "test_pmtiles_pyramid.py::test_pyramid_per_level_with_features",
+  "test_pmtiles_tylertoo.py::<module>",
   "test_process_aggregate_a5.py::test_aggregate_a5_auto_runs",
   "test_process_aggregate_a5.py::test_aggregate_a5_count_metric_breakdown",
   "test_process_aggregate_a5.py::test_aggregate_a5_input_with_reserved_column_names",

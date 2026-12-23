@@ -1337,6 +1337,8 @@ CASES: list[ParityCase] = [
             invoke=lambda c: c.gpio_table.create_pmtiles(c.scratch("table.pmtiles")),
         ),
         normalize={
+            "backend": ("backend", "backend"),
+            "tylertoo_args": ("tylertoo_args", "tylertoo_args"),
             "layer": ("layer", "layer"),
             "min_zoom": ("min_zoom", "min_zoom"),
             "max_zoom": ("max_zoom", "max_zoom"),

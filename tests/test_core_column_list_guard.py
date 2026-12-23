@@ -478,7 +478,12 @@ class TestPMTilesBlankEntries:
         pq.write_table(pa.table({"id": [1]}), src)
         with mock.patch("subprocess.Popen", side_effect=AssertionError("spawned a subprocess")):
             with pytest.raises(InvalidParameterError) as exc:
-                ops.create_pmtiles(str(src), str(tmp_path / "out.pmtiles"), include_cols="id,,name")
+                ops.create_pmtiles(
+                    str(src),
+                    str(tmp_path / "out.pmtiles"),
+                    include_cols="id,,name",
+                    backend="tippecanoe",
+                )
         assert "--include-cols" in str(exc.value)
 
     def test_a_bad_option_is_not_reported_as_a_missing_binary(self, tmp_path):
@@ -492,7 +497,12 @@ class TestPMTilesBlankEntries:
         pq.write_table(pa.table({"id": [1]}), src)
         with mock.patch.object(pmtiles, "_check_tippecanoe", return_value=False):
             with pytest.raises(InvalidParameterError):
-                ops.create_pmtiles(str(src), str(tmp_path / "out.pmtiles"), include_cols="id,,name")
+                ops.create_pmtiles(
+                    str(src),
+                    str(tmp_path / "out.pmtiles"),
+                    include_cols="id,,name",
+                    backend="tippecanoe",
+                )
 
     @pytest.mark.parametrize(
         ("include_cols", "expected"),
@@ -520,6 +530,7 @@ class TestPMTilesBlankEntries:
                     str(tmp_path / "out.pmtiles"),
                     include_cols=include_cols,
                     layer_by_column="kind",
+                    backend="tippecanoe",
                 )
         # _build_gpio_commands(input_path, bbox, where, include_cols, ...)
         assert build.call_args.args[3] == expected

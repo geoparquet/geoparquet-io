@@ -409,6 +409,8 @@ def test_pmtiles_create_lands_in_tokyo(extra, fixtures, tmp_path):
         "gpio",
         "pmtiles",
         "create",
+        "--backend",
+        "tippecanoe",
         str(fixtures["geo-block"]),
         str(out),
         "--max-zoom",

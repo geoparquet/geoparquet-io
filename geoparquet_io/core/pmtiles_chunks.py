@@ -317,7 +317,13 @@ def _tile_chunks(
         debug(f"chunk {n}/{len(chunk_files)}: tiling {part}")
         with atomic_write(part, suffix=".pmtiles") as building:
             create_pmtiles_from_geoparquet(
-                chunk, building, layer=layer, force=True, verbose=verbose, **tiling
+                chunk,
+                building,
+                backend="tippecanoe",
+                layer=layer,
+                force=True,
+                verbose=verbose,
+                **tiling,
             )
         parts.append(part)
     return parts

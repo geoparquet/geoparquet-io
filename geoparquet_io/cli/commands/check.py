@@ -847,7 +847,7 @@ def _echo_spec_result(spec_result, spec_details: bool) -> None:
 @click.option(
     "--pmtiles",
     is_flag=True,
-    help="Generate PMTiles after fixing (requires tippecanoe)",
+    help="Generate PMTiles after fixing (bundled tylertoo tiler)",
 )
 @strict_option
 @check_partition_options
@@ -884,18 +884,6 @@ def check_all(
         # Check pmtiles requires --fix
         if pmtiles and not check.fix:
             raise click.UsageError("--pmtiles requires --fix to generate PMTiles from fixed files")
-
-        # Check tippecanoe availability once before processing files
-        if pmtiles:
-            from geoparquet_io.core.pmtiles import _check_tippecanoe
-
-            if not _check_tippecanoe():
-                raise click.ClickException(
-                    "--pmtiles requires tippecanoe.\n\n"
-                    "Install tippecanoe:\n"
-                    "  macOS:  brew install tippecanoe\n"
-                    "  Ubuntu: sudo apt install tippecanoe"
-                )
 
         # Process each file
         for file_path in runner.files:
