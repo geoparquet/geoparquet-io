@@ -90,7 +90,7 @@ geoparquet_io/
 | `arrow_geo_metadata.py` | GeoParquet metadata for an Arrow table: work it out, attach it, write it. |
 | `arrow_types.py` | Reconciling Arrow types across tables that should share one schema. |
 | `aws_credentials.py` | Resolve AWS credentials through botocore's standard credential chain. |
-| `bbox_parse.py` | The one parser for a bounding box a user asks for. |
+| `bbox_parse.py` | The one parser for a bounding box a user asks for (#1367, concept 15). |
 | `bbox_structure.py` | Does this file carry a bbox covering column, and does its metadata say so? |
 | `benchmark.py` | Benchmark utilities for comparing GeoParquet conversion methods. |
 | `benchmark_report.py` | Report formatting for benchmark results. |
@@ -102,9 +102,9 @@ geoparquet_io/
 | `check_options.py` | The check-options object: what a check looks at and what its fix writes. |
 | `check_parquet_structure.py` |  |
 | `check_spatial_order.py` |  |
-| `check_verdict.py` | How bad a check result is, and what that does to the exit code. |
-| `column_selection.py` | Column-name lookup, validation and exclusion shared by every ``gpio extract`` backend. |
-| `common.py` | Residue of a split module: Parquet metadata and computed columns. Add nothing here. |
+| `check_verdict.py` | How bad a check result is, and what that does to the exit code (#1241). |
+| `column_selection.py` | Entry-level validation shared by every ``gpio extract`` backend. |
+| `common.py` | What is left of the old grab-bag after the split. |
 | `compression.py` | The one codec list and the one level policy every write path resolves through. |
 | `constants.py` | Shared constants for geoparquet-io. |
 | `convert.py` |  |
@@ -113,24 +113,24 @@ geoparquet_io/
 | `deprecation.py` | Process-wide deprecation warnings, attributed to the caller of gpio. |
 | `derive_geo_from_file.py` | Deriving a ``geo`` block from a Parquet file that was written without one. |
 | `duckdb_metadata.py` | DuckDB-based Parquet metadata extraction. |
-| `duckdb_utils.py` | DuckDB connection management utilities, importable without duckdb installed. |
+| `duckdb_utils.py` | DuckDB connection management utilities. |
 | `edges.py` | The ``edges`` field: one owner for its vocabulary, version gate and readers. |
 | `exceptions.py` | Framework-agnostic exceptions for geoparquet-io core modules. |
 | `extract.py` | Extract columns and rows from GeoParquet files. |
-| `extract_bigquery.py` | BigQuery extraction to GeoParquet, through DuckDB's BigQuery extension. |
+| `extract_bigquery.py` | BigQuery extraction to GeoParquet. |
 | `file_type.py` | What kind of geo-bearing Parquet file is this, and is a bbox column wanted? |
 | `file_utils.py` | File path utilities for GeoParquet files. |
-| `format_writers.py` | Writers for converting GeoParquet to other formats, as local files only. |
-| `geo_metadata.py` | GeoParquet metadata handling functions: the only decoders and composer of ``geo``. |
+| `format_writers.py` | Writers for converting GeoParquet to various output formats. |
+| `geo_metadata.py` | GeoParquet metadata handling functions. |
 | `geoarrow_compat.py` | Keep a ``srid:N`` type crs readable once ``geoarrow.pyarrow`` is loaded. |
 | `geoarrow_encoding.py` | GeoArrow field introspection, and WKB-to-native conversion for 1.1-geoarrow output. |
-| `geodesic_bbox.py` | Geodesic bounding boxes for GEOGRAPHY columns. |
+| `geodesic_bbox.py` | Geodesic bounding boxes for GEOGRAPHY columns (#1272). |
 | `geojson_datetimes.py` | GeoJSON dates and times parsed by DuckDB, not by the GDAL bundled with DuckDB spatial. |
 | `geojson_stream.py` | GeoJSON conversion for GeoParquet files. |
 | `geometry_detection.py` | Geometry column detection for GeoParquet files. |
-| `geometry_repair.py` | Invalid-geometry repair helpers and planar-math guards. |
+| `geometry_repair.py` | Invalid-geometry repair helpers (issue #506). |
 | `hilbert_order.py` |  |
-| `http_retry.py` | Shared HTTP request utilities and gpio's one retry policy for remote requests. |
+| `http_retry.py` | Shared HTTP request utilities with retry logic. |
 | `iceberg.py` | Catalog-free Apache Iceberg output: the version gate and the writer. |
 | `index_ops.py` | Shared drivers for spatial index enrichment and partitioning. |
 | `inspect.py` | Core inspect functionality for GeoParquet files. |
@@ -149,10 +149,10 @@ geoparquet_io/
 | `pmtiles.py` | PMTiles generation using tippecanoe subprocess. |
 | `pmtiles_chunks.py` | Chunked tiling: split a large file into a centroid grid, tile each part, join. |
 | `pmtiles_pyramid.py` | PMTiles pyramid generation: banded multi-level archives via tile-join. |
-| `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading. |
+| `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading (#1310). |
 | `remote.py` | Remote URL handling for S3, GCS, Azure, and HTTP/HTTPS. |
 | `reproject.py` | Core reprojection logic for GeoParquet files. |
-| `sizing.py` | Byte sizes as humans write them: the one parser and the one formatter. |
+| `sizing.py` | Byte sizes as humans write them: the one parser and the one formatter (#1367). |
 | `sort_by_column.py` |  |
 | `sort_common.py` | Shared dispatch, staging and writing for all four sorts. |
 | `sort_quadkey.py` |  |
