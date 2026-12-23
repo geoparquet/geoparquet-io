@@ -44,7 +44,7 @@ geoparquet_io/
 ├── cli/commands/      # One module per command group (thin wrappers)
 ├── cli/_shared.py     # Group-neutral plumbing (S3 activation, default-group factory)
 ├── cli/decorators.py  # Reusable Click options and cls= command classes
-├── core/              # Business logic (63 modules)
+├── core/              # Business logic
 │   ├── duckdb_utils.py   # connections, quote_identifier, sql_path - CHECK FIRST
 │   ├── geo_metadata.py   # the geo block: parse, sanitize, versions, type codes
 │   ├── write_funnels.py  # write_parquet_with_metadata / write_geoparquet_table
@@ -60,118 +60,14 @@ geoparquet_io/
   cannot import `cli.main` and its group modules cannot import each other
 - `check-api-for-cli`: Reminds to add Python API for new CLI commands
 
-<!-- freshness: last-verified: 2026-09-09, maps-to: geoparquet_io/cli/main.py, geoparquet_io/cli/commands/ -->
-<!-- BEGIN GENERATED: cli-commands -->
-### CLI Command Groups
+### Commands and modules
 
-| Command Group | Subcommands | Description |
-|---------------|-------------|-------------|
-| `gpio add` | a5, admin-divisions, bbox, bbox-metadata, geometry-metrics, h3, kdtree, quadkey, s2, stac-metadata | Commands for enhancing GeoParquet files in various ways |
-| `gpio benchmark` | compare, explain, report, suite | Benchmark GeoParquet performance |
-| `gpio check` | all, bbox, compression, optimization, row-group, spatial, spec, stac | Check GeoParquet files for best practices |
-| `gpio convert` | csv, flatgeobuf, geojson, geopackage, geoparquet, iceberg, reproject, shapefile | Convert between formats and coordinate systems |
-| `gpio extract` | arcgis, bigquery, carto, geoparquet, wfs | Extract data from files and services to GeoParquet |
-| `gpio inspect` | head, layers, meta, stats, summary, tail | Inspect GeoParquet files and show metadata, previews, or statistics |
-| `gpio partition` | a5, admin, h3, kdtree, quadkey, s2, string | Commands for partitioning GeoParquet files |
-| `gpio pmtiles` | create, pyramid | PMTiles generation commands |
-| `gpio process` | aggregate, contour, overview, polygonize, simplify | Transform or reduce GeoParquet data (aggregate, overview, |
-| `gpio publish` | stac, upload | Commands for publishing GeoParquet data (STAC metadata, cloud uploads) |
-| `gpio skills` |  | List and access LLM skills for gpio |
-| `gpio sort` | column, hilbert, quadkey, str | Commands for sorting GeoParquet files |
-<!-- END GENERATED: cli-commands -->
+```bash
+uv run gpio --help                         # command groups
+uv run gpio <group> --help                 # subcommands
+grep -m1 '"""' geoparquet_io/core/*.py     # what each core module does
+```
 
-<!-- BEGIN GENERATED: core-modules -->
-### Core Modules
-
-| Module | Purpose |
-|--------|---------|
-| `admin_datasets.py` | Admin partition dataset abstraction layer. |
-| `arcgis.py` | ArcGIS Feature Service to GeoParquet conversion. |
-| `arrow_geo_metadata.py` | GeoParquet metadata for an Arrow table: work it out, attach it, write it. |
-| `arrow_types.py` | Reconciling Arrow types across tables that should share one schema. |
-| `aws_credentials.py` | Resolve AWS credentials through botocore's standard credential chain. |
-| `bbox_parse.py` | The one parser for a bounding box a user asks for. |
-| `bbox_structure.py` | Does this file carry a bbox covering column, and does its metadata say so? |
-| `benchmark.py` | Benchmark utilities for comparing GeoParquet conversion methods. |
-| `benchmark_report.py` | Report formatting for benchmark results. |
-| `benchmark_suite.py` | Benchmark suite runner for comprehensive performance testing. |
-| `carto.py` | Carto SQL API to GeoParquet conversion. |
-| `check_bbox_values.py` | Do a bbox column's four numbers actually cover the geometry beside them? |
-| `check_fixes.py` |  |
-| `check_optimization.py` | Combined spatial query optimization check. |
-| `check_options.py` | The check-options object: what a check looks at and what its fix writes. |
-| `check_parquet_structure.py` |  |
-| `check_spatial_order.py` |  |
-| `check_verdict.py` | How bad a check result is, and what that does to the exit code. |
-| `column_selection.py` | Column-name lookup, validation and exclusion shared by every ``gpio extract`` backend. |
-| `common.py` | Residue of a split module: Parquet metadata and computed columns. Add nothing here. |
-| `compression.py` | The one codec list and the one level policy every write path resolves through. |
-| `constants.py` | Shared constants for geoparquet-io. |
-| `convert.py` |  |
-| `crs_utils.py` | CRS (Coordinate Reference System) utilities for GeoParquet files. |
-| `curved_geometry.py` | Detection of curved/non-linear geometry types GeoParquet cannot hold. |
-| `deprecation.py` | Process-wide deprecation warnings, attributed to the caller of gpio. |
-| `derive_geo_from_file.py` | Deriving a ``geo`` block from a Parquet file that was written without one. |
-| `duckdb_metadata.py` | DuckDB-based Parquet metadata extraction. |
-| `duckdb_utils.py` | DuckDB connection management utilities, importable without duckdb installed. |
-| `edges.py` | The ``edges`` field: one owner for its vocabulary, version gate and readers. |
-| `exceptions.py` | Framework-agnostic exceptions for geoparquet-io core modules. |
-| `extract.py` | Extract columns and rows from GeoParquet files. |
-| `extract_bigquery.py` | BigQuery extraction to GeoParquet, through DuckDB's BigQuery extension. |
-| `file_type.py` | What kind of geo-bearing Parquet file is this, and is a bbox column wanted? |
-| `file_utils.py` | File path utilities for GeoParquet files. |
-| `format_writers.py` | Writers for converting GeoParquet to other formats, as local files only. |
-| `geo_metadata.py` | GeoParquet metadata handling functions: the only decoders and composer of ``geo``. |
-| `geoarrow_compat.py` | Keep a ``srid:N`` type crs readable once ``geoarrow.pyarrow`` is loaded. |
-| `geoarrow_encoding.py` | GeoArrow field introspection, and WKB-to-native conversion for 1.1-geoarrow output. |
-| `geodesic_bbox.py` | Geodesic bounding boxes for GEOGRAPHY columns. |
-| `geojson_datetimes.py` | GeoJSON dates and times parsed by DuckDB, not by the GDAL bundled with DuckDB spatial. |
-| `geojson_stream.py` | GeoJSON conversion for GeoParquet files. |
-| `geometry_detection.py` | Geometry column detection for GeoParquet files. |
-| `geometry_repair.py` | Invalid-geometry repair helpers and planar-math guards. |
-| `hilbert_order.py` |  |
-| `http_retry.py` | Shared HTTP request utilities and gpio's one retry policy for remote requests. |
-| `iceberg.py` | Catalog-free Apache Iceberg output: the version gate and the writer. |
-| `index_ops.py` | Shared drivers for spatial index enrichment and partitioning. |
-| `inspect.py` | Core inspect functionality for GeoParquet files. |
-| `inspect_utils.py` | Utilities for inspecting GeoParquet files. |
-| `json_output.py` | The one JSON encoder for gpio's machine-readable reports. |
-| `layers.py` | Layer enumeration for multi-layer spatial formats. |
-| `linearize.py` | Pure-Python linearization of curved WKB geometries. |
-| `logging_config.py` | Logging configuration for geoparquet-io. |
-| `memory_limits.py` | DuckDB memory limits: the process's memory ceiling and the default drawn from it. |
-| `metadata_utils.py` | Utilities for extracting and formatting GeoParquet metadata. |
-| `optional_deps.py` | Lazy import shims for the optional feature dependencies. |
-| `overture.py` | Overture Maps release utilities. |
-| `parquet_footer.py` | Rewrite a Parquet file's footer key-value metadata without touching the data. |
-| `parquet_schema.py` | Walking the flat Parquet schema listing returned by ``get_schema_info()``. |
-| `parquet_writer.py` | The write facade: the decisions every gpio write shares, owned in one place. |
-| `pmtiles.py` | PMTiles generation with tylertoo or the optional tippecanoe subprocess. |
-| `pmtiles_chunks.py` | Chunked tiling: split a large file into a centroid grid, tile each part, join. |
-| `pmtiles_pyramid.py` | PMTiles pyramid generation: banded multi-level PMTiles archives. |
-| `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading. |
-| `remote.py` | Remote URL handling for S3, GCS, Azure, and HTTP/HTTPS. |
-| `reproject.py` | Core reprojection logic for GeoParquet files. |
-| `sizing.py` | Byte sizes as humans write them: the one parser and the one formatter. |
-| `sort_by_column.py` |  |
-| `sort_common.py` | Shared dispatch, staging and writing for all four sorts. |
-| `sort_quadkey.py` |  |
-| `source_text.py` | Source text encoding for GDAL reads: decode what GDAL cannot, refuse what nobody named. |
-| `stac.py` | STAC Item and Collection generation for GeoParquet files. |
-| `stac_check.py` | STAC validation utilities. |
-| `str_order.py` | Sort-Tile-Recursive ordering for spatially compact Parquet row groups. |
-| `stream_io.py` | Unified I/O abstraction for file and stream modes. |
-| `streaming.py` | Arrow IPC streaming utilities for Unix-style piping between gpio commands. |
-| `sub_partition.py` | Sub-partition functionality for processing directories of parquet files. |
-| `tile_join.py` | tile-join: merging PMTiles archives. |
-| `upload.py` | Upload GeoParquet files to cloud object storage. |
-| `validate.py` | GeoParquet file validation against specification requirements. |
-| `wfs.py` | WFS (Web Feature Service) to GeoParquet conversion. |
-| `wfs_defaults.py` | Lightweight defaults shared by WFS clients and CLI options. |
-| `write_funnels.py` | The write funnels: the two front doors every gpio write goes through. |
-<!-- END GENERATED: core-modules -->
-
-<!-- freshness: last-verified: 2026-09-13, maps-to: geoparquet_io/core/common.py, geoparquet_io/core/parquet_writer.py, geoparquet_io/cli/decorators.py, pyproject.toml -->
 ### Key Patterns
 
 1. **CLI/Core Separation**: CLI commands are thin wrappers; business logic in `core/`
@@ -240,7 +136,6 @@ geoparquet_io/
 
 ---
 
-<!-- freshness: last-verified: 2026-09-13, maps-to: geoparquet_io/core/duckdb_utils.py, geoparquet_io/core/remote.py, geoparquet_io/core/logging_config.py -->
 ## Key Imports
 
 ```python
@@ -304,7 +199,6 @@ Additional patterns (not yet enforced):
 
 ---
 
-<!-- freshness: last-verified: 2026-04-03, maps-to: pyproject.toml -->
 ## Testing
 
 The collected-count ratchet in `tests/test_suite_budget.py` limits the fast suite using
@@ -354,25 +248,15 @@ echoes together (the floor trails the measured figure by two points and is never
 `--branch-coverage`, so a partial branch on a changed line counts as
 uncovered there too.
 
-The `meta` lane (codespell, commitizen, doc-sync, mypy, validate-claude-md,
+The `meta` lane (codespell, commitizen, mypy, validate-claude-md,
 security tool checks) is excluded from the fast suite and runs in the
 slow/nightly job instead. Pre-commit covers most of it locally, but not all:
 commitizen is a `commit-msg`-stage hook, so `uv run pytest -m meta` is the only
 local way to check it.
 
-<!-- BEGIN GENERATED: test-markers -->
 ### Test Markers
 
-| Marker | Description |
-|--------|-------------|
-| `@pytest.mark.fresh_duckdb` | requires an independent database to inspect connection initialization or extension state |
-| `@pytest.mark.slow` | marks tests as slow (deselect with '-m "not slow"') |
-| `@pytest.mark.network` | marks tests requiring network access (deselect with '-m "not network"') |
-| `@pytest.mark.integration` | marks end-to-end integration tests; runs in the fast suite unless also marked slow/network (see tests/e2e/test_integration_lane.py) |
-| `@pytest.mark.corpus` | tests against the official geoparquet-testing corpus (requires git submodule) |
-| `@pytest.mark.meta` | repo tooling checks, excluded from the fast suite |
-| `@pytest.mark.docs_example` | a fenced example block executed out of docs/guide/*.md |
-<!-- END GENERATED: test-markers -->
+`uv run pytest --markers` lists them. They are defined in `pyproject.toml`.
 
 Run the docs lane as `uv run pytest docs/guide -n 4 -m "not network"`. The bare
 form also collects the 29 `network` blocks, which each download hundreds of MB
@@ -423,7 +307,7 @@ URL) are in `docs/development.md`. Put rationale and history in the commit and P
 
 | Stage | Hooks |
 |-------|-------|
-| commit | ruff, ruff-format, codespell, actionlint, zizmor, duckdb-antipatterns, no-click-echo, check-comments, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, no-cwd-change-in-tests, check-api-for-cli, validate-claude-md, doc-sync, sync-dependencies (plus the stock whitespace/YAML/TOML/merge-conflict checks) |
+| commit | ruff, ruff-format, codespell, actionlint, zizmor, duckdb-antipatterns, no-click-echo, check-comments, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, no-cwd-change-in-tests, check-api-for-cli, validate-claude-md, sync-dependencies (plus the stock whitespace/YAML/TOML/merge-conflict checks) |
 | commit-msg | commitizen |
 | pre-push | xenon (complexity), import-linter, deptry, owner-only-defs, check-duplicates, pylint-duplicates, vulture, vulture-tests, mypy, fast-tests |
 

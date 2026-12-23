@@ -46,10 +46,10 @@ Then paste into your LLM conversation to give it context about gpio.
 
 ### Option 2: Reference the file
 
-Tell your LLM to read the skill file:
+Save the skill with `gpio skills --copy .`, then tell your LLM to read it:
 
 ```
-Read geoparquet_io/skills/geoparquet.md and help me convert my shapefile to GeoParquet.
+Read geoparquet.md and help me convert my shapefile to GeoParquet.
 ```
 
 ### Option 3: Claude Code
@@ -90,9 +90,9 @@ Custom skills can include:
 The skill includes:
 
 - Command reference table (auto-generated from CLI)
-- Compression options and defaults
+- Write options and defaults (auto-generated from CLI)
 - Step-by-step workflow guides
 - Remote file access patterns
 - Example sessions
 
-All generated sections stay in sync with the actual CLI via `scripts/doc_sync.py`.
+`gpio skills` builds the generated sections when it runs, so they match your installed version and plugins.

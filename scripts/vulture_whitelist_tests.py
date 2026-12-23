@@ -39,15 +39,10 @@ _.iter_bytes  # unused method (tests/test_wfs.py:3546) -- dynamic: method of a s
 _.reportinfo  # unused method (tests/docs_examples/collector.py:178) -- dynamic: pytest hook / collector protocol method
 _.no_psutil  # unused method (tests/test_copy_memory_limit.py:393) -- dynamic: pytest fixture, requested by name
 spec_order_v1_1  # unused function (tests/test_covering_bbox_field_order.py:110) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:251) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:320) -- dynamic: pytest fixture, requested by name
 _._query  # unused method (tests/test_duckdb_utils.py:678) -- dynamic: method of a stub, called by the code under test
 noisy  # unused function (tests/test_cli_error_boundary.py:371) -- dynamic: Click command, registered by its decorator
 no_pytz  # unused function (tests/test_convert_geojson_timestamps.py:25) -- dynamic: pytest fixture, requested by name
 _fresh_warnings  # unused function (tests/test_covering_bbox_field_order.py:135) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:105) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:155) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:193) -- dynamic: pytest fixture, requested by name
 no_pytz  # unused function (tests/test_timestamptz_without_pytz.py:31) -- dynamic: pytest fixture, requested by name
 _._no_ambient_credentials  # unused method (tests/test_upload.py:347) -- dynamic: pytest fixture, requested by name
 mock_geojson_page_1  # unused function (tests/test_wfs.py:495) -- dynamic: pytest fixture, requested by name

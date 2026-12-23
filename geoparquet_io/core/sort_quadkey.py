@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Sort by quadkey."""
 
 from __future__ import annotations
 

@@ -251,7 +251,7 @@ class _StubItem:
 
 
 def _load_examples_conftest():
-    """Import ``examples/conftest.py`` by path, the way test_doc_sync.py does."""
+    """Import ``examples/conftest.py`` by path."""
     path = EXAMPLES_DIR / "conftest.py"
     spec = importlib.util.spec_from_file_location("examples_conftest", str(path))
     module = importlib.util.module_from_spec(spec)

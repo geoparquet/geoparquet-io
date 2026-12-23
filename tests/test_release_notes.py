@@ -2,6 +2,7 @@
 
 import importlib.util
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -316,3 +317,22 @@ class TestReleaseBody:
         monkeypatch.setattr(rn, "generate", _no_network)
         assert rn.main(["1.4.0", "--release-body"]) == 0
         assert "by @oakhill87 in" in capsys.readouterr().out
+
+
+class TestChangelogSingleSource:
+    """docs/CHANGELOG.md includes the root file instead of holding a copy."""
+
+    def test_docs_changelog_is_include_stub(self):
+        """The docs page is only a snippets include of the root CHANGELOG.md."""
+        stub = (PROJECT_ROOT / "docs" / "CHANGELOG.md").read_text(encoding="utf-8")
+        lines = [line for line in stub.splitlines() if line.strip()]
+        assert lines == ['--8<-- "CHANGELOG.md"'], stub
+        assert "## v" not in stub
+
+    def test_snippets_resolve_repo_root_before_docs(self):
+        """Root must come first in base_path, or the stub would include itself."""
+        config = tomllib.loads((PROJECT_ROOT / "zensical.toml").read_text(encoding="utf-8"))
+        snippets = config["project"]["markdown_extensions"]["pymdownx.snippets"]
+        base_path = snippets["base_path"]
+        assert isinstance(base_path, list)
+        assert base_path.index(".") < base_path.index("docs")
