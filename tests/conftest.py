@@ -417,12 +417,14 @@ def places_v11_file(tmp_path):
     included, leaving plain Parquet that silently exercises the synthetic-metadata
     fallback), while the default ``store_schema=True`` adds an ``ARROW:schema``
     key that ``add bbox-metadata``'s unquoted KV_METADATA clause cannot survive.
-    The connection deliberately does not load the spatial extension, so the WKB
-    geometry column is copied as BLOB instead of being auto-converted to a native
-    GEOMETRY type.
+    DuckDB turns the WKB column into GEOMETRY on read, with or without the spatial
+    extension, and COPY writes that out as the native Parquet type that only 2.0
+    allows (gpio #1037). GeoParquet conversion is therefore off, so the column is
+    copied as the BLOB it is stored as.
     """
-    from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+    from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion, get_duckdb_connection
     from geoparquet_io.core.geo_metadata import read_raw_geo
+    from tests.native_geo_probes import logical_geo_types
 
     path = tmp_path / "places_v11.parquet"
 
@@ -433,6 +435,7 @@ def places_v11_file(tmp_path):
     geo_json = json.dumps(geo).replace("'", "''")
 
     con = get_duckdb_connection(load_spatial=False)
+    disable_geoparquet_conversion(con)
     con.execute(f"""
         COPY (SELECT * FROM '{PLACES_TEST_FILE.as_posix()}')
         TO '{path.as_posix()}'
@@ -446,6 +449,7 @@ def places_v11_file(tmp_path):
     written_geo = read_raw_geo(written).value
     assert written_geo, "places_v11_file lost its geo metadata"
     assert written_geo["version"].startswith("1.1"), written_geo["version"]
+    assert logical_geo_types(path) == {}, "places_v11_file has a 2.0-only native geometry type"
     primary = written_geo["primary_column"]
     assert "covering" not in written_geo["columns"][primary]
     assert "bbox" in pq.ParquetFile(str(path)).schema_arrow.names

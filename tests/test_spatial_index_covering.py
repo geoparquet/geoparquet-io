@@ -28,6 +28,7 @@ from geoparquet_io.core.add.a5 import add_a5_column
 from geoparquet_io.core.add.h3 import add_h3_column
 from geoparquet_io.core.add.quadkey import add_quadkey_column
 from geoparquet_io.core.add.s2 import add_s2_column
+from tests.native_geo_probes import logical_geo_types
 
 # (index key, writer, kwargs, expected covering entry)
 INDEX_COMMANDS = [
@@ -65,12 +66,16 @@ def places_named_covering_file(tmp_path):
     one-entry-deep ``covering`` merge in ``compose_geo_block`` is the only thing
     that keeps it when an ``add`` command contributes its own entry.
 
-    Written through DuckDB's ``KV_METADATA`` for the same reasons as
-    ``places_v11_file`` in ``tests/conftest.py``.
+    Written through DuckDB's ``KV_METADATA``, with GeoParquet conversion off, for
+    the same reasons as ``places_v11_file`` in ``tests/conftest.py``.
     """
     from pathlib import Path
 
-    from geoparquet_io.core.duckdb_utils import _escape_sql_string, get_duckdb_connection
+    from geoparquet_io.core.duckdb_utils import (
+        _escape_sql_string,
+        disable_geoparquet_conversion,
+        get_duckdb_connection,
+    )
 
     source = Path(__file__).parent / "data" / "places_test.parquet"
     path = tmp_path / "places_named_covering.parquet"
@@ -80,6 +85,7 @@ def places_named_covering_file(tmp_path):
     geo["columns"][geo["primary_column"]]["covering"] = {"bbox": _bbox_covering("my_bounds")}
 
     con = get_duckdb_connection(load_spatial=False)
+    disable_geoparquet_conversion(con)
     con.execute(f"""
         COPY (SELECT * EXCLUDE (bbox), bbox AS my_bounds FROM '{source.as_posix()}')
         TO '{path.as_posix()}'
@@ -93,6 +99,7 @@ def places_named_covering_file(tmp_path):
     names = pq.ParquetFile(str(path)).schema_arrow.names
     assert "my_bounds" in names and "bbox" not in names, names
     assert _covering(path) == {"bbox": _bbox_covering("my_bounds")}
+    assert logical_geo_types(path) == {}, "the 1.1 input has a 2.0-only native geometry type"
     return str(path)
 
 

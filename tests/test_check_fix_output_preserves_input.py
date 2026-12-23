@@ -127,8 +127,7 @@ CASES = [
 #: Spec failures a fix is known to *introduce*, by case id. The only one today
 #: is #1035: ``check spatial --fix`` on the 1.0 ``unsorted`` fixture upgrades it
 #: to 1.1 and derives a covering over its ``xmin, xmax, ymin, ymax`` struct,
-#: which the spec orders differently. ``places_v11_file``'s own failure (#1037)
-#: is on the input already, so it needs no entry here.
+#: which the spec orders differently.
 KNOWN_INTRODUCED_SPEC_FAILURES = {
     "spatial": {"covering_bbox_structure_geometry"},
 }
