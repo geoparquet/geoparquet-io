@@ -102,9 +102,15 @@ _CREDENTIAL_PAIR = re.compile(
 )
 
 
+#: DuckDB cuts a long statement on the left of its error snippet, so what follows
+#: the dots can be the tail of a signed URL with neither scheme nor key to spot it by.
+_CUT_SQL_SNIPPET = re.compile(r"(LINE \d+: \.\.\.)[^\s']+")
+
+
 def redact_credentials(text: str) -> str:
     """Best-effort diagnostic redaction: normalize, strip URL secrets, then named values."""
     text = _CONTROL_CHARS.sub(" ", _ANSI_ESCAPE.sub("", text))
+    text = _CUT_SQL_SNIPPET.sub(r"\1[redacted]", text)
     text = _url_without_credentials(text)
     return _CREDENTIAL_PAIR.sub(lambda match: f"{match.group(1)}***", text)
 
