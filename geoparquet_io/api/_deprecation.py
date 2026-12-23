@@ -1,17 +1,5 @@
-"""Deprecated name aliases on the Python API (#1436, decision 4).
-
-A twin whose two legs were spelled differently collapses to one canonical name,
-and the old spelling stays for one minor release as an alias built here. The
-mechanism is the one the per-keyword deprecations already use --
-:func:`~geoparquet_io.core.remote.remote_options_from_keywords` and
-:func:`~geoparquet_io.core.check_options.check_options_from_keywords` -- raised
-from a keyword to a whole name: one ``DeprecationWarning`` per alias per
-process, naming the replacement and the horizon "the next minor release".
-
-An alias carries :data:`ALIAS_ATTRIBUTE`, whose value is the canonical name it
-forwards to. `tests/parity_registry.py` skips a callable that carries it, so the
-parity census compares canonical names only, and its ``DEPRECATED_ALIASES``
-records every one with its reason.
+"""Deprecated name aliases on the Python API, each kept for one minor release.
+An alias warns once per process and carries :data:`ALIAS_ATTRIBUTE`, its canonical name.
 """
 
 from __future__ import annotations
@@ -29,22 +17,12 @@ ALIAS_ATTRIBUTE = "__gpio_deprecated_alias__"
 
 def deprecated_alias(canonical: Callable[..., Any], *, old: str, new: str) -> Callable[..., Any]:
     """*canonical*, wrapped as the deprecated spelling *old*.
-
-    The alias forwards every argument and returns what *canonical* returns, so
-    the two names are the same operation; the only difference is the
-    ``DeprecationWarning`` the old one raises on its first call in a process.
-
-    ``functools.wraps`` keeps the signature, the module and ``__wrapped__``, so
-    ``inspect.signature`` and the public-API snapshot still see the alias as a
-    function of its own module; only ``__name__``/``__qualname__`` and the
-    docstring are re-pointed at the old name.
+    It forwards every argument and warns with ``DeprecationWarning`` once per process.
 
     Args:
         canonical: The function or method the alias forwards to.
-        old: The deprecated dotted name, as a caller writes it
-            (``"ops.read_bigquery"``), used in the warning and as the key of
-            the warned-once ledger.
-        new: The canonical dotted name, named in the warning as the replacement.
+        old: The deprecated dotted name (``"ops.read_bigquery"``), also the warned-once key.
+        new: The canonical dotted name, given in the warning as the replacement.
 
     Returns:
         The alias, carrying :data:`ALIAS_ATTRIBUTE` set to *new*.
@@ -67,8 +45,6 @@ def deprecated_alias(canonical: Callable[..., Any], *, old: str, new: str) -> Ca
 
 def alias_target(value: Any) -> str | None:
     """The canonical name *value* is a deprecated alias of, or None.
-
-    Unwraps a ``classmethod``/``staticmethod`` descriptor's ``__func__`` first,
-    so a marked classmethod read off a class is recognised too.
+    A ``classmethod``/``staticmethod`` descriptor is unwrapped first.
     """
     return getattr(getattr(value, "__func__", value), ALIAS_ATTRIBUTE, None)

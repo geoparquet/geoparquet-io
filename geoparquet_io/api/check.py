@@ -1,9 +1,5 @@
-"""
-Checks on one GeoParquet file, and the CheckResult they return.
-
-``check_*`` and ``validate`` take a path (#1090); ``Table.check*`` hand them
-the file a Table was read from. CheckResult has helper methods for
-pass/fail status and for the warnings and failures.
+"""Checks on one GeoParquet file, and the CheckResult they return.
+``check_*`` and ``validate`` take a path; ``Table.check*`` hand them the Table's source file.
 """
 
 from __future__ import annotations
@@ -33,13 +29,7 @@ _Check = TypeVar("_Check", bound=Callable[..., "CheckResult"])
 
 def _asked(value: Any, default: Any) -> Any:
     """*value*, or None when it is still the signature's documented default.
-
-    The deprecated keywords keep their concrete defaults, so the CLI flag and
-    the Python parameter still declare the same number (what
-    ``tests/test_cli_api_default_parity.py`` compares). A value equal to that
-    default is therefore indistinguishable from "not given", and is read as not
-    given -- the same compromise ``remote_options_from_keywords`` makes for
-    ``s3_use_ssl=True`` (#1436).
+    A caller who passes the default explicitly cannot be told apart, and counts as not asking.
     """
     return None if value == default else value
 
@@ -47,14 +37,7 @@ def _asked(value: Any, default: Any) -> Any:
 @contextmanager
 def _reaching(options: CheckOptions | None) -> Iterator[None]:
     """Run the block with *options*' ``remote`` as the ambient S3 config.
-
-    ``CheckOptions.remote`` is the one
-    :class:`~geoparquet_io.core.remote.RemoteOptions` that owns how the file is
-    reached (#1436), so a check handed one has to run inside its
-    :meth:`~geoparquet_io.core.remote.RemoteOptions.activate` scope or the
-    credentials are accepted and dropped. This is the API's
-    ``cli._shared.activate_remote``, less the root ``gpio`` group's layer, which
-    has no Python twin. Nothing asked for leaves any outer scope as it is.
+    Outside this scope a check accepts the credentials and drops them.
     """
     if options is None or not options.remote:
         yield
@@ -64,26 +47,13 @@ def _reaching(options: CheckOptions | None) -> Iterator[None]:
 
 
 class CheckResult:
-    """
-    Result of a check operation.
-
-    Provides helper methods for inspecting check results including
-    pass/fail status, warnings, and failures.
+    """Result of a check: its verdict, warnings, failures and raw results.
 
     Attributes:
         results: Raw results dictionary from the check operation
         check_type: Type of check that was performed
         source_path: The file whose bytes were measured, or None
-        prospective: True when no file was measured: the verdict describes the
-            bytes ``write()`` would produce from an in-memory table
-
-    Example:
-        >>> table = gpio.read('data.parquet')
-        >>> result = table.check()
-        >>> if result.verdict() == "failure":
-        ...     print("Failures:", result.failures())
-        >>> else:
-        ...     print("Advice:", result.warnings())
+        prospective: True when no file was measured: the verdict is on what ``write()`` would give
     """
 
     def __init__(
@@ -93,28 +63,20 @@ class CheckResult:
         *,
         source_path: str | None = None,
     ) -> None:
-        """
-        Initialize a CheckResult.
+        """Initialize a CheckResult.
 
         Args:
             results: Raw results dictionary from check operation
             check_type: Type of check (e.g., "spatial", "compression", "all")
-            source_path: The file the verdict measured, when there is one.
-                Row groups, compression and bloom filters are facts about
-                written bytes; a result with no file behind it describes what
-                ``write()`` would produce and is ``prospective``.
+            source_path: The file the verdict measured; None makes the result ``prospective``
         """
         self._results = results
         self._check_type = check_type
         self._source_path = source_path
 
     def passed(self) -> bool:
-        """
-        Check if all checks passed: ``verdict() == "pass"``.
-
-        A warning is not a pass, so this is ``gpio check --strict``'s answer.
-        A results dict's own ``passed`` flag is the raw measurement (a single
-        row group fails pushdown's yet is judged a pass) and is not read here.
+        """Check if all checks passed: ``verdict() == "pass"``.
+        A warning is not a pass, so this is the answer of ``gpio check --strict``.
 
         Returns:
             True if all checks passed, False otherwise
@@ -122,15 +84,8 @@ class CheckResult:
         return self.verdict() == "pass"
 
     def judged(self) -> bool:
-        """
-        Whether every check that ran reached a verdict at all.
-
-        The spatial-order check withholds its verdict where the spec applies
-        its row check, which gpio does not run: fewer than eight row groups,
-        no row-group statistics, or an undefined efficiency. ``passed()``
-        stays True there -- no failure was found -- and
-        this is False, so a caller printing a check mark or counting outcomes
-        can tell the difference.
+        """Whether every check that ran reached a verdict at all.
+        The spatial-order check can withhold its verdict; ``passed()`` stays True there.
 
         Returns:
             False when any check withheld its verdict, True otherwise
@@ -138,19 +93,8 @@ class CheckResult:
         return all(r.get("judged", True) for _, r in self._categories())
 
     def verdict(self) -> str:
-        """
-        How bad the result is: ``"pass"``, ``"warning"`` or ``"failure"``.
-
-        The classification ``gpio check`` uses for its exit code: a failure
-        exits 1, a warning exits 0 (1 with ``--strict``). Unlike :meth:`passed`,
-        which is False for either, this tells advice apart from a defect. The
-        strict equivalent is ``verdict() != "pass"``.
-
-        It covers the checks this result ran. :meth:`Table.check` runs the
-        structure checks (row groups, bbox, covering, compression, bloom
-        filters) -- not spatial order or spec validation, which ``gpio check
-        all`` adds -- so a CI gate wanting ``check all``'s answer uses
-        :func:`check_all`.
+        """How bad the result is: ``"pass"``, ``"warning"`` or ``"failure"``.
+        It covers only the checks this result ran; :func:`check_all` answers as ``gpio check all``.
 
         Returns:
             The verdict's label
@@ -196,11 +140,8 @@ class CheckResult:
         return self._bucket(failures=False)
 
     def failures(self) -> list[str]:
-        """
-        Get list of failure messages: defects, by the same severity as :meth:`verdict`.
-
-        An issue a check reports as advice (a non-ZSTD codec, say) is a
-        warning, listed by :meth:`warnings`, not here.
+        """Get the failure messages: defects, by the same severity as :meth:`verdict`.
+        Issues a check reports as advice are listed by :meth:`warnings` instead.
 
         Returns:
             List of failure/issue strings
@@ -267,20 +208,12 @@ class CheckResult:
         return self.passed()
 
 
-# --------------------------------------------------------------------------
-# Path-level checks (#1090): one file in, a CheckResult out. ``Table.check*``
-# hands these its source file, so both doors share one call path.
-# --------------------------------------------------------------------------
+# Path-level checks: one file in, a CheckResult out. ``Table.check*`` hands these its source file.
 
 
 def _names_one_remote_object(path: str) -> bool:
-    """A remote URL whose LAST path segment names one object.
-
-    Only that segment decides: no glob character, no trailing ``/``, and not a
-    ``key=value`` hive segment. Core reads ``s3://b/year=2026/f`` as a hive
-    dataset, which its multi-file callers rely on; a path-level check is handed
-    that one object. Only an http(s) URL's path is scanned: elsewhere ``?`` is
-    a glob.
+    """A remote URL whose last path segment names one object: no glob, final ``/`` or ``key=value``.
+    ``?`` is a glob except in an http(s) URL, where only the path is scanned.
     """
     from geoparquet_io.core.file_utils import http_url_path
     from geoparquet_io.core.remote import is_remote_url
@@ -293,12 +226,7 @@ def _names_one_remote_object(path: str) -> bool:
 
 
 def _one_file(path: str | os.PathLike[str], command: str) -> str:
-    """*path* as a string, refused when it names a directory or glob of files.
-
-    ``os.PathLike[str]`` rather than a bare ``os.PathLike``, so ``os.fspath``
-    is known to hand back a ``str``: the unparameterised form is
-    ``PathLike[Any]`` and loses the type here.
-    """
+    """*path* as a string, refused when it names a directory or glob of files."""
     from geoparquet_io.core.exceptions import InvalidParameterError
     from geoparquet_io.core.file_utils import is_partition_path
 
@@ -327,25 +255,8 @@ def _not_geoparquet(path: str, check_type: str, categorised: bool) -> CheckResul
 def _one_file_only(
     command: str, *, gate: bool = True, categorised: bool = False
 ) -> Callable[[_Check], _Check]:
-    """Refuse a directory or glob before the check runs; ``__wrapped__`` is the check itself.
-
-    With ``gate``, a file that is not GeoParquet fails before the check runs,
-    as ``gpio check`` refuses it (``check spec`` has no such gate). The refusal's
-    ``check_type`` is the function's name less ``check_``, the label its
-    check gives; ``categorised`` nests it as one category, as ``check_all``'s.
-    ``Table.check_*`` calls ``__wrapped__``: a Table read from a directory hands
-    it to core, which measures the dataset.
-
-    The one place a path-level check activates its ``options.remote``
-    (:func:`_reaching`), so the "is it GeoParquet" probe reads the object store
-    the same way the check does. The options are read back off the call, as
-    ``duckdb_utils.uses_aws_profile`` reads a driver's, so a caller may pass
-    them positionally.
-
-    Typed as ``(_Check) -> _Check`` so each check keeps its own signature: an
-    untyped decorator makes every name it wraps ``Any`` to a type checker,
-    which would leave the public ``check_*`` functions and ``validate``
-    untyped for the callers py.typed promises them to.
+    """Refuse a directory or glob before the check runs, and activate its ``options.remote``.
+    ``gate`` also refuses a file that is not GeoParquet; ``__wrapped__`` is the unguarded check.
     """
 
     def decorate(check: _Check) -> _Check:
@@ -394,10 +305,7 @@ def _check_structure(
 
 
 def _stage(check: Callable[..., CheckResult], path: str, stage: str, **kwargs: Any) -> dict:
-    """One stage's results, or why it could not run.
-
-    One dying check does not take the rest down (#1082).
-    """
+    """One stage's results, or why it could not run, so one dying check does not stop the rest."""
     from geoparquet_io.core.check_verdict import could_not_run
     from geoparquet_io.core.duckdb_utils import is_interrupt
     from geoparquet_io.core.exceptions import clean_error_text
@@ -419,29 +327,14 @@ def check_all(
     options: CheckOptions | None = None,
 ) -> CheckResult:
     """Run what ``gpio check all`` runs: the structure checks, spatial order and spec validation.
-
-    One category per check -- the structure checks of :meth:`Table.check`,
-    then ``spatial`` (spatial order, as ``check all`` runs it: no pushdown
-    block) and ``spec`` (:func:`validate`, data sampled) -- each with the
-    CLI's defaults. ``verdict()`` is the worst
-    of them, the answer ``gpio check all`` exits on. As there, a spatial or
-    spec check that raises is reported as a failure that could not run.
+    ``verdict()`` is the worst of them; a spatial or spec check that raises counts as a failure.
 
     Args:
         path: A local file or remote URL (not a directory or glob)
-        options: What to look at, as one :class:`gpio.CheckOptions` -- the same
-            value ``gpio check all`` builds from its flags.
-        profile: **Deprecated** (#1436), removed in the next minor release: use
-            ``options=gpio.CheckOptions(profile=...)``.
-        sample_size: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(random_sample_size=...)``.
-        limit_rows: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(limit_rows=...)``.
-
-    Example:
-        >>> result = gpio.check_all("data.parquet")
-        >>> print(result.verdict(), result.failures())
-        >>> gpio.check_all("data.parquet", options=gpio.CheckOptions(limit_rows=1000))
+        options: What to look at, as one :class:`gpio.CheckOptions`.
+        profile: **Deprecated**, gone in the next minor release: use ``CheckOptions(profile=...)``.
+        sample_size: **Deprecated**: use ``options=gpio.CheckOptions(random_sample_size=...)``.
+        limit_rows: **Deprecated**: use ``options=gpio.CheckOptions(limit_rows=...)``.
     """
     from geoparquet_io.core.check_spatial_order import SPATIAL_ORDER_CHECK
 
@@ -465,9 +358,7 @@ def check_all(
             sample_size=check.resolved_random_sample_size(),
             limit_rows=check.resolved_limit_rows(),
         ),
-        # The same options the spatial stage got: ``gpio check all`` hands its
-        # spec stage `check.resolved_spec_sample_size()`, and dropping it here
-        # left the API sampling 1000 rows whatever was asked for.
+        # Pass the options here too: without them the spec stage ignores the requested sample size.
         "spec": _stage(validate, source, "Spec validation", options=check),
     }
     return CheckResult(results, check_type="all", source_path=source)
@@ -492,8 +383,7 @@ def check_row_groups(
     Args:
         path: A local file or remote URL (not a directory or glob)
         options: What to look at, as one :class:`gpio.CheckOptions`.
-        profile: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(profile=...)``.
+        profile: **Deprecated**: use ``options=gpio.CheckOptions(profile=...)``.
     """
     from geoparquet_io.core import check_parquet_structure as core
 
@@ -513,10 +403,8 @@ def check_bbox(
     Args:
         path: A local file or remote URL (not a directory or glob)
         options: What to look at, as one :class:`gpio.CheckOptions`.
-        sample_rows: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(sample_rows=...)``; 0 skips the comparison.
-        all_rows: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(all_rows=True)``.
+        sample_rows: **Deprecated**: use ``CheckOptions(sample_rows=...)``; 0 skips the comparison.
+        all_rows: **Deprecated**: use ``options=gpio.CheckOptions(all_rows=True)``.
     """
     from geoparquet_io.core import check_parquet_structure as core
 
@@ -576,20 +464,13 @@ def check_spatial(
     options: CheckOptions | None = None,
 ) -> CheckResult:
     """Run what ``gpio check spatial`` runs: spatial order, with pushdown readiness folded in.
-
-    Spatial order compares consecutive-feature distance against random pairs
-    (< 0.5 passes). The pushdown block (:func:`check_spatial_pushdown`) is kept
-    under ``"pushdown"``; when it warns, its issues join the result's, so
-    ``verdict()`` is the answer ``gpio check spatial`` exits on.
-    :meth:`Table.check_spatial` is spatial order alone.
+    Pushdown warnings join the result; :meth:`Table.check_spatial` is spatial order alone.
 
     Args:
         path: A local file or remote URL (not a directory or glob)
         options: What to look at, as one :class:`gpio.CheckOptions`.
-        sample_size: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(random_sample_size=...)``.
-        limit_rows: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(limit_rows=...)``.
+        sample_size: **Deprecated**: use ``options=gpio.CheckOptions(random_sample_size=...)``.
+        limit_rows: **Deprecated**: use ``options=gpio.CheckOptions(limit_rows=...)``.
     """
     from geoparquet_io.core.check_spatial_order import with_pushdown
 
@@ -620,10 +501,7 @@ def _pushdown_readiness(path: str | os.PathLike[str]) -> CheckResult:
 @_one_file_only("spatial")
 def check_spatial_pushdown(path: str | os.PathLike[str]) -> CheckResult:
     """Estimate how many row groups a regional query can skip, as ``gpio check spatial`` judges it.
-
-    A file with native geo types needs no bbox column, and a single row group
-    has nothing to skip: both pass, as the CLI's pushdown block does.
-    :meth:`Table.check_spatial_pushdown` returns the unjudged measurement.
+    A file with native geo types and no bbox column passes, and so does a single row group.
     """
     from geoparquet_io.core.check_spatial_order import judged_pushdown
 
@@ -644,11 +522,8 @@ def validate(
     Args:
         path: A local file or remote URL (not a directory or glob)
         version: Target version ("1.0", "1.1", "2.0"), or None to use the declared one
-        options: What to look at, as one :class:`gpio.CheckOptions`. Only its
-            ``spec_sample_size`` applies here; the target version and the
-            metadata-only switch are this check's own, not shared facts.
-        sample_size: **Deprecated** (#1436): use
-            ``options=gpio.CheckOptions(spec_sample_size=...)``.
+        options: One :class:`gpio.CheckOptions`; only its ``spec_sample_size`` applies here.
+        sample_size: **Deprecated**: use ``options=gpio.CheckOptions(spec_sample_size=...)``.
         skip_data_validation: Check metadata only, as ``--skip-data-validation``
     """
     from geoparquet_io.core.check_verdict import SEVERITY_KEY, validation_verdict

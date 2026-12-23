@@ -1,9 +1,4 @@
-"""``gpio benchmark`` - measure GeoParquet read performance.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(benchmark)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio benchmark`` - measure GeoParquet read performance."""
 
 from dataclasses import asdict
 

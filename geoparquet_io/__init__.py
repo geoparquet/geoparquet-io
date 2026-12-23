@@ -1,34 +1,15 @@
 """geoparquet-io: GeoParquet I/O with a CLI, a Python API, and an embeddable core.
-
-Every public name is resolved lazily (PEP 562, #1307): ``import geoparquet_io``
-executes nothing beyond this file and ``geoparquet_io.core``'s tiny
-``__init__``, so a host application — a QGIS plugin vendoring the embeddable
-core modules, say — can import the package without pulling in click, rich,
-DuckDB or the AWS stack as side effects. The names themselves are unchanged:
-``gpio.read(...)`` or ``from geoparquet_io import cli`` import what they need
-on first access, exactly as the old eager ``__init__`` did on every import.
-
-``geoparquet_io.cli`` is the CLI package. The Click group lives at
-``geoparquet_io.cli.main.cli``; the console entry point uses that module too.
+Public names resolve lazily (PEP 562), so importing the package loads no click, DuckDB or AWS stack.
 """
 
 from typing import TYPE_CHECKING
 
-# The one eager import the lazy root keeps: ``geoparquet_io.core`` installs the
-# geoarrow srid-compat shim on import (#1276), and the shim must be in place
-# before any pyarrow read in the process — ``pq.read_table`` segfaults on a
-# ``srid:N`` CRS without it. The cost is stdlib plus geoarrow-types where it is
-# installed; in a vendoring host without geoarrow the install is a no-op.
-# tests/test_geoarrow_srid_compat.py proves ``import geoparquet_io`` is enough,
-# and tests/test_embeddable_imports.py that it still pulls no click or duckdb.
+# Eager on purpose: ``core`` installs the geoarrow srid shim on import, and without it
+# ``pq.read_table`` segfaults on a ``srid:N`` CRS.
 import geoparquet_io.core  # noqa: F401
 
-# The lazy ``__getattr__`` below is invisible to a type checker, which resolves
-# every attribute it serves to ``Any`` — so without this block the py.typed
-# marker would promise types that ``gpio.read(...)`` never delivers. These
-# imports run only under a type checker (``TYPE_CHECKING`` is False at run
-# time), so the package stays as lazy as #1307 made it. They list the same names
-# as ``_LAZY_EXPORTS``, which tests/test_mypy.py checks.
+# A type checker resolves names served by ``__getattr__`` to ``Any``, so they are imported here
+# for typing only. Keep the list the same as ``_LAZY_EXPORTS``.
 if TYPE_CHECKING:
     from geoparquet_io.api import (
         InvalidParameterError,
@@ -97,8 +78,7 @@ __all__ = [
     "read",
     "read_partition",
     "from_bigquery",
-    # The deprecated spelling of `from_bigquery` (#1436), importable until the
-    # next minor release.
+    # The deprecated spelling of `from_bigquery`, importable until the next minor release.
     "read_bigquery",
     "convert",
     "extract_arcgis",

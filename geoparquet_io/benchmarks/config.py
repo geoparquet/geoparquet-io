@@ -42,11 +42,8 @@ FULL_OPERATIONS: list[str] = (
 # Base URL for benchmark data on source.coop
 BENCHMARK_DATA_URL = "https://data.source.coop/cholmes/gpio-test/benchmark"
 
-# Benchmark files by size tier
-# These are real-world GeoParquet files from public datasets:
-# - buildings: Overture Singapore Buildings (polygons, WGS84)
-# - places: Overture Singapore Places (points, WGS84)
-# - fields: fiboa Slovenia Field Boundaries (polygons, EPSG:3794)
+# Real public files by size tier: Overture Singapore buildings (polygons) and places (points)
+# in WGS84, and fiboa Slovenia field boundaries (polygons, EPSG:3794).
 BENCHMARK_FILES: dict[str, dict[str, str]] = {
     "tiny": {
         "buildings": f"{BENCHMARK_DATA_URL}/buildings_tiny.parquet",  # 1K rows, ~178KB

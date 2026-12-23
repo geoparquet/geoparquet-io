@@ -1,9 +1,4 @@
-"""
-Shared Click decorators for common CLI parameters.
-
-This module provides reusable decorators to ensure consistency across commands
-and reduce code duplication.
-"""
+"""Shared Click option decorators, option packers and command classes for the CLI."""
 
 import functools
 import math
@@ -34,35 +29,7 @@ from geoparquet_io.core.remote import RemoteOptions
 
 class ErrorBoundaryGroup(click.Group):
     """Root group that turns a failure no gpio frame owned into gpio's error line.
-
-    Failures reach this point with no gpio frame willing to own them, and used
-    to leave a raw Python traceback on the terminal -- an out-of-spill-space
-    error with no ``TMPDIR`` line (#752), and a ``geo`` block DuckDB's Parquet
-    reader refuses, on eleven commands whose paths never reached a per-site
-    ``except`` (#983). :func:`~geoparquet_io.cli.exception_handler.cli_error_for`
-    decides what is answered and what is not; the reasoning for where that line
-    falls lives once, on
-    :data:`~geoparquet_io.core.duckdb_utils.INPUT_FILE_DUCKDB_ERRORS`.
-
-    This belongs on the *root* group rather than on a decorator, because every
-    command can hit those failures: a per-command decorator was applied to
-    four command modules, and ``gpio sort hilbert`` -- the worked example in the
-    docs -- is not one of them. ``Group.invoke`` is the single funnel every
-    subcommand passes through, so a command added tomorrow inherits this, and
-    inner handlers are strictly inside it and still run first (#988's
-    curved-geometry retry depends on that).
-
-    A caveat worth naming: an ``IOException`` on a scratch file gpio itself
-    minted -- partition staging, an ``add <index>`` intermediate -- is reported
-    with the same line as one on the user's input, because the class is all the
-    exception says. No live case has been constructed (apostrophe and
-    glob-metacharacter paths behave identically with and without this boundary),
-    and the message still names the path that failed, so it is a known,
-    reasoned cost rather than an unnoticed one.
-
-    Anything ``cli_error_for`` does not claim is re-raised untouched: a genuine
-    gpio bug still gets its traceback.
-
+    Anything ``cli_error_for`` does not claim is re-raised, so a gpio bug keeps its traceback.
     """
 
     def invoke(self, ctx):
@@ -72,17 +39,7 @@ class ErrorBoundaryGroup(click.Group):
 
 def cli_size_mb(value: str | None, *, label: str) -> float | None:
     """A size option's value in MB, or ``None`` when it was not given.
-
-    The one place a CLI size string becomes the MB float the cores take;
-    :func:`parse_row_group_options` resolves ``--row-group-size-mb`` through
-    it, and a command with a size option of its own (``gpio convert
-    iceberg``'s ``--target-file-size-mb``) calls it directly rather than
-    re-deriving the parse. *label* names the option in the usage error in the
-    caller's own words -- "row group size" reads better than the flag does.
-
-    Raises:
-        click.UsageError: *value* is not a size (``'4.5gb'``, ``'512'`` and
-            ``'1GiB'`` all are).
+    *label* names the option in the ``click.UsageError`` raised for a value that is not a size.
     """
     if not value:
         return None
@@ -99,23 +56,8 @@ def parse_row_group_options(
     row_group_size: int | None,
     row_group_size_mb: str | None,
 ) -> float | None:
-    """
-    Parse and validate row group size options.
-
-    Enforces mutual exclusivity between --row-group-size and --row-group-size-mb,
-    and converts the size string to MB if provided.
-
-    Args:
-        row_group_size: Exact number of rows per row group (from --row-group-size)
-        row_group_size_mb: Target size string like '256MB', '1GB' (from --row-group-size-mb)
-
-    Returns:
-        Row group size in MB as a float, or None if neither option provided.
-        Note: When row_group_size (rows) is provided, this returns None since
-        the caller should use row_group_size directly for row-based sizing.
-
-    Raises:
-        click.UsageError: If both options are provided or if size string is invalid
+    """Row group size in MB, or None, which includes an exact *row_group_size* in rows.
+    Raises ``click.UsageError`` if both options are given or the size string is invalid.
     """
     refuse_together(
         ("--row-group-size", row_group_size), ("--row-group-size-mb", row_group_size_mb)
@@ -124,27 +66,17 @@ def parse_row_group_options(
     return cli_size_mb(row_group_size_mb, label="row group size")
 
 
-# ``--approx``'s default. ``gpio add kdtree`` and ``gpio partition kdtree`` both
-# declare the option with this value, so the declarations import it from here
-# rather than repeating the literal.
+# ``--approx``'s default, for both ``gpio add kdtree`` and ``gpio partition kdtree``.
 DEFAULT_KDTREE_APPROX = 100000
 
-# Rows per partition targeted when the user asks for neither ``--partitions``
-# nor ``--auto``, and the floor for a non-positive ``--auto``. Both commands
-# quote it in ``--auto``'s help text, so they import it too.
+# Rows per partition when neither ``--partitions`` nor ``--auto`` is given, or ``--auto`` is
+# not positive. Both kdtree commands quote it in their help text.
 DEFAULT_KDTREE_TARGET_ROWS = 120000
 
 
 def refuse_together(first: tuple[str, Any], second: tuple[str, Any], *, end: str = "") -> None:
-    """Refuse two options given together, in the one wording every command uses.
-
-    Each argument is ``(flag, given)``; *given* is read for truth, so a caller
-    states what "given" means for its option (a set flag, a value that is not
-    ``None``, a source that is not ``ParameterSource.DEFAULT``).
-
-    Raises:
-        click.UsageError: ``"<first> and <second> are mutually exclusive<end>"``
-            when both were given.
+    """Raise ``click.UsageError`` when two options are given together.
+    Each argument is ``(flag, given)``; *given* is read for truth.
     """
     (first_flag, first_given), (second_flag, second_given) = first, second
     if first_given and second_given:
@@ -158,36 +90,8 @@ def resolve_kdtree_options(
     exact: bool,
     approx_source: ParameterSource | None,
 ) -> tuple[int | None, int | None, tuple[str, int] | None]:
-    """Resolve the four KD-tree sizing options into what the core layer takes.
-
-    ``gpio add kdtree`` and ``gpio partition kdtree`` offer the same
-    ``--partitions``/``--auto``/``--approx``/``--exact`` quartet with the same
-    defaults, and each resolved it with its own copy of these rules. Since the
-    command groups moved into separate modules the two copies no longer sit next
-    to each other, so the shared wording of three ``UsageError`` messages had
-    nothing keeping it in step.
-
-    Args:
-        partitions: ``--partitions``, an explicit power-of-two partition count.
-        auto: ``--auto``, a target row count per partition.
-        approx: ``--approx``, the sample size for approximate medians.
-        exact: ``--exact``, computing medians over the full dataset instead.
-        approx_source: where ``approx`` came from, as reported by
-            ``ctx.get_parameter_source("approx")``. Any source but
-            ``ParameterSource.DEFAULT`` counts as a supplied ``--approx`` --
-            ``None`` (unknown) included, so an unwired caller fails closed
-            rather than reviving the #951 quirk.
-
-    Returns:
-        ``(iterations, sample_size, auto_target)`` -- the recursion depth
-        (``None`` in auto mode, where the core layer derives it), the sample size
-        (``None`` when exact), and the auto target as ``("rows", n)`` (``None``
-        when the partition count was explicit).
-
-    Raises:
-        click.UsageError: ``--partitions`` with ``--auto``, ``--exact`` with an
-            ``--approx`` the user supplied, or a ``--partitions`` value that is
-            not a power of two of at least 2.
+    """Resolve ``--partitions``/``--auto``/``--approx``/``--exact``, or raise ``click.UsageError``.
+    Returns ``(iterations, sample_size, auto_target)``: None in auto mode, exact, explicit count.
     """
     refuse_together(("--partitions", partitions is not None), ("--auto", auto is not None))
 
@@ -210,11 +114,7 @@ def resolve_kdtree_options(
 
 def _compression_level_help(context: WriteContext) -> str:
     """The ``--compression-level`` help, naming each codec's default for *context*.
-
-    ``gpio process`` resolves an unset ZSTD level to ``PROCESS_ZSTD_LEVEL`` and
-    everything else to the global 15 (#1299). Each default is asked of the
-    owner, not typed or recomputed, so help text cannot drift from what the
-    writers actually do -- the mistake #967 made with the row-group number.
+    Each default comes from its owner, so the help cannot drift from what the writers do.
     """
     ranges = ", ".join(
         f"{codec}: {low}-{high} (default: {resolve_codec(codec, None, context=context).level})"
@@ -230,11 +130,7 @@ def _compression_level_help(context: WriteContext) -> str:
 
 def _check_codec_and_level(ctx, param, value):
     """Check ``--compression`` and ``--compression-level`` together, in the owner.
-
-    Each option's callback runs once its own value is known; whichever of the
-    two Click processes second sees both, so the pair is checked before the
-    command runs, against the range of the codec actually chosen (GZIP 1-9,
-    ZSTD 1-22, BROTLI 1-11) rather than ZSTD's range for every codec.
+    Whichever of the two Click processes second sees both values.
     """
     other = "compression_level" if param.name == "compression" else "compression"
     if other in ctx.params:
@@ -266,61 +162,28 @@ def _add_compression_options(func, level_help: str):
 
 
 def compression_options(func):
-    """
-    Add compression-related options to a command.
-
-    Adds:
-    - --compression: Type of compression (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-    - --compression-level: Compression level for formats that support it
-
-    For a ``gpio process`` command use :func:`process_compression_options`
-    instead, so the help names that group's lower ZSTD default.
+    """Add ``--compression`` and ``--compression-level`` to a command.
+    A ``gpio process`` command uses :func:`process_compression_options` for its own ZSTD default.
     """
     return _add_compression_options(func, _compression_level_help("write"))
 
 
 def process_compression_options(func):
-    """``compression_options`` for the ``gpio process`` group.
-
-    Identical options; the help names ZSTD 9 instead of 15, because these
-    commands compute a whole table and then write it, and the write is a large
-    share of their wall clock. The resolution itself lives in the cores
-    (``core/compression.resolve_codec(..., context="process")``), so the Python API
-    gets it too -- this decorator only keeps ``--help`` honest.
+    """``compression_options`` for the ``gpio process`` group, whose help names ZSTD 9, not 15.
+    The cores resolve that default; this only keeps ``--help`` right.
     """
     return _add_compression_options(func, _compression_level_help("process"))
 
 
 def iceberg_compression_options(func):
-    """``compression_options`` for ``gpio convert iceberg``.
-
-    Identical options; the help names this path's own ZSTD default
-    (:data:`~geoparquet_io.core.compression.ICEBERG_ZSTD_LEVEL`) rather than
-    the global 15, for the reason that constant records -- an Iceberg table is
-    a bulk publish step whose wall clock is entirely its write. Same job as
-    :func:`process_compression_options`: keep ``--help`` honest about a
-    default the core already resolves.
+    """``compression_options`` for ``gpio convert iceberg``, whose help names its own ZSTD default.
+    The core resolves that default; this only keeps ``--help`` right.
     """
     return _add_compression_options(func, _compression_level_help("iceberg"))
 
 
-# Help text for --row-group-size. One string, because there is now one rule.
-#
-# It used to have two branches: the ``gpio sort`` family named
-# ``DEFAULT_SORT_ROW_GROUP_ROWS`` and everybody else was told "the writer's own
-# default applies (122,880 rows for DuckDB-backed writes)", because everybody
-# else really did fall through to whichever writer they reached. The write
-# facade (``core/parquet_writer.resolve_row_group_rows``) ended that: every
-# write path now resolves through it, so both halves of that sentence became
-# false in the same commit that made ``docs/guide/convert.md`` say 49,152 --
-# the tool contradicting its own new docs, which is #967's shape.
-#
-# The number is imported rather than typed. ``tests/data/cli_surface.json``
-# records Click's *declared* default, which stays ``None`` (a real Click default
-# would collide with --row-group-size-mb and raise the mutually-exclusive usage
-# error), so the help string is the only place the effective default is stated
-# and ``test_write_facade_row_groups.py`` checks it on every command that
-# offers the option.
+# The help text is the only place that states the effective default: a real Click default would
+# collide with --row-group-size-mb and raise the mutually-exclusive usage error.
 _ROW_GROUP_SIZE_HELP = (
     "Rows per row group, snapped to a whole "
     f"{WRITER_VECTOR_ROWS:,}-row writer vector so the file gets what you asked "
@@ -339,19 +202,8 @@ _ROW_GROUP_SIZE_MB_HELP = (
 
 
 def row_group_options(func):
-    """
-    Add row group sizing options to a command.
-
-    Adds:
-    - --row-group-size: Number of rows per row group
-    - --row-group-size-mb: Target row group size in MB or with units (e.g., '256MB', '1GB')
-
-    These options are mutually exclusive, and both declare ``None`` to Click: a
-    real Click default would make ``--row-group-size-mb`` collide with it and
-    raise the mutually-exclusive usage error. The effective default is resolved
-    downstream by the write facade and stated in the help text, which is why
-    that text is a constant here rather than a per-command argument -- one
-    number, one owner, one sentence.
+    """Add the mutually exclusive ``--row-group-size`` and ``--row-group-size-mb`` to a command.
+    Both must default to ``None``, or Click's default for one collides with the other.
     """
     func = click.option(
         "--row-group-size",
@@ -364,13 +216,8 @@ def row_group_options(func):
 
 
 def output_format_options(func=None, *, write_memory_help: str | None = None):
-    """
-    Add all output format options (compression + row groups + memory limit).
-
-    This is a convenience decorator that combines compression_options, row_group_options,
-    and write_memory_option. ``write_memory_help`` is forwarded to ``write_memory_option``
-    for the one command where the limit governs a read rather than a write (see
-    ``write_memory_option``).
+    """Add all output format options (compression + row groups + memory limit).
+    ``write_memory_help`` is forwarded to ``write_memory_option``.
     """
     if func is None:
         return lambda inner: output_format_options(inner, write_memory_help=write_memory_help)
@@ -395,22 +242,7 @@ def dry_run_option(func):
 
 def enable_verbose_logging(ctx, param, value):
     """Raise the package logger to DEBUG the moment ``--verbose`` is parsed.
-
-    ``configure_verbose`` is also called from ~60 core functions that take a
-    ``verbose`` argument, but always *inside* them -- so a command that fails
-    before reaching one has left the logger at INFO, and everything the run was
-    asked to say at DEBUG is dropped. Measured on a DuckDB-rejected input: of
-    the eleven commands #983 covers, seven had reached a ``configure_verbose``
-    call by the time they failed and four had not, so ``--verbose`` printed the
-    boundary's hidden traceback on seven of them and nothing on the rest.
-
-    A Click option callback runs during ``make_context`` for the subcommand,
-    which is after the root group's ``setup_cli_logging(verbose=False)`` and
-    before the command body -- the only point early enough to be unconditional.
-    ``is_eager`` puts it ahead of any other callback that might log.
-
-    Used as the ``callback`` of every ``--verbose`` flag; see
-    :class:`ErrorBoundaryGroup` for what depends on it.
+    Any later, and a command that fails early hides its traceback from ``--verbose``.
     """
     if value:
         from geoparquet_io.core.logging_config import configure_verbose
@@ -455,15 +287,8 @@ def overwrite_option(
     flag: str = "--overwrite",
     short: str | None = None,
 ):
-    """
-    Add the one overwrite switch to a command.
-
-    The switch every command hands to
-    :func:`~geoparquet_io.core.file_utils.handle_output_overwrite`, which owns
-    what an existing output means. Use it bare (``@overwrite_option``), or with
-    ``help_text=`` where the command names what it replaces. The tile and
-    overview commands spell it ``flag="--force", short="-f"``, after the
-    tippecanoe switch they pass it on to; the owner's refusal names *flag*.
+    """Add the one overwrite switch to a command, handed on to ``handle_output_overwrite``.
+    Tile and overview commands spell it ``--force``/``-f``, after the tippecanoe switch.
     """
     decls = (flag, short) if short else (flag,)
 
@@ -474,19 +299,13 @@ def overwrite_option(
 
 
 def limit_option(*, help: str):
-    """``--limit``: the most rows (or features) a command returns, never negative.
-
-    Each extract command words its own help; the type is the one rule, so a
-    negative count is a usage error everywhere instead of reaching SQL as
-    ``LIMIT -1`` (#1367 G13).
-    """
+    """``--limit``: the most rows (or features) a command returns, never negative."""
     return click.option("--limit", type=click.IntRange(0, None), help=help)
 
 
 def timeout_option(*, default: float, help: str, show_default: bool = False):
     """``--timeout``: per-request seconds for a service extract, any positive number.
-
-    The default is the caller's: each service has its own budget (#1367 G13).
+    The default is the caller's: each service has its own budget.
     """
     return click.option(
         "--timeout",
@@ -512,19 +331,7 @@ def strict_option(func):
 
 def _validate_column_name(ctx, param, value):
     """Reject an empty or whitespace-only value for an option naming a column.
-
-    Every ``--*-name`` option (and ``partition string --column``) ends up as a
-    delimited SQL identifier. An empty value used to travel all the way into
-    ``quote_identifier()`` and surface as a raw
-    ``ValueError: cannot quote an empty SQL identifier`` traceback, after the
-    command had already read the input file; a whitespace-only value was
-    accepted outright and produced a column literally named ``'   '`` (#933).
-
-    Failing here turns both into the usage error every other bad option value
-    already raises -- ``sort quadkey --quadkey-name nope`` and
-    ``partition string --column nope`` both exit 2 -- and it fails before any
-    work starts. ``click.BadParameter`` names the offending flag itself, so the
-    message does not have to repeat it.
+    The usage error comes before any work; the value becomes a delimited SQL identifier.
     """
     if value is None:
         return None
@@ -536,57 +343,16 @@ def _validate_column_name(ctx, param, value):
 
 
 def column_name_option(*param_decls, **kwargs):
-    """``click.option`` for an option whose value names a column.
-
-    Identical to :func:`click.option` except that the shared
-    :func:`_validate_column_name` callback is wired up, so the whole
-    ``--*-name`` family gets the guard from one place. Declaring a new
-    column-naming option with this rather than a bare ``@click.option`` is what
-    ``tests/test_cli_column_name_guard.py`` enforces.
+    """``click.option`` for an option whose value names a column, with the blank-name guard.
+    A test requires every column-naming option to use this.
     """
     kwargs.setdefault("callback", _validate_column_name)
     return click.option(*param_decls, **kwargs)
 
 
 def _validate_column_list(ctx, param, value):
-    """Reject a blank entry in an option carrying a comma-separated column list.
-
-    The list-valued sibling of :func:`_validate_column_name`. ``--include-cols``
-    and ``--exclude-cols`` are split on commas by each backend, and the entries
-    become delimited SQL identifiers: ``gpio extract bigquery ... --include-cols
-    '   '`` split to ``['']`` and raised a raw
-    ``ValueError: cannot quote an empty SQL identifier`` traceback out of
-    ``quote_identifier()`` (#969); ``gpio extract carto`` hit the same call one
-    network round-trip later.
-
-    #959 could not cover these with :func:`_validate_column_name` because that
-    callback validates *the value*, and here the value is a list -- ``"id,,name"``
-    is not blank but carries a blank entry.
-
-    This layer owns blank entries only. Whether a non-blank name exists is a
-    schema question, so it stays with whichever backend can see the schema
-    (``core.extract.build_column_selection`` for parquet,
-    ``core.column_selection.resolve_columns_against_schema`` for BigQuery,
-    Carto and ArcGIS), which reports it as ``InvalidParameterError`` -- also
-    exit 2. Catching blanks here matters even so: ``--dry-run`` builds the same
-    SELECT without ever opening a connection, so there is no schema to check
-    against.
-
-    This callback is **not** the only blank-entry guard, and must not be treated
-    as one: the Python API never goes through Click, so every backend also runs
-    ``core.column_selection.split_column_list`` on the raw value (#980).
-
-    A **wholly empty** value is not a blank entry, it is an unset option, and is
-    normalised to ``None``. Every backend reads these options through
-    ``split_column_list`` (``core/extract.py``, ``core/extract_bigquery.py``,
-    ``core/carto.py``, ``core/arcgis.py``, ``core/pmtiles.py``), which keeps the
-    ``[c.strip() for c in v.split(",")] if v else None`` semantics those call
-    sites used to spell out, so ``""`` has always meant "not given" -- which is what
-    ``--include-cols "$COLS"`` expands to when ``COLS`` is unset. Rejecting it
-    would break working invocations without catching anything: ``"".split(",")``
-    is ``[""]`` only because there is nothing there to name. ``"   "`` and
-    ``"id,,name"`` are a different case -- both are truthy, so both reach
-    ``quote_identifier()`` on main, and both stay rejected.
+    """Reject a blank entry in a comma-separated column list; a wholly empty value means unset.
+    The Python API skips Click, so every backend must also run ``split_column_list``.
     """
     if value is None or value == "":
         return None
@@ -600,24 +366,15 @@ def _validate_column_list(ctx, param, value):
 
 
 def column_list_option(*param_decls, **kwargs):
-    """``click.option`` for an option whose value is a comma-separated column list.
-
-    Identical to :func:`click.option` except that the shared
-    :func:`_validate_column_list` callback is wired up. Declaring a new
-    list-valued column option with this rather than a bare ``@click.option`` is
-    what ``tests/test_cli_column_list_guard.py`` enforces.
+    """``click.option`` for a comma-separated column list, with the blank-entry guard.
+    A test requires every list-valued column option to use this.
     """
     kwargs.setdefault("callback", _validate_column_list)
     return click.option(*param_decls, **kwargs)
 
 
 def repair_geometry_option(func):
-    """
-    Add --repair-geometry/--no-repair-geometry option to a command.
-
-    Repairs invalid geometry with ST_MakeValid by default. Users who need to
-    preserve invalid geometry exactly can opt out with --no-repair-geometry.
-    """
+    """Add --repair-geometry/--no-repair-geometry; the default repairs with ST_MakeValid."""
     return click.option(
         "--repair-geometry/--no-repair-geometry",
         default=True,
@@ -629,12 +386,8 @@ def repair_geometry_option(func):
 
 
 def linearize_curves_options(func):
-    """
-    Add --linearize-curves/--no-linearize-curves and --max-angle-deg options.
-
-    Curved geometries (CircularString through MultiSurface) cannot be
-    represented in GeoParquet, so they are stroked into line segments by
-    default. Users who want curved input to fail instead can opt out.
+    """Add --linearize-curves/--no-linearize-curves and --max-angle-deg options.
+    GeoParquet cannot represent curved geometries, so they are stroked by default.
     """
     func = click.option(
         "--max-angle-deg",
@@ -654,11 +407,7 @@ def linearize_curves_options(func):
 
 def _validate_write_memory(ctx, param, value):
     """Reject a --write-memory value that isn't a plain size.
-
-    The value is interpolated into DuckDB's ``SET memory_limit = '…'``, so
-    validating here both blocks SQL injection and turns garbage input into a
-    clean parameter error instead of a raw DuckDB ParserException traceback.
-    One shared decorator means one place to fix.
+    The value goes into DuckDB's ``SET memory_limit``, so this also blocks SQL injection.
     """
     if value is None:
         return None
@@ -682,19 +431,8 @@ _WRITE_MEMORY_HELP = (
 
 
 def write_memory_option(func=None, *, help: str | None = None):
-    """
-    Add --write-memory option to a command.
-
-    Allows specifying the DuckDB memory limit for streaming writes.
-    When set, DuckDB uses single-threaded mode for memory control.
-    Accepts values like '512MB', '2GB', '4GB'.
-
-    Usable bare (``@write_memory_option``) or called
-    (``@write_memory_option(help="…")``). The ``help`` override exists for
-    commands where the limit does not govern a write: ``gpio extract bigquery``
-    writes through PyArrow and applies the value to the DuckDB scan instead
-    (gpio #760). Overriding it there must not change any other command, so the
-    default lives in ``_WRITE_MEMORY_HELP`` and is never mutated.
+    """Add --write-memory, usable bare or called with ``help=``.
+    Override ``help`` where the limit does not govern a write, as in ``gpio extract bigquery``.
     """
     if func is None:
         return lambda inner: write_memory_option(inner, help=help)
@@ -708,12 +446,7 @@ def write_memory_option(func=None, *, help: str | None = None):
 
 
 def any_extension_option(func):
-    """
-    Add --any-extension option to a command.
-
-    Allows output files without .parquet extension. By default, commands
-    that write parquet files require the output to have a .parquet extension.
-    """
+    """Add --any-extension, which allows output files without a .parquet extension."""
     return click.option(
         "--any-extension",
         is_flag=True,
@@ -732,12 +465,7 @@ def aws_profile_option(func):
 
 def s3_endpoint_options(func):
     """Add the hidden per-command ``--s3-endpoint``/``--s3-region``/``--s3-no-ssl`` trio.
-
-    One definition, shared: a command that lets the caller point at an
-    S3-compatible store must spell these three exactly as the root ``gpio``
-    group does, or the same setting reads as two different features. The root
-    group's values travel in ``ctx.obj``; these override them for one command
-    (``cli._shared.activate_remote``).
+    They override the root group's values for one command, and must be spelled the same.
     """
     func = click.option(
         "--s3-no-ssl",
@@ -757,10 +485,8 @@ def s3_endpoint_options(func):
     )(func)
 
 
-#: The Click parameters a command's remote-access flags arrive as; the packer takes
-#: them. ``profile`` is deliberately absent: ``gpio check --profile`` is a row-group
-#: size band and ``gpio benchmark --profile`` turns profiling on, and neither is a
-#: credential (see :meth:`RemoteOptions.from_cli`).
+#: The Click parameters the remote packer takes. ``profile`` is absent on purpose: in ``check``
+#: and ``benchmark``, ``--profile`` is not a credential.
 REMOTE_OPTION_PARAMS = (
     "aws_profile",
     "s3_endpoint",
@@ -771,21 +497,7 @@ REMOTE_OPTION_PARAMS = (
 
 def pack_remote_options(func):
     """Hand a command one ``remote`` (a ``RemoteOptions``) instead of its remote flags.
-
-    The remote-access twin of :func:`pack_write_options` (#1436). Each command
-    took ``aws_profile`` (and sometimes the ``s3_*`` trio) by name, forwarded
-    them by name into ``_activate_s3``, and then read the resolved values back
-    out of a dict -- four chances for a credential to be accepted and dropped.
-    The command now receives one value and passes it on whole:
-    ``with activate_remote(ctx, remote) as config:``.
-
-    Put it directly above the ``def``, below every Click option decorator. It
-    composes with the other packers in any order: each pops only its own
-    parameters and passes the rest through.
-
-    The root group's ``--aws-profile``/``--s3-*`` are *not* merged here -- they
-    arrive in ``ctx.obj``, and ``cli._shared.activate_remote`` is the one place
-    that layers the command's flags over them.
+    Put it below every Click option. ``activate_remote`` layers it over the root group's flags.
     """
 
     @functools.wraps(func)
@@ -798,10 +510,7 @@ def pack_remote_options(func):
 
 def remote_options(func):
     """Declare ``--aws-profile`` and hand the command one packed ``remote``.
-
-    The decorator a command that only needs an AWS profile applies; one that
-    also points at an S3-compatible store adds :func:`s3_endpoint_options`
-    above it.
+    For an S3-compatible store, add :func:`s3_endpoint_options` above it.
     """
     return aws_profile_option(pack_remote_options(func))
 
@@ -818,12 +527,7 @@ def bbox_option(func):
 
 
 def prefix_option(func):
-    """
-    Add --prefix option to a partitioning command.
-
-    Allows users to add a custom prefix to partition filenames.
-    Example: --prefix fields → fields_USA.parquet
-    """
+    """Add --prefix, a partition filename prefix: ``--prefix fields`` gives fields_USA.parquet."""
     return click.option(
         "--prefix",
         help="Custom prefix for partition filenames (e.g., 'fields' → fields_USA.parquet)",
@@ -831,21 +535,8 @@ def prefix_option(func):
 
 
 def geoparquet_version_option(func):
-    """
-    Add --geoparquet-version option to a command.
-
-    Allows specifying the GeoParquet version for output files:
-    - 1.0: GeoParquet 1.0 with WKB encoding
-    - 1.1: GeoParquet 1.1 with WKB encoding
-    - 1.1-geoarrow: GeoParquet 1.1 with native GeoArrow (nested-coordinate) encoding
-      and no bbox column. Geometry is converted to native GeoArrow types from any
-      input; columns mixing incompatible geometry types fall back to WKB.
-    - 2.0: GeoParquet 2.0 with native Parquet geo types
-    - parquet-geo-only: Native Parquet geo types without GeoParquet metadata
-
-    If not specified, auto-detects from input: preserves 2.0, writes 1.1 for
-    1.x inputs (1.0 upgrades to 1.1), upgrades bare native geo types to 2.0,
-    defaults to 1.1.
+    """Add --geoparquet-version option to a command.
+    Unset, it keeps 2.0, writes 1.x as 1.1, writes bare native geo types as 2.0, else 1.1.
     """
     return click.option(
         "--geoparquet-version",
@@ -858,17 +549,8 @@ def geoparquet_version_option(func):
 
 
 def write_strategy_option(func):
-    """
-    Add --write-strategy option to a command.
-
-    Allows specifying the write strategy for GeoParquet metadata writes:
-    - duckdb-kv (default): Use DuckDB COPY TO with native KV_METADATA (fastest)
-    - in-memory: Load entire dataset into memory, apply metadata, write once
-    - streaming: Stream Arrow RecordBatches for constant memory usage
-    - disk-rewrite: Write with DuckDB, then rewrite with PyArrow for metadata
-
-    Note: When no metadata rewrite is needed (parquet-geo-only, some 2.0 ops),
-    a plain DuckDB COPY TO is used regardless of this setting.
+    """Add --write-strategy option to a command.
+    A write that needs no metadata rewrite uses a plain DuckDB COPY TO whatever the setting.
     """
     return click.option(
         "--write-strategy",
@@ -883,18 +565,7 @@ def write_strategy_option(func):
 
 
 def partition_options_base(func):
-    """
-    Add base partitioning options to a command (without directory sub-partitioning).
-
-    Adds:
-    - --preview: Analyze and preview without creating files
-    - --preview-limit: Number of partitions to show in preview
-    - --force: Override analysis warnings
-    - --skip-analysis: Skip partition strategy analysis
-    - --hive: Use Hive-style partitioning
-    - --overwrite: Overwrite existing partition files
-    - --prefix: Custom filename prefix
-    """
+    """Add base partitioning options to a command (without directory sub-partitioning)."""
     func = click.option(
         "--hive", is_flag=True, help="Use Hive-style partitioning in output folder structure"
     )(func)
@@ -963,7 +634,7 @@ def metric_nodata_option(func):
 
 
 def bucket_point_options(func):
-    """Add the ``--bucket-point`` / ``--bbox-column`` keying options (#567)."""
+    """Add the ``--bucket-point`` / ``--bbox-column`` keying options."""
     func = click.option(
         "--bbox-column",
         default=None,
@@ -980,11 +651,7 @@ def bucket_point_options(func):
 
 
 def breakdown_metric_option(func):
-    """Add ``--breakdown-metric``: what each breakdown pivot column holds (#1100).
-
-    Shared by the grid commands and `aggregate admin`, so the wording stays in
-    one place.
-    """
+    """Add ``--breakdown-metric``: what each breakdown pivot column holds."""
     return click.option(
         "--breakdown-metric",
         default=None,
@@ -995,12 +662,7 @@ def breakdown_metric_option(func):
 
 def grid_aggregate_options(func):
     """Add the options shared by `gpio process aggregate <grid>` commands.
-
-    Adds (the per-scheme ``--resolution`` is declared on each command, since its
-    valid range differs between grids):
-    - --auto, --target-per-cell, --max-cells
-    - --metric, --metric-nodata, --breakdown, --breakdown-limit, --breakdown-metric
-    - --out-geometry, --where, --bucket-point, --bbox-column
+    Each command declares its own ``--resolution``, since the valid range differs per grid.
     """
     func = bucket_point_options(func)
     func = where_option(func)
@@ -1063,11 +725,7 @@ _AGGREGATE_OPTION_PARAMS = {
 
 
 def _pack_aggregate_options(func):
-    """Hand the command one ``aggregate_options`` instead of ten parameters.
-
-    The commands only forward these to the grid engine, so each took the ten
-    values by name and passed them on by name. The options travel whole now.
-    """
+    """Hand the command one ``aggregate_options`` instead of ten parameters."""
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
@@ -1091,14 +749,7 @@ WRITE_OPTION_PARAMS = (
 
 def pack_write_options(func):
     """Hand a write command one ``write`` (a ``WriteOptions``) instead of its write flags.
-
-    Each command took the flags by name and forwarded them by name, and that is
-    how a flag came to be accepted and then dropped (#627, #663). The command
-    now passes ``**write.funnel_kwargs()`` to core, so a flag cannot be lost on
-    the way (#761). Put it directly above the ``def``: a packer listed above it
-    (``grid_aggregate_options``) takes its own flags first. ``--row-group-size``
-    and ``--row-group-size-mb`` are refused together and the size string is
-    converted to MB here.
+    Put it directly above the ``def``: a packer listed above it takes its own flags first.
     """
 
     @functools.wraps(func)
@@ -1113,9 +764,8 @@ def pack_write_options(func):
     return wrapper
 
 
-#: ``--write-memory`` for the aggregate/overview commands. The value bounds the
-#: scan, the spatial join and the GROUP BY -- where these commands spend their
-#: memory -- rather than a streaming write, so the wording says so (#1179).
+#: ``--write-memory`` for the aggregate/overview commands, where the value bounds the scan, the
+#: spatial join and the GROUP BY rather than a streaming write.
 _AGGREGATE_MEMORY_HELP = (
     "Memory limit for the aggregation (e.g., '512MB', '2GB'). "
     "Default: 50% of the memory ceiling -- physical RAM, or the container or "
@@ -1129,13 +779,7 @@ def aggregate_memory_option(func):
 
 
 def partition_options(func):
-    """
-    Add standard partitioning options to a command with directory sub-partitioning support.
-
-    Adds all base partition options plus:
-    - --min-size: Only process files larger than this size (for directory input)
-    - --in-place: Replace original files with sub-partitions
-    """
+    """Add the base partition options plus --min-size and --in-place, for directory input."""
     func = partition_options_base(func)
     func = click.option(
         "--min-size",
@@ -1152,12 +796,7 @@ def partition_options(func):
 
 def allow_schema_diff_option(func):
     """Add --allow-schema-diff to a command that reads multi-file input.
-
-    One definition, shared: `extract` and the two sorts that accept a directory
-    (`sort column`, `sort quadkey`) must spell this flag and its help text
-    identically, or the same opt-in reads as two different features (#867).
-    The sorts take no `--hive-input`, so this is a separate decorator rather
-    than part of `partition_input_options`.
+    Separate from `partition_input_options` because the sorts take no `--hive-input`.
     """
     return click.option(
         "--allow-schema-diff",
@@ -1168,13 +807,7 @@ def allow_schema_diff_option(func):
 
 
 def partition_input_options(func):
-    """
-    Add options for reading partitioned input data.
-
-    Adds:
-    - --allow-schema-diff: Combine files with different schemas (fills NULL for missing columns)
-    - --hive-input: Explicitly enable hive partitioning on input
-    """
+    """Add --allow-schema-diff and --hive-input, for reading partitioned input data."""
     func = allow_schema_diff_option(func)
     func = click.option(
         "--hive-input",
@@ -1185,9 +818,8 @@ def partition_input_options(func):
     return func
 
 
-#: The Click parameters a ``gpio check`` command's check flags arrive as; the packer
-#: takes them. ``verbose``, ``strict``, ``check_all_files`` and ``check_sample`` are
-#: deliberately absent -- see :mod:`geoparquet_io.core.check_options`.
+#: The Click parameters the check packer takes. ``verbose``, ``strict``, ``check_all_files`` and
+#: ``check_sample`` are deliberately absent: they are not check options.
 CHECK_OPTION_PARAMS = (
     "profile",
     "sample_rows",
@@ -1204,11 +836,7 @@ CHECK_OPTION_PARAMS = (
 
 def check_fix_options(*, help_text: str):
     """Add the ``--fix`` / ``--fix-output`` / ``--no-backup`` / ``--overwrite`` set.
-
-    One definition, shared: five ``gpio check`` commands carried their own copy
-    of this set, so the help text of ``--fix-output`` and ``--no-backup`` had to
-    be kept identical by hand. Only ``--fix``'s own help differs per command --
-    what it repairs -- so that is the one argument (#1436).
+    *help_text* is ``--fix``'s own help, which differs per command.
     """
 
     def decorate(func):
@@ -1229,10 +857,8 @@ def check_fix_options(*, help_text: str):
 
 
 def check_profile_option(func):
-    """Add ``--profile``: the use-case band a check judges against.
-
-    Not an AWS profile. ``--aws-profile`` is the credential (see
-    ``pack_remote_options``); this names a best-practice band such as ``web``.
+    """Add ``--profile``: the use-case band a check judges against, such as ``web``.
+    It is not an AWS profile; ``--aws-profile`` is the credential.
     """
     from geoparquet_io.core.check_parquet_structure import CheckProfile
 
@@ -1247,13 +873,7 @@ def check_profile_option(func):
 
 def spatial_sample_options(func):
     """Add ``--random-sample-size`` and ``--limit-rows``, the spatial-order check's bounds.
-
-    Both defaults come from ``core.check_options``, the one owner of the
-    numbers, so the Click default and the Python API's resolved default cannot
-    drift apart. Fetched inside the function, as ``check_profile_option`` fetches
-    ``CheckProfile``: ``core.check_options`` reaches ``check_bbox_values`` and
-    duckdb behind it, and importing this module is how ``gpio --help`` picks a
-    command.
+    ``core.check_options`` is imported inside, because it loads duckdb and ``--help`` must not.
     """
     from geoparquet_io.core.check_options import (
         DEFAULT_SPATIAL_LIMIT_ROWS,
@@ -1276,17 +896,7 @@ def spatial_sample_options(func):
 
 def pack_check_options(func):
     """Hand a ``gpio check`` command one ``check`` (a ``CheckOptions``) instead of its flags.
-
-    The check-concern twin of :func:`pack_write_options` and
-    :func:`pack_remote_options` (#1436). Each command took the size band, the
-    sample bounds and the repair selection by name and forwarded them by name
-    through ``begin_check_run`` and four ``*_impl`` helpers, which is how
-    ``--sample-rows`` and friends came to be accepted and then dropped (#627,
-    #663). The command now receives one value and passes it on whole.
-
-    Put it directly above the ``def``, below every Click option decorator. It
-    composes with the other packers in any order: each pops only its own
-    parameters and passes the rest through.
+    Put it directly above the ``def``, below every Click option decorator.
     """
 
     @functools.wraps(func)
@@ -1300,13 +910,7 @@ def pack_check_options(func):
 
 
 def check_partition_options(func):
-    """
-    Add options for check commands on partitioned data.
-
-    Adds:
-    - --all-files: Check every file in partition
-    - --sample-files: Check first N files
-    """
+    """Add --all-files and --sample-files, for check commands on partitioned data."""
     func = click.option(
         "--all-files",
         "check_all_files",  # Use different param name to avoid conflict with function names
@@ -1324,29 +928,8 @@ def check_partition_options(func):
 
 
 class GlobAwareCommand(click.Command):
-    """
-    Command that detects shell-expanded glob patterns and provides helpful errors.
-
-    When a shell expands a glob pattern (e.g., *.parquet) before passing it to
-    the CLI, the command receives multiple file arguments instead of a single
-    pattern. This class detects that situation and provides a helpful error
-    message suggesting the user quote their glob pattern.
-
-    For commands that support glob patterns (like extract), it suggests quoting.
-    For commands that don't (like convert), it suggests using gpio extract first.
-
-    Failures from core functions are translated here by ``error_boundary``, the
-    same boundary the root ``ErrorBoundaryGroup`` uses.
-
-    Usage:
-        @cli.command(cls=GlobAwareCommand)
-        def my_command(...):
-            ...
-
-        # For single-file commands:
-        @cli.command(cls=SingleFileCommand)
-        def convert_command(...):
-            ...
+    """Command that detects a shell-expanded glob and suggests the fix.
+    Use :class:`SingleFileCommand` for a command that cannot read a glob.
     """
 
     # Override in subclass or check command context
@@ -1410,11 +993,8 @@ class GlobAwareCommand(click.Command):
         return super().make_context(info_name, args, parent=parent, **extra)
 
     def _build_command_path(self, info_name, parent):
-        """Build full command path like 'check all' from parent context chain.
-
-        Omits default subcommands for cleaner user-facing hints.
-        For example, 'inspect summary' becomes just 'inspect' since
-        'summary' is the default subcommand.
+        """Build the full command path, like 'check all', from the parent context chain.
+        A default subcommand is left out, so 'inspect summary' becomes 'inspect'.
         """
         parts = [info_name]
         ctx = parent
@@ -1436,22 +1016,15 @@ class GlobAwareCommand(click.Command):
 
 
 class ParquetInputCommand(GlobAwareCommand):
-    """A :class:`GlobAwareCommand` whose input is the ``parquet_file`` (or ``input_file``) argument.
-
-    A file that is not Parquet is answered by name ("The file 'x.parquet' has a
-    .parquet extension but is not a valid Parquet file...").
+    """A :class:`GlobAwareCommand` whose input is the ``parquet_file`` or ``input_file`` argument.
+    An input that is not Parquet is named in the error.
     """
 
     input_params = ("parquet_file", "input_file")
 
 
 class SingleFileCommand(GlobAwareCommand):
-    """
-    Command that requires a single input file (no glob/partition support).
-
-    Use this for commands like convert, sort, add that don't support
-    multiple input files natively.
-    """
+    """Command that requires a single input file (no glob/partition support)."""
 
     supports_glob = False
 
@@ -1461,11 +1034,8 @@ def _reject_single_file_only_options(
     column_name: str | None,
     output_folder: str | None,
 ) -> None:
-    """Fail loudly on options a directory --min-size run cannot honour (#790).
-
-    The rule and its wording live in core, so `ops.sub_partition_by_*` refuses
-    the same arguments for the same stated reason (#811); only the spelling of
-    the argument names differs between the two front doors.
+    """Fail loudly on options a directory --min-size run cannot honour.
+    The rule and its wording live in core, shared with `ops.sub_partition_by_*`.
     """
     from geoparquet_io.core.sub_partition import (
         offending_single_file_only_options,
@@ -1489,31 +1059,8 @@ def handle_directory_sub_partition(
     output_folder: str | None = None,
     **run,
 ) -> bool:
-    """
-    Handle directory input with --min-size for partition commands.
-
-    This function checks if the input is a directory and processes it with
-    sub_partition_directory if --min-size is provided. It's extracted as a
-    shared helper to avoid code duplication across partition commands.
-
-    Args:
-        input_parquet: Path to input file or directory
-        partition_type: Type of partition ("a5", "h3", "s2", "quadkey")
-        min_size: Size threshold string (e.g., "100MB") or None
-        preview: List the files that would be processed and stop
-        column_name: Index column name from the command's --<index>-name option
-        output_folder: OUTPUT_FOLDER argument, if the user supplied one
-        run: Everything else ``core.sub_partition.sub_partition_directory`` takes
-            (the resolution or level, ``in_place``, ``hive``, ``overwrite``,
-            ``verbose``, ``force``, ``skip_analysis``, ``write``, the auto
-            options), forwarded as given
-
-    Returns:
-        True if directory was handled, False if it's a file (continue to single-file logic)
-
-    Raises:
-        click.UsageError: If directory input provided without --min-size, or with
-            options that only apply to single-file partitioning
+    """Sub-partition a directory input; return False for a file, so the caller continues.
+    Raises ``click.UsageError`` without --min-size, or on options that need a single file.
     """
     import os
 
@@ -1537,8 +1084,7 @@ def handle_directory_sub_partition(
         raise click.UsageError(error_text(e)) from None
 
     if preview:
-        # --preview used to be accepted, ignored, and the originals deleted
-        # anyway under --in-place (#790). Show the plan and change nothing.
+        # --preview shows the plan and changes nothing, even under --in-place.
         candidates = plan_sub_partition(input_parquet, partition_type, min_size_bytes)
         if not candidates:
             info(f"No files found exceeding {min_size} in {input_parquet}")
@@ -1562,8 +1108,7 @@ def handle_directory_sub_partition(
         raise click_error_for(e) from None
 
     if result["errors"]:
-        # Every per-file failure was caught and warned about, so without this the
-        # command printed errors, partitioned nothing and still exited 0 (#778).
+        # Per-file failures are only warned about, so without this the command would exit 0.
         for err in result["errors"]:
             warn(f"Error processing {err['file']}: {err['error']}")
         failed = len(result["errors"])
