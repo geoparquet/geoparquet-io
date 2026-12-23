@@ -86,7 +86,13 @@ def test_ellipsoidal_declarations_are_also_refused(tmp_path, edges):
 
 
 @pytest.mark.parametrize(
-    "options", [{}, {"src_crs": "EPSG:4326"}, {"chunks": "2x2", "max_zoom": 5}]
+    "options",
+    [
+        {},
+        {"backend": "tippecanoe"},
+        {"backend": "tippecanoe", "src_crs": "EPSG:4326"},
+        {"backend": "tippecanoe", "chunks": "2x2", "max_zoom": 5},
+    ],
 )
 def test_pmtiles_refuses_before_starting_preprocessing(tmp_path, monkeypatch, options):
     """Preprocessing must not erase native edges before the GeoJSON export guard."""
@@ -101,10 +107,8 @@ def test_pmtiles_refuses_before_starting_preprocessing(tmp_path, monkeypatch, op
     monkeypatch.setattr("geoparquet_io.core.pmtiles._run_pipeline", run)
     monkeypatch.setattr("geoparquet_io.core.pmtiles_chunks.create_pmtiles_chunked", chunk)
     with pytest.raises(GeoParquetError, match="non-planar"):
-        create_pmtiles_from_geoparquet(
-            str(source), str(output), force=True, **options, backend="tippecanoe"
-        )
-    probe.assert_called_once()
+        create_pmtiles_from_geoparquet(str(source), str(output), force=True, **options)
+    assert probe.called is ("backend" in options)
     run.assert_not_called()
     chunk.assert_not_called()
     assert output.read_bytes() == b"keep existing archive"
@@ -266,7 +270,6 @@ def test_pmtiles_preflight_receives_explicit_profile(monkeypatch):
     monkeypatch.setattr("geoparquet_io.core.pmtiles._check_tippecanoe", lambda: True)
     monkeypatch.setattr("geoparquet_io.core.pmtiles._run_pipeline", Mock())
     monkeypatch.setattr("geoparquet_io.core.write_funnels.collect_nonplanar_edges", collect)
-    monkeypatch.setattr("geoparquet_io.core.pmtiles.get_kv_metadata", lambda path: {})
     create_pmtiles_from_geoparquet(
         "s3://fake-bucket/input.parquet", "out.pmtiles", profile="test-only", backend="tippecanoe"
     )
@@ -361,7 +364,8 @@ def test_pmtiles_checks_primary_selected_by_preprocessing(tmp_path, monkeypatch,
     assert output.read_bytes() == b"keep existing archive"
 
 
-def test_pmtiles_stdin_refused_before_starting_subprocesses(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+def test_pmtiles_stdin_refused_before_starting_subprocesses(tmp_path, monkeypatch, backend):
     """The source must be inspectable before a tiler can overwrite its archive."""
     output = tmp_path / "out.pmtiles"
     output.write_bytes(b"keep existing archive")
@@ -370,7 +374,7 @@ def test_pmtiles_stdin_refused_before_starting_subprocesses(tmp_path, monkeypatc
     monkeypatch.setattr("geoparquet_io.core.pmtiles._check_tippecanoe", probe)
     monkeypatch.setattr("geoparquet_io.core.pmtiles._run_pipeline", run)
     with pytest.raises(GeoParquetError, match="save.*GeoParquet"):
-        create_pmtiles_from_geoparquet("-", str(output), force=True, backend="tippecanoe")
+        create_pmtiles_from_geoparquet("-", str(output), force=True, backend=backend)
     probe.assert_not_called()
     run.assert_not_called()
     assert output.read_bytes() == b"keep existing archive"

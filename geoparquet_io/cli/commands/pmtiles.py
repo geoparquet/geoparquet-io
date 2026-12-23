@@ -7,6 +7,7 @@ dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
 
 import click
 
+from geoparquet_io.cli._shared import activate_remote
 from geoparquet_io.cli.decorators import (
     SingleFileCommand,
     column_list_option,
@@ -58,12 +59,19 @@ def pmtiles(ctx):
     type=click.Choice(["tylertoo", "tippecanoe"]),
     default="tylertoo",
     show_default=True,
+    help="Tiler: the bundled tylertoo, or tippecanoe from PATH for the previous output",
 )
 @click.option("--layer", "-l", help="Layer name in output (defaults to output filename)")
 @click.option("--min-zoom", type=int, help="Minimum zoom level")
 @click.option("--max-zoom", type=int, help="Maximum zoom (tylertoo: 14; tippecanoe: auto-detected)")
-@click.option("--bbox", help="Bounding box filter: minx,miny,maxx,maxy")
-@click.option("--where", help="SQL WHERE clause for filtering")
+@click.option(
+    "--bbox",
+    help="Bounding box filter: minx,miny,maxx,maxy, in the file's own CRS (lon/lat with --src-crs)",
+)
+@click.option(
+    "--where",
+    help="SQL WHERE clause for filtering; sees geometry in the same CRS as --bbox",
+)
 @column_list_option("--include-cols", help="Comma-separated list of columns to include")
 @click.option(
     "--precision",
@@ -106,7 +114,8 @@ def pmtiles(ctx):
     "--maximum-tile-bytes",
     type=int,
     default=None,
-    help="Compressed per-tile byte cap; takes precedence over --no-tile-size-limit",
+    help="Compressed per-tile byte cap; takes precedence over --no-tile-size-limit. "
+    "tylertoo also caps the raw tile at 2 MiB: to go higher, add --no-tile-size-limit",
 )
 @overwrite_option(
     flag="--force",
@@ -128,7 +137,9 @@ def pmtiles(ctx):
 )
 @verbose_option
 @remote_options
+@click.pass_context
 def pmtiles_create(
+    ctx,
     input_file,
     backend,
     tylertoo_args,
@@ -172,40 +183,41 @@ def pmtiles_create(
 
         gpio pmtiles create data.parquet tiles.pmtiles --layer-by-column owner
 
-        gpio pmtiles create dense.parquet tiles.pmtiles --tile-size-limit --max-zoom 14
+        gpio pmtiles create dense.parquet tiles.pmtiles --no-tile-size-limit
 
         gpio pmtiles create data.parquet tiles.pmtiles --force
     """
     from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
     try:
-        create_pmtiles_from_geoparquet(
-            input_path=input_file,
-            backend=backend,
-            tylertoo_args=list(tylertoo_args) or None,
-            output_path=output_file,
-            layer=layer,
-            min_zoom=min_zoom,
-            max_zoom=max_zoom,
-            bbox=bbox,
-            where=where,
-            include_cols=include_cols,
-            precision=precision,
-            verbose=verbose,
-            profile=remote.profile,
-            src_crs=src_crs,
-            attribution=attribution,
-            layer_by_column=layer_by_column,
-            simplify_only_low_zooms=simplify_only_low_zooms,
-            no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
-            no_tile_size_limit=no_tile_size_limit,
-            drop_densest_as_needed=drop_densest_as_needed,
-            maximum_tile_bytes=maximum_tile_bytes,
-            force=force,
-            repair_geometry=repair_geometry,
-            temporary_directory=temporary_directory,
-            chunks=chunks,
-        )
+        with activate_remote(ctx, remote):
+            create_pmtiles_from_geoparquet(
+                input_path=input_file,
+                backend=backend,
+                tylertoo_args=list(tylertoo_args) or None,
+                output_path=output_file,
+                layer=layer,
+                min_zoom=min_zoom,
+                max_zoom=max_zoom,
+                bbox=bbox,
+                where=where,
+                include_cols=include_cols,
+                precision=precision,
+                verbose=verbose,
+                profile=remote.profile,
+                src_crs=src_crs,
+                attribution=attribution,
+                layer_by_column=layer_by_column,
+                simplify_only_low_zooms=simplify_only_low_zooms,
+                no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
+                no_tile_size_limit=no_tile_size_limit,
+                drop_densest_as_needed=drop_densest_as_needed,
+                maximum_tile_bytes=maximum_tile_bytes,
+                force=force,
+                repair_geometry=repair_geometry,
+                temporary_directory=temporary_directory,
+                chunks=chunks,
+            )
         click.echo(click.style(f"✓ Created {output_file}", fg="green"))
     except GeoParquetError:
         raise  # the error boundary answers it (and logs the traceback for --verbose)

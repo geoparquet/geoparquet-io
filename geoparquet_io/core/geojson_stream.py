@@ -613,6 +613,12 @@ def _stream_feature_collection(
 #: just past 180 or 90.
 _LONLAT_TOLERANCE = 1e-6
 
+_GEOJSON_REMEDY = (
+    "written as RFC 7946 GeoJSON. If the coordinates are projected, name their CRS first: "
+    "`gpio convert reproject <input> <output> --src-crs <CRS> --dst-crs EPSG:4326`. "
+    "To write the coordinates as they are, pass --keep-crs."
+)
+
 
 def _extent_of(source, geometry_column: str):
     """The declared block extent, else the bounds owner's measurement."""
@@ -633,13 +639,22 @@ def _extent_of(source, geometry_column: str):
         return None
 
 
-def _refuse_extent_outside_lonlat(input_path: str, geometry_column: str, table=None) -> None:
-    """Refuse to write RFC 7946 GeoJSON from coordinates that are not lon/lat.
+def refuse_extent_outside_lonlat(
+    input_path: str,
+    geometry_column: str,
+    table=None,
+    *,
+    name: str | None = None,
+    remedy: str = _GEOJSON_REMEDY,
+) -> None:
+    """Refuse a lon/lat export of coordinates that are not lon/lat.
 
     Reached only when the input is not reprojected: its CRS is absent, lon/lat or
     unknown. An unknown CRS is the way projected coordinates get here (#1258), and
     the output would be wrong by definition, so it stops (#1263). ``table`` is
-    the stream read from stdin; a file is read by path.
+    the stream read from stdin; a file is read by path. ``name`` is the path to
+    show for a staged copy, and ``remedy`` ends the message for a caller that is
+    not writing GeoJSON.
     """
     extent = (
         _extent_of(table, geometry_column)
@@ -657,11 +672,8 @@ def _refuse_extent_outside_lonlat(input_path: str, geometry_column: str, table=N
         or ymax > 90 + tolerance
     ):
         raise GeoParquetError(
-            f"The extent of {input_path} (x {xmin:g} to {xmax:g}, y {ymin:g} to {ymax:g}) lies "
-            "outside the lon/lat range, so it cannot be written as RFC 7946 GeoJSON. If the "
-            "coordinates are projected, name their CRS first: "
-            "`gpio convert reproject <input> <output> --src-crs <CRS> --dst-crs EPSG:4326`. "
-            "To write the coordinates as they are, pass --keep-crs."
+            f"The extent of {name or input_path} (x {xmin:g} to {xmax:g}, y {ymin:g} to {ymax:g}) lies "
+            f"outside the lon/lat range, so it cannot be {remedy}"
         )
 
 
@@ -762,7 +774,7 @@ def convert_to_geojson_stream(
         )
         debug(f"Using geometry column: {geometry_column}")
         if not keep_crs and not needs_reproject:
-            _refuse_extent_outside_lonlat(input_path, geometry_column)
+            refuse_extent_outside_lonlat(input_path, geometry_column)
 
         # Get property columns
         property_columns = _get_property_columns(con, source_ref, geometry_column)

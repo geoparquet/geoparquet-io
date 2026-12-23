@@ -242,6 +242,7 @@ def fake_tools(monkeypatch):
     monkeypatch.setattr(pp, "_check_tile_join", lambda: True)
 
     def fake_tiles(input_path, output_path, **kwargs):
+        assert kwargs["backend"] == "tippecanoe"  # the default tiler writes no pyramid bands yet
         calls["tiles"].append({"input": input_path, "output": output_path, **kwargs})
         _Path(output_path).write_bytes(b"fake pmtiles")
 

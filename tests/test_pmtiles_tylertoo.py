@@ -1,9 +1,12 @@
 """Default tiler contracts, checked against real archives and decoded MVT properties."""
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 import pyarrow as pa
@@ -12,37 +15,68 @@ import pytest
 import shapely
 from click.testing import CliRunner
 from pmtiles.reader import MemorySource, Reader
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 
 from geoparquet_io.api import ops
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
-pytestmark = pytest.mark.slow
+DATA = Path(__file__).parent / "data"
+FIELDS_5070 = DATA / "fields_pgo_5070_snappy.parquet"
+
+
+def write_geo(path, geometries, columns, **column_metadata):
+    """A GeoParquet 1.1 file; ``column_metadata`` adds to the geometry column's block."""
+    column = {"encoding": "WKB", "geometry_types": [], **column_metadata}
+    geo = {"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": column}}
+    table = pa.table({**columns, "geometry": list(shapely.to_wkb(geometries))})
+    pq.write_table(table.replace_schema_metadata({b"geo": json.dumps(geo).encode()}), path)
+    return path
 
 
 @pytest.fixture
 def points(tmp_path):
-    path = tmp_path / "points.parquet"
-    geo = {
-        "version": "1.1.0",
-        "primary_column": "geometry",
-        "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point"]}},
-    }
-    table = pa.table(
-        {
-            "name": ["alpha", "beta"],
-            "kind": ["a", "b"],
-            "extra": [1, 2],
-            "geometry": [
-                shapely.to_wkb(shapely.Point(-100, 40)),
-                shapely.to_wkb(shapely.Point(100, -40)),
-            ],
-        }
+    return write_geo(
+        tmp_path / "points.parquet",
+        shapely.points([[-100, 40], [100, -40]]),
+        {"name": ["alpha", "beta"], "kind": ["a", "b"], "extra": [1, 2]},
     )
-    pq.write_table(table.replace_schema_metadata({b"geo": json.dumps(geo).encode()}), path)
-    return path
+
+
+@pytest.fixture
+def fake_tippecanoe(tmp_path_factory, monkeypatch):
+    """A tippecanoe that records its argv and copies stdin to -o; the gpio children are real."""
+    if sys.platform == "win32":
+        pytest.skip("needs an executable script on PATH")
+    from geoparquet_io.core import pmtiles
+
+    directory = tmp_path_factory.mktemp("bin")
+    script = directory / "tippecanoe"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "pathlib.Path(__file__ + '.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.write_bytes(sys.stdin.buffer.read())\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+    # The copy is not an archive, so it has no header to count tiles in.
+    monkeypatch.setattr(pmtiles, "_addressed_tiles", lambda archive: None)
+    return lambda: json.loads(Path(f"{script}.json").read_text())
+
+
+def create(*args):
+    return CliRunner().invoke(cli, ["pmtiles", "create", *(str(arg) for arg in args)])
+
+
+def metadata(archive):
+    return Reader(MemorySource(Path(archive).read_bytes())).metadata()
+
+
+def feature_count(archive, tmp_path, zoom):
+    return len(decoded(archive, tmp_path, zoom)["geometry"])
 
 
 def decoded(archive, tmp_path, zoom):
@@ -73,6 +107,7 @@ def test_default_archive_without_tippecanoe(points, tmp_path, monkeypatch):
     assert reader.header()["max_zoom"] == 14
     assert reader.metadata()["vector_layers"][0]["id"] == "map"
     assert "geoparquet.io" in reader.metadata()["attribution"]
+    assert reader.metadata()["name"] == "map"
     assert set(decoded(output, tmp_path, 14)["name"]) == {"alpha", "beta"}
 
 
@@ -113,12 +148,10 @@ def test_gpio_filter_projection_and_layers(points, tmp_path):
 )
 def test_uncoded_projected_input(filename, tmp_path):
     output = tmp_path / "fields.pmtiles"
-    ops.create_pmtiles(
-        Path(__file__).parent / "data" / filename, output, max_zoom=10, tylertoo_args=["--verbatim"]
-    )
+    ops.create_pmtiles(DATA / filename, output, max_zoom=10, tylertoo_args=["--verbatim"])
     header = Reader(MemorySource(output.read_bytes())).header()
     assert header["addressed_tiles_count"] > 0
-    source = pq.read_table(Path(__file__).parent / "data" / filename, columns=["geometry"])
+    source = pq.read_table(DATA / filename, columns=["geometry"])
     geometries = shapely.from_wkb(source["geometry"].to_pylist())
     projected_bounds = shapely.total_bounds(geometries)
     expected = Transformer.from_crs(5070, 4326, always_xy=True).transform_bounds(*projected_bounds)
@@ -172,8 +205,8 @@ def test_child_environment_and_diagnostic_redaction(points, tmp_path, monkeypatc
     def fail_with_diagnostic(command, **kwargs):
         env = kwargs["env"]
         assert env["AWS_PROFILE"] == "chosen"
-        assert env["TMPDIR"] == str(tmp_path)
-        assert command[command.index("--spill-dir") + 1] == str(tmp_path)
+        assert Path(env["TMPDIR"]).parent == tmp_path
+        assert f"--spill-dir={env['TMPDIR']}" in command
         assert not any(
             key in env
             for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
@@ -206,6 +239,7 @@ def test_child_environment_and_diagnostic_redaction(points, tmp_path, monkeypatc
 def test_interrupt_reaps_child_before_staging_cleanup(points, tmp_path, monkeypatch):
     import signal
     import threading
+    import time
 
     from geoparquet_io.core import pmtiles
 
@@ -213,31 +247,32 @@ def test_interrupt_reaps_child_before_staging_cleanup(points, tmp_path, monkeypa
     output.write_bytes(b"previous archive")
     real_popen = subprocess.Popen
     children = []
-    timers = []
 
     def slow_tiler(command, **kwargs):
         child = real_popen(
             [
                 sys.executable,
                 "-c",
-                "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); time.sleep(60)",
-                command[5],
+                "import os,pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); "
+                "pathlib.Path(os.environ['TMPDIR'], 'spill').write_bytes(b'x'); time.sleep(60)",
+                command[command.index(str(points)) + 1],
             ],
             **kwargs,
         )
         children.append(child)
-        timer = threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT))
-        timers.append(timer)
-        timer.start()
+
+        def interrupt_once_spilling():
+            spill = Path(kwargs["env"]["TMPDIR"], "spill")
+            while not spill.exists() and child.poll() is None:
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=interrupt_once_spilling, daemon=True).start()
         return child
 
     monkeypatch.setattr(pmtiles.subprocess, "Popen", slow_tiler)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            ops.create_pmtiles(points, output, force=True, temporary_directory=tmp_path)
-    finally:
-        for timer in timers:
-            timer.cancel()
+    with pytest.raises(KeyboardInterrupt):
+        ops.create_pmtiles(points, output, force=True, temporary_directory=tmp_path)
     assert children and all(child.poll() is not None for child in children)
     assert output.read_bytes() == b"previous archive"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["old.pmtiles", "points.parquet"]
@@ -253,8 +288,9 @@ def test_levelled_and_empty_inputs(points, tmp_path):
         ops.create_pmtiles(levelled, tmp_path / "out.pmtiles")
     empty = tmp_path / "empty.parquet"
     pq.write_table(table.slice(0, 0), empty)
-    with pytest.raises(RuntimeError, match="tylertoo.*failed"):
-        ops.create_pmtiles(empty, tmp_path / "out.pmtiles")
+    # Staged by the filter, yet the message names the file the user passed.
+    with pytest.raises(RuntimeError, match=rf"tylertoo tiles {re.escape(str(empty))} failed"):
+        ops.create_pmtiles(empty, tmp_path / "out.pmtiles", where="true")
     assert not (tmp_path / "out.pmtiles").exists()
 
 
@@ -287,17 +323,15 @@ def test_tippecanoe_failure_preserves_output(points, tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["old.pmtiles", "points.parquet"]
 
 
-def test_tippecanoe_refuses_levelled_input(points, tmp_path, monkeypatch):
-    from geoparquet_io.core import pmtiles
-
-    monkeypatch.setattr(pmtiles, "_check_tippecanoe", lambda: True)
+def test_tippecanoe_still_tiles_levelled_input(points, tmp_path, fake_tippecanoe):
     source = tmp_path / "levelled.parquet"
     table = pq.read_table(points)
     pq.write_table(
         table.replace_schema_metadata({**table.schema.metadata, b"geo:overviews": b"{}"}), source
     )
-    with pytest.raises(InvalidParameterError, match="tylertoo export-pmtiles"):
-        ops.create_pmtiles(source, tmp_path / "out.pmtiles", backend="tippecanoe")
+    output = tmp_path / "out.pmtiles"
+    ops.create_pmtiles(source, output, backend="tippecanoe", where="extra = 2")
+    assert b"beta" in output.read_bytes() and b"alpha" not in output.read_bytes()
 
 
 def test_layer_injection_interrupt_reaps_tiler(monkeypatch):
@@ -321,3 +355,265 @@ def test_layer_injection_interrupt_reaps_tiler(monkeypatch):
         child.wait()
         if child.stdin:
             child.stdin.close()
+
+
+def test_text_options_may_start_with_a_dash(points, tmp_path):
+    output = tmp_path / "map.pmtiles"
+    options = ["--max-zoom=0", "--layer=-roads", "--attribution=-me", "--repair-geometry"]
+    result = create(points, output, *options, "--", "--name", "Mine")
+    assert result.exit_code == 0, result.output
+    archive = metadata(output)
+    assert [layer["id"] for layer in archive["vector_layers"]] == ["-roads"]
+    assert (archive["attribution"], archive["name"]) == ("-me", "Mine")
+
+
+def test_size_caps(tmp_path):
+    """Dropped features are reported without --verbose, and each cap option is honored."""
+    count = 40_000
+    grid = [[-5 + (i % 200) / 400, 42 + (i // 200) / 400] for i in range(count)]
+    names = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(count)]
+    source = write_geo(tmp_path / "dense.parquet", shapely.points(grid), {"name": names})
+
+    def kept(name, *options):
+        output = tmp_path / f"{name}.pmtiles"
+        result = create(source, output, "--min-zoom=6", "--max-zoom=6", *options)
+        assert result.exit_code == 0, result.output
+        return feature_count(output, tmp_path, 6), result.output
+
+    default, output = kept("default")
+    assert default < count
+    assert "dropped by the size valve" in output and " INFO " not in output
+    small, _ = kept("small", "--maximum-tile-bytes=50000")
+    # The raw cap still binds until --no-tile-size-limit lifts it.
+    raw_capped, _ = kept("raw", "--maximum-tile-bytes=50000000")
+    assert small < default < raw_capped < count
+    assert kept("both", "--maximum-tile-bytes=50000000", "--no-tile-size-limit")[0] == count
+    assert kept("none", "--no-tile-size-limit")[0] == count
+
+
+def test_shared_node_option_is_the_native_flag(tmp_path):
+    source, zooms = DATA / "fields_geom_type_only_5070_30.parquet", {"min_zoom": 8, "max_zoom": 11}
+    archives = []
+    for name, options in {
+        "default": {},
+        "option": {"no_simplification_of_shared_nodes": True},
+        "native": {"tylertoo_args": ["--no-simplification-of-shared-nodes"]},
+    }.items():
+        directory = tmp_path / name
+        directory.mkdir()
+        ops.create_pmtiles(source, directory / "a.pmtiles", **zooms, **options)
+        archives.append((directory / "a.pmtiles").read_bytes())
+    default, option, native = archives
+    assert option == native != default
+
+
+@pytest.mark.parametrize(
+    ("options", "log"),
+    [
+        (["-v"], True),
+        (["--", "-v"], True),
+        (["--", "--quiet"], False),
+        (["-v", "--", "-q"], False),
+    ],
+)
+def test_verbosity_reaches_the_tiler_once(points, tmp_path, options, log):
+    result = create(points, tmp_path / "out.pmtiles", "--max-zoom=0", *options)
+    assert result.exit_code == 0, result.output
+    assert (" INFO " in result.output) is log
+
+
+def test_filters_use_the_declared_crs(tmp_path):
+    """--bbox and --where see the file's own metres, as they did before tylertoo."""
+    table = pq.read_table(FIELDS_5070, columns=["id", "geometry"])
+    first = shapely.from_wkb(table["geometry"][0].as_py())
+    inside = first.representative_point()
+    bbox = f"{inside.x},{inside.y},{inside.x + 0.01},{inside.y + 0.01}"
+    output = tmp_path / "one.pmtiles"
+    options = {"min_zoom": 12, "max_zoom": 12, "tylertoo_args": ["--verbatim"]}
+    ops.create_pmtiles(FIELDS_5070, output, bbox=bbox, **options)
+    assert set(decoded(output, tmp_path, 12)["id"]) == {table["id"][0].as_py()}
+    areas = shapely.area(shapely.from_wkb(table["geometry"].to_pylist()))
+    middle = sorted(areas)[len(areas) // 2]
+    ops.create_pmtiles(
+        FIELDS_5070, output, where=f"ST_Area(geometry) > {middle}", force=True, **options
+    )
+    large = {i for i, area in zip(table["id"].to_pylist(), areas, strict=True) if area > middle}
+    assert set(decoded(output, tmp_path, 12)["id"]) == large
+    with pytest.raises(RuntimeError, match="no output rows"):
+        ops.create_pmtiles(
+            FIELDS_5070, output, where="ST_Area(geometry) < 1", force=True, **options
+        )
+
+
+def test_explicit_source_crs_beats_the_declared_one_and_filters_in_lonlat(tmp_path):
+    to_mercator = Transformer.from_crs(4326, 3857, always_xy=True).transform
+    source = write_geo(
+        tmp_path / "mislabelled.parquet",
+        shapely.points([to_mercator(10, 50), to_mercator(-60, -20)]),
+        {"name": ["north", "south"]},
+        crs=CRS.from_epsg(5070).to_json_dict(),
+    )
+    output = tmp_path / "out.pmtiles"
+    ops.create_pmtiles(source, output, src_crs="EPSG:3857", bbox="9,49,11,51", max_zoom=2)
+    header = Reader(MemorySource(output.read_bytes())).header()
+    assert header["min_lon_e7"] / 1e7 == pytest.approx(10, abs=0.01)
+    assert header["min_lat_e7"] / 1e7 == pytest.approx(50, abs=0.01)
+    assert set(decoded(output, tmp_path, 2)["name"]) == {"north"}
+
+
+def test_out_of_range_coordinates_are_refused_not_dropped(tmp_path):
+    source = write_geo(
+        tmp_path / "mixed.parquet",
+        shapely.points([[1, 2], [5000, 4000]]),
+        {"name": ["good", "far"]},
+        crs=None,
+    )
+    output = tmp_path / "out.pmtiles"
+    refused = create(source, output)
+    assert refused.exit_code == 1
+    assert f"extent of {source}" in refused.output.replace("\n", "")
+    assert "--src-crs" in refused.output and "GeoJSON" not in refused.output
+    assert not output.exists()
+    for keep_good in (["--where", "name = 'good'"], ["--bbox", "0,0,9,9", "--force"]):
+        kept = create(source, output, "--max-zoom=0", *keep_good)
+        assert kept.exit_code == 0, kept.output
+        assert set(decoded(output, tmp_path, 0)["name"]) == {"good"}
+
+
+def test_hive_keys_become_properties(points, tmp_path):
+    leaf = tmp_path / "data" / "region=west" / "part.parquet"
+    leaf.parent.mkdir(parents=True)
+    leaf.write_bytes(points.read_bytes())
+    for source in (tmp_path / "data", tmp_path / "data" / "*" / "*.parquet", leaf):
+        output = tmp_path / "out.pmtiles"
+        ops.create_pmtiles(source, output, max_zoom=0, force=True)
+        assert set(decoded(output, tmp_path, 0)["region"]) == {"west"}
+
+
+def test_modules_in_the_working_directory_are_not_run(points, tmp_path, monkeypatch):
+    from geoparquet_io.core import pmtiles
+
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    (planted / "tylertoo.py").write_text("raise SystemExit(0)")
+    monkeypatch.setattr(pmtiles.subprocess, "Popen", partial(subprocess.Popen, cwd=planted))
+    output = tmp_path / "out.pmtiles"
+    ops.create_pmtiles(points, output, max_zoom=0)
+    assert metadata(output)["name"] == "out"
+
+
+def test_a_run_that_writes_nothing_is_an_error(points, tmp_path):
+    output = tmp_path / "old.pmtiles"
+    output.write_bytes(b"previous archive")
+    result = create(points, output, "--force", "--", "--help")
+    assert result.exit_code == 1
+    assert "without writing" in result.output and "Created" not in result.output
+    assert output.read_bytes() == b"previous archive"
+
+
+@pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+@pytest.mark.parametrize("directory", [False, True])
+def test_output_that_is_an_input_is_refused(points, backend, directory):
+    before = points.read_bytes()
+    source = points.parent if directory else points
+    result = create(source, points, "--force", "--backend", backend)
+    assert result.exit_code == 1 and "Cannot overwrite input" in result.output
+    assert points.read_bytes() == before
+
+
+@pytest.mark.parametrize("args", [["--keep-overview", "{}"], ["--save-plan={}"]])
+def test_native_output_that_is_the_input_is_refused(points, tmp_path, args):
+    before = points.read_bytes()
+    native = [arg.format(points) for arg in args]
+    # Filtered, so tylertoo itself only ever sees the staged copy.
+    result = create(points, tmp_path / "out.pmtiles", "--where", "true", "--", *native)
+    assert result.exit_code == 1 and "Cannot overwrite input" in result.output
+    assert points.read_bytes() == before
+
+
+def test_abandoned_stage_beside_the_output_is_collected(points, tmp_path):
+    stale, recent = (tmp_path / f".gpio-stage-4194303-{name}" for name in ("abcdefgh", "ijklmnop"))
+    for stage in (stale, recent):
+        stage.mkdir()
+    os.utime(stale, (0, 0))
+    ops.create_pmtiles(points, tmp_path / "out.pmtiles", max_zoom=0)
+    assert not stale.exists() and recent.exists()
+
+
+def test_tippecanoe_defaults_are_the_historical_ones(points, tmp_path, fake_tippecanoe):
+    result = create(points, tmp_path / "map.pmtiles", "--backend", "tippecanoe", "-t", tmp_path)
+    assert result.exit_code == 0, result.output
+    # fmt: off
+    assert fake_tippecanoe() == [
+        "-P", "-o", "map.pmtiles", "--name=map", "-l", "map",
+        '--attribution=<a href="https://geoparquet.io/" target="_blank">geoparquet-io</a>',
+        "-zg", "--simplify-only-low-zooms", "--no-simplification-of-shared-nodes",
+        "--no-tile-size-limit", "--drop-densest-as-needed", "-t", str(tmp_path),
+    ]
+    # fmt: on
+
+
+def test_tippecanoe_names_follow_a_symlinked_output(points, tmp_path, fake_tippecanoe, monkeypatch):
+    from geoparquet_io.core import pmtiles
+
+    link = tmp_path / "latest.pmtiles"
+    link.symlink_to(tmp_path / "v1.pmtiles")
+    ops.create_pmtiles(points, link, backend="tippecanoe")
+    argv = fake_tippecanoe()
+    assert "--name=latest" in argv and argv[argv.index("-l") + 1] == "latest"
+    assert link.is_symlink() and (tmp_path / "v1.pmtiles").exists()
+
+    monkeypatch.setattr(pmtiles, "_addressed_tiles", lambda archive: 0)
+    with pytest.raises(RuntimeError, match=re.escape(f"wrote {link} with no tiles")):
+        ops.create_pmtiles(points, link, backend="tippecanoe", force=True)
+
+
+@pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+def test_aws_profile_reaches_the_gpio_children(points, tmp_path, backend, fake_tippecanoe):
+    output = tmp_path / "out.pmtiles"
+    filtered = ["--where", "extra = 1", "--aws-profile", "some-profile"]
+    result = create(points, output, "--backend", backend, *filtered)
+    assert result.exit_code == 0, result.output
+    assert output.exists()
+
+
+@pytest.mark.parametrize(
+    ("backend", "by_flag"), [("tylertoo", False), ("tylertoo", True), ("tippecanoe", True)]
+)
+def test_s3_endpoint_reaches_every_process(
+    points, tmp_path, backend, by_flag, fake_tippecanoe, monkeypatch
+):
+    from tests._fake_s3 import fake_s3
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    # A request that misses the local endpoint dies here instead of reaching AWS.
+    for name in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    with fake_s3({"bucket/points.parquet": points.read_bytes()}) as (endpoint, _seen):
+        monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+        flags = ["--s3-endpoint", endpoint, "--s3-no-ssl"] if by_flag else []
+        if not by_flag:
+            monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://{endpoint}")
+        output = tmp_path / "out.pmtiles"
+        source = "s3://bucket/points.parquet"
+        command = [*flags, "pmtiles", "create", source, str(output), "--backend", backend]
+        result = CliRunner().invoke(cli, [*command, "--max-zoom=0"])
+        assert result.exit_code == 0, result.output
+        assert output.exists()
+        if not by_flag:
+            ops.create_pmtiles(source, output, max_zoom=0, force=True)
+
+
+def test_cut_sql_snippet_hides_a_signed_url_tail():
+    from geoparquet_io.core.exceptions import redact_credentials
+
+    snippet = "LINE 1: ...=SIGSECRET&token=TOK&sv=2020&sig=SASSECRET') WHERE (nosuch>1)"
+    assert redact_credentials(snippet) == "LINE 1: ...[redacted]') WHERE (nosuch>1)"
+    assert "SECRET" not in redact_credentials("LINE 1: ...SASSECRET') WHERE (nosuch>1)")
+
+
+def test_extra_positional_with_tippecanoe_is_named(points, tmp_path):
+    result = create(points, tmp_path / "out.pmtiles", "stray", "--backend", "tippecanoe")
+    assert result.exit_code == 2
+    assert "unexpected extra argument (stray)" in result.output

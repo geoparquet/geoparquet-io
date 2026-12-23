@@ -237,7 +237,12 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +55 (tylertoo as the default PMTiles tiler): tests/test_pmtiles_tylertoo.py
+# leaves the slow lane, since the whole module takes seconds and the default
+# backend was otherwise untested on a pull request. It decodes real archives:
+# CRS order for --bbox/--where, size caps, hive keys, S3 settings, refusals and
+# staging. The rest runs the shared guards on both backends.
+max_collected = 15237
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
@@ -301,7 +306,6 @@ slow_mark_sites = [
   "test_pmtiles.py::TestPMTilesIntegration.test_with_zoom_levels",
   "test_pmtiles_pyramid.py::test_pyramid_end_to_end_grouped",
   "test_pmtiles_pyramid.py::test_pyramid_per_level_with_features",
-  "test_pmtiles_tylertoo.py::<module>",
   "test_process_aggregate_a5.py::test_aggregate_a5_auto_runs",
   "test_process_aggregate_a5.py::test_aggregate_a5_count_metric_breakdown",
   "test_process_aggregate_a5.py::test_aggregate_a5_input_with_reserved_column_names",

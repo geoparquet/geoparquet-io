@@ -478,12 +478,7 @@ class TestPMTilesBlankEntries:
         pq.write_table(pa.table({"id": [1]}), src)
         with mock.patch("subprocess.Popen", side_effect=AssertionError("spawned a subprocess")):
             with pytest.raises(InvalidParameterError) as exc:
-                ops.create_pmtiles(
-                    str(src),
-                    str(tmp_path / "out.pmtiles"),
-                    include_cols="id,,name",
-                    backend="tippecanoe",
-                )
+                ops.create_pmtiles(str(src), str(tmp_path / "out.pmtiles"), include_cols="id,,name")
         assert "--include-cols" in str(exc.value)
 
     def test_a_bad_option_is_not_reported_as_a_missing_binary(self, tmp_path):

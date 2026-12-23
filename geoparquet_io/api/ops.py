@@ -2993,8 +2993,9 @@ def create_pmtiles(
         layer: Layer name in PMTiles (defaults to output filename)
         min_zoom: Minimum zoom level (optional)
         max_zoom: Maximum zoom (tylertoo: 14; tippecanoe: auto-detected when omitted)
-        bbox: Bounding box filter as "minx,miny,maxx,maxy"
-        where: SQL WHERE clause for filtering
+        bbox: Bounding box filter as "minx,miny,maxx,maxy", in the file's own CRS
+            (lon/lat when src_crs is given)
+        where: SQL WHERE clause for filtering; sees geometry in the same CRS as bbox
         include_cols: Comma-separated list of columns to include
         precision: Tippecanoe-only coordinate precision (None resolves to 6).
         verbose: Enable verbose output
@@ -3010,7 +3011,8 @@ def create_pmtiles(
         drop_densest_as_needed: Tippecanoe only (None resolves to True).
             Only takes effect when there is a tile size limit to drop against.
         maximum_tile_bytes: Explicit compressed per-tile byte cap.
-            Takes precedence over no_tile_size_limit.
+            Takes precedence over no_tile_size_limit. tylertoo's 2 MiB raw cap still
+            applies unless no_tile_size_limit is True.
         force: Pass --force to overwrite the output file if it already exists.
         chunks: Tippecanoe-only. Split the input into an ``NxM`` grid of chunks, tile each and
             tile-join them, bounding tippecanoe's scratch by the chunk (#1116).
@@ -3020,9 +3022,11 @@ def create_pmtiles(
             defaults to the OS temp directory.
 
     Raises:
-        TippecanoeNotFoundError: If tippecanoe is not in PATH
+        TippecanoeNotFoundError: If backend is tippecanoe and it is not in PATH
         ValueError: If paths contain shell metacharacters
-        RuntimeError: If any subprocess fails
+        GeoParquetError: If the run would overwrite a file it reads, or coordinates without a
+            declared CRS lie outside lon/lat
+        RuntimeError: If any subprocess fails or writes no archive
 
     Example:
         >>> from geoparquet_io.api import ops
@@ -3040,35 +3044,39 @@ def create_pmtiles(
     output_path = _path_str(output_path)
     temporary_directory = _opt_path_str(temporary_directory)
 
+    from geoparquet_io.core.duckdb_utils import get_active_s3_config, s3_config_scope
     from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
+    from geoparquet_io.core.remote import resolve_s3_config
 
-    create_pmtiles_from_geoparquet(
-        input_path=input_path,
-        output_path=output_path,
-        backend=backend,
-        tylertoo_args=tylertoo_args,
-        layer=layer,
-        min_zoom=min_zoom,
-        max_zoom=max_zoom,
-        bbox=bbox,
-        where=where,
-        include_cols=include_cols,
-        precision=precision,
-        verbose=verbose,
-        profile=profile,
-        src_crs=src_crs,
-        attribution=attribution,
-        layer_by_column=layer_by_column,
-        simplify_only_low_zooms=simplify_only_low_zooms,
-        no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
-        no_tile_size_limit=no_tile_size_limit,
-        drop_densest_as_needed=drop_densest_as_needed,
-        maximum_tile_bytes=maximum_tile_bytes,
-        force=force,
-        repair_geometry=repair_geometry,
-        temporary_directory=temporary_directory,
-        chunks=chunks,
-    )
+    # Exported AWS_* settings, under whatever scope the caller already opened.
+    with s3_config_scope({**resolve_s3_config(), **get_active_s3_config()}):
+        create_pmtiles_from_geoparquet(
+            input_path=input_path,
+            output_path=output_path,
+            backend=backend,
+            tylertoo_args=tylertoo_args,
+            layer=layer,
+            min_zoom=min_zoom,
+            max_zoom=max_zoom,
+            bbox=bbox,
+            where=where,
+            include_cols=include_cols,
+            precision=precision,
+            verbose=verbose,
+            profile=profile,
+            src_crs=src_crs,
+            attribution=attribution,
+            layer_by_column=layer_by_column,
+            simplify_only_low_zooms=simplify_only_low_zooms,
+            no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
+            no_tile_size_limit=no_tile_size_limit,
+            drop_densest_as_needed=drop_densest_as_needed,
+            maximum_tile_bytes=maximum_tile_bytes,
+            force=force,
+            repair_geometry=repair_geometry,
+            temporary_directory=temporary_directory,
+            chunks=chunks,
+        )
 
 
 def create_pmtiles_pyramid(
