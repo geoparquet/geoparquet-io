@@ -464,6 +464,7 @@ the layout is what a reader prunes on:
 | `--compression`, `--compression-level` | The data files' Parquet codec | ZSTD level 9 (DuckDB's Iceberg default is SNAPPY, typically 1.5x the bytes; gpio's global ZSTD 15 cost 3.2x the write time here for 1.2% fewer bytes, so this path resolves 9) |
 | `--row-group-size-mb` | Row groups inside each data file | DuckDB's own: one row group holding every row |
 | `--target-file-size-mb` | How many data files the table has | one file |
+| `--keep-order` | Write with one thread to keep adjacent input rows together across file splits | off |
 
 Sizes take the usual gpio size strings (`'8MB'`, `'512'` = MB, `'1GiB'`).
 There is no `--row-group-size` in rows here: the Iceberg table property this
@@ -497,13 +498,14 @@ Iceberg writer accepts one for.
     <!-- doctest: skip="requires DuckDB >= 2.0" -->
     ```bash
     gpio convert iceberg sorted.parquet table_dir/ \
-        --target-file-size-mb 128MB --row-group-size-mb 8MB
+        --target-file-size-mb 128MB --row-group-size-mb 8MB --keep-order
     ```
 
-    The COPY keeps the input's row order across the split, so each data file
-    then declares its own narrow bounds in the manifest -- that is the
-    file-level pruning. Without the sort, every file's bounds cover the whole
-    extent and only the row-group statistics help.
+    By default, parallel writers can mix distant parts of the sorted input in
+    the same file. `--keep-order` writes consecutive runs of input rows to
+    each file with one thread. The write can take longer, but tighter manifest
+    bounds let a spatial query skip more files. Smaller row groups can also
+    reduce reads within the files that intersect the query.
 
     How much it buys depends on the geometries. Measured on ten real tables
     (sum of the per-file bounding-box areas over the area of their union,
@@ -522,10 +524,11 @@ Iceberg writer accepts one for.
         compression='zstd',
         target_file_size_mb=128,
         row_group_size_mb=8,
+        keep_order=True,
     )
     ```
 
-gpio records every option it applies in the table's own `properties` block in
+gpio records the codec and size settings it applies in the table's `properties` block in
 `metadata.json`, so a later Iceberg writer appending to the table inherits
 them.
 

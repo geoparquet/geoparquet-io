@@ -23,12 +23,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from geoparquet_io.api import ops
 from geoparquet_io.core import iceberg as iceberg_module
 from geoparquet_io.core.compression import ICEBERG_ZSTD_LEVEL
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_capabilities,
+    fetch_one,
     get_duckdb_connection,
+    pin_duckdb_settings,
     sql_literal,
 )
 from geoparquet_io.core.exceptions import (
@@ -1083,25 +1086,32 @@ def test_row_group_size_splits_row_groups(tmp_path):
 
 @requires_iceberg_v3
 def test_target_file_size_splits_files_and_keeps_the_input_order(tmp_path):
-    """``target_file_size_mb`` makes several data files, each with its own tight bounds.
-
-    This is what makes a spatially sorted input pay off: one data file means
-    one manifest bounds entry covering the whole table, which no reader can
-    prune. The input here is already ordered along x, so if the COPY keeps
-    that order (it is parallel by default), every file's x-range is disjoint
-    from every other's -- the file-level pruning the docs' "sort first" tip
-    promises. An interleaved write would give each file the full extent.
-    """
+    """An ordered write keeps file bounds disjoint across many input row groups."""
     pytest.importorskip("fastavro")
     input_path = tmp_path / "ordered.parquet"
-    _write_points_ordered_along_x(input_path, count=4000)
+    count = 65_536
+    _write_points_ordered_along_x(input_path, count=count)
+    assert pq.ParquetFile(input_path).num_row_groups > 1
 
     output_dir = tmp_path / "table"
-    write_iceberg_table(str(input_path), str(output_dir), target_file_size_mb=0.02)
+    with (
+        get_duckdb_connection() as con,
+        pin_duckdb_settings(con, {"threads": 4, "preserve_insertion_order": False}),
+    ):
+        ops.convert_to_iceberg(input_path, output_dir, target_file_size_mb=1, keep_order=True)
+        settings = "SELECT current_setting('threads'), current_setting('preserve_insertion_order')"
+        assert fetch_one(con.execute(settings)) == (4, False)
 
     files, _, _ = _data_file_facts(output_dir)
     assert len(files) > 1
-    assert _table_properties(output_dir)["write.target-file-size-bytes"] == "20000"
+    assert _table_properties(output_dir)["write.target-file-size-bytes"] == "1000000"
+
+    # File names are opaque. Compare physical row order inside each file and
+    # reconstruct the source order by each file's first ID.
+    chunks = [pq.read_table(path, columns=["id"]).column("id").to_pylist() for path in files]
+    assert [i for chunk in sorted(chunks, key=lambda ids: ids[0]) for i in chunk] == list(
+        range(count)
+    )
 
     field_id = _geometry_field_ids(output_dir)["geometry"]
     ranges = sorted(_per_file_x_ranges(output_dir, field_id))
@@ -1118,7 +1128,7 @@ def _write_points_ordered_along_x(path, *, count: int) -> None:
               SELECT i AS id, repeat(md5(i::VARCHAR), 8) AS padding, ST_Point(i, 0) AS geometry
               FROM range({count}) t(i)
               ORDER BY i
-            ) TO '{Path(path).as_posix()}' (FORMAT PARQUET)
+            ) TO '{Path(path).as_posix()}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)
         """)
     finally:
         con.close()

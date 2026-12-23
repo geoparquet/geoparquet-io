@@ -5242,6 +5242,22 @@
        "type": "text"
       },
       {
+       "default": "False",
+       "hidden": false,
+       "is_flag": true,
+       "metavar": null,
+       "multiple": false,
+       "name": "keep_order",
+       "nargs": 1,
+       "opts": [
+        "--keep-order"
+       ],
+       "param_type": "Option",
+       "required": false,
+       "secondary_opts": [],
+       "type": "boolean"
+      },
+      {
        "default": "None",
        "hidden": false,
        "is_flag": false,

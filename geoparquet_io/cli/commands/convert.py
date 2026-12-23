@@ -996,6 +996,12 @@ def convert_shapefile(
         "spatial sort of the input buys no file-level pruning"
     ),
 )
+@click.option(
+    "--keep-order",
+    is_flag=True,
+    help="Use one writer thread to keep adjacent input rows together in the data files. "
+    "Spatially sorted inputs can then have tighter file bounds. Writes can take longer.",
+)
 @verbose_option
 @click.pass_context
 @pack_write_options
@@ -1007,6 +1013,7 @@ def convert_iceberg(
     location,
     write,
     target_file_size_mb,
+    keep_order,
     verbose,
 ):
     """
@@ -1037,7 +1044,7 @@ def convert_iceberg(
       # Spatially order first, then split into prunable files and row groups
       gpio sort hilbert data.parquet sorted.parquet
       gpio convert iceberg sorted.parquet table_dir/ \\
-          --target-file-size-mb 128MB --row-group-size-mb 8MB
+          --target-file-size-mb 128MB --row-group-size-mb 8MB --keep-order
 
     \b
       # Replace an existing table directory
@@ -1067,4 +1074,5 @@ def convert_iceberg(
             compression_level=write.compression_level,
             row_group_size_mb=write.row_group_size_mb,
             target_file_size_mb=cli_size_mb(target_file_size_mb, label="target file size"),
+            keep_order=keep_order,
         )
