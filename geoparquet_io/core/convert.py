@@ -1299,7 +1299,7 @@ def _check_invalid_wkt_rows(con, csv_read, wkt_col):
     """Check and warn about invalid WKT rows when skip_invalid is True.
 
     Uses TRY(ST_GeomFromText(...)) to count rows where WKT parsing fails.
-    DuckDB 1.5+ requires TRY() instead of TRY_CAST(... AS GEOMETRY) for
+    DuckDB 1.5+ requires TRY() rather than a TRY_CAST to GEOMETRY for
     geometry parsing error handling.
 
     Args:
