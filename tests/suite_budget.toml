@@ -237,7 +237,15 @@
 # metadata for another machine's reader, so it is absolute under POSIX *or*
 # Windows rules: three parametrized cases pin that directly, and a Windows
 # drive path joins the absolute-shape controls.
-max_collected = 15182
+# +2 (Iceberg output, the version hint): a table that opens from its
+# version-hint.text (DuckDB wrote a UUID there, which Hadoop-convention readers
+# such as icebird cannot follow), and the rename on a hand-built table, which
+# also runs on the duckdb 1.5.x leg.
+# +1 (version hint review): a failed hint write leaves the hint naming a
+# metadata file that exists.
+# +3 (version hint review): the CRS check runs before the rename, and a failed
+# rename leaves a new path empty and an overwritten table as it was.
+max_collected = 15188
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
