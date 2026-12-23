@@ -480,6 +480,7 @@ def write_iceberg_table(
     compression_level: int | None = None,
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
+    allow_no_geometry: bool = False,
 ) -> None:
     """Write ``input_path`` as a catalog-free, static Apache Iceberg v3 table.
 
@@ -621,10 +622,14 @@ def write_iceberg_table(
     try:
         _require_duckdb_v2()
 
-        geometry_column = require_geometry_column(
-            primary_geometry_column(input_path, con=con), input_path
-        )
-        require_planar_export_file(input_path, target="iceberg", geometry_column=geometry_column)
+        detected_geometry = primary_geometry_column(input_path, con=con)
+        if detected_geometry is None and allow_no_geometry:
+            geometry_column = None
+        else:
+            geometry_column = require_geometry_column(detected_geometry, input_path)
+            require_planar_export_file(
+                input_path, target="iceberg", geometry_column=geometry_column
+            )
 
         _load_iceberg_extension(con)
 
@@ -655,7 +660,8 @@ def write_iceberg_table(
             # Inside the block on purpose: this is the last thing that can
             # refuse, and raising here is what puts an overwrite caller's
             # previous table back.
-            _require_the_crs_was_carried(input_path, geometry_column, output_dir)
+            if geometry_column is not None:
+                _require_the_crs_was_carried(input_path, geometry_column, output_dir)
     finally:
         con.close()
 
