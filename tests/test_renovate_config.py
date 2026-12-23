@@ -14,10 +14,12 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_packages_locked_twice_do_not_auto_merge():
     """Renovate cannot pin an update to a package uv.lock holds twice."""
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    requirements = list(project["dependencies"])
-    for extra in project["optional-dependencies"].values():
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    requirements = list(pyproject["project"]["dependencies"])
+    for extra in pyproject["project"]["optional-dependencies"].values():
         requirements += extra
+    for group in pyproject["dependency-groups"].values():
+        requirements += [entry for entry in group if isinstance(entry, str)]
     names = {re.match(r"[\w.-]+", requirement)[0] for requirement in requirements}
     direct = {re.sub(r"[-_.]+", "-", name).lower() for name in names}
     entries = Counter(package["name"] for package in lock["package"])
