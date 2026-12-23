@@ -2542,13 +2542,29 @@ def _geoarrow_typed_column(table: pa.Table, geometry_column: str):
     return pa.chunked_array([wrapped], type=wrapped.type)
 
 
+def _envelope_input(table: pa.Table, geometry_column: str):
+    """The geometry column for the envelope kernels, with at least one chunk.
+
+    A table with zero rows can have zero chunks (``Table.from_batches([])``),
+    and geoarrow rebuilds such a column as ``pa.chunked_array([])`` with no
+    type, which aborts the process inside Arrow instead of raising (#1489).
+    One empty chunk of the column's own type reads as zero rows everywhere.
+    """
+    import pyarrow as pa
+
+    column = _geoarrow_typed_column(table, geometry_column)
+    if column.num_chunks == 0:
+        column = pa.chunked_array([column.combine_chunks()], type=column.type)
+    return column
+
+
 def _row_envelopes(table: pa.Table, geometry_column: str):
     """``(storage, x0, y0, x1, y1)``: every row's WKB and envelope, NULL rows null."""
     import geoarrow.pyarrow as ga
     import pyarrow as pa
     import pyarrow.compute as pc
 
-    wkb = ga.as_wkb(_geoarrow_typed_column(table, geometry_column)).combine_chunks()
+    wkb = ga.as_wkb(_envelope_input(table, geometry_column)).combine_chunks()
     storage = wkb.storage if isinstance(wkb, pa.ExtensionArray) else wkb
     box = ga.box(ga.as_wkb(storage)).storage
     return (storage, *(pc.struct_field(box, f) for f in _ENVELOPE_ORDER))
@@ -2567,7 +2583,7 @@ def _row_envelopes_of_readable(table: pa.Table, geometry_column: str):
         import pyarrow as pa
         import pyarrow.compute as pc
 
-        wkb = ga.as_wkb(_geoarrow_typed_column(table, geometry_column)).combine_chunks()
+        wkb = ga.as_wkb(_envelope_input(table, geometry_column)).combine_chunks()
         storage = wkb.storage if isinstance(wkb, pa.ExtensionArray) else wkb
         readable = []
         for i in range(len(storage)):
