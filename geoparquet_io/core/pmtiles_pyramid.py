@@ -9,7 +9,6 @@ are recorded under a ``gpio:pyramid`` key in the archive's metadata JSON.
 from __future__ import annotations
 
 import gzip
-import json
 import os
 from contextlib import suppress
 from pathlib import Path
@@ -30,6 +29,7 @@ from geoparquet_io.core.geometry_detection import (
     resolve_geometry_column,
 )
 from geoparquet_io.core.geometry_repair import require_planar_export_file
+from geoparquet_io.core.json_output import dumps_json
 from geoparquet_io.core.logging_config import configure_verbose, debug, success, warn
 from geoparquet_io.core.pmtiles import (
     TippecanoeNotFoundError,
@@ -57,6 +57,7 @@ from geoparquet_io.core.process.overview.run import (
     plan_bands,
 )
 from geoparquet_io.core.remote import is_remote_url
+from geoparquet_io.core.sizing import mb_to_bytes
 from geoparquet_io.core.tile_join import (
     TileJoinNotFoundError,
     _build_tile_join_command,
@@ -150,7 +151,7 @@ def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
 
         reader = Reader(read)
         header = reader.header()
-        metadata = json.dumps({**reader.metadata(), "gpio:pyramid": pyramid}).encode()
+        metadata = dumps_json({**reader.metadata(), "gpio:pyramid": pyramid}).encode()
         if header["internal_compression"] == Compression.GZIP:
             metadata = gzip.compress(metadata, mtime=0)
         root = read(header["root_offset"], header["root_length"])
@@ -165,7 +166,7 @@ def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
             source.seek(header[f"{section}_offset"])
             left = header[f"{section}_length"]
             while left:
-                chunk = source.read(min(left, 1 << 20))
+                chunk = source.read(min(left, mb_to_bytes(1)))
                 if not chunk:
                     raise EOFError(f"{pmtiles_path} is cut short")
                 target.write(chunk)
@@ -255,6 +256,17 @@ def _band_source(
     )
     # Absolute, so that a file named like a tylertoo cell system ("h3=...") is still a path.
     return source if is_remote_url(source) else os.path.abspath(source), names
+
+
+def _default_top_zoom(info: AggregateInfo, last: Band) -> int:
+    """Where tylertoo's last aggregate band ends when no zoom is given."""
+    # Each zoom halves a tile and each a5 level a cell, so a5 level N at zoom N is about
+    # 1/5 of a tile wide: sharp when overzoomed. An h3 level shrinks cells faster but starts
+    # from larger ones, and +4 suits it up to about r9. An admin area has no cell size.
+    top = 10
+    if info.scheme != ADMIN_SCHEME:
+        top = int(last.level) + (4 if info.scheme == "h3" else 0)
+    return max(top, last.minzoom)
 
 
 def _holds_only_points(path: str) -> bool:
@@ -351,6 +363,28 @@ def _detect_and_plan(
         return info, bands
 
 
+def _check_names(
+    backend: str, layer_mode: str, input_path: str, features_source: str | None, output_path: str
+) -> None:
+    """Refuse a path that the backend cannot take, or cannot name a layer after."""
+    # Signed URL queries are argv data, never shell commands.
+    for path in (input_path, features_source):
+        if path and (backend == "tippecanoe" or not is_remote_url(path)):
+            _validate_path(path)
+    _validate_path(output_path)
+    stem = Path(output_path).stem
+    if (
+        backend == "tylertoo"
+        and layer_mode == "single"
+        and (stem != stem.strip() or set(stem) & set(":=\\"))
+    ):
+        raise InvalidParameterError(
+            "layer_mode",
+            f"tylertoo cannot name a pyramid layer '{stem}'. Rename the output, or use "
+            "another --layer-mode or --backend tippecanoe.",
+        )
+
+
 def create_pmtiles_pyramid(
     input_path: str,
     output_path: str,
@@ -426,11 +460,7 @@ def create_pmtiles_pyramid(
     if backend not in ("tylertoo", "tippecanoe"):
         raise InvalidParameterError("backend", "Choose tylertoo or tippecanoe")
     configure_verbose(verbose)
-    # Signed URL queries are argv data, never shell commands.
-    for path in (input_path, features_source):
-        if path and (backend == "tippecanoe" or not is_remote_url(path)):
-            _validate_path(path)
-    _validate_path(output_path)
+    _check_names(backend, layer_mode, input_path, features_source, output_path)
     if layer_mode not in VALID_LAYER_MODES:
         raise InvalidParameterError(
             "layer_mode",
@@ -456,16 +486,6 @@ def create_pmtiles_pyramid(
     stated_bands = parse_bands(bands) if bands is not None else None
     scratch = resolve_scratch_directory(temporary_directory)
     stem = Path(output_path).stem
-    if (
-        backend == "tylertoo"
-        and layer_mode == "single"
-        and (stem != stem.strip() or set(stem) & set(":=\\"))
-    ):
-        raise InvalidParameterError(
-            "layer_mode",
-            f"tylertoo cannot name a pyramid layer '{stem}'. Rename the output, or use "
-            "another --layer-mode or --backend tippecanoe.",
-        )
     # The input as well as the bands' sources: --bands may leave its own level out.
     for source in (input_path, features_source if include_features else None):
         if source:
@@ -510,15 +530,7 @@ def create_pmtiles_pyramid(
         sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
         if backend == "tylertoo":
             if base_max is None:
-                last = plan[-1]
-                # Each zoom halves a tile and each a5 level a cell, so a5 level N at zoom N is
-                # about 1/5 of a tile wide: sharp when overzoomed. An h3 level shrinks cells
-                # faster but starts from larger ones, and +4 suits it up to about r9. An admin
-                # area has no cell size.
-                top = 10
-                if info.scheme != ADMIN_SCHEME:
-                    top = int(last.level) + (4 if info.scheme == "h3" else 0)
-                base_max = max(top, last.minzoom)
+                base_max = _default_top_zoom(info, plan[-1])
             if feat_min is not None:
                 feat_max = max(_FEATURES_MAX_ZOOM, feat_min)
         band_specs: list[str] = []
