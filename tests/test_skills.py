@@ -104,17 +104,18 @@ class TestSkillsCLI:
         assert result.exit_code != 0
         assert "Not a directory" in result.output
 
-    def test_skills_copy_does_not_overwrite_the_template(self, runner):
+    def test_skills_copy_does_not_overwrite_the_template(self, runner, tmp_path, monkeypatch):
         """gpio skills --copy into the package's own folder should fail and change nothing."""
-        template = SKILLS_DIR / "geoparquet.md"
+        template = tmp_path / "geoparquet.md"
+        template.write_bytes((SKILLS_DIR / "geoparquet.md").read_bytes())
         before = template.read_bytes()
-        try:
-            result = runner.invoke(cli, ["skills", "--copy", str(SKILLS_DIR)])
-            assert template.read_bytes() == before
-        finally:
-            template.write_bytes(before)
+        monkeypatch.setattr("geoparquet_io.skills.SKILLS_DIR", tmp_path)
+
+        result = runner.invoke(cli, ["skills", "--copy", str(tmp_path)])
+
         assert result.exit_code != 0
         assert "Choose another directory" in result.output
+        assert template.read_bytes() == before
 
     def test_skills_copy_with_name(self, runner, tmp_path):
         """gpio skills --copy --name should work."""
