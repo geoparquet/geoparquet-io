@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import IO
 
@@ -84,7 +85,7 @@ def resolve_scratch_directory(explicit: str | None) -> str:
     always passed explicitly.
     """
     if not explicit:
-        return tempfile.gettempdir()
+        return os.path.abspath(tempfile.gettempdir())
     path = os.path.abspath(explicit)
     if not os.path.isdir(path):
         raise InvalidParameterError("temporary_directory", f"not a directory: {path}")
@@ -259,7 +260,7 @@ def _build_tippecanoe_command(
     with :func:`resolve_scratch_directory` first (tippecanoe ignores
     ``TMPDIR``, #1115).
     """
-    cmd = ["tippecanoe", "-P", "-o", output_path]
+    cmd = ["tippecanoe", "-P", "-o", output_path, f"--name={Path(output_path).stem}"]
 
     if layer_by_column:
         # Let tippecanoe read layer names from the `tippecanoe.layer` property
@@ -439,14 +440,13 @@ def _pump_features(
 
 def _run_with_layer_injection(
     processes: list["subprocess.Popen"],
-    tippecanoe_cmd: list[str],
+    start_tiler: Callable[..., subprocess.Popen],
     layer_by_column: str,
 ) -> None:
     """Stream gpio output through layer injection into tippecanoe."""
     last_proc = processes[-1]
 
-    tippecanoe_proc: subprocess.Popen[str] = subprocess.Popen(
-        tippecanoe_cmd,
+    tippecanoe_proc: subprocess.Popen[str] = start_tiler(
         stdin=subprocess.PIPE,
         stdout=None,
         stderr=None,
@@ -494,12 +494,11 @@ def _run_with_layer_injection(
 
 def _run_simple(
     processes: list["subprocess.Popen"],
-    tippecanoe_cmd: list[str],
+    start_tiler: Callable[..., subprocess.Popen],
     verbose: bool,
 ) -> None:
     """Pipe gpio output straight into tippecanoe (no layer injection)."""
-    tippecanoe_proc = subprocess.Popen(
-        tippecanoe_cmd,
+    tippecanoe_proc = start_tiler(
         stdin=processes[-1].stdout if processes else None,
         stdout=None if verbose else subprocess.PIPE,
         stderr=None,
@@ -544,13 +543,32 @@ def _run_pipeline(
     if verbose:
         _log_pipeline(gpio_commands, tippecanoe_cmd, layer_by_column)
 
+    # tippecanoe records argv (including -o) in generator_options. Only the
+    # tiler runs beside the archive; gpio still resolves inputs in the caller's
+    # directory. Resolve the executable first in case PATH has relative entries.
+    output_directory = None
+    executable = None
+    if "-o" in tippecanoe_cmd:
+        index = tippecanoe_cmd.index("-o") + 1
+        directory, filename = os.path.split(tippecanoe_cmd[index])
+        if directory:
+            binary = shutil.which(tippecanoe_cmd[0])
+            if not binary:
+                raise TippecanoeNotFoundError()
+            executable = os.path.abspath(binary)
+            output_directory = directory
+            tippecanoe_cmd = tippecanoe_cmd.copy()
+            tippecanoe_cmd[index] = filename
+    start_tiler = partial(
+        subprocess.Popen, tippecanoe_cmd, cwd=output_directory, executable=executable
+    )
     processes = _spawn_gpio_chain(gpio_commands, verbose, scratch_env(scratch) if scratch else None)
 
     try:
         if layer_by_column:
-            _run_with_layer_injection(processes, tippecanoe_cmd, layer_by_column)
+            _run_with_layer_injection(processes, start_tiler, layer_by_column)
         else:
-            _run_simple(processes, tippecanoe_cmd, verbose)
+            _run_simple(processes, start_tiler, verbose)
     except KeyboardInterrupt:
         for proc in processes:
             proc.terminate()
