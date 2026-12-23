@@ -619,9 +619,9 @@ def test_cut_sql_snippet_hides_a_signed_url_tail():
 
     snippet = "LINE 1: ...=SIGSECRET&token=TOK&sv=2020&sig=SASSECRET') WHERE (nosuch>1)"
     assert redact_credentials(snippet) == "LINE 1: ...[redacted]') WHERE (nosuch>1)"
-    assert "SECRET" not in redact_credentials(
-        "LINE 1: ...o''brien.parquet?sig=SASSECRET') WHERE (nosuch>1)"
-    )
+    for cut in ("o''brien", "'brien"):
+        snippet = f"LINE 1: ...{cut}.parquet?sig=SASSECRET') WHERE (nosuch>1)"
+        assert redact_credentials(snippet) == "LINE 1: ...[redacted]') WHERE (nosuch>1)"
 
 
 def test_extra_positional_with_tippecanoe_is_named(points, tmp_path):
