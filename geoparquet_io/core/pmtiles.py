@@ -34,7 +34,7 @@ from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT, refuse_extent_outs
 from geoparquet_io.core.geometry_detection import resolve_geometry_column
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import debug, info, success, warn
-from geoparquet_io.core.remote import is_remote_url
+from geoparquet_io.core.remote import display_path, is_remote_url
 from geoparquet_io.core.streaming import is_stdin
 
 
@@ -126,6 +126,8 @@ def scratch_env(scratch: str) -> dict[str, str]:
     if s3.get("s3_endpoint"):
         plain = s3.get("s3_use_ssl") is False
         env["AWS_ENDPOINT_URL"] = f"http{'' if plain else 's'}://{s3['s3_endpoint']}"
+        # tylertoo's client prefers this one; gpio does not read it.
+        env.pop("AWS_ENDPOINT_URL_S3", None)
         # tylertoo's S3 client refuses a plain-HTTP endpoint without this.
         env["AWS_ALLOW_HTTP"] = str(plain).lower()
     if s3.get("s3_region"):
@@ -171,7 +173,7 @@ def _build_gpio_commands(
         reproject = ["convert", "reproject", "-", "-", "--dst-crs", "EPSG:4326"]
         reproject += ["--src-crs", src_crs]
     if bbox or where or include_cols:
-        extract = ["extract", "geoparquet", "-"]
+        extract = ["extract", "geoparquet", "-", "-"]
         for flag, value in (("--bbox", bbox), ("--where", where), ("--include-cols", include_cols)):
             if value:
                 extract += [flag, value]
@@ -179,7 +181,7 @@ def _build_gpio_commands(
     stages = [stage for stage in order if stage]
     if stages[:1] == [reproject] and is_partition_path(input_path):
         # Reproject cannot open a directory; extract can, and keeps its hive keys.
-        stages.insert(0, ["extract", "geoparquet", "-"])
+        stages.insert(0, ["extract", "geoparquet", "-", "-"])
 
     if parquet_output is None:
         convert = ["convert", "geojson", "-", "--precision", str(precision)]
@@ -187,9 +189,8 @@ def _build_gpio_commands(
             convert.append("--no-repair-geometry")
         stages.append(convert)
     else:
-        stages = stages or [["extract", "geoparquet", "-"]]
-        # Reproject already names its output ("-"); extract has none to replace.
-        stages[-1][3 : 4 if stages[-1] is reproject else 3] = [parquet_output]
+        stages = stages or [["extract", "geoparquet", "-", "-"]]
+        stages[-1][3] = parquet_output
 
     # Only the first stage opens the input; the others read the previous one's stdout.
     stages[0][2] = input_path
@@ -599,7 +600,7 @@ def _refuse_tileless_archive(input_path: str, archive: str, output_path: str) ->
     Tippecanoe exits 0 after "More than half the features were clipped away at
     zoom level 0. Is your data in the wrong projection?" and leaves a ~900 byte
     archive whose only hint is that warning in stderr (#1258, #1263). An input
-    with no rows still makes an empty archive.
+    with no rows is left to tippecanoe, which reports that itself.
     """
     from geoparquet_io.core.duckdb_metadata import get_row_count
 
@@ -646,11 +647,14 @@ def _run_file_commands(
     env: dict[str, str],
     report: Callable[[str], None] | None,
     names: dict[str, str],
+    live: bool = False,
 ) -> None:
     """Run a file-writing pipeline, draining diagnostics to disk and reaping on cancellation.
 
     ``report`` receives the stderr of a successful run. ``names`` maps a staged
     path to the one the user gave, which is the only one a message may show.
+    ``live`` reports the last command's stderr line by line as it runs, even if
+    it then fails.
     """
 
     def shown(text: str) -> str:
@@ -672,19 +676,27 @@ def _run_file_commands(
                     stdout=subprocess.PIPE
                     if len(processes) < len(commands) - 1
                     else subprocess.DEVNULL,
-                    stderr=stderr,
+                    stderr=subprocess.PIPE
+                    if live and len(processes) == len(commands) - 1
+                    else stderr,
                 )
                 if processes and processes[-1].stdout:
                     processes[-1].stdout.close()
                 processes.append(proc)
             errors = []
             for proc, stderr in zip(processes, diagnostics, strict=True):
+                if proc.stderr:
+                    with proc.stderr:
+                        for line in proc.stderr:
+                            stderr.write(line)
+                            if report and line.strip():
+                                report(shown(line.decode(errors="replace").rstrip()))
                 proc.wait()
                 stderr.seek(0)
                 diagnostic = stderr.read()
                 if proc.returncode:
                     errors.append(shown(_format_proc_error(proc, diagnostic)))
-                elif report and diagnostic.strip():
+                elif report and diagnostic.strip() and not proc.stderr:
                     report(shown(diagnostic.decode(errors="replace").strip()))
             if errors:
                 raise RuntimeError("\n\n".join(errors))
@@ -734,8 +746,8 @@ def _create_with_tylertoo(
             source = str(Path(private) / "scratch.parquet")
             # The second covers a name tylertoo derives, as in its "gpio sort" hint.
             names = {
-                source: input_path,
-                source.removesuffix(".parquet"): input_path.removesuffix(".parquet"),
+                source: display_path(input_path),
+                source.removesuffix(".parquet"): display_path(input_path).removesuffix(".parquet"),
             }
             commands = _build_gpio_commands(
                 input_path,
@@ -796,6 +808,7 @@ def _create_with_tylertoo(
             env,
             info if chatty else warn,
             {**names, building: output_path},
+            live=bool(chatty),
         )
         if not Path(building).exists():
             raise RuntimeError(

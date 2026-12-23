@@ -422,6 +422,48 @@ def test_verbosity_reaches_the_tiler_once(points, tmp_path, options, log):
     assert (" INFO " in result.output) is log
 
 
+def test_verbose_relays_the_tiler_as_it_runs(points, tmp_path, monkeypatch):
+    from geoparquet_io.core import pmtiles
+
+    seen = tmp_path / "seen"
+    script = (
+        "import pathlib,sys,time\n"
+        "print('first https://host/x?sig=secret', file=sys.stderr, flush=True)\n"
+        f"while not pathlib.Path({str(seen)!r}).exists(): time.sleep(0.02)\n"
+        "print('last', file=sys.stderr); sys.exit(1)"
+    )
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(
+        pmtiles.subprocess,
+        "Popen",
+        lambda _, **kw: real_popen([sys.executable, "-c", script], **kw),
+    )
+    lines = []
+
+    def relay(line):
+        lines.append(line)
+        seen.touch()  # the child waits for this, so a relay after exit times out
+
+    monkeypatch.setattr(pmtiles, "info", relay)
+    with pytest.raises(RuntimeError, match="(?s)exit code 1.*first .*last") as error:
+        ops.create_pmtiles(points, tmp_path / "out.pmtiles", verbose=True)
+    assert [line.split()[0] for line in lines] == ["first", "last"]
+    assert "secret" not in f"{lines}{error.value}"
+
+
+def test_sort_hint_names_a_signed_url_input(tmp_path):
+    from tests._fake_s3 import fake_s3
+
+    scattered = shapely.points([[i * 7919 % 100, i * 104729 % 80] for i in range(1000)])
+    source = write_geo(tmp_path / "points.parquet", scattered, {"id": list(range(1000))})
+    with fake_s3({"bucket/points.parquet": source.read_bytes()}) as (endpoint, _seen):
+        url = f"http://{endpoint}/bucket/points.parquet"
+        result = create(f"{url}?sig=secret", tmp_path / "o.pmtiles", "--max-zoom=0", "--where=true")
+    assert result.exit_code == 0, result.output
+    hint = f"gpio sort hilbert '{url}' '{url.removesuffix('.parquet')}-hilbert.parquet'"
+    assert hint in result.output and "secret" not in result.output
+
+
 def test_filters_use_the_declared_crs(tmp_path):
     """--bbox and --where see the file's own metres, as they did before tylertoo."""
     table = pq.read_table(FIELDS_5070, columns=["id", "geometry"])
@@ -604,6 +646,8 @@ def test_s3_endpoint_reaches_every_process(
         flags = ["--s3-endpoint", endpoint, "--s3-no-ssl"] if by_flag else []
         if not by_flag:
             monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://{endpoint}")
+        # gpio does not read this one, so it must not send tylertoo elsewhere.
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:9")
         output = tmp_path / "out.pmtiles"
         source = "s3://bucket/points.parquet"
         command = [*flags, "pmtiles", "create", source, str(output), "--backend", backend]
