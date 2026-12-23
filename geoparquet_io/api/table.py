@@ -2211,28 +2211,30 @@ class Table:
         self,
         output: str,
         *,
+        backend: str = "tylertoo",
+        tylertoo_args: list[str] | None = None,
         layer: str | None = None,
         min_zoom: int | None = None,
         max_zoom: int | None = None,
         bbox: str | None = None,
         where: str | None = None,
         include_cols: str | None = None,
-        precision: int = 6,
+        precision: int | None = None,
         verbose: bool = False,
         src_crs: str | None = None,
         attribution: str | None = None,
         layer_by_column: str | None = None,
-        simplify_only_low_zooms: bool = True,
-        no_simplification_of_shared_nodes: bool = True,
-        no_tile_size_limit: bool = True,
-        drop_densest_as_needed: bool = True,
+        simplify_only_low_zooms: bool | None = None,
+        no_simplification_of_shared_nodes: bool | None = None,
+        no_tile_size_limit: bool | None = None,
+        drop_densest_as_needed: bool | None = None,
         maximum_tile_bytes: int | None = None,
         force: bool = False,
-        repair_geometry: bool = True,
+        repair_geometry: bool | None = None,
         temporary_directory: str | None = None,
         chunks: str | None = None,
     ) -> None:
-        """Create PMTiles from the table using tippecanoe, which must be in PATH.
+        """Create PMTiles from the table using tylertoo or optional tippecanoe.
         Takes the options of ``ops.create_pmtiles``, less ``profile``.
 
         Args:

@@ -110,7 +110,7 @@ class TestBuildGpioCommands:
         assert "--include-cols" in extract_cmd
         assert "name,type" in extract_cmd
         assert "--verbose" in extract_cmd
-        assert "--profile" in extract_cmd
+        assert "--aws-profile" in extract_cmd
         assert "my-profile" in extract_cmd
 
         convert_cmd = commands[1]
@@ -502,6 +502,7 @@ class TestPathValidation:
             create_pmtiles_from_geoparquet(
                 input_path="input.parquet; rm -rf /",
                 output_path="output.pmtiles",
+                backend="tippecanoe",
             )
 
     def test_create_pmtiles_rejects_dangerous_output_path(self):
@@ -510,8 +511,7 @@ class TestPathValidation:
 
         with pytest.raises(ValueError, match="dangerous character"):
             create_pmtiles_from_geoparquet(
-                input_path="input.parquet",
-                output_path="output.pmtiles | cat",
+                input_path="input.parquet", output_path="output.pmtiles | cat", backend="tippecanoe"
             )
 
 
@@ -549,6 +549,7 @@ class TestPMTilesIntegration:
             output_path=str(output_file),
             layer="places",
             verbose=True,
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
@@ -578,6 +579,7 @@ class TestPMTilesIntegration:
             bbox="-180,-90,180,90",
             precision=5,
             verbose=True,
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
@@ -606,6 +608,7 @@ class TestPMTilesIntegration:
             min_zoom=0,
             max_zoom=10,
             verbose=True,
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
@@ -634,21 +637,26 @@ class TestPMTilesIntegration:
             max_zoom=10,
             verbose=True,
             layer_by_column="address",
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
         assert output_file.stat().st_size > 0
         self._check_archive_metadata(output_file)
 
-        with pytest.raises(ValueError):
-            # A layer by column and a single layer name are mutually exclusive.
-            create_pmtiles_from_geoparquet(
-                input_path=str(input_file),
-                output_path=str(output_file),
-                verbose=True,
-                layer_by_column="address",
-                layer="DUMMY",
-            )
+
+@pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+def test_layer_and_layer_by_column_are_mutually_exclusive(places_test_file, tmp_path, backend):
+    from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
+
+    with pytest.raises(ValueError, match="cannot specify both"):
+        create_pmtiles_from_geoparquet(
+            places_test_file,
+            str(tmp_path / "out.pmtiles"),
+            layer="DUMMY",
+            layer_by_column="address",
+            backend=backend,
+        )
 
 
 class TestScratchDirectory:
@@ -743,7 +751,7 @@ class TestScratchDirectory:
             patch("geoparquet_io.core.pmtiles._run_pipeline") as run,
         ):
             create_pmtiles_from_geoparquet(
-                "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path)
+                "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path), backend="tippecanoe"
             )
 
         _gpio_cmds, tippecanoe_cmd, _verbose, _layer, scratch = run.call_args.args
@@ -761,7 +769,10 @@ class TestScratchDirectory:
             pytest.raises(InvalidParameterError, match="not a directory"),
         ):
             create_pmtiles_from_geoparquet(
-                "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path / "nope")
+                "in.parquet",
+                "out.pmtiles",
+                temporary_directory=str(tmp_path / "nope"),
+                backend="tippecanoe",
             )
         probe.assert_not_called()
 
@@ -789,10 +800,10 @@ class TestPMTilesCreateCLIFlags:
 
         assert result.exit_code == 0, result.output
         kwargs = mock_create.call_args.kwargs
-        assert kwargs["simplify_only_low_zooms"] is True
-        assert kwargs["no_simplification_of_shared_nodes"] is True
-        assert kwargs["no_tile_size_limit"] is True
-        assert kwargs["drop_densest_as_needed"] is True
+        assert kwargs["simplify_only_low_zooms"] is None
+        assert kwargs["no_simplification_of_shared_nodes"] is None
+        assert kwargs["no_tile_size_limit"] is None
+        assert kwargs["drop_densest_as_needed"] is None
         assert kwargs["maximum_tile_bytes"] is None
         assert kwargs["force"] is False
 

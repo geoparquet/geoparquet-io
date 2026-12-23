@@ -1424,6 +1424,7 @@ dependencies = [
     { name = "requests" },
     { name = "rich" },
     { name = "s3fs" },
+    { name = "tylertoo" },
     { name = "urllib3" },
 ]
 
@@ -1546,6 +1547,7 @@ requires-dist = [
     { name = "rich", specifier = ">=13.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "s3fs", specifier = ">=2023.9.0" },
+    { name = "tylertoo", specifier = ">=0.9.2,<0.10" },
     { name = "urllib3", specifier = ">=2.7.0" },
     { name = "vulture", marker = "extra == 'dev'", specifier = ">=2.14" },
     { name = "xenon", marker = "extra == 'dev'", specifier = ">=0.9.3" },
@@ -4937,6 +4939,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/57/a9/a2584b8313b89f94869ddb3c4074617a691de1812a614d2d50e32ca5a7a6/traitlets-5.15.1.tar.gz", hash = "sha256:7b1c07854fe25acb39e009bae49f11b79ff6cbb2f27999104e9110e7a6b53722", size = 163344, upload-time = "2026-06-03T12:26:06.181Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/96/8d/1080ee4c231f361b6ce4470d556c8c435b67c7e0753aaa641497ee92f88b/traitlets-5.15.1-py3-none-any.whl", hash = "sha256:770a53705f84b81ac107e83a1b3328ff2dae16094d8fc3cfc004e4b22dfd8e92", size = 85858, upload-time = "2026-06-03T12:26:04.395Z" },
+]
+
+[[package]]
+name = "tylertoo"
+version = "0.9.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c4/6f/85950c0c0b2e1b4ef75f8bd0491bbc01898df097aad18c707cf0dab24437/tylertoo-0.9.2.tar.gz", hash = "sha256:018574aa6f531eaf11a9516d05e12bd54e0d1d228ac1f891df46901a58a898f6", size = 3883808, upload-time = "2026-11-27T23:13:37.991Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bc/04/2540d106ae4281c2fcbc78f5ec3d37283e8204564511f03b5e861118230c/tylertoo-0.9.2-cp311-abi3-macosx_10_12_x86_64.whl", hash = "sha256:1f1873624bb58a86391af162e9844c22bf7253218690af4537b108633707e306", size = 16734003, upload-time = "2026-11-27T23:13:15.635Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/75/bc53914473110e9091d75ec56633bc9200081fe7ef7f50b41343a56a9df4/tylertoo-0.9.2-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:0fa4002a64193e2ee13aeef4a5c0f2a123d4eb121b43efa76fdfeb405013ef02", size = 14949734, upload-time = "2026-11-27T23:13:18.698Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/7b/13d8fac374efd199090ce2a3086289401415577be8b2139fbfadeb9ab355/tylertoo-0.9.2-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:9e61aa7b6b73f9612d6de3f5ff1230ebd59b2f32026ab7eca8b65561ba59ffce", size = 16179202, upload-time = "2026-11-27T23:13:22.05Z" },
+    { url = "https://files.pythonhosted.org/packages/de/9a/c0117040c6bd98a91b09c587df2e12a7d6e35b7c6888e299d5f19878bfd6/tylertoo-0.9.2-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:35d60b40d1deaf6721a754bde14570d7d975add3b97252be9f467a923f748f09", size = 17204021, upload-time = "2026-11-27T23:13:25.161Z" },
+    { url = "https://files.pythonhosted.org/packages/88/af/fe7230cb00d9eb4129bc26afe87b85d971721d57d1c14af8aae687627d6f/tylertoo-0.9.2-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:995818a2a74460ab2a24a6ecf262dccd6c2f2203503a7c13158ce4337a9d2796", size = 16336842, upload-time = "2026-11-27T23:13:28.447Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/24/ca3a08a8ccfbf31ce23e21407378cdaea8d8b3282dca12e453be6d79fed2/tylertoo-0.9.2-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:7838b0bb9d678e63611d69e166a9d799062bddf8593e190fc13613af13a03025", size = 17432795, upload-time = "2026-11-27T23:13:32.194Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/c8/61304424ef2b44ca3223717c820d81f8123f47ad06e6f26e5ce3aa8823e6/tylertoo-0.9.2-cp311-abi3-win_amd64.whl", hash = "sha256:e075b90f0add72ddad89445e2f26f7c7c63b4de2d38803b91bd42f907d888064", size = 17533947, upload-time = "2026-11-27T23:13:35.492Z" },
 ]
 
 [[package]]

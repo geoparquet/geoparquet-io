@@ -852,8 +852,10 @@ reports how many features were fixed.
 
 Repair is **on by default** across the pipeline (`convert`, `extract wfs`,
 `extract arcgis`, `extract bigquery`, `extract carto`, `extract geoparquet`,
-`convert geojson`, and `pmtiles create`). It prevents downstream failures such
-as tippecanoe `TopologyException` crashes during PMTiles generation.
+`convert geojson`, and `pmtiles create --backend tippecanoe`). It prevents
+downstream failures such as tippecanoe `TopologyException` crashes during PMTiles
+generation. By default `pmtiles create` leaves repair to its tylertoo tiler, which
+reports no count and cannot opt out.
 
 To preserve invalid geometry exactly (e.g. for round-tripping), opt out — gpio
 still counts and warns about the invalid features it left untouched.

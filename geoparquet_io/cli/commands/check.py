@@ -57,7 +57,7 @@ from geoparquet_io.core.check_verdict import (
     worst,
 )
 from geoparquet_io.core.duckdb_utils import is_interrupt
-from geoparquet_io.core.file_utils import is_same_file_path
+from geoparquet_io.core.file_utils import handle_output_overwrite, is_same_file_path
 from geoparquet_io.core.geo_metadata import BBOX_REWRITE_HINT
 from geoparquet_io.core.logging_config import configure_verbose
 from geoparquet_io.core.remote import is_remote_url
@@ -175,6 +175,8 @@ class MultiFileCheckRunner:
         self.not_judged = 0
         self.warnings = 0
         self.failed = 0
+        #: Archives ``--pmtiles`` could not make; the counts above are of the checks.
+        self.pmtiles_failed = 0
         self.issues: list[tuple[str, str, str]] = []  # (file, level, message)
         self.fixed: list[tuple[str, str | None]] = []  # (output path, backup path)
         self.fix_failures: list[tuple[str, str]] = []  # (file, error)
@@ -508,6 +510,8 @@ class MultiFileCheckRunner:
             summary_parts.append(click.style(f"{self.warnings} warnings", fg="yellow"))
         if self.failed:
             summary_parts.append(click.style(f"{self.failed} failed", fg="red"))
+        if self.pmtiles_failed:
+            summary_parts.append(click.style(f"{self.pmtiles_failed} PMTiles failed", fg="red"))
 
         summary = ", ".join(summary_parts) if summary_parts else "0 checked"
         click.echo(f"Summary: {summary} ({total} files checked)")
@@ -746,7 +750,7 @@ def _echo_spec_result(spec_result, spec_details: bool) -> None:
 @click.option(
     "--pmtiles",
     is_flag=True,
-    help="Generate PMTiles after fixing (requires tippecanoe)",
+    help="Generate PMTiles after fixing (bundled tylertoo tiler)",
 )
 @strict_option
 @check_partition_options
@@ -783,18 +787,6 @@ def check_all(
         # Check pmtiles requires --fix
         if pmtiles and not check.fix:
             raise click.UsageError("--pmtiles requires --fix to generate PMTiles from fixed files")
-
-        # Check tippecanoe availability once before processing files
-        if pmtiles:
-            from geoparquet_io.core.pmtiles import _check_tippecanoe
-
-            if not _check_tippecanoe():
-                raise click.ClickException(
-                    "--pmtiles requires tippecanoe.\n\n"
-                    "Install tippecanoe:\n"
-                    "  macOS:  brew install tippecanoe\n"
-                    "  Ubuntu: sudo apt install tippecanoe"
-                )
 
         # Process each file
         for file_path in runner.files:
@@ -918,13 +910,22 @@ def check_all(
                     output_pmtiles = str(Path(source_file).with_suffix(".pmtiles"))
 
                 try:
+                    # Refused here, so the message names this command's own switch.
+                    handle_output_overwrite(output_pmtiles, bool(check.overwrite))
                     create_pmtiles_from_geoparquet(
                         input_path=source_file,
                         output_path=output_pmtiles,
+                        force=bool(check.overwrite),
                         verbose=verbose,
                     )
                     click.echo(click.style(f"{PASS_GLYPH} Generated {output_pmtiles}", fg="green"))
+                except KeyboardInterrupt:
+                    runner._on_interrupt()
+                    raise
                 except Exception as e:
+                    runner._raise_if_interrupt(e)
+                    runner.verdicts[file_path] = Verdict.FAILURE
+                    runner.pmtiles_failed += 1
                     click.echo(
                         click.style(
                             f"{FAILURE_GLYPH} PMTiles failed for {file_path}: {error_text(e)}",

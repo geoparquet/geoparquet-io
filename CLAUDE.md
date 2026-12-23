@@ -146,7 +146,7 @@ geoparquet_io/
 | `parquet_footer.py` | Rewrite a Parquet file's footer key-value metadata without touching the data. |
 | `parquet_schema.py` | Walking the flat Parquet schema listing returned by ``get_schema_info()``. |
 | `parquet_writer.py` | The write facade: the decisions every gpio write shares, owned in one place. |
-| `pmtiles.py` | PMTiles generation using tippecanoe subprocess. |
+| `pmtiles.py` | PMTiles generation with tylertoo or the optional tippecanoe subprocess. |
 | `pmtiles_chunks.py` | Chunked tiling: split a large file into a centroid grid, tile each part, join. |
 | `pmtiles_pyramid.py` | PMTiles pyramid generation: banded multi-level archives via tile-join. |
 | `preview.py` | Preview which row groups a bbox-filtered read would touch, before reading. |

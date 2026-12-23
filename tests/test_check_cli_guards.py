@@ -93,7 +93,7 @@ class TestEmptyInputGuard:
 
 
 class TestPmtilesGuards:
-    """``--pmtiles`` needs ``--fix`` and it needs tippecanoe."""
+    """``--pmtiles`` needs ``--fix``; the default tiler is bundled."""
 
     def test_pmtiles_without_fix_is_a_usage_error(self, places_test_file):
         runner = CliRunner()
@@ -104,20 +104,19 @@ class TestPmtilesGuards:
         assert "--pmtiles requires --fix to generate PMTiles from fixed files" in result.output
         impl.assert_not_called()
 
-    def test_pmtiles_without_tippecanoe_is_refused(self, places_test_file):
+    def test_pmtiles_without_tippecanoe_starts_checks(self, places_test_file):
         runner = CliRunner()
         with (
             mock.patch.object(core_pmtiles, "_check_tippecanoe", return_value=False) as probe,
-            mock.patch.object(cli_check, "check_structure_impl") as impl,
+            mock.patch.object(
+                cli_check, "check_structure_impl", side_effect=RuntimeError("checked")
+            ) as impl,
         ):
             result = runner.invoke(cli, ["check", "all", places_test_file, "--pmtiles", "--fix"])
 
-        assert result.exit_code == 1, result.output
-        assert "--pmtiles requires tippecanoe." in result.output
-        assert "brew install tippecanoe" in result.output
-        probe.assert_called_once()
-        # Refused up front, before the first file is checked.
-        impl.assert_not_called()
+        assert "requires tippecanoe" not in result.output
+        probe.assert_not_called()
+        impl.assert_called_once()
 
 
 class TestMultiFileFixOutputValidation:
@@ -285,6 +284,33 @@ class TestPmtilesGeneration:
         # The file PMTiles were built from is itself a file gpio accepts.
         assert_places_output_is_sound(fixed, version="1.0", covering=False)
 
+    def test_an_existing_archive_needs_overwrite(self, places_test_file, tmp_path):
+        archive = tmp_path / "fixed.pmtiles"
+        archive.write_bytes(b"stale")
+        command = ["check", "all", places_test_file, "--fix", "--pmtiles", "--fix-output"]
+        command.append(str(tmp_path / "fixed.parquet"))
+
+        refused = CliRunner().invoke(cli, command)
+        assert refused.exit_code == 1, refused.output
+        assert "--overwrite" in refused.output and "--force" not in refused.output
+        assert archive.read_bytes() == b"stale"
+
+        replaced = CliRunner().invoke(cli, [*command, "--overwrite"])
+        assert replaced.exit_code == 0, replaced.output
+        assert archive.read_bytes().startswith(b"PMTiles")
+
+    @pytest.mark.parametrize("interrupt", [RuntimeError("Query interrupted"), KeyboardInterrupt()])
+    def test_an_interrupt_while_tiling_stops_the_run(self, places_test_file, tmp_path, interrupt):
+        fixed = str(tmp_path / "fixed.parquet")
+        with mock.patch.object(
+            core_pmtiles, "create_pmtiles_from_geoparquet", side_effect=interrupt
+        ):
+            result = CliRunner().invoke(
+                cli, ["check", "all", places_test_file, "--fix", "--fix-output", fixed, "--pmtiles"]
+            )
+        assert "Aborted!" in result.output and "PMTiles failed" not in result.output
+        assert "Fixed 1 file:" in result.output
+
     def test_pmtiles_failure_is_reported_without_aborting(self, places_test_file, tmp_path):
         fixed = tmp_path / "fixed.parquet"
 
@@ -312,8 +338,8 @@ class TestPmtilesGeneration:
                 ],
             )
 
-        # The failure is reported per file and the run still exits cleanly.
-        assert result.exit_code == 0, result.output
+        # The other files still run, and the exit code says an archive is missing.
+        assert result.exit_code == 1, result.output
         assert f"PMTiles failed for {places_test_file}: tippecanoe blew up" in result.output
         # The PMTiles step failed; the fixed parquet it was handed is still good.
         assert_places_output_is_sound(fixed, version="1.0", covering=False)
@@ -356,6 +382,14 @@ class TestMultiFileFixSummary:
             assert str(target) in result.output
             assert Path(f"{target}.bak").exists()
             assert_places_output_is_sound(target, version="1.1", covering=True)
+
+    def test_summary_counts_missing_archives(self, poorly_ordered_partition):
+        """Exit 1 after a summary of warnings alone would not say what failed."""
+        (poorly_ordered_partition / "p1.pmtiles").write_bytes(b"in the way")
+        command = ["check", "all", str(poorly_ordered_partition), "--all-files", "--fix"]
+        result = CliRunner().invoke(cli, [*command, "--pmtiles"])
+        assert result.exit_code == 1, result.output
+        assert "1 PMTiles failed (3 files checked)" in result.output
 
     def test_a_long_fix_list_is_not_truncated(self, capsys):
         """Unlike the issue list, the fix list names every file.

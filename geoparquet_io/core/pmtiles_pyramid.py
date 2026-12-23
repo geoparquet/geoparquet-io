@@ -350,6 +350,7 @@ def create_pmtiles_pyramid(
             create_pmtiles_from_geoparquet(
                 sources[band.level],
                 band_file,
+                backend="tippecanoe",
                 layer=_layer_name(layer_mode, info.scheme, band.level, stem),
                 min_zoom=min_zoom,
                 max_zoom=band_max,
@@ -371,6 +372,7 @@ def create_pmtiles_pyramid(
             create_pmtiles_from_geoparquet(
                 features_source,
                 features_file,
+                backend="tippecanoe",
                 layer=_feature_layer_name(layer_mode, stem),
                 min_zoom=feat_min,
                 max_zoom=None,

@@ -156,5 +156,7 @@ def test_pmtiles_from_invalid_geometry_does_not_crash(tmp_path):
     out = str(tmp_path / "out.pmtiles")
     # A fixed low max zoom: with -zg, tippecanoe 2.79 guesses a deep zoom for three tiny polygons
     # and takes minutes to tile them.
-    create_pmtiles_from_geoparquet(raw, out, force=True, min_zoom=0, max_zoom=4)
+    create_pmtiles_from_geoparquet(
+        raw, out, force=True, min_zoom=0, max_zoom=4, backend="tippecanoe"
+    )
     assert (tmp_path / "out.pmtiles").exists()
