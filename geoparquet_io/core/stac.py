@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""
-STAC Item and Collection generation for GeoParquet files.
-"""
+"""STAC Item and Collection generation for GeoParquet files."""
 
 import json
 import os

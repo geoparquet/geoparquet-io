@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Apply the fixes that ``gpio check --fix`` offers."""
 
 import contextlib
 import functools

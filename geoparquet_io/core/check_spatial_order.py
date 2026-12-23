@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-
+"""Check how well a file's rows and row groups are ordered in space."""
 
 from math import ceil, isfinite, sqrt
 from statistics import mean

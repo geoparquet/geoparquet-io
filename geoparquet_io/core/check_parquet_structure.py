@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-
+"""Check row groups, compression, and bbox columns."""
 
 from enum import Enum
 

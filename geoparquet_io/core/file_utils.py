@@ -1,6 +1,4 @@
-"""
-File path utilities for GeoParquet files.
-"""
+"""File path utilities for GeoParquet files."""
 
 import contextlib
 import fnmatch

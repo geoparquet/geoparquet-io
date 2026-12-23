@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Convert vector files and CSV to GeoParquet."""
 
 import codecs
 import gc

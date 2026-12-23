@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""
-STAC validation utilities.
-"""
+"""STAC validation utilities."""
 
 import json
 from pathlib import Path

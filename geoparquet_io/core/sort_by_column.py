@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Sort by column values."""
 
 from __future__ import annotations
 

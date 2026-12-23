@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Sort by position along a Hilbert curve."""
 
 from __future__ import annotations
 
