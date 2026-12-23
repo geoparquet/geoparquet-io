@@ -1,6 +1,6 @@
 # Limits for tests/test_suite_budget.py. They only go down; raising one needs a reason in the PR.
 [fast_suite]
-max_collected = 15240
+max_collected = 15292
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

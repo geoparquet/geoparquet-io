@@ -25,7 +25,6 @@ from tests.e2e.journey_support import (
     leaf_files,
     q,
     requires_gpio,
-    requires_tippecanoe,
     rows,
     run_gpio,
     run_pipeline,
@@ -213,7 +212,6 @@ def test_journey_05_reproject_crs_metadata(tmp_path):
     assert projected[3] == pytest.approx(7306052.75, abs=1.0)
 
 
-@requires_tippecanoe
 def test_journey_06_aggregate_overview_pyramid(tmp_path):
     """process aggregate h3 -> process overview -> pmtiles pyramid; header sanity."""
     cells = tmp_path / "cells.parquet"

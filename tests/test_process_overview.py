@@ -994,6 +994,14 @@ class TestOutputNaming:
         assert out.name == "by_region_country.parquet"
         assert out.parent == Path("/x")
 
+    def test_url_query_is_not_part_of_the_name(self):
+        """A signature is a secret, and an http URL's directory must not become ``/data``."""
+        plain, signed = "http://h/data/cells.parquet", "http://h/data/cells.parquet?sig=a/b.c"
+        assert overview_output_path(signed, "h3", 4) == overview_output_path(plain, "h3", 4)
+        assert Path(overview_output_path(plain, "h3", 4)) == Path("http://h/data/cells_r4.parquet")
+        # "?" is an ordinary character in a local name.
+        assert Path(overview_output_path("/x/a?b.parquet", "h3", 4)).name == "a?b_r4.parquet"
+
     def test_output_dir_override(self):
         out = Path(overview_output_path("/x/cells.parquet", "a5", 4, output_dir="/y"))
         assert out.name == "cells_r4.parquet"

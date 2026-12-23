@@ -25,13 +25,22 @@ temporary_directory_option = click.option(
 )
 
 
+backend_option = click.option(
+    "--backend",
+    type=click.Choice(["tylertoo", "tippecanoe"]),
+    default="tylertoo",
+    show_default=True,
+    help="Tiler: the bundled tylertoo, or tippecanoe from PATH for the previous output",
+)
+
+
 @click.group()
 @click.pass_context
 def pmtiles(ctx):
     """PMTiles generation commands.
 
-    Create uses the bundled tylertoo tiler by default.
-    The tippecanoe backend and pyramid require tippecanoe in PATH.
+    Both commands use the bundled tylertoo tiler by default.
+    Only the tippecanoe backend requires tippecanoe in PATH.
 
     Install tippecanoe:
       macOS:  brew install tippecanoe
@@ -44,13 +53,7 @@ def pmtiles(ctx):
 @click.argument("input_file", type=click.Path())
 @click.argument("output_file", type=click.Path())
 @click.argument("tylertoo_args", nargs=-1, type=click.UNPROCESSED)
-@click.option(
-    "--backend",
-    type=click.Choice(["tylertoo", "tippecanoe"]),
-    default="tylertoo",
-    show_default=True,
-    help="Tiler: the bundled tylertoo, or tippecanoe from PATH for the previous output",
-)
+@backend_option
 @click.option("--layer", "-l", help="Layer name in output (defaults to output filename)")
 @click.option("--min-zoom", type=int, help="Minimum zoom level")
 @click.option("--max-zoom", type=int, help="Maximum zoom (tylertoo: 14; tippecanoe: auto-detected)")
@@ -218,6 +221,7 @@ def pmtiles_create(
 @pmtiles.command(name="pyramid")
 @click.argument("input_parquet", type=click.Path())
 @click.argument("output_pmtiles", type=click.Path())
+@backend_option
 @click.option(
     "--levels",
     default=None,
@@ -281,7 +285,10 @@ def pmtiles_create(
     "--max-zoom",
     type=int,
     default=None,
-    help="Max zoom of the base aggregate band (auto-detected if not set).",
+    help=(
+        "Max zoom of the base aggregate band (tylertoo: from the cell size, or 10 for admin; "
+        "tippecanoe: auto-detected)."
+    ),
 )
 @click.option("--attribution", help="Custom attribution HTML for tiles")
 @overwrite_option(
@@ -293,12 +300,15 @@ def pmtiles_create(
 @write_memory_option(
     help="Memory limit for band planning and the overview rollups (e.g., '512MB', '2GB'). "
     "Default: 50% of the memory ceiling -- physical RAM, or the container or Slurm job "
-    "cap when lower. The tippecanoe runs are separate processes and are not bounded by it."
+    "cap when lower. The tiler is a separate process and is not bounded by it."
 )
 @verbose_option
+@click.pass_context
 def pmtiles_pyramid(
+    ctx,
     input_parquet,
     output_pmtiles,
+    backend,
     levels,
     max_tile_kb,
     bytes_per_cell,
@@ -317,13 +327,14 @@ def pmtiles_pyramid(
     """Create a multi-level PMTiles pyramid from an aggregate file.
 
     Detects the aggregate's scheme (a5/h3/admin) and base level, assigns each
-    level a zoom band that fits the tile budget, runs tippecanoe once per band,
-    and merges everything into one archive with tile-join. Existing overview
+    level a zoom band that fits the tile budget, and tiles every cell of each
+    level into one archive with the bundled tylertoo tiler. Existing overview
     siblings (from `gpio process overview`) are reused; missing levels are
     built automatically. Bands are recorded in the PMTiles metadata under
     `gpio:pyramid`.
 
-    Requires tippecanoe and tile-join (ships with tippecanoe) in PATH.
+    --backend tippecanoe keeps the previous output; it needs tippecanoe and
+    tile-join (which ships with it) in PATH.
 
     Examples:
 
@@ -341,24 +352,26 @@ def pmtiles_pyramid(
     from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
 
     try:
-        create_pmtiles_pyramid(
-            input_parquet,
-            output_pmtiles,
-            levels=levels,
-            bands=bands,
-            max_tile_kb=max_tile_kb,
-            bytes_per_cell=bytes_per_cell,
-            layer_mode=layer_mode,
-            include_features=include_features,
-            features_source=features_source,
-            features_min_zoom=features_min_zoom,
-            max_zoom=max_zoom,
-            attribution=attribution,
-            force=force,
-            verbose=verbose,
-            temporary_directory=temporary_directory,
-            memory_limit=write_memory,
-        )
+        with activate_remote(ctx):
+            create_pmtiles_pyramid(
+                input_parquet,
+                output_pmtiles,
+                backend=backend,
+                levels=levels,
+                bands=bands,
+                max_tile_kb=max_tile_kb,
+                bytes_per_cell=bytes_per_cell,
+                layer_mode=layer_mode,
+                include_features=include_features,
+                features_source=features_source,
+                features_min_zoom=features_min_zoom,
+                max_zoom=max_zoom,
+                attribution=attribution,
+                force=force,
+                verbose=verbose,
+                temporary_directory=temporary_directory,
+                memory_limit=write_memory,
+            )
         click.echo(click.style(f"✓ Created {output_pmtiles}", fg="green"))
     except GeoParquetError:
         raise  # the error boundary answers it (and logs the traceback for --verbose)

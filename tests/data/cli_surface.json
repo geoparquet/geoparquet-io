@@ -11654,6 +11654,22 @@
        "type": "text"
       },
       {
+       "default": "'tylertoo'",
+       "hidden": false,
+       "is_flag": false,
+       "metavar": null,
+       "multiple": false,
+       "name": "backend",
+       "nargs": 1,
+       "opts": [
+        "--backend"
+       ],
+       "param_type": "Option",
+       "required": false,
+       "secondary_opts": [],
+       "type": "choice[tylertoo|tippecanoe,case_sensitive=True]"
+      },
+      {
        "default": "None",
        "hidden": false,
        "is_flag": false,
