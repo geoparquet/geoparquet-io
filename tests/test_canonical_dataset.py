@@ -169,6 +169,7 @@ def test_parquet_geo_metadata(path):
     assert geo["primary_column"] == "geometry"
 
     column = geo["columns"]["geometry"]
+    assert list(column) == sorted(column)  # same order for carried and computed declarations
     assert column["encoding"] == "WKB"
     assert column["geometry_types"] == EXPECTED_GEOMETRY_TYPES[path.name]
     assert column["covering"]["bbox"] == {

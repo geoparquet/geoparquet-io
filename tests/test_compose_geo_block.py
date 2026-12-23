@@ -205,6 +205,11 @@ def test_a_declared_secondary_goes_through_the_steps_not_pasted_in():
     }
     info = {"secondary": ["geom2"], "metadata": {"geom2": declared}}
     block = _compose(_table(extra=GEOM2), version="1.1", geometry_info=info)
+    # The carried primary and newly declared secondary must not leak their
+    # different insertion histories into the serialized column entries.
+    assert list(block["columns"]) == ["geometry", "geom2"]
+    for entry in block["columns"].values():
+        assert list(entry) == sorted(entry)
     assert block["columns"]["geom2"] == {
         "encoding": "point",
         "edges": "spherical",
@@ -214,6 +219,14 @@ def test_a_declared_secondary_goes_through_the_steps_not_pasted_in():
     }
     v2 = _compose(_table(extra=GEOM2), version="2.0", geometry_info=info)
     assert v2["columns"]["geom2"]["edges"] == "vincenty"
+
+    # Low-level callers may supply Python mappings with non-string extension
+    # keys. Keep the previously accepted value; JSON itself stringifies the key.
+    declared[10] = "extension"
+    legacy = _compose(_table(extra=GEOM2), version="1.1", geometry_info=info)
+    entry = legacy["columns"]["geom2"]
+    assert entry[10] == "extension"
+    assert json.loads(json.dumps(entry))["10"] == "extension"
 
 
 def test_a_carried_secondary_entry_wins_over_what_geometry_info_declares():
