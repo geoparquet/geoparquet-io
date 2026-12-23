@@ -634,3 +634,27 @@ def test_staging_callers_keep_profile_scope_through_publication(monkeypatch):
                     for call in ast.walk(node)
                 ), f"{node.name}: repair staging must own final upload"
     assert not missing, missing
+
+
+def test_aws_keys_seen_by_httpfs_do_not_outlive_the_test(monkeypatch):
+    """httpfs copies AWS_* into the shared database at LOAD. The isolator clears the copy."""
+    from tests.conftest import _isolate_shared_database
+
+    duckdb_utils._reset_shared_database_for_tests()
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "leaked")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "leaked")
+    monkeypatch.setenv("AWS_REGION", "eu-west-9")
+    with _isolate_shared_database():
+        duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True).close()
+
+    con = duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True)
+    try:
+        settings = fetch_one(
+            con.execute(
+                "SELECT current_setting('s3_access_key_id'), "
+                "current_setting('s3_secret_access_key'), current_setting('s3_region')"
+            )
+        )
+    finally:
+        con.close()
+    assert settings == (None, None, None)
