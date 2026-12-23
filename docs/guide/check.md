@@ -42,9 +42,10 @@ Runs all validation checks:
 summary. `--pmtiles` requires `--fix` and uses the bundled tylertoo backend:
 it writes a PMTiles archive
 next to each file it fixed, with the same name and a `.pmtiles` extension. A
-file that needed no fix, or whose fix failed, gets no archive. If an archive
-cannot be made, the run exits 1. The file stays fixed, so a second
-`check --fix --pmtiles` skips it: use `gpio pmtiles create` to try again.
+file that needed no fix, or whose fix failed, gets no archive. An archive
+that exists is replaced only with `--overwrite`. If an archive cannot be made,
+the run exits 1. The fixed file is kept: run `gpio pmtiles create` on it to try
+again, since a second `check --fix --pmtiles` skips a file already fixed in place.
 
 ## Exit Codes
 

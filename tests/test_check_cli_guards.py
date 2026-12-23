@@ -305,6 +305,33 @@ class TestPmtilesGeneration:
         # The file PMTiles were built from is itself a file gpio accepts.
         assert_places_output_is_sound(fixed, version="1.0", covering=False)
 
+    def test_an_existing_archive_needs_overwrite(self, places_test_file, tmp_path):
+        archive = tmp_path / "fixed.pmtiles"
+        archive.write_bytes(b"stale")
+        command = ["check", "all", places_test_file, "--fix", "--pmtiles", "--fix-output"]
+        command.append(str(tmp_path / "fixed.parquet"))
+
+        refused = CliRunner().invoke(cli, command)
+        assert refused.exit_code == 1, refused.output
+        assert "--overwrite" in refused.output and "--force" not in refused.output
+        assert archive.read_bytes() == b"stale"
+
+        replaced = CliRunner().invoke(cli, [*command, "--overwrite"])
+        assert replaced.exit_code == 0, replaced.output
+        assert archive.read_bytes().startswith(b"PMTiles")
+
+    def test_an_interrupt_while_tiling_stops_the_run(self, places_test_file, tmp_path):
+        fixed = str(tmp_path / "fixed.parquet")
+        with mock.patch.object(
+            core_pmtiles,
+            "create_pmtiles_from_geoparquet",
+            side_effect=RuntimeError("Query interrupted"),
+        ):
+            result = CliRunner().invoke(
+                cli, ["check", "all", places_test_file, "--fix", "--fix-output", fixed, "--pmtiles"]
+            )
+        assert "Aborted!" in result.output and "PMTiles failed" not in result.output
+
     def test_pmtiles_failure_is_reported_without_aborting(self, places_test_file, tmp_path):
         fixed = tmp_path / "fixed.parquet"
 

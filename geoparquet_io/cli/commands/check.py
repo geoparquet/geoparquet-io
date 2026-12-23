@@ -71,7 +71,7 @@ from geoparquet_io.core.check_verdict import (
     worst,
 )
 from geoparquet_io.core.duckdb_utils import is_interrupt
-from geoparquet_io.core.file_utils import is_same_file_path
+from geoparquet_io.core.file_utils import handle_output_overwrite, is_same_file_path
 from geoparquet_io.core.geo_metadata import BBOX_REWRITE_HINT
 from geoparquet_io.core.logging_config import configure_verbose
 from geoparquet_io.core.remote import is_remote_url
@@ -1007,13 +1007,17 @@ def check_all(
                     output_pmtiles = str(Path(source_file).with_suffix(".pmtiles"))
 
                 try:
+                    # Refused here, so the message names this command's own switch.
+                    handle_output_overwrite(output_pmtiles, bool(check.overwrite))
                     create_pmtiles_from_geoparquet(
                         input_path=source_file,
                         output_path=output_pmtiles,
+                        force=bool(check.overwrite),
                         verbose=verbose,
                     )
                     click.echo(click.style(f"{PASS_GLYPH} Generated {output_pmtiles}", fg="green"))
                 except Exception as e:
+                    runner._raise_if_interrupt(e)
                     runner.verdicts[file_path] = Verdict.FAILURE
                     click.echo(
                         click.style(
