@@ -1,0 +1,70 @@
+// Dependency update policy. .github/workflows/renovate.yml runs Renovate with it.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    ":semanticCommits",
+    ":disableDependencyDashboard",
+  ],
+  enabledManagers: ["github-actions", "pep621"],
+  // The plugins are separate packages with their own lockfiles.
+  ignorePaths: ["plugins/**"],
+
+  labels: ["dependencies"],
+  semanticCommitScope: "deps",
+  // The workflow runs daily so that security fixes open promptly. Routine
+  // updates open on Mondays.
+  schedule: ["* * * * 1"],
+  // Compromised releases are usually yanked within days of publication.
+  minimumReleaseAge: "7 days",
+  // Move uv.lock and leave the floors in pyproject.toml alone: the floors are
+  // what users of the package have to satisfy.
+  rangeStrategy: "update-lockfile",
+
+  // Fixes for advisories against direct dependencies skip the schedule and the
+  // release age. security-audit.yml covers transitive ones.
+  osvVulnerabilityAlerts: true,
+
+  // The changelog takes one line per squashed pull request.
+  automergeStrategy: "squash",
+
+  packageRules: [
+    {
+      matchManagers: ["github-actions"],
+      semanticCommitType: "ci",
+    },
+    {
+      matchManagers: ["pep621"],
+      semanticCommitType: "build",
+    },
+    {
+      matchManagers: ["pep621"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "python dependencies",
+    },
+    {
+      // Majors wait for a person. GitHub holds the rest until the required
+      // checks pass.
+      matchUpdateTypes: ["minor", "patch", "pin", "digest"],
+      automerge: true,
+    },
+    {
+      // The supported Python range is a release decision.
+      matchDepTypes: ["requires-python"],
+      enabled: false,
+    },
+    {
+      // So is the Python version that a workflow runs on.
+      matchManagers: ["github-actions"],
+      matchDepNames: ["python"],
+      enabled: false,
+    },
+    {
+      // DuckDB 2.0 cannot run S2 until its geography extension is published.
+      // Remove this with the <1.6 cap in pyproject.toml (#1346).
+      matchPackageNames: ["duckdb"],
+      allowedVersions: "<1.6",
+    },
+  ],
+}

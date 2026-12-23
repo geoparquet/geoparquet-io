@@ -237,7 +237,9 @@ The repository also maintains itself where it can:
 
 - The **daily security audit** opens an automated fix PR when a dependency
   vulnerability has a clean upgrade path.
-- **Dependabot PRs auto-merge** once all required checks pass.
+- **Renovate** opens dependency updates every Monday. Minor and patch updates
+  auto-merge once all required checks pass, and major updates wait for a review.
+  The policy is in `.github/renovate.json5`.
 
 Bot-opened PRs go through the exact same required checks as human ones.
 That's the deal across the board: nothing merges without the checks, and

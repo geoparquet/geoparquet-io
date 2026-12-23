@@ -1,0 +1,42 @@
+# Open dependency update pull requests. The policy is in .github/renovate.json5.
+#
+# RENOVATE_TOKEN is needed because GitHub starts no workflow for a pull request
+# opened with GITHUB_TOKEN, and because GITHUB_TOKEN cannot edit workflow files.
+# scripts/apply_branch_protection.sh lists the permissions the token needs.
+name: Renovate
+
+on:
+  schedule:
+    - cron: '17 5 * * *'  # Daily at 05:17 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: >-
+          "none" writes as usual. "lookup" lists the updates. "full" also logs
+          the branches and pull requests it would open.
+        type: choice
+        options: [none, lookup, full]
+        default: none
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    # Forks inherit the schedule but not the token.
+    if: github.repository == 'geoparquet/geoparquet-io'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: renovatebot/github-action@ebcbb513d07ead4d9c0c2139064301db05e84a3e # v46.3.15
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+          renovate-version: 44.164.7
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_ONBOARDING: 'false'
+          RENOVATE_DRY_RUN: ${{ inputs.dry_run != 'none' && inputs.dry_run || '' }}

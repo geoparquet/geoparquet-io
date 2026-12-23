@@ -202,11 +202,12 @@ def classify(title: str, author: str) -> str:
         return "Breaking"
 
     kind, scope = match["type"], (match["scope"] or "")
-    # A bot's bump is a dependency update whichever type it wears: dependabot
-    # opens them as build(deps) here and as plain "ci:" for action versions.
+    # A bot's bump is a dependency update whichever type it wears.
+    # Renovate runs on a person's token, so its action bumps are recognised by
+    # the ci(deps) scope instead.
     if author.endswith("[bot]") and (kind == "build" or kind == "ci"):
         return "Dependencies"
-    if kind == "build" and scope.startswith("deps"):
+    if kind in ("build", "ci") and scope.startswith("deps"):
         return "Dependencies"
     return TYPE_SECTIONS.get(kind, "Internal")
 

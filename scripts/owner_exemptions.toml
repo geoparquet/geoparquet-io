@@ -430,10 +430,10 @@ reason = "permanent: the same keyword-argument list forwarded to one callee (API
 block = "api.ops:from_bigquery|api.table:Table.from_bigquery"
 reason = "permanent: the same keyword-argument list forwarded to one callee (API/CLI facade or write-funnel call), not a second implementation"
 [[G3.pylint]]
-block = "api.table:Table.contour|core.process.raster.contour:contour_file"
+block = "api.ops:contour|api.table:Table.contour|core.process.raster.contour:contour_file"
 reason = "permanent: the same keyword-argument list forwarded to one callee (API/CLI facade or write-funnel call), not a second implementation"
 [[G3.pylint]]
-block = "api.table:Table.from_bigquery|cli.commands.extract:extract_bigquery_cmd"
+block = "api.ops:from_bigquery|api.table:Table.from_bigquery|cli.commands.extract:extract_bigquery_cmd"
 reason = "permanent: the same keyword-argument list forwarded to one callee (API/CLI facade or write-funnel call), not a second implementation"
 [[G3.pylint]]
 block = "api.table:extract_arcgis|core.arcgis:convert_arcgis_to_geoparquet"
