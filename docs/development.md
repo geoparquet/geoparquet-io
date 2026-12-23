@@ -94,7 +94,7 @@ CI runs four test tiers:
   Windows after merge to main, and on macOS too nightly; opt in on a PR by
   adding the `run-slow-tests` label. This tier
   also carries the `meta` lane: repo-tooling checks (codespell, commitizen,
-  doc-sync, mypy, validate-claude-md, security tool availability) that shell
+  mypy, validate-claude-md, security tool availability) that shell
   out to subprocesses. Most re-check something the lint job already runs via
   pre-commit, so `uv run pytest -m meta` is mainly for when you skip
   pre-commit — except commitizen (a `commit-msg`-stage hook, which
@@ -114,19 +114,9 @@ Coverage gates (both enforced in CI):
   are covered *by fast tests*. New code ships with tests that run on every PR,
   not only in the post-merge slow suite.
 
-<!-- BEGIN GENERATED: test-markers -->
 ### Test Markers
 
-| Marker | Description |
-|--------|-------------|
-| `@pytest.mark.fresh_duckdb` | requires an independent database to inspect connection initialization or extension state |
-| `@pytest.mark.slow` | marks tests as slow (deselect with '-m "not slow"') |
-| `@pytest.mark.network` | marks tests requiring network access (deselect with '-m "not network"') |
-| `@pytest.mark.integration` | marks end-to-end integration tests; runs in the fast suite unless also marked slow/network (see tests/e2e/test_integration_lane.py) |
-| `@pytest.mark.corpus` | tests against the official geoparquet-testing corpus (requires git submodule) |
-| `@pytest.mark.meta` | repo tooling checks, excluded from the fast suite |
-| `@pytest.mark.docs_example` | a fenced example block executed out of docs/guide/*.md |
-<!-- END GENERATED: test-markers -->
+`uv run pytest --markers` lists them. They are defined in `pyproject.toml`.
 
 ### Documentation examples are tests
 

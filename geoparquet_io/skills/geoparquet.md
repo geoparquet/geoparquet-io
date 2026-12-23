@@ -3,8 +3,6 @@ name: GeoParquet
 description: Convert spatial data (GeoJSON, Shapefile, etc.) to optimized GeoParquet using the gpio CLI. Analyzes files, recommends settings, and publishes to cloud storage.
 ---
 
-<!-- freshness: last-verified: 2026-09-09, maps-to: geoparquet_io/cli/main.py, geoparquet_io/cli/commands/ -->
-
 # GeoParquet Skill
 
 You are helping a user work with spatial data and publish optimized GeoParquet files. You have access to the `gpio` CLI tool (geoparquet-io) for all GeoParquet operations.
@@ -24,60 +22,26 @@ Be proactive - analyze the data and make recommendations rather than waiting to 
 
 ## Available Commands
 
-<!-- BEGIN GENERATED: skill-commands -->
 ### Command Reference
 
-| Command | Subcommands | Description |
-|---------|-------------|-------------|
-| `gpio add` | a5, admin-divisions, bbox, bbox-metadata, geometry-metrics, h3, kdtree, quadkey, s2, stac-metadata | Commands for enhancing GeoParquet files in various ways. |
-| `gpio benchmark` | compare, explain, report, suite | Benchmark GeoParquet performance. Commands for measuring... |
-| `gpio check` | all, bbox, compression, optimization, row-group, spatial, spec, stac | Check GeoParquet files for best practices. By default, runs... |
-| `gpio convert` | csv, flatgeobuf, geojson, geopackage, geoparquet, iceberg, reproject, shapefile | Convert between formats and coordinate systems.... |
-| `gpio extract` | arcgis, bigquery, carto, geoparquet, wfs | Extract data from files and services to GeoParquet. By... |
-| `gpio inspect` | head, layers, meta, stats, summary, tail | Inspect GeoParquet files and show metadata, previews, or... |
-| `gpio partition` | a5, admin, h3, kdtree, quadkey, s2, string | Commands for partitioning GeoParquet files. |
-| `gpio pmtiles` | create, pyramid | PMTiles generation commands. Create uses the bundled... |
-| `gpio process` | aggregate, contour, overview, polygonize, simplify | Transform or reduce GeoParquet data (aggregate, overview,... |
-| `gpio publish` | stac, upload | Commands for publishing GeoParquet data (STAC metadata,... |
-| `gpio skills` |  | List and access LLM skills for gpio. Skills are markdown... |
-| `gpio sort` | column, hilbert, quadkey, str | Commands for sorting GeoParquet files. |
-<!-- END GENERATED: skill-commands -->
+{{ commands }}
 
 ---
 
-<!-- BEGIN GENERATED: inspect-commands -->
 ### Inspection Commands
 
 ```bash
-gpio inspect head <file>  # Show first N rows of data (default: 10).
-gpio inspect layers <file>  # List layers in multi-layer formats (GeoP
-gpio inspect meta <file>  # Show comprehensive metadata (Parquet, Ge
-gpio inspect stats <file>  # Show column statistics (nulls, min/max,
-gpio inspect summary <file>  # Show quick metadata summary (default).
-gpio inspect tail <file>  # Show last N rows of data (default: 10).
+{{ inspect-commands }}
 ```
-<!-- END GENERATED: inspect-commands -->
 
-<!-- BEGIN GENERATED: check-commands -->
 ### Validation Commands
 
 ```bash
-# Run all checks
-gpio check all <file>
-
-# Individual checks
-gpio check bbox <file>
-gpio check compression <file>
-gpio check optimization <file>
-gpio check row-group <file>
-gpio check spatial <file>
-gpio check spec <file>
-gpio check stac <file>
+{{ check-commands }}
 
 # Auto-fix issues
 gpio check all <file> --fix --fix-output <fixed_file>
 ```
-<!-- END GENERATED: check-commands -->
 
 Every `check` subcommand exits `1` when a check fails or could not run, and `0`
 when it only warns; add `--strict` to exit `1` on warnings too (a CI gate). A
@@ -198,18 +162,11 @@ gpio publish upload <local_dir> s3://bucket/path/ --recursive
 
 ---
 
-<!-- freshness: last-verified: 2026-09-11, maps-to: geoparquet_io/cli/decorators.py -->
-<!-- BEGIN GENERATED: compression-options -->
 ### Compression Options
 
 Most write commands accept these options:
 
-| Option | Values | Default |
-|--------|--------|---------|
-| `--compression` | zstd, snappy, gzip, lz4, brotli, uncompressed | zstd |
-| `--compression-level` | 1-22 (for zstd) | 15 |
-| `--row-group-size` | Number of rows per group | 49,152 |
-<!-- END GENERATED: compression-options -->
+{{ write-options }}
 
 **Recommendations:**
 - `zstd` (default): Best balance of compression ratio and speed

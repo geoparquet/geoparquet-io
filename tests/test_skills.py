@@ -4,7 +4,7 @@ import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
-from geoparquet_io.skills import get_skill_content, get_skill_path, list_skills
+from geoparquet_io.skills import get_skill_content, list_skills
 
 
 class TestSkillsPackage:
@@ -20,29 +20,33 @@ class TestSkillsPackage:
         skills = list_skills()
         assert skills == sorted(skills)
 
-    def test_get_skill_path_returns_existing_file(self):
-        """get_skill_path() should return path to existing .md file."""
-        path = get_skill_path("geoparquet")
-        assert path.exists()
-        assert path.suffix == ".md"
-        assert path.name == "geoparquet.md"
-
-    def test_get_skill_path_raises_for_unknown(self):
-        """get_skill_path() should raise FileNotFoundError for unknown skill."""
-        with pytest.raises(FileNotFoundError, match="not found"):
-            get_skill_path("nonexistent-skill")
-
-    def test_get_skill_content_returns_markdown(self):
-        """get_skill_content() should return markdown with expected sections."""
-        content = get_skill_content("geoparquet")
-        assert "# GeoParquet" in content or "gpio" in content.lower()
-        # Should have some CLI examples
-        assert "gpio" in content
-
     def test_get_skill_content_raises_for_unknown(self):
         """get_skill_content() should raise for unknown skill."""
         with pytest.raises(FileNotFoundError, match="not found"):
             get_skill_content("nonexistent-skill")
+
+    def test_every_command_is_in_the_skill(self):
+        """The command table lists each command and subcommand of the installed CLI."""
+        rows = {
+            row.split("|")[1].strip(): row
+            for row in get_skill_content().splitlines()
+            if row.startswith("| `gpio ")
+        }
+        assert set(rows) == {f"`gpio {name}`" for name in cli.commands}
+        for name, command in cli.commands.items():
+            for subcommand in getattr(command, "commands", ()):
+                assert subcommand in rows[f"`gpio {name}`"]
+
+    def test_examples_and_options_come_from_the_cli(self):
+        """Each inspect and check subcommand has a line, and no placeholder is left."""
+        content = get_skill_content()
+        for group in ("inspect", "check"):
+            for subcommand in cli.commands[group].commands:
+                assert f"gpio {group} {subcommand} <file>" in content
+        params = cli.commands["convert"].commands["geoparquet"].params
+        compression = next(param for param in params if param.name == "compression")
+        assert f"| `--compression` | {compression.help} |" in content
+        assert "{{" not in content
 
 
 class TestSkillsCLI:
@@ -89,8 +93,7 @@ class TestSkillsCLI:
         # Verify file was created
         copied_file = tmp_path / "geoparquet.md"
         assert copied_file.exists()
-        content = copied_file.read_text()
-        assert "gpio" in content
+        assert copied_file.read_text(encoding="utf-8") == get_skill_content()
 
     def test_skills_copy_to_nonexistent_dir_fails(self, runner, tmp_path):
         """gpio skills --copy to nonexistent dir should fail."""

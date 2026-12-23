@@ -44,18 +44,14 @@ jobs:
       # CI runs the same hooks contributors run locally.
       - name: Run pre-commit hooks (commit stage)
         env:
-          # doc-sync mutates files (the --check step below covers it); sync-dependencies
-          # runs `uv sync` against the staged diff, which is meaningless in CI.
-          SKIP: doc-sync,sync-dependencies
+          # sync-dependencies runs `uv sync` against the staged diff, which is meaningless in CI.
+          SKIP: sync-dependencies
         run: uv run pre-commit run --all-files --show-diff-on-failure
 
       - name: Run pre-commit hooks (pre-push stage)
         run: >-
           uv run pre-commit run --all-files --hook-stage pre-push
           --show-diff-on-failure
-
-      - name: Check generated doc sections are current
-        run: uv run python scripts/doc_sync.py --check
 
   security:
     runs-on: ubuntu-latest

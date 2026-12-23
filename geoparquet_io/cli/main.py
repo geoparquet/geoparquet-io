@@ -147,10 +147,10 @@ def skills(show: bool, copy_to: str | None, name: str):
       # Paste skill content into a conversation
       gpio skills --show | pbcopy
 
-      # Or reference the installed file
-      gpio skills  # Shows file path
+      # Or save a file for your LLM to read
+      gpio skills --copy .
     """
-    from geoparquet_io.skills import get_skill_content, get_skill_path, list_skills
+    from geoparquet_io.skills import get_skill_content, list_skills
 
     try:
         if show:
@@ -159,24 +159,20 @@ def skills(show: bool, copy_to: str | None, name: str):
         elif copy_to:
             # Copy skill to directory
             from pathlib import Path
-            from shutil import copy2
 
             dest_dir = Path(copy_to)
             if not dest_dir.is_dir():
                 raise click.ClickException(f"Not a directory: {copy_to}")
 
-            src = get_skill_path(name)
             dest = dest_dir / f"{name}.md"
-            copy2(src, dest)
+            dest.write_text(get_skill_content(name), encoding="utf-8")
             click.echo(f"Copied skill to: {dest}")
         else:
             # List available skills
             available = list_skills()
             click.echo("Available gpio skills:\n")
             for skill_name in available:
-                skill_path = get_skill_path(skill_name)
                 click.echo(f"  {skill_name}")
-                click.echo(f"    Path: {skill_path}")
             click.echo("\nUsage:")
             click.echo("  gpio skills --show       # Print to stdout")
             click.echo("  gpio skills --copy .     # Copy to current directory")
