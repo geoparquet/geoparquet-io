@@ -60,6 +60,7 @@ from geoparquet_io.core.geo_metadata import (
     prune_geo_metadata_to_columns,
     with_geo_block,
 )
+from geoparquet_io.core.geojson_datetimes import DATE_AS_STRING
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.geometry_repair import repair_arrow_table_geometry
 from geoparquet_io.core.http_retry import (
@@ -1206,6 +1207,7 @@ def _build_schema_from_layer_info(layer_info: ArcGISLayerInfo) -> pa.Schema:
         "esriFieldTypeDouble": pa.float64(),
         "esriFieldTypeString": pa.string(),
         "esriFieldTypeDate": pa.timestamp("ms"),
+        "esriFieldTypeTimestampOffset": pa.timestamp("ms", tz="UTC"),
         "esriFieldTypeDateOnly": pa.date32(),
         "esriFieldTypeTimeOnly": pa.time32("ms"),
         "esriFieldTypeOID": pa.int64(),
@@ -1273,7 +1275,9 @@ def _exclude_columns(table: pa.Table, exclude_list: list[str] | None) -> pa.Tabl
     return table.select(keep)
 
 
-def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Table:
+def _json_doc_to_table(
+    doc: dict, exclude: str, suffix: str, con=None, *, dates_as_strings: bool = False
+) -> pa.Table:
     """Write a JSON document to a temp file and convert it via DuckDB ST_Read.
 
     Shared mechanics for the GeoJSON and EsriJSON page converters.
@@ -1285,6 +1289,7 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
         suffix: Temp file suffix (controls GDAL driver detection)
         con: Optional DuckDB connection to reuse across pages; a fresh one is
             created and closed when omitted.
+        dates_as_strings: Preserve GeoJSON timestamps for the layer schema cast.
 
     Returns:
         PyArrow Table with WKB geometry column
@@ -1298,11 +1303,12 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
         with open(temp_file, "w") as f:
             json.dump(doc, f)
 
+        options = f", open_options := ['{DATE_AS_STRING}']" if dates_as_strings else ""
         query = f"""
             SELECT
                 {as_wkb_sql("geom")} as {quote_identifier(BUILT_GEOMETRY_COLUMN)},
                 * EXCLUDE ({exclude})
-            FROM ST_Read({sql_path(temp_file)})
+            FROM ST_Read({sql_path(temp_file)}{options})
         """
 
         # Allow arbitrarily large/complex single features through GDAL's parser
@@ -1316,7 +1322,9 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
         unlink_released_file(temp_file)
 
 
-def _geojson_page_to_table(features: list[dict], con=None) -> pa.Table | None:
+def _geojson_page_to_table(
+    features: list[dict], con=None, *, dates_as_strings: bool = False
+) -> pa.Table | None:
     """
     Convert a page of GeoJSON features to PyArrow Table with WKB geometry.
 
@@ -1327,6 +1335,7 @@ def _geojson_page_to_table(features: list[dict], con=None) -> pa.Table | None:
     Args:
         features: List of GeoJSON feature dicts (typically one page)
         con: Optional DuckDB connection to reuse
+        dates_as_strings: Preserve the original ISO offsets for Arrow.
 
     Returns:
         PyArrow Table with WKB geometry column, or None if no features
@@ -1340,6 +1349,7 @@ def _geojson_page_to_table(features: list[dict], con=None) -> pa.Table | None:
         exclude="geom, OGC_FID",
         suffix=".geojson",
         con=con,
+        dates_as_strings=dates_as_strings,
     )
 
 
@@ -1431,6 +1441,10 @@ def _stream_features_to_parquet(
     # Build fixed schema from layer metadata upfront to prevent type mismatches
     # between batches (issue #290)
     target_schema = _target_schema(layer_info, out_fields)
+    # GDAL can discard a uniform UTC offset on a GeoJSON page (#1152). Let
+    # Arrow apply the original ISO offset when casting to TimestampOffset
+    # (#805). EsriJSON already returns these values as strings.
+    has_offset = any(pa.types.is_timestamp(t) and t.tz for t in target_schema.types)
 
     debug(f"Built schema from layer metadata: {len(target_schema)} fields")
 
@@ -1478,7 +1492,7 @@ def _stream_features_to_parquet(
             if output_wkid is not None:
                 page_table = _esrijson_page_to_table(page, con=con)
             else:
-                page_table = _geojson_page_to_table(features, con=con)
+                page_table = _geojson_page_to_table(features, con=con, dates_as_strings=has_offset)
             if page_table is None:
                 continue
 

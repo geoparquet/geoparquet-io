@@ -1094,6 +1094,11 @@ Other limitations:
 
 Extract data directly from ArcGIS REST Feature Services to GeoParquet. Features are downloaded with server-side filtering; CLI outputs default to ZSTD compression, bbox metadata, and Hilbert spatial ordering, while Python defaults are described below under Output Optimization.
 
+`esriFieldTypeTimestampOffset` fields are stored as UTC timestamps with millisecond
+precision. For example, `2003-01-25T14:35:00.927-08:00` becomes
+`2003-01-25T22:35:00.927Z`. The instant is preserved; the original per-row
+offset is not stored separately.
+
 ### Basic Usage
 
 === "CLI"
