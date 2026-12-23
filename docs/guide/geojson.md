@@ -350,11 +350,13 @@ A fine-grained aggregate (say A5 resolution 10 over billions of buildings) rende
 
 Levels come from [`gpio process overview`](process-overview.md) — existing `_r*` siblings are reused, missing ones are built automatically — and each level is pinned to the zoom band where its worst tile fits `--max-tile-kb` (default 500 KB). The bundled tylertoo tiler writes all bands in one run, and they are recorded in the archive metadata under `gpio:pyramid`.
 
-Aggregate bands have no tile-size cap and no thinning, so every cell large enough to draw at a zoom is in its tiles; a cell smaller than one step of the tile's 4096-unit grid is not. The features band is tiled as `gpio pmtiles create` does it, with thinning and size caps.
+Aggregate bands have no tile-size cap and no thinning, so every cell large enough to draw at a zoom is in its tiles; a cell smaller than one step of the tile's 4096-unit grid is not. The features band has size caps, and is thinned as in `gpio pmtiles create` unless it holds only points.
 
-Without `--max-zoom`, the base band ends at zoom 14, and so does the features band. **Coarse cells do not need that much: a wide area at zoom 14 takes many tiles**, so set `--max-zoom` to the last zoom where the cells still look sharp. Map clients keep drawing the last zoom's tiles beyond it.
+Without `--max-zoom`, the last aggregate band ends at a zoom that suits its cells: level + 4 for H3 (level 6 ends at zoom 10), the level itself for A5, and 10 for admin areas, or the zoom the band starts at if that is higher. Map clients keep drawing the last zoom's tiles beyond it, and cells stay sharp there. **Admin borders soften when a map is zoomed in much further, so a street-level map may need a higher `--max-zoom`.** The features band always ends at zoom 14, or at `--features-min-zoom` if that is higher.
 
-`--backend tippecanoe` keeps the previous output: one tippecanoe run per band, merged with `tile-join` (ships with tippecanoe), and a top zoom that tippecanoe guesses. Differences of the default tiler: a `centroid` column (`--out-geometry both`) is not written as a property, and with `--layer-mode single` the output name must not contain `:`, `=` or a backslash.
+In the features band, a file of only points (or multipoints) keeps every point from the band's first zoom, up to the 500 KiB tile cap; gpio warns when the cap drops some. **Small polygons such as buildings are thinned heavily near the zoom where the band starts**: of 60,000 building-sized boxes, a band starting at zoom 7 shows 215 there, 16,273 at zoom 10 and all of them from zoom 11. Start the band at a higher zoom if you need them all.
+
+`--backend tippecanoe` keeps the previous output: one tippecanoe run per band, merged with `tile-join` (ships with tippecanoe), and a top zoom that tippecanoe guesses. Differences of the default tiler: a `centroid` column (`--out-geometry both`) is not written as a property, a timestamp with time zone is written only when its zone is named exactly `UTC` (gpio warns about the others, `Etc/UTC` included), and with `--layer-mode single` the output name must not contain `:`, `=` or a backslash.
 
 === "CLI"
 
@@ -386,7 +388,7 @@ Without `--max-zoom`, the base band ends at zoom 14, and so does the features ba
     ```python
     from geoparquet_io.api import ops
 
-    ops.create_pmtiles_pyramid('cells.parquet', 'cells.pmtiles', max_zoom=10)
+    ops.create_pmtiles_pyramid('cells.parquet', 'cells.pmtiles')
 
     ops.create_pmtiles_pyramid(
         'cells.parquet',

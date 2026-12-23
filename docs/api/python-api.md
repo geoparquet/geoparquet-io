@@ -1894,12 +1894,12 @@ for mappings, staging and output differences, and
 
 Build a zoom-banded PMTiles pyramid from an aggregate table. Takes the options of
 `ops.create_pmtiles_pyramid`. Read from the aggregate file, it reuses that file's
-overview siblings; missing levels are built in the run's scratch. tylertoo ends the
-base band at zoom 14 unless `max_zoom` is given; `backend="tippecanoe"` keeps the
+overview siblings; missing levels are built in the run's scratch. tylertoo picks
+the base band's top zoom from the cell size unless `max_zoom` is given; `backend="tippecanoe"` keeps the
 previous output and needs tippecanoe and tile-join.
 
 ```python
-gpio.read('cells.parquet').create_pmtiles_pyramid('cells.pmtiles', max_zoom=10)
+gpio.read('cells.parquet').create_pmtiles_pyramid('cells.pmtiles')
 ```
 
 ## Converting Other Formats

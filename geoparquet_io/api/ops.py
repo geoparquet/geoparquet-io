@@ -3128,8 +3128,9 @@ def create_pmtiles_pyramid(
         features_source: GeoParquet source for the features band
         features_min_zoom: First zoom of the features band (default: base
             band max zoom + 1)
-        max_zoom: Max zoom of the base aggregate band (tylertoo: 14 unless a
-            features band sets it; tippecanoe: auto-detected)
+        max_zoom: Max zoom of the base aggregate band. Default with tylertoo, unless
+            a features band sets it: the last level + 4 for h3, the last level for
+            a5, 10 for admin; tippecanoe auto-detects
         attribution: Attribution HTML for the tiles
         force: Overwrite the output archive if it exists
         verbose: Enable verbose output

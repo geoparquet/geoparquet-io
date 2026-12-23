@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 
@@ -9,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 import shapely
 from click.testing import CliRunner
-from pmtiles.reader import MemorySource, Reader
+from pmtiles.reader import MemorySource, Reader, all_tiles
 from pyproj import CRS, Transformer
 
 from geoparquet_io.api import ops
@@ -18,6 +19,8 @@ from geoparquet_io.core import pmtiles
 from geoparquet_io.core import pmtiles_pyramid as pyramid
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 from geoparquet_io.core.process.overview import create_overviews
+from geoparquet_io.core.process.overview.detect import AggregateInfo
+from geoparquet_io.core.process.overview.levels import Band
 from tests.test_pmtiles_pyramid import fake_country_cache  # noqa: F401 - pytest fixture
 from tests.test_pmtiles_tylertoo import decoded, metadata, write_geo
 
@@ -124,7 +127,7 @@ def test_bands_layers_and_cells_without_tippecanoe(
         assert set(rows["name"]) == {"west", "paris"} and set(rows["layer"]) == {raw}
 
 
-@pytest.mark.parametrize(("start", "end"), [(1, 14), (15, 15)])
+@pytest.mark.parametrize(("start", "end"), [(1, 10), (12, 12)])
 def test_top_zoom_without_max_zoom(tmp_path, start, end):
     source = write_regions(tmp_path / "small.parquet", radius=0.001)
     output = tmp_path / "out.pmtiles"
@@ -132,6 +135,27 @@ def test_top_zoom_without_max_zoom(tmp_path, start, end):
     assert bands(output)[-1] == ("region", "aggregate", start, end)
     assert Reader(MemorySource(output.read_bytes())).header()["max_zoom"] == end
     assert cells(output, tmp_path, end) == set(REGIONS)
+
+
+@pytest.mark.parametrize(
+    ("scheme", "level", "start", "end"),
+    [("h3", 4, 0, 8), ("h3", 2, 9, 9), ("a5", 4, 0, 4), ("a5", 16, 1, 16)],
+)
+def test_top_zoom_follows_the_last_cell_level(
+    tmp_path, monkeypatch, caplog, scheme, level, start, end
+):
+    source = write_regions(tmp_path / "cells.parquet", radius=0.01)
+    # The rule reads the plan alone, so a grid extension is not needed. The input is
+    # one level finer than the last band, as with --bands.
+    info = AggregateInfo(scheme, level + 1, "admin_code", "polygon", [], [])
+    monkeypatch.setattr(
+        pyramid, "_detect_and_plan", lambda *_, **__: (info, [Band(level, start, None)])
+    )
+    monkeypatch.setattr(pyramid, "_resolve_band_sources", lambda *_: {level: str(source)})
+    output = tmp_path / "out.pmtiles"
+    ops.create_pmtiles_pyramid(source, output)
+    assert bands(output) == [(level, "aggregate", start, end)]
+    assert Reader(MemorySource(output.read_bytes())).header()["max_zoom"] == end
 
 
 def test_features_starting_above_the_default_top_zoom(regions, features, tmp_path):
@@ -168,13 +192,46 @@ def test_cells_are_uncapped_and_features_are_capped(tmp_path):
     result = CliRunner().invoke(
         cli,
         ["pmtiles", "pyramid", str(source), str(output), "--bands", "region:0", "--max-zoom=5"]
-        + ["--include-features", "--features-source", str(points), "--features-min-zoom=15"],
+        + ["--include-features", "--features-source", str(points), "--features-min-zoom=15"]
+        + ["--attribution", "me"],
     )
     assert result.exit_code == 0, result.output
+    assert metadata(output)["attribution"] == "me"
     assert "dropped by the size valve" in result.output
+    # tylertoo repeats this one, and its sort advice is about caps a band does not have.
+    assert result.output.count("no band covers z6-14") == 1
+    assert "not sorted by location" not in result.output
     for zoom in (0, 5):
         assert len(cells(output, tmp_path, zoom)) == count
     assert len(set(decoded(output, tmp_path, 15)["name0"])) < count
+    tiles = all_tiles(MemorySource(output.read_bytes()))
+    assert max(len(tile) for (zoom, _, _), tile in tiles if zoom == 15) <= 500 * 1024
+
+
+@pytest.mark.parametrize("kind", ["points", "multipoints", "polygons", "mixed"])
+def test_only_point_features_are_kept_from_the_first_zoom(regions, tmp_path, kind):
+    count = 2000
+    near = shapely.points([[2 + (i % 50) / 500, 48 + (i // 50) / 500] for i in range(count)])
+    shapes = {
+        "points": near,
+        "multipoints": [
+            shapely.multipoints([point]) if i else point for i, point in enumerate(near)
+        ],
+        "polygons": shapely.buffer(near, 0.02),
+        "mixed": [shapely.buffer(point, 0.02) if i else point for i, point in enumerate(near)],
+    }[kind]
+    source = write_geo(tmp_path / "f.parquet", shapes, {"id": list(range(count))})
+    output, alone = tmp_path / "out.pmtiles", tmp_path / "alone.pmtiles"
+    ops.create_pmtiles_pyramid(
+        regions, output, include_features=True, features_source=source, **STATED
+    )
+    ops.create_pmtiles(source, alone, min_zoom=3, max_zoom=14)
+    for zoom in (3, 8):
+        kept, default = (decoded(path, tmp_path, zoom)["id"] for path in (output, alone))
+        if kind in ("points", "multipoints"):
+            assert set(kept) == set(range(count)) and len(set(default)) < count
+        else:
+            assert sorted(kept) == sorted(default)
 
 
 def test_features_absent_from_low_zooms_are_accepted(regions, tmp_path):
@@ -203,9 +260,8 @@ def test_a_failed_step_keeps_the_previous_archive(regions, tmp_path, monkeypatch
         monkeypatch.setattr(pyramid, "_merge_pyramid_metadata", fail)
     else:
         options["max_zoom"] = 0
-    with pytest.raises(
-        (OSError, RuntimeError), match="No space left|^tylertoo pyramid .*old.pmtiles failed"
-    ):
+    failed = f"No space left|^tylertoo pyramid {re.escape(str(output))} failed"
+    with pytest.raises((OSError, RuntimeError), match=failed):
         ops.create_pmtiles_pyramid(
             regions, output, force=True, temporary_directory=tmp_path, **options
         )
@@ -254,10 +310,13 @@ def test_projected_aggregate_is_planned_and_tiled_in_lonlat(tmp_path):
 @pytest.mark.parametrize("crs", [None, "default"])
 @pytest.mark.parametrize("which", ["aggregate", "features"])
 def test_coordinates_outside_lonlat_are_refused(regions, features, tmp_path, crs, which):
-    bad = write_regions(tmp_path / "bad.parquet", lambda x, y: (x * 1000, y * 1000), 9, crs)
+    # A key=value directory is staged, and the message must still name the user's file.
+    folder = tmp_path / "key=value"
+    folder.mkdir()
+    bad = write_regions(folder / "bad.parquet", lambda x, y: (x * 1000, y * 1000), 9, crs)
     output = tmp_path / "out.pmtiles"
     source, raw = (bad, features) if which == "aggregate" else (regions, bad)
-    with pytest.raises(GeoParquetError, match=r"extent of .*bad\.parquet.*--src-crs"):
+    with pytest.raises(GeoParquetError, match=rf"extent of .*{re.escape(str(bad))}.*--src-crs"):
         ops.create_pmtiles_pyramid(
             source, output, include_features=True, features_source=raw, **STATED
         )
@@ -314,6 +373,7 @@ def test_equals_signs_in_paths(regions, tmp_path, caplog):
     # tylertoo reads staged copies, but its messages name the files the user has.
     for path in (source, overview):
         assert f"tiling {path} " in caplog.text
+    assert "Extracted 3 rows" in caplog.text and "Extracted 2 rows" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -391,8 +451,9 @@ def test_sort_advice_is_hidden_but_other_warnings_are_not(monkeypatch):
     monkeypatch.setattr(pyramid, "warn", shown.append)
     advice = "WARN the input is not sorted by location: `gpio sort hilbert '/tmp/x.parquet'`"
     pyramid._warn_about_bands(advice)
-    pyramid._warn_about_bands(f"{advice}\nWARN no band covers z3-4")
-    assert shown == ["WARN no band covers z3-4"]
+    gap = "WARN  tylertoo] no band covers z3-4"
+    pyramid._warn_about_bands(f"{advice}\n[00:01Z {gap}\n[00:02Z {gap}\n[00:02Z WARN  t] other")
+    assert shown == [f"[00:01Z {gap}\n[00:02Z WARN  t] other"]
 
 
 @pytest.mark.parametrize("how", ["flag", "env", "api", "query"])
@@ -412,7 +473,7 @@ def test_remote_inputs(regions, features, tmp_path, monkeypatch, how):
             monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://{endpoint}")
         base, query = "s3://bucket", ""
         if how == "query":
-            base, query = f"http://{endpoint}/bucket", "?token=kept"
+            base, query = f"http://{endpoint}/bucket", "?token=kept&sig=SECRET"
         aggregate, raw = (f"{base}/{path.name}{query}" for path in (regions, features))
         if how == "api":
             ops.create_pmtiles_pyramid(
@@ -424,6 +485,7 @@ def test_remote_inputs(regions, features, tmp_path, monkeypatch, how):
             command += ["--bands", STATED["bands"], "--include-features", "--features-source", raw]
             result = CliRunner().invoke(cli, command)
             assert result.exit_code == 0, result.output
+            assert "SECRET" not in result.output
         assert seen and all(path.endswith(query) for _, path in seen)
     assert cells(output, tmp_path, 0) == COUNTRIES
     assert cells(output, tmp_path, 2) == set(REGIONS)

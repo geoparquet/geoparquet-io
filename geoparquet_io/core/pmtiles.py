@@ -790,7 +790,7 @@ def _run_tylertoo(
     if not Path(building).exists():
         raise RuntimeError(
             f"tylertoo exited without writing {output_path}. Native options that only "
-            "print, such as --help, belong to `python -m tylertoo`."
+            f"print, such as --help, belong to `python -m tylertoo {arguments[0]}`."
         )
 
 

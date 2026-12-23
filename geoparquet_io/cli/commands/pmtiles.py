@@ -295,7 +295,10 @@ def pmtiles_create(
     "--max-zoom",
     type=int,
     default=None,
-    help="Max zoom of the base aggregate band (tylertoo: 14; tippecanoe: auto-detected).",
+    help=(
+        "Max zoom of the base aggregate band (tylertoo: from the cell size, or 10 for admin; "
+        "tippecanoe: auto-detected)."
+    ),
 )
 @click.option("--attribution", help="Custom attribution HTML for tiles")
 @overwrite_option(

@@ -242,11 +242,13 @@
 # backend was otherwise untested on a pull request. It decodes real archives:
 # CRS order for --bbox/--where, size caps, hive keys, S3 settings, refusals and
 # staging. The rest runs the shared guards on both backends.
-# +37 (`gpio pmtiles pyramid` builds with tylertoo): 36 in
+# +47 (`gpio pmtiles pyramid` builds with tylertoo): 44 in
 # tests/test_pmtiles_pyramid_tylertoo.py, which read real pyramids back (layer
-# modes, zooms, cells per zoom, caps, remote inputs, refusals, failed steps) and
-# take seconds in all, plus the missing-geometry refusal on the second backend.
-max_collected = 15281
+# modes, zooms, cells per zoom, caps, point features, remote inputs, refusals,
+# failed steps) and take seconds in all. The others: the missing-geometry refusal
+# on the second backend, a metadata rewrite of an archive with leaf directories,
+# and an overview name that must not hold a URL's signature.
+max_collected = 15291
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",

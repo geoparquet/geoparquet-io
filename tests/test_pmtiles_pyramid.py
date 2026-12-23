@@ -1,6 +1,7 @@
 """Tests for `gpio pmtiles pyramid` (banded multi-level PMTiles archives)."""
 
 import logging
+import random
 import shutil
 import sys
 
@@ -618,8 +619,9 @@ class TestRunTileJoin:
 
 
 class TestMergePyramidMetadata:
-    def test_roundtrip_preserves_tiles_and_merges_key(self, tmp_path):
-        from pmtiles.reader import MemorySource, Reader
+    @pytest.mark.parametrize("extra_tiles", [0, 20_000])
+    def test_roundtrip_preserves_tiles_and_merges_key(self, tmp_path, extra_tiles):
+        from pmtiles.reader import MemorySource, Reader, all_tiles
         from pmtiles.tile import Compression, TileType, zxy_to_tileid
         from pmtiles.writer import Writer
 
@@ -636,7 +638,11 @@ class TestMergePyramidMetadata:
             writer = Writer(f)
             writer.write_tile(zxy_to_tileid(0, 0, 0), b"tile-z0")
             writer.write_tile(zxy_to_tileid(1, 0, 0), b"tile-z1")
+            sizes = random.Random(0)
+            for i in range(extra_tiles):  # enough uneven ones need leaf directories
+                writer.write_tile(zxy_to_tileid(10, 0, 0) + 2 * i, b"x" * sizes.randrange(1, 250))
             writer.finalize(header, {"name": "orig", "vector_layers": []})
+        before = archive.read_bytes()
 
         pyramid = {"scheme": "a5", "bands": [{"level": 5, "minzoom": 0, "maxzoom": 3}]}
         _merge_pyramid_metadata(str(archive), pyramid)
@@ -649,8 +655,11 @@ class TestMergePyramidMetadata:
         assert metadata["name"] == "orig"  # existing metadata preserved
         assert reader.get(0, 0, 0) == b"tile-z0"
         assert reader.get(1, 0, 0) == b"tile-z1"
-        assert reader.header()["min_zoom"] == 0
-        assert reader.header()["max_zoom"] == 1
+        old, new = Reader(MemorySource(before)).header(), reader.header()
+        assert (new["leaf_directory_length"] > 0) == (extra_tiles > 0)
+        moved = {"metadata_length", "leaf_directory_offset", "tile_data_offset"}
+        assert {k for k in old if old[k] != new[k]} == moved
+        assert dict(all_tiles(MemorySource(before))) == dict(all_tiles(reader.get_bytes))
         # No temp file strays behind.
         assert [p.name for p in tmp_path.iterdir()] == ["t.pmtiles"]
 
@@ -687,20 +696,15 @@ class TestMergePyramidMetadata:
 
         assert [p.name for p in tmp_path.iterdir()] == ["t.pmtiles"]
 
-    def test_failed_rewrite_cleans_up_temp_file(self, tmp_path, monkeypatch):
-        from pmtiles.writer import Writer
-
+    def test_failed_rewrite_cleans_up_temp_file(self, tmp_path):
         from geoparquet_io.core.pmtiles_pyramid import _merge_pyramid_metadata
 
         archive = tmp_path / "t.pmtiles"
         self._write_minimal_archive(archive)
-        original = archive.read_bytes()
-
-        def boom(*args, **kwargs):
-            raise OSError("No space left on device")
-
-        monkeypatch.setattr(Writer, "write_tile", boom)
-        with pytest.raises(OSError, match="No space left"):
+        # Cut in the tile data, so the rewrite has started when it fails.
+        original = archive.read_bytes()[:-1]
+        archive.write_bytes(original)
+        with pytest.raises(EOFError, match="t.pmtiles"):
             _merge_pyramid_metadata(str(archive), {"scheme": "a5", "bands": []})
 
         # The original is untouched and no temp file is stranded.

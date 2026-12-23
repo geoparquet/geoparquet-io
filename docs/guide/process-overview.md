@@ -106,8 +106,8 @@ probe with an explicit plan of `level:minzoom` pairs:
     ```
 
 Each entry says which zoom a level starts at; ends follow from the next entry
-and the last band runs to `--max-zoom` (default 14, or its own start if that is
-higher), so the bands always cover every zoom. The
+and the last band runs to `--max-zoom` ([default](geojson.md#pmtiles-pyramids):
+from the size of its cells), so the bands always cover every zoom. The
 first must start at z0, zooms must strictly increase, a level may appear only
 once, and grid levels must get finer as the zoom rises. A plan written from the
 detailed end (`8:11,7:10,...,2:0`) is refused with the coarsest-first spelling

@@ -228,7 +228,9 @@ def test_pyramid_refuses_before_building_overviews(tmp_path, monkeypatch, nonpla
     pq.write_table(
         _table(edges="spherical" if nonplanar_source == "aggregate" else "planar"), source
     )
-    pq.write_table(_table(), features)
+    pq.write_table(
+        _table(edges="spherical" if nonplanar_source == "features" else "planar"), features
+    )
     plan = Mock()
     monkeypatch.setattr("geoparquet_io.core.pmtiles_pyramid._check_tippecanoe", lambda: True)
     monkeypatch.setattr("geoparquet_io.core.pmtiles_pyramid._check_tile_join", lambda: True)

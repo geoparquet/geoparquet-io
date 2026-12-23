@@ -8,6 +8,8 @@ are recorded under a ``gpio:pyramid`` key in the archive's metadata JSON.
 
 from __future__ import annotations
 
+import gzip
+import json
 import os
 from contextlib import suppress
 from pathlib import Path
@@ -21,8 +23,12 @@ from geoparquet_io.core.file_utils import (
     scratch_dir,
     sweep_orphaned_staging_dirs,
 )
+from geoparquet_io.core.geo_metadata import geometry_types_of
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
-from geoparquet_io.core.geometry_detection import GeometryColumnNotFoundError
+from geoparquet_io.core.geometry_detection import (
+    GeometryColumnNotFoundError,
+    resolve_geometry_column,
+)
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import configure_verbose, debug, success, warn
 from geoparquet_io.core.pmtiles import (
@@ -59,8 +65,8 @@ from geoparquet_io.core.tile_join import (
 )
 
 VALID_LAYER_MODES = ("single", "grouped", "per-level")
-# Top zoom when none is given: `pmtiles create`'s, as tylertoo does not guess one.
-_TYLERTOO_MAX_ZOOM = 14
+# Top zoom of the features band, as in `pmtiles create`.
+_FEATURES_MAX_ZOOM = 14
 
 
 def _layer_name(layer_mode: str, scheme: str, level: int | str, stem: str) -> str:
@@ -121,39 +127,49 @@ def _resolve_feature_zooms(
 def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
     """Rewrite the archive with ``gpio:pyramid`` merged into its metadata JSON.
 
-    Full read/write round-trip via the pmtiles package (tile data is copied
-    verbatim; the writer recomputes header offsets and zoom bounds).
+    Only the header and the metadata change; the directories and tiles are copied
+    as they are, so that a large archive is neither held in memory nor rebuilt.
 
-    The archive is read fully into memory first so that no handle on either
-    file remains open when the staged archive is published. In particular, pmtiles'
-    ``MmapSource`` must NOT be used here: it wraps the file in an ``mmap``
-    that lives on inside the reader's ``get_bytes`` closure with no way to
-    close it, and on Windows an open memory map keeps the file locked (even
-    after the file object itself is closed), failing the replace with
-    WinError 5/32.
+    pmtiles' ``MmapSource`` must NOT be used here: its map cannot be closed, and
+    on Windows an open one keeps the staged archive from being published.
     """
-    from pmtiles.reader import MemorySource, Reader, all_tiles
-    from pmtiles.tile import zxy_to_tileid
-    from pmtiles.writer import Writer
-
-    with open(pmtiles_path, "rb") as source_file:
-        archive_bytes = source_file.read()
-    # No handles on the original archive remain past this point.
-
-    source = MemorySource(archive_bytes)
-    reader = Reader(source)
-    header = reader.header()
-    metadata = reader.metadata()
-    metadata["gpio:pyramid"] = pyramid
+    from pmtiles.reader import Reader
+    from pmtiles.tile import Compression, serialize_header
 
     # Staged beside the archive (same filesystem, private directory) and
     # published over it by the owner, which keeps the archive's mode.
-    with atomic_write(pmtiles_path, suffix=Path(pmtiles_path).suffix) as staged:
-        with open(staged, "wb") as tmp:
-            writer = Writer(tmp)
-            for zxy, data in all_tiles(source):
-                writer.write_tile(zxy_to_tileid(*zxy), data)
-            writer.finalize(header, metadata)
+    with (
+        atomic_write(pmtiles_path, suffix=Path(pmtiles_path).suffix) as staged,
+        open(pmtiles_path, "rb") as source,
+        open(staged, "wb") as target,
+    ):
+
+        def read(offset: int, length: int) -> bytes:
+            source.seek(offset)
+            return source.read(length)
+
+        reader = Reader(read)
+        header = reader.header()
+        metadata = json.dumps({**reader.metadata(), "gpio:pyramid": pyramid}).encode()
+        if header["internal_compression"] == Compression.GZIP:
+            metadata = gzip.compress(metadata, mtime=0)
+        root = read(header["root_offset"], header["root_length"])
+        moved = header.copy()
+        moved["root_offset"] = 127
+        moved["metadata_length"] = len(metadata)
+        moved["metadata_offset"] = 127 + len(root)
+        moved["leaf_directory_offset"] = moved["metadata_offset"] + len(metadata)
+        moved["tile_data_offset"] = moved["leaf_directory_offset"] + header["leaf_directory_length"]
+        target.write(serialize_header(moved) + root + metadata)
+        for section in ("leaf_directory", "tile_data"):
+            source.seek(header[f"{section}_offset"])
+            left = header[f"{section}_length"]
+            while left:
+                chunk = source.read(min(left, 1 << 20))
+                if not chunk:
+                    raise EOFError(f"{pmtiles_path} is cut short")
+                target.write(chunk)
+                left -= len(chunk)
 
 
 def _sibling_is_current(sibling: str, input_path: str, dropped_columns: tuple[str, ...]) -> bool:
@@ -241,15 +257,24 @@ def _band_source(
     return source if is_remote_url(source) else os.path.abspath(source), names
 
 
+def _holds_only_points(path: str) -> bool:
+    types = {name.split()[0] for name in geometry_types_of(path, resolve_geometry_column(path))}
+    return bool(types) and types <= {"Point", "MultiPoint"}
+
+
 def _warn_about_bands(text: str) -> None:
-    """Show tylertoo's warnings, minus its advice to sort the cells.
+    """Show each of tylertoo's warnings once, minus its advice to sort the cells.
 
     That one is about tiles over a size cap, which a band does not have, and it
     names overview files that are gone once the run ends.
     """
-    lines = [line for line in text.splitlines() if "not sorted by location" not in line]
+    lines: dict[str, str] = {}
+    for line in text.splitlines():
+        if "not sorted by location" not in line:
+            # Repeats differ in their "[<time> WARN <module>]" prefix.
+            lines.setdefault(line.partition("] ")[2] or line, line)
     if lines:
-        warn("\n".join(lines))
+        warn("\n".join(lines.values()))
 
 
 def _pyramid_metadata(
@@ -372,8 +397,9 @@ def create_pmtiles_pyramid(
         features_min_zoom: First zoom of the features band (default: base band
             max zoom + 1).
         max_zoom: Max zoom of the base aggregate band. When omitted and no
-            features band is requested, tylertoo uses 14 (or the band's min zoom
-            if higher) and tippecanoe guesses.
+            features band is requested, tylertoo uses the last level + 4 for h3,
+            the last level for a5 and 10 for admin (or the band's min zoom if
+            higher), and tippecanoe guesses.
         attribution: Attribution HTML for the tiles.
         force: Overwrite the output archive if it exists.
         verbose: Enable verbose output.
@@ -400,7 +426,10 @@ def create_pmtiles_pyramid(
     if backend not in ("tylertoo", "tippecanoe"):
         raise InvalidParameterError("backend", "Choose tylertoo or tippecanoe")
     configure_verbose(verbose)
-    _validate_path(input_path)
+    # Signed URL queries are argv data, never shell commands.
+    for path in (input_path, features_source):
+        if path and (backend == "tippecanoe" or not is_remote_url(path)):
+            _validate_path(path)
     _validate_path(output_path)
     if layer_mode not in VALID_LAYER_MODES:
         raise InvalidParameterError(
@@ -426,8 +455,6 @@ def create_pmtiles_pyramid(
     # a full scan of the input: parsing needs nothing from the file.
     stated_bands = parse_bands(bands) if bands is not None else None
     scratch = resolve_scratch_directory(temporary_directory)
-    if features_source:
-        _validate_path(features_source)
     stem = Path(output_path).stem
     if (
         backend == "tylertoo"
@@ -481,9 +508,17 @@ def create_pmtiles_pyramid(
         )
         if backend == "tylertoo":
             if base_max is None:
-                base_max = max(_TYLERTOO_MAX_ZOOM, plan[-1].minzoom)
+                last = plan[-1]
+                # Each zoom halves a tile and each a5 level a cell, so a5 level N at zoom N is
+                # about 1/5 of a tile wide: sharp when overzoomed. An h3 level shrinks cells
+                # faster but starts from larger ones, and +4 suits it up to about r9. An admin
+                # area has no cell size.
+                top = 10
+                if info.scheme != ADMIN_SCHEME:
+                    top = int(last.level) + (4 if info.scheme == "h3" else 0)
+                base_max = max(top, last.minzoom)
             if feat_min is not None:
-                feat_max = max(_TYLERTOO_MAX_ZOOM, feat_min)
+                feat_max = max(_FEATURES_MAX_ZOOM, feat_min)
         sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
         band_specs: list[str] = []
         band_files: list[str] = []
@@ -528,6 +563,8 @@ def create_pmtiles_pyramid(
             features_file = os.path.join(tmpdir, "band_features.pmtiles")
             layer = _feature_layer_name(layer_mode, stem)
             debug(f"Tiling raw features from zoom {feat_min}")
+            # tylertoo's thinning hides nearly all points at the band's first zooms.
+            keep_all = backend == "tylertoo" and _holds_only_points(features_source)
             create_pmtiles_from_geoparquet(
                 features_source,
                 features_file,
@@ -536,8 +573,10 @@ def create_pmtiles_pyramid(
                 min_zoom=feat_min,
                 max_zoom=feat_max,
                 # Real feature data can be arbitrarily dense: keep the tiler's
-                # size cap so it has a limit to enforce.
+                # size cap so it has a limit to enforce. --verbatim lifts it unless stated.
                 no_tile_size_limit=False,
+                tylertoo_args=["--verbatim"] if keep_all else None,
+                maximum_tile_bytes=500 * 1024 if keep_all else None,
                 drop_densest_as_needed=True if backend == "tippecanoe" else None,
                 attribution=attribution,
                 force=True,

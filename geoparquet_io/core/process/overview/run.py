@@ -62,6 +62,7 @@ from geoparquet_io.core.process.overview.rollup import (
     validate_level,
     with_input_bbox,
 )
+from geoparquet_io.core.remote import is_http_url
 from geoparquet_io.core.write_funnels import write_aggregate_table
 
 
@@ -71,9 +72,9 @@ def overview_output_path(
     """Sibling path for one overview level.
 
     Grid: ``cells.parquet`` -> ``cells_r7.parquet``. Admin: ``by_region.parquet``
-    -> ``by_region_country.parquet``.
+    -> ``by_region_country.parquet``. An http(s) URL's query is not part of the name.
     """
-    path = Path(input_parquet)
+    path = Path(input_parquet.partition("?")[0] if is_http_url(input_parquet) else input_parquet)
     directory = Path(output_dir) if output_dir else path.parent
     suffix = path.suffix or ".parquet"
     if scheme == ADMIN_SCHEME:
