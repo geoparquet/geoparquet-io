@@ -489,6 +489,15 @@ def test_hive_keys_become_properties(points, tmp_path):
         ops.create_pmtiles(source, output, max_zoom=0, force=True)
         assert set(decoded(output, tmp_path, 0)["region"]) == {"west"}
 
+    leaf.write_bytes(FIELDS_5070.read_bytes())
+    for src_crs in (None, "EPSG:5070"):
+        # A native value that merely equals the input path is not an output.
+        native = ["--name", str(tmp_path / "data")]
+        ops.create_pmtiles(
+            tmp_path / "data", output, src_crs=src_crs, max_zoom=8, force=True, tylertoo_args=native
+        )
+        assert set(decoded(output, tmp_path, 8)["region"]) == {"west"}
+
 
 def test_modules_in_the_working_directory_are_not_run(points, tmp_path, monkeypatch):
     from geoparquet_io.core import pmtiles
@@ -521,7 +530,7 @@ def test_output_that_is_an_input_is_refused(points, backend, directory):
     assert points.read_bytes() == before
 
 
-@pytest.mark.parametrize("args", [["--keep-overview", "{}"], ["--save-plan={}"]])
+@pytest.mark.parametrize("args", [["--keep-overview", "{}"], ["--save-plan={}", "--name=x"]])
 def test_native_output_that_is_the_input_is_refused(points, tmp_path, args):
     before = points.read_bytes()
     native = [arg.format(points) for arg in args]
@@ -610,7 +619,9 @@ def test_cut_sql_snippet_hides_a_signed_url_tail():
 
     snippet = "LINE 1: ...=SIGSECRET&token=TOK&sv=2020&sig=SASSECRET') WHERE (nosuch>1)"
     assert redact_credentials(snippet) == "LINE 1: ...[redacted]') WHERE (nosuch>1)"
-    assert "SECRET" not in redact_credentials("LINE 1: ...SASSECRET') WHERE (nosuch>1)")
+    assert "SECRET" not in redact_credentials(
+        "LINE 1: ...o''brien.parquet?sig=SASSECRET') WHERE (nosuch>1)"
+    )
 
 
 def test_extra_positional_with_tippecanoe_is_named(points, tmp_path):

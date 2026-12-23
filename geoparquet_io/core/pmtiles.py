@@ -177,6 +177,9 @@ def _build_gpio_commands(
                 extract += [flag, value]
     order = [extract, reproject] if filter_first else [reproject, extract]
     stages = [stage for stage in order if stage]
+    if stages[:1] == [reproject] and is_partition_path(input_path):
+        # Reproject cannot open a directory; extract can, and keeps its hive keys.
+        stages.insert(0, ["extract", "geoparquet", "-"])
 
     if parquet_output is None:
         convert = ["convert", "geojson", "-", "--precision", str(precision)]
@@ -611,6 +614,19 @@ def _refuse_tileless_archive(input_path: str, archive: str, output_path: str) ->
     )
 
 
+# tylertoo's native options that write a file.
+_NATIVE_OUTPUTS = ("--keep-overview", "--report", "--save-plan")
+
+
+def _native_outputs(tylertoo_args: list[str]) -> Iterator[str]:
+    """The files the user's native options write, in ``--opt value`` or ``--opt=value`` form."""
+    remaining = iter(tylertoo_args)
+    for arg in remaining:
+        flag, joined, value = arg.partition("=")
+        if flag in _NATIVE_OUTPUTS:
+            yield value if joined else next(remaining, "")
+
+
 def _refuse_writing_over_input(input_path: str, targets: Iterable[str]) -> None:
     """Refuse a run that would replace a file it reads, whatever spelling names it."""
     sources = [input_path]
@@ -912,9 +928,7 @@ def create_pmtiles_from_geoparquet(
     # tippecanoe probe, so a bad option is not reported as a missing binary.
     cols = split_column_list(include_cols, "--include-cols")
     scratch = resolve_scratch_directory(temporary_directory)
-    _refuse_writing_over_input(
-        input_path, [output_path, *(arg.split("=", 1)[-1] for arg in tylertoo_args or [])]
-    )
+    _refuse_writing_over_input(input_path, [output_path, *_native_outputs(tylertoo_args or [])])
     # tippecanoe (or tile-join, for --chunks) replaces the archive itself on
     # --force; refused here, before any tiling work, when the flag is absent.
     handle_output_overwrite(output_path, force, flag="--force")
