@@ -39,10 +39,15 @@ Runs all validation checks:
 - Spec validation
 
 `--spec-details` prints the full spec validation report instead of its
-summary. `--pmtiles` requires `--fix` and
-[tippecanoe](https://github.com/felt/tippecanoe): it writes a PMTiles archive
-next to each file it fixed, with the same name and a `.pmtiles` extension. A
-file that needed no fix, or whose fix failed, gets no archive.
+summary. `--pmtiles` requires `--fix` and uses the bundled tylertoo backend:
+it writes a PMTiles archive
+next to each file it fixed, with the same name and a `.pmtiles` extension. That
+includes a fixed file that still fails a check. A file that needed no fix, or
+that could not be rewritten, gets no archive. An existing local archive is
+replaced only with `--overwrite`; a remote one is always replaced. If an archive
+cannot be made, the run exits 1. The fixed file is kept: run
+`gpio pmtiles create` on it to try again, with `--force` if an archive is already
+there, since a second `check --fix --pmtiles` skips a file already fixed in place.
 
 ## Exit Codes
 
@@ -56,6 +61,7 @@ can gate a CI build:
 | Warnings only (advice) | `0` | `1` |
 | A check failed | `1` | `1` |
 | A check could not run | `1` | `1` |
+| A `--pmtiles` archive could not be made | `1` | `1` |
 | The input matched no files | `1` | `1` |
 
 A **failure** is a defect: a spec violation, a file that is not GeoParquet at

@@ -97,3 +97,13 @@ def resolve_aws_region(profile: str | None = None) -> str | None:
         debug(f"botocore could not resolve an AWS region: {exc}")
         return None
     return str(region) if region else None
+
+
+def aws_profile_env(profile: str | None, env: dict[str, str]) -> dict[str, str]:
+    """Child environment with the same explicit-profile precedence as botocore's Session."""
+    env = env.copy()
+    if profile:
+        env["AWS_PROFILE"] = profile
+        for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            env.pop(key, None)
+    return env

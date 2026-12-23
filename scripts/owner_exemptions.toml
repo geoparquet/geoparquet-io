@@ -480,7 +480,7 @@ reason = "permanent: S2 level (add 13; partition None = auto-resolve) vs aggrega
 [[G13.options]]
 option = "--precision"
 fields = ["default"]
-reason = "permanent: PMTiles tile precision 6 and GeoJSON writer precision 7 are deliberate per-format defaults; one default changes tile bytes (not approved)"
+reason = "permanent: PMTiles precision is omitted for native backend defaults (tippecanoe resolves to 6); GeoJSON writer precision defaults to 7."
 [[G13.options]]
 option = "--profile"
 fields = ["type", "is_flag"]
@@ -531,3 +531,8 @@ reason = "permanent: dry-run display of the resolved facade COPY statement"
 path = "geoparquet_io/core/partition/staging.py"
 count = 1
 reason = "permanent: scratch or cache Parquet staging; codec comes from resolve_codec, not a final output"
+
+[[G13.options]]
+option = "--repair-geometry"
+fields = ["default"]
+reason = "pmtiles create must distinguish omission (native backend defaults) from an explicit request; other conversion commands always repair by default (#1432)."
