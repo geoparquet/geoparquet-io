@@ -1016,6 +1016,9 @@ def check_all(
                         verbose=verbose,
                     )
                     click.echo(click.style(f"{PASS_GLYPH} Generated {output_pmtiles}", fg="green"))
+                except KeyboardInterrupt:
+                    runner._on_interrupt()
+                    raise
                 except Exception as e:
                     runner._raise_if_interrupt(e)
                     runner.verdicts[file_path] = Verdict.FAILURE

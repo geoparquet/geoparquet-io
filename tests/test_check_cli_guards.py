@@ -320,17 +320,17 @@ class TestPmtilesGeneration:
         assert replaced.exit_code == 0, replaced.output
         assert archive.read_bytes().startswith(b"PMTiles")
 
-    def test_an_interrupt_while_tiling_stops_the_run(self, places_test_file, tmp_path):
+    @pytest.mark.parametrize("interrupt", [RuntimeError("Query interrupted"), KeyboardInterrupt()])
+    def test_an_interrupt_while_tiling_stops_the_run(self, places_test_file, tmp_path, interrupt):
         fixed = str(tmp_path / "fixed.parquet")
         with mock.patch.object(
-            core_pmtiles,
-            "create_pmtiles_from_geoparquet",
-            side_effect=RuntimeError("Query interrupted"),
+            core_pmtiles, "create_pmtiles_from_geoparquet", side_effect=interrupt
         ):
             result = CliRunner().invoke(
                 cli, ["check", "all", places_test_file, "--fix", "--fix-output", fixed, "--pmtiles"]
             )
         assert "Aborted!" in result.output and "PMTiles failed" not in result.output
+        assert "Fixed 1 file:" in result.output
 
     def test_pmtiles_failure_is_reported_without_aborting(self, places_test_file, tmp_path):
         fixed = tmp_path / "fixed.parquet"
