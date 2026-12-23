@@ -107,6 +107,70 @@ def native_writer_on():
         yield
 
 
+def test_nonfinite_properties_are_null(tmp_path, capsys):
+    """Both file writers and the unparsed GeoJSONSeq path must emit strict JSON (#1369)."""
+    parquet = tmp_path / "values.parquet"
+    _write_parquet(
+        parquet,
+        """
+        SELECT 'NaN'::FLOAT AS "nan""value", '-Infinity'::DOUBLE AS id,
+               'Infinity'::DOUBLE AS pos, 'NaN' AS label, 1.25::DOUBLE AS finite,
+               {'a.b': [NULL, 'NaN'::DOUBLE, 2.5]} AS nested,
+               {'labels': ['NaN', 'Infinity', '-Infinity', NULL]} AS metadata,
+               MAP(['k'], ['Infinity'::FLOAT]) AS vals,
+               NULL::STRUCT(x DOUBLE) AS missing, ST_Point(1, 2) AS geometry
+        """,
+    )
+
+    def reject_constant(token):
+        pytest.fail(f"not a JSON number: {token}")
+
+    expected = {
+        'nan"value': None,
+        "id": None,
+        "pos": None,
+        "label": "NaN",
+        "finite": 1.25,
+        "nested": {"a.b": [None, None, 2.5]},
+        "metadata": {"labels": ["NaN", "Infinity", "-Infinity", None]},
+        "vals": {"k": None},
+        "missing": None,
+    }
+    out = tmp_path / "values.geojson"
+    assert convert_to_geojson(str(parquet), str(out)) == 1
+    collection = json.loads(out.read_bytes(), parse_constant=reject_constant)
+    assert collection["features"][0]["properties"] == expected
+
+    assert convert_to_geojson(str(parquet), rs=False, id_field="id") == 1
+    feature = json.loads(capsys.readouterr().out, parse_constant=reject_constant)
+    assert feature["properties"] == expected
+    assert "id" not in feature
+
+
+def test_geojson_keeps_unnamed_fields_and_checks_bbox_id(tmp_path, capsys):
+    """The first field of a Parquet ROW or UNION can have an empty name on 1.x."""
+    parquet = tmp_path / "rows.parquet"
+    _write_parquet(
+        parquet,
+        """
+        SELECT row(2.5::DOUBLE) AS ordinary, row('NaN'::DOUBLE) AS special,
+               CASE WHEN false THEN row(1.0::DOUBLE) END AS missing,
+               union_value(a := 'Infinity'::DOUBLE)::UNION(a DOUBLE, b INTEGER) AS tagged,
+               'NaN'::DOUBLE AS bbox, ST_Point(1, 2) AS geometry
+        """,
+    )
+    assert convert_to_geojson(str(parquet), rs=False, id_field="BBOX") == 1
+    feature = json.loads(capsys.readouterr().out)
+    assert "id" not in feature
+    props = feature["properties"]
+    assert "bbox" not in props
+    key = "element1" if NATIVE_AVAILABLE else ""
+    assert props["ordinary"] == {key: 2.5}
+    assert props["special"] == {key: None}
+    assert props["missing"] is None
+    assert props["tagged"] == {key: 0, "a": None, "b": None}
+
+
 class TestVersionGate:
     """The fast path exists only where the COPY format does."""
 
