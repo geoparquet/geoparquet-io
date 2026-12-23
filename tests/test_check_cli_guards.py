@@ -410,6 +410,14 @@ class TestMultiFileFixSummary:
             assert Path(f"{target}.bak").exists()
             assert_places_output_is_sound(target, version="1.1", covering=True)
 
+    def test_summary_counts_missing_archives(self, poorly_ordered_partition):
+        """Exit 1 after a summary of warnings alone would not say what failed."""
+        (poorly_ordered_partition / "p1.pmtiles").write_bytes(b"in the way")
+        command = ["check", "all", str(poorly_ordered_partition), "--all-files", "--fix"]
+        result = CliRunner().invoke(cli, [*command, "--pmtiles"])
+        assert result.exit_code == 1, result.output
+        assert "1 PMTiles failed (3 files checked)" in result.output
+
     def test_a_long_fix_list_is_not_truncated(self, capsys):
         """Unlike the issue list, the fix list names every file (#1041).
 

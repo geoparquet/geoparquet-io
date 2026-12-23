@@ -41,11 +41,13 @@ Runs all validation checks:
 `--spec-details` prints the full spec validation report instead of its
 summary. `--pmtiles` requires `--fix` and uses the bundled tylertoo backend:
 it writes a PMTiles archive
-next to each file it fixed, with the same name and a `.pmtiles` extension. A
-file that needed no fix, or whose fix failed, gets no archive. An archive
-that exists is replaced only with `--overwrite`. If an archive cannot be made,
-the run exits 1. The fixed file is kept: run `gpio pmtiles create` on it to try
-again, since a second `check --fix --pmtiles` skips a file already fixed in place.
+next to each file it fixed, with the same name and a `.pmtiles` extension. That
+includes a fixed file that still fails a check. A file that needed no fix, or
+that could not be rewritten, gets no archive. An existing local archive is
+replaced only with `--overwrite`; a remote one is always replaced. If an archive
+cannot be made, the run exits 1. The fixed file is kept: run
+`gpio pmtiles create` on it to try again, with `--force` if an archive is already
+there, since a second `check --fix --pmtiles` skips a file already fixed in place.
 
 ## Exit Codes
 

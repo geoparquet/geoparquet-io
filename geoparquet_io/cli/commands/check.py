@@ -194,6 +194,8 @@ class MultiFileCheckRunner:
         self.not_judged = 0
         self.warnings = 0
         self.failed = 0
+        #: Archives ``--pmtiles`` could not make; the counts above are of the checks.
+        self.pmtiles_failed = 0
         self.issues: list[tuple[str, str, str]] = []  # (file, level, message)
         self.fixed: list[tuple[str, str | None]] = []  # (output path, backup path)
         self.fix_failures: list[tuple[str, str]] = []  # (file, error)
@@ -583,6 +585,8 @@ class MultiFileCheckRunner:
             summary_parts.append(click.style(f"{self.warnings} warnings", fg="yellow"))
         if self.failed:
             summary_parts.append(click.style(f"{self.failed} failed", fg="red"))
+        if self.pmtiles_failed:
+            summary_parts.append(click.style(f"{self.pmtiles_failed} PMTiles failed", fg="red"))
 
         summary = ", ".join(summary_parts) if summary_parts else "0 checked"
         click.echo(f"Summary: {summary} ({total} files checked)")
@@ -1022,6 +1026,7 @@ def check_all(
                 except Exception as e:
                     runner._raise_if_interrupt(e)
                     runner.verdicts[file_path] = Verdict.FAILURE
+                    runner.pmtiles_failed += 1
                     click.echo(
                         click.style(
                             f"{FAILURE_GLYPH} PMTiles failed for {file_path}: {error_text(e)}",
