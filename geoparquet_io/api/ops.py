@@ -2408,6 +2408,7 @@ def create_pmtiles_pyramid(
     input_path: str | Path,
     output_path: str | Path,
     *,
+    backend: str = "tylertoo",
     levels: str | list[int | str] | None = None,
     bands: str | None = None,
     max_tile_kb: int = 500,
@@ -2424,11 +2425,12 @@ def create_pmtiles_pyramid(
     memory_limit: str | None = None,
 ) -> None:
     """Create a banded multi-level PMTiles pyramid from an aggregate file.
-    Existing overview siblings are reused and missing levels built. Needs tippecanoe and tile-join.
+    Existing overview siblings are reused and missing levels built.
 
     Args:
         input_path: Path to a `gpio process aggregate` output (GeoParquet)
         output_path: Path for the output PMTiles archive
+        backend: "tylertoo" (default), or "tippecanoe", which needs tippecanoe and tile-join in PATH
         levels: Overview levels (comma string or list; admin: "country"). Default: fit max_tile_kb
         bands: Zoom bands as level:minzoom, e.g. "5:0,8:6"; excludes levels and bytes_per_cell
         max_tile_kb: Tile-size budget in KB for band selection (default: 500); unused with bands
@@ -2437,7 +2439,7 @@ def create_pmtiles_pyramid(
         include_features: Append the original features as the final zoom band
         features_source: GeoParquet source for the features band
         features_min_zoom: First zoom of the features band (default: base band max zoom + 1)
-        max_zoom: Max zoom of the base aggregate band
+        max_zoom: Last aggregate zoom. Default: h3 level + 4, a5 level, admin 10; tippecanoe guesses
         attribution: Attribution HTML for the tiles
         force: Overwrite the output archive if it exists
         verbose: Enable verbose output
@@ -2445,37 +2447,41 @@ def create_pmtiles_pyramid(
         memory_limit: DuckDB memory limit, e.g. "2GB" (default: half the memory ceiling)
 
     Raises:
-        TippecanoeNotFoundError: If tippecanoe is not in PATH
-        TileJoinNotFoundError: If tile-join is not in PATH
-        RuntimeError: If a tippecanoe or tile-join run fails
+        TippecanoeNotFoundError: If backend is tippecanoe and it is not in PATH
+        TileJoinNotFoundError: If backend is tippecanoe and tile-join is not in PATH
+        RuntimeError: If a tiler or tile-join run fails
     """
     input_path = _path_str(input_path)
     output_path = _path_str(output_path)
     features_source = _opt_path_str(features_source)
     temporary_directory = _opt_path_str(temporary_directory)
 
+    from geoparquet_io.core.duckdb_utils import get_active_s3_config, s3_config_scope
     from geoparquet_io.core.pmtiles_pyramid import (
         create_pmtiles_pyramid as _create_pmtiles_pyramid,
     )
+    from geoparquet_io.core.remote import resolve_s3_config
 
-    _create_pmtiles_pyramid(
-        input_path,
-        output_path,
-        levels=levels,
-        bands=bands,
-        max_tile_kb=max_tile_kb,
-        bytes_per_cell=bytes_per_cell,
-        layer_mode=layer_mode,
-        include_features=include_features,
-        features_source=features_source,
-        features_min_zoom=features_min_zoom,
-        max_zoom=max_zoom,
-        attribution=attribution,
-        force=force,
-        verbose=verbose,
-        temporary_directory=temporary_directory,
-        memory_limit=memory_limit,
-    )
+    with s3_config_scope({**resolve_s3_config(), **get_active_s3_config()}):
+        _create_pmtiles_pyramid(
+            input_path,
+            output_path,
+            backend=backend,
+            levels=levels,
+            bands=bands,
+            max_tile_kb=max_tile_kb,
+            bytes_per_cell=bytes_per_cell,
+            layer_mode=layer_mode,
+            include_features=include_features,
+            features_source=features_source,
+            features_min_zoom=features_min_zoom,
+            max_zoom=max_zoom,
+            attribution=attribution,
+            force=force,
+            verbose=verbose,
+            temporary_directory=temporary_directory,
+            memory_limit=memory_limit,
+        )
 
 
 def simplify(

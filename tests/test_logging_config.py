@@ -1,6 +1,8 @@
 """Tests for the logging configuration module."""
 
 import logging
+import os
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -311,6 +313,17 @@ class TestDynamicStreamHandler:
         captured = capsys.readouterr()
         assert captured.err, "Expected output to stderr but got nothing"
         assert "Test emit" in captured.err
+
+    def test_a_null_device_that_claims_to_be_a_terminal_gets_no_logs(self, capsys, monkeypatch):
+        """Windows answers isatty() with True for NUL, which `gpio ... > NUL` and children use."""
+        with open(os.devnull, "w") as null, monkeypatch.context() as patched:
+            wrapper = MagicMock(wraps=null)
+            wrapper.isatty.return_value = True
+            patched.setattr(sys, "stdout", wrapper)
+            handler = DynamicStreamHandler()
+            handler.setFormatter(CLIFormatter())
+            handler.emit(logging.LogRecord("test", logging.WARNING, "", 1, "lost?", (), None))
+        assert capsys.readouterr().err == "lost?\n"
 
     def test_emit_exception_handling(self, monkeypatch):
         """Test emit handles exceptions (lines 142-143)."""

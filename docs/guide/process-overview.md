@@ -74,7 +74,7 @@ Columns that don't match a rollup role are dropped with a warning. The `unassign
 
 ## Auto Level Selection
 
-Without `--levels`, gpio picks levels against the `--max-tile-kb` budget (default 500 KB, tippecanoe's cap):
+Without `--levels`, gpio picks levels against the `--max-tile-kb` budget (default 500 KB, the usual per-tile cap):
 
 1. **Bytes per cell** are estimated from the attribute schema and output geometry (override with `--bytes-per-cell`).
 2. For each candidate level and zoom, parent-cell centroids are assigned to WebMercator tiles in DuckDB and the **worst tile's** cell count gives the estimated tile size. Because the probe uses your actual cells, regional datasets work without special casing.
@@ -91,7 +91,7 @@ probe with an explicit plan of `level:minzoom` pairs:
 
     <!-- doctest: skip="needs cells.parquet, which the harness does not seed" -->
     ```bash
-    gpio pmtiles pyramid cells.parquet out.pmtiles --bands 5:0,8:6,10:9
+    gpio pmtiles pyramid cells.parquet out.pmtiles --bands 5:0,8:6,10:9 --max-zoom 12
     ```
 
 === "Python"
@@ -100,11 +100,14 @@ probe with an explicit plan of `level:minzoom` pairs:
     ```python
     from geoparquet_io.api import ops
 
-    ops.create_pmtiles_pyramid('cells.parquet', 'out.pmtiles', bands='5:0,8:6,10:9')
+    ops.create_pmtiles_pyramid(
+        'cells.parquet', 'out.pmtiles', bands='5:0,8:6,10:9', max_zoom=12
+    )
     ```
 
 Each entry says which zoom a level starts at; ends follow from the next entry
-and the last band is open-ended, so the bands always cover every zoom. The
+and the last band runs to `--max-zoom` ([default](geojson.md#pmtiles-pyramids):
+from the size of its cells), so the bands always cover every zoom. The
 first must start at z0, zooms must strictly increase, a level may appear only
 once, and grid levels must get finer as the zoom rises. A plan written from the
 detailed end (`8:11,7:10,...,2:0`) is refused with the coarsest-first spelling
@@ -135,7 +138,7 @@ metres). The sibling files are still written — under `--output-dir`, or beside
 the input.
 
 `tylertoo export-pmtiles` tiles that file in one pass, reading the levels as
-written — no per-level tippecanoe run and no hand-pinned zoom bands. The
+written — no tiler run per level and no hand-pinned zoom bands. The
 rollup lives in gpio because a coarse level of a count layer is a
 **re-aggregation**, not a generalization: a tiler's coarse zoom would show
 some of the fine cells and drop the rest, not their sum.

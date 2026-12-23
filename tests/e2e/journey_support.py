@@ -30,18 +30,10 @@ BUILDINGS_ROWS = 42
 FIELDS_ROWS = 100
 
 GPIO_BIN = shutil.which("gpio")
-TIPPECANOE_BIN = shutil.which("tippecanoe")
-TILE_JOIN_BIN = shutil.which("tile-join")
 
 requires_gpio = pytest.mark.skipif(
     GPIO_BIN is None,
     reason="gpio binary not on PATH (run under `uv run`, or `uv sync --all-extras`)",
-)
-# Mirrors tests/test_pmtiles.py: tippecanoe has no native Windows build, so this
-# also auto-skips the Windows CI leg.
-requires_tippecanoe = pytest.mark.skipif(
-    TIPPECANOE_BIN is None or TILE_JOIN_BIN is None,
-    reason="tippecanoe/tile-join not installed",
 )
 
 # Runtime budgets in seconds. They are enforced as subprocess timeouts with generous slack,

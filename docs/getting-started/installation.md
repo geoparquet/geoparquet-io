@@ -22,8 +22,8 @@ PMTiles creation includes the pre-1.0 tylertoo tiler; no extra installation is
 needed. It defaults to max zoom 14 and a 500 KiB compressed tile cap, with native
 feature thinning. See [tylertoo issues](https://github.com/geoparquet-io/tylertoo/issues)
 for tiler problems. Use `--backend tippecanoe` (Python: `backend="tippecanoe"`)
-to retain the historical output defaults. Install tippecanoe for that backend,
-`--chunks`, or `gpio pmtiles pyramid`:
+to retain the historical output defaults. Install tippecanoe for that backend
+or `--chunks`:
 
 ```bash
 # macOS
@@ -33,7 +33,7 @@ brew install tippecanoe
 sudo apt install tippecanoe
 ```
 
-Then use `gpio pmtiles create` to generate PMTiles from GeoParquet files.
+Then use `gpio pmtiles create` or `gpio pmtiles pyramid` to generate PMTiles from GeoParquet files.
 See the [GeoJSON guide](../guide/geojson.md#using-gpio-pmtiles-built-in) for usage.
 
 ## Plugins

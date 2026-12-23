@@ -57,17 +57,18 @@ from geoparquet_io.core.process.overview.rollup import (
     validate_level,
     with_input_bbox,
 )
+from geoparquet_io.core.remote import is_http_url
 from geoparquet_io.core.write_funnels import write_aggregate_table
 
 
 def overview_output_path(
     input_parquet: str, scheme: str, level: int | str, output_dir: str | None = None
 ) -> str:
-    """Sibling path for one overview level.
+    """Sibling path for one overview level, without an http(s) URL's query.
 
     ``cells.parquet`` -> ``cells_r7.parquet``; ``by.parquet`` -> ``by_country.parquet``.
     """
-    path = Path(input_parquet)
+    path = Path(input_parquet.partition("?")[0] if is_http_url(input_parquet) else input_parquet)
     directory = Path(output_dir) if output_dir else path.parent
     suffix = path.suffix or ".parquet"
     if scheme == ADMIN_SCHEME:

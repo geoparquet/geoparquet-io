@@ -304,7 +304,7 @@ temp files of the `gpio` processes feeding it all follow:
 
 === "CLI"
 
-    <!-- doctest: needs-tippecanoe, setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```bash
     gpio pmtiles create buildings.parquet out.pmtiles --temporary-directory scratch
 
@@ -314,7 +314,7 @@ temp files of the `gpio` processes feeding it all follow:
 
 === "Python"
 
-    <!-- doctest: needs-tippecanoe, setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```python
     from geoparquet_io.api import ops
 
@@ -340,14 +340,23 @@ Remote reads and spill behavior follow tylertoo's
     reclaim them. From outside, the disk simply fills with nothing visible
     consuming it, and only killing the process releases the space.
 
-    `tile-join`, used by `gpio pmtiles pyramid`, accepts no equivalent flag
-    upstream, so its own spill stays wherever it puts it.
+    `tile-join`, used by `--chunks` and by `gpio pmtiles pyramid --backend
+    tippecanoe`, accepts no equivalent flag upstream, so its own spill stays
+    wherever it puts it.
 
 ## PMTiles Pyramids
 
-A fine-grained aggregate (say A5 resolution 10 over billions of buildings) renders beautifully zoomed in but overflows tile limits at low zooms, forcing tippecanoe to drop the densest cells — exactly the hotspots you care about. `gpio pmtiles pyramid` fixes this by building a **banded archive**: coarser aggregate levels serve low zooms, finer levels take over as you zoom in, and (optionally) the raw features appear at the highest zooms.
+A fine-grained aggregate (say A5 resolution 10 over billions of buildings) renders beautifully zoomed in but overflows tile limits at low zooms, forcing the tiler to drop the densest cells — exactly the hotspots you care about. `gpio pmtiles pyramid` fixes this by building a **banded archive**: coarser aggregate levels serve low zooms, finer levels take over as you zoom in, and (optionally) the raw features appear at the highest zooms.
 
-Levels come from [`gpio process overview`](process-overview.md) — existing `_r*` siblings are reused, missing ones are built automatically — and each level is pinned to the zoom band where its worst tile fits `--max-tile-kb` (default 500 KB). One tippecanoe run per band, merged with `tile-join` (ships with tippecanoe), with the bands recorded in the archive metadata under `gpio:pyramid`.
+Levels come from [`gpio process overview`](process-overview.md) — existing `_r*` siblings are reused, missing ones are built automatically — and each level is pinned to the zoom band where its worst tile fits `--max-tile-kb` (default 500 KB). The bundled tylertoo tiler writes all bands in one run, and they are recorded in the archive metadata under `gpio:pyramid`.
+
+Aggregate bands have no tile-size cap and no thinning, so every cell large enough to draw at a zoom is in its tiles; a cell smaller than one step of the tile's 4096-unit grid is not. The features band has size caps, and is thinned as in `gpio pmtiles create` unless it holds only points.
+
+Without `--max-zoom`, the last aggregate band ends at a zoom that suits its cells: level + 4 for H3 (level 6 ends at zoom 10), the level itself for A5, and 10 for admin areas, or the zoom the band starts at if that is higher. Map clients keep drawing the last zoom's tiles beyond it, and cells stay sharp there. **Admin borders soften when a map is zoomed in much further, so a street-level map may need a higher `--max-zoom`.** The features band always ends at zoom 14, or at `--features-min-zoom` if that is higher.
+
+In the features band, a file of only points (or multipoints) keeps every point from the band's first zoom, up to the 500 KiB tile cap; gpio warns when the cap drops some. **Small polygons such as buildings are thinned heavily near the zoom where the band starts**: of 60,000 building-sized boxes, a band starting at zoom 7 shows 215 there, 16,273 at zoom 10 and all of them from about zoom 11 or 12, depending on building size. Start the band at a higher zoom if you need them all.
+
+`--backend tippecanoe` keeps the previous output: one tippecanoe run per band, merged with `tile-join` (ships with tippecanoe), and a top zoom that tippecanoe guesses. Differences of the default tiler: a `centroid` column (`--out-geometry both`) is not written as a property, a timestamp with time zone is written only when its zone is `UTC` or `+00:00` (gpio warns about the others, `Etc/UTC` included), and with `--layer-mode single` the output name must not contain `:`, `=` or a backslash.
 
 === "CLI"
 
@@ -368,6 +377,9 @@ Levels come from [`gpio process overview`](process-overview.md) — existing `_r
     gpio pmtiles pyramid by_region.parquet out.pmtiles \
         --include-features --features-source buildings.parquet --features-min-zoom 12 \
         --attribution '&copy; OpenStreetMap contributors'
+
+    # The previous tiler
+    gpio pmtiles pyramid cells.parquet cells.pmtiles --backend tippecanoe
     ```
 
 === "Python"
@@ -385,6 +397,9 @@ Levels come from [`gpio process overview`](process-overview.md) — existing `_r
         features_source='buildings.parquet',
         max_zoom=8,
     )
+
+    # The previous tiler
+    ops.create_pmtiles_pyramid('cells.parquet', 'previous.pmtiles', backend='tippecanoe')
     ```
 
 ### Memory
@@ -392,19 +407,19 @@ Levels come from [`gpio process overview`](process-overview.md) — existing `_r
 Band planning (the worst-tile probe) and any overview level built on the fly run
 in DuckDB under gpio's usual memory bound: half the memory ceiling (physical RAM,
 or the container or Slurm job cap when lower). `--write-memory` (`memory_limit=`
-in Python) sets that limit explicitly; the tippecanoe and tile-join runs are
-separate processes and are not bounded by it.
+in Python) sets that limit explicitly; the tiler is a separate process and is
+not bounded by it.
 
 === "CLI"
 
-    <!-- doctest: needs-tippecanoe, setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```bash
     gpio pmtiles pyramid cells.parquet cells.pmtiles --write-memory 8GB
     ```
 
 === "Python"
 
-    <!-- doctest: needs-tippecanoe, setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```python
     from geoparquet_io.api import ops
 

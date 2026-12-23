@@ -1,6 +1,7 @@
 """Tests for `gpio pmtiles pyramid` (banded multi-level PMTiles archives)."""
 
 import logging
+import random
 import shutil
 import sys
 
@@ -237,7 +238,7 @@ def fake_tools(monkeypatch):
     monkeypatch.setattr(pp, "_check_tile_join", lambda: True)
 
     def fake_tiles(input_path, output_path, **kwargs):
-        assert kwargs["backend"] == "tippecanoe"  # the default tiler writes no pyramid bands yet
+        assert kwargs["backend"] == "tippecanoe"  # these tests pin the tippecanoe path
         calls["tiles"].append({"input": input_path, "output": output_path, **kwargs})
         _Path(output_path).write_bytes(b"fake pmtiles")
 
@@ -253,7 +254,7 @@ def fake_tools(monkeypatch):
 
 # With the 500 KB budget, 2 country cells fit at z0 (400 KB) but 3 region cells do not (600 KB);
 # at z1 the worst region tile holds 2 (400 KB). So country is [0,0] and region [1, None].
-_BAND_FORCING = {"bytes_per_cell": 200000.0, "max_zoom": 6}
+_BAND_FORCING = {"backend": "tippecanoe", "bytes_per_cell": 200000.0, "max_zoom": 6}
 
 
 @pytest.mark.usefixtures("fake_country_cache")
@@ -329,7 +330,10 @@ class TestOrchestration:
 
         with pytest.raises(InvalidParameterError, match="not a directory"):
             pp.create_pmtiles_pyramid(
-                str(src), str(tmp_path / "out.pmtiles"), temporary_directory=str(tmp_path / "nope")
+                str(src),
+                str(tmp_path / "out.pmtiles"),
+                backend="tippecanoe",
+                temporary_directory=str(tmp_path / "nope"),
             )
         assert probed == []
 
@@ -479,6 +483,7 @@ class TestOrchestration:
         create_pmtiles_pyramid(
             str(src),
             str(out),
+            backend="tippecanoe",
             bytes_per_cell=1e9,  # nothing fits: coarse band stretches to the cap
             include_features=True,
             features_source=str(features),
@@ -551,7 +556,7 @@ class TestPreflightAndErrors:
         from geoparquet_io.core.pmtiles import TippecanoeNotFoundError
 
         with pytest.raises(TippecanoeNotFoundError):
-            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles")
+            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles", backend="tippecanoe")
 
     def test_missing_tile_join(self, monkeypatch):
         import geoparquet_io.core.pmtiles_pyramid as pp
@@ -559,9 +564,10 @@ class TestPreflightAndErrors:
         monkeypatch.setattr(pp, "_check_tippecanoe", lambda: True)
         monkeypatch.setattr(pp, "_check_tile_join", lambda: False)
         with pytest.raises(TileJoinNotFoundError):
-            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles")
+            pp.create_pmtiles_pyramid("in.parquet", "out.pmtiles", backend="tippecanoe")
 
-    def test_aggregate_without_geometry_errors(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+    def test_aggregate_without_geometry_errors(self, tmp_path, monkeypatch, backend):
         import duckdb
 
         import geoparquet_io.core.pmtiles_pyramid as pp
@@ -572,8 +578,8 @@ class TestPreflightAndErrors:
         con = duckdb.connect()
         con.execute(f"COPY (SELECT 'US-CA' AS admin_code, 1 AS count) TO '{src}' (FORMAT PARQUET)")
         con.close()
-        with pytest.raises(InvalidParameterError, match="geometry"):
-            pp.create_pmtiles_pyramid(str(src), str(tmp_path / "o.pmtiles"))
+        with pytest.raises(InvalidParameterError, match="with --out-geometry"):
+            pp.create_pmtiles_pyramid(str(src), str(tmp_path / "o.pmtiles"), backend=backend)
 
 
 class TestRunTileJoin:
@@ -603,8 +609,9 @@ class TestRunTileJoin:
 
 
 class TestMergePyramidMetadata:
-    def test_roundtrip_preserves_tiles_and_merges_key(self, tmp_path):
-        from pmtiles.reader import MemorySource, Reader
+    @pytest.mark.parametrize("extra_tiles", [0, 20_000])
+    def test_roundtrip_preserves_tiles_and_merges_key(self, tmp_path, extra_tiles):
+        from pmtiles.reader import MemorySource, Reader, all_tiles
         from pmtiles.tile import Compression, TileType, zxy_to_tileid
         from pmtiles.writer import Writer
 
@@ -621,7 +628,11 @@ class TestMergePyramidMetadata:
             writer = Writer(f)
             writer.write_tile(zxy_to_tileid(0, 0, 0), b"tile-z0")
             writer.write_tile(zxy_to_tileid(1, 0, 0), b"tile-z1")
+            sizes = random.Random(0)
+            for i in range(extra_tiles):  # enough uneven ones need leaf directories
+                writer.write_tile(zxy_to_tileid(10, 0, 0) + 2 * i, b"x" * sizes.randrange(1, 250))
             writer.finalize(header, {"name": "orig", "vector_layers": []})
+        before = archive.read_bytes()
 
         pyramid = {"scheme": "a5", "bands": [{"level": 5, "minzoom": 0, "maxzoom": 3}]}
         _merge_pyramid_metadata(str(archive), pyramid)
@@ -634,8 +645,11 @@ class TestMergePyramidMetadata:
         assert metadata["name"] == "orig"  # existing metadata preserved
         assert reader.get(0, 0, 0) == b"tile-z0"
         assert reader.get(1, 0, 0) == b"tile-z1"
-        assert reader.header()["min_zoom"] == 0
-        assert reader.header()["max_zoom"] == 1
+        old, new = Reader(MemorySource(before)).header(), reader.header()
+        assert (new["leaf_directory_length"] > 0) == (extra_tiles > 0)
+        moved = {"metadata_length", "leaf_directory_offset", "tile_data_offset"}
+        assert {k for k in old if old[k] != new[k]} == moved
+        assert dict(all_tiles(MemorySource(before))) == dict(all_tiles(reader.get_bytes))
         # No temp file strays behind.
         assert [p.name for p in tmp_path.iterdir()] == ["t.pmtiles"]
 
@@ -672,20 +686,15 @@ class TestMergePyramidMetadata:
 
         assert [p.name for p in tmp_path.iterdir()] == ["t.pmtiles"]
 
-    def test_failed_rewrite_cleans_up_temp_file(self, tmp_path, monkeypatch):
-        from pmtiles.writer import Writer
-
+    def test_failed_rewrite_cleans_up_temp_file(self, tmp_path):
         from geoparquet_io.core.pmtiles_pyramid import _merge_pyramid_metadata
 
         archive = tmp_path / "t.pmtiles"
         self._write_minimal_archive(archive)
-        original = archive.read_bytes()
-
-        def boom(*args, **kwargs):
-            raise OSError("No space left on device")
-
-        monkeypatch.setattr(Writer, "write_tile", boom)
-        with pytest.raises(OSError, match="No space left"):
+        # Cut in the tile data, so the rewrite has started when it fails.
+        original = archive.read_bytes()[:-1]
+        archive.write_bytes(original)
+        with pytest.raises(EOFError, match="t.pmtiles"):
             _merge_pyramid_metadata(str(archive), {"scheme": "a5", "bands": []})
 
         # The original is untouched and no temp file is stranded.
@@ -826,17 +835,28 @@ def _read_pyramid_metadata(path):
     return reader.header(), reader.metadata()
 
 
-integration = pytest.mark.skipif(
-    not (has_gpio() and has_tippecanoe() and has_tile_join()),
-    reason="requires gpio, tippecanoe, and tile-join on PATH",
+either_backend = pytest.mark.parametrize(
+    "backend",
+    [
+        "tylertoo",
+        pytest.param(
+            "tippecanoe",
+            marks=[
+                skip_windows,
+                pytest.mark.skipif(
+                    not (has_gpio() and has_tippecanoe() and has_tile_join()),
+                    reason="requires gpio, tippecanoe, and tile-join on PATH",
+                ),
+            ],
+        ),
+    ],
 )
 
 
-@skip_windows
-@integration
+@either_backend
 @pytest.mark.slow
 @pytest.mark.network
-def test_pyramid_end_to_end_grouped(tmp_path):
+def test_pyramid_end_to_end_grouped(tmp_path, backend):
     """Aggregate -> pyramid: bands are pinned, joined, and recorded in metadata."""
     from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
     from geoparquet_io.core.process.aggregate.by_a5 import aggregate_by_a5
@@ -852,6 +872,7 @@ def test_pyramid_end_to_end_grouped(tmp_path):
     create_pmtiles_pyramid(
         str(cells),
         str(out),
+        backend=backend,
         levels=[5],
         bytes_per_cell=1e9,
         max_zoom=3,
@@ -872,11 +893,10 @@ def test_pyramid_end_to_end_grouped(tmp_path):
     assert all(band["layer"] == "aggregate" for band in pyramid["bands"])
 
 
-@skip_windows
-@integration
+@either_backend
 @pytest.mark.slow
 @pytest.mark.network
-def test_pyramid_per_level_with_features(tmp_path):
+def test_pyramid_per_level_with_features(tmp_path, backend):
     from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
     from geoparquet_io.core.process.aggregate.by_a5 import aggregate_by_a5
 
@@ -889,6 +909,7 @@ def test_pyramid_per_level_with_features(tmp_path):
     create_pmtiles_pyramid(
         str(cells),
         str(out),
+        backend=backend,
         levels=[5],
         bytes_per_cell=1e9,
         max_zoom=3,
@@ -950,6 +971,8 @@ class TestPyramidMemoryLimit:
                 "pyramid",
                 str(src),
                 str(tmp_path / "out.pmtiles"),
+                "--backend",
+                "tippecanoe",
                 "--bytes-per-cell",
                 "200000",
                 "--max-zoom",

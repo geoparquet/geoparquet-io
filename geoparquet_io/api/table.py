@@ -2250,6 +2250,7 @@ class Table:
         self,
         output: str,
         *,
+        backend: str = "tylertoo",
         levels: str | list[int | str] | None = None,
         bands: str | None = None,
         max_tile_kb: int = 500,
@@ -2266,7 +2267,7 @@ class Table:
         memory_limit: str | None = None,
     ) -> None:
         """Create a banded multi-level PMTiles pyramid from an aggregate table.
-        Takes the options of ``ops.create_pmtiles_pyramid``. Needs tippecanoe and tile-join in PATH.
+        Takes the options of ``ops.create_pmtiles_pyramid`` (see it for each one).
 
         Args:
             output: Path for the output PMTiles archive

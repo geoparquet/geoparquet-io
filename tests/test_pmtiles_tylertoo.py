@@ -561,6 +561,7 @@ def test_a_run_that_writes_nothing_is_an_error(points, tmp_path):
     result = create(points, output, "--force", "--", "--help")
     assert result.exit_code == 1
     assert "without writing" in result.output and "Created" not in result.output
+    assert "belong to `python -m tylertoo tiles`" in result.output
     assert output.read_bytes() == b"previous archive"
 
 
