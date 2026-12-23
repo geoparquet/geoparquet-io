@@ -21,6 +21,7 @@ Usage in CLI:
 """
 
 import logging
+import os
 import sys
 
 from geoparquet_io.core.exceptions import clean_error_text
@@ -45,6 +46,17 @@ COLOR_MARKERS = {
 }
 
 
+def _stdout_is_terminal() -> bool:
+    if not sys.stdout.isatty():
+        return False
+    # On Windows isatty() is also True for NUL, where every message would vanish.
+    try:
+        os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 class CLIFormatter(logging.Formatter):
     """
     Formatter for CLI output that mimics click.echo() behavior.
@@ -65,7 +77,7 @@ class CLIFormatter(logging.Formatter):
             use_colors: If True, apply ANSI colors. If None, auto-detect TTY.
         """
         self.show_timestamps = show_timestamps
-        self.use_colors = use_colors if use_colors is not None else sys.stdout.isatty()
+        self.use_colors = use_colors if use_colors is not None else _stdout_is_terminal()
 
         if show_timestamps:
             fmt = "%(asctime)s %(message)s"
@@ -130,7 +142,7 @@ class DynamicStreamHandler(logging.StreamHandler):
             # When stdout is piped (not a TTY), write to stderr to avoid
             # corrupting binary data streams (like Arrow IPC).
             # When stdout is a terminal, write to stdout for normal CLI output.
-            if sys.stdout.isatty():
+            if _stdout_is_terminal():
                 self.stream = sys.stdout
             else:
                 self.stream = sys.stderr
