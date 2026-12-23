@@ -2,15 +2,15 @@
 
 Thanks for contributing to geoparquet-io! Please also make sure to read our [AI policy](https://github.com/geoparquet/geoparquet-io/blob/main/AI_POLICY.md) and [code of conduct](https://github.com/geoparquet/geoparquet-io/blob/main/CODE_OF_CONDUCT.md). For setup, tests, and CI, see the [development guide](development.md).
 
-We welcome AI-assisted contributions, but they must come from a responsible human being who has demonstrated an interest in the community. We prioritize community over code. First-time contributors need to show a sustained interest in the project, and an understanding of it, before we accept pull requests from them. We will close pull requests that do not appear to be made in good faith by someone who cares about the long-term maintainability of the project.
+We welcome AI-assisted contributions, and a pull request is a fine way to start. But every contribution needs a human being who is responsible for it: someone who has thought it through, answers for it, and engages meaningfully with the community. We prioritize community over code. Please don't point a bunch of bots at this repo to open issues and pull requests. We will close contributions that don't appear to be made in good faith by someone who cares about the long-term maintainability of the project, and the maintainers are the judge of that. In short, be a decent human being.
 
 ## Getting started
 
-geoparquet-io aims to be a welcoming, inclusive community. New contributors are great! If you are new here, start in the [issues](https://github.com/geoparquet/geoparquet-io/issues): report a bug you hit, describe your use case, or join a discussion before you open a pull request.
+geoparquet-io aims to be a welcoming, inclusive community. New contributions are great! Here are some things to keep in mind for first-timers.
 
 ### Proposing changes
 
-Small changes like bug fixes from established contributors are generally accepted provided they pass CI and adversarial review, and a human maintainer has signed off on them. (Maintainers may self-merge.)
+Small changes like bug fixes are generally accepted provided they pass CI and adversarial review, and a human maintainer has signed off on them. (Maintainers may self-merge.)
 
 Substantive design discussions happen in GitHub issues. Large changes require an issue with a discussion before any code is committed to the codebase (a PR with an example implementation may help for clarification, but please make sure it deserves maintainer attention). Examples of large changes include:
 - Refactoring thousands of lines of code
@@ -25,7 +25,7 @@ All pull requests must follow the [PR template requirements](https://github.com/
 
 ### A note on AI bug reports/feature requests
 
-Opening tickets has become incredibly cheap thanks to agents. Implementing those tickets has, too, for the same reason, which means that the bottleneck is now the time it takes for a maintainer to read your ticket, understand it, and hand it off to their own agent to implement. Sometimes this is appropriate, such as in the case of large changes (see above). But for small changes where the fix is pretty clear, we strongly prefer that established contributors accompany their tickets with a fix PR so that maintainers are not just spending all their time [being meat proxies](https://gruhn.me/blog/2026-08-03/). (For large fixes, too, we really appreciate contributors who are willing to handle the PR themselves once maintainers have signed off on the proposal.)
+Opening tickets has become incredibly cheap thanks to agents. Implementing those tickets has, too, for the same reason, which means that the bottleneck is now the time it takes for a maintainer to read your ticket, understand it, and hand it off to their own agent to implement. Sometimes this is appropriate, such as in the case of large changes (see above). But for small changes where the fix is pretty clear, we strongly prefer that tickets be accompanied by a fix PR so that maintainers are not just spending all their time [being meat proxies](https://gruhn.me/blog/2026-08-03/). (For large fixes, too, we really appreciate contributors who are willing to handle the PR themselves once maintainers have signed off on the proposal.)
 
 ### Conventions
 
