@@ -439,8 +439,10 @@ def create_pmtiles_pyramid(
             f"tylertoo cannot name a pyramid layer '{stem}'. Rename the output, or use "
             "another --layer-mode or --backend tippecanoe.",
         )
-    if include_features and features_source:
-        _refuse_writing_over_input(features_source, [output_path])
+    # The input as well as the bands' sources: --bands may leave its own level out.
+    for source in (input_path, features_source if include_features else None):
+        if source:
+            _refuse_writing_over_input(source, [output_path])
     # Fail fast before any tiling work, not when the archive is written.
     handle_output_overwrite(output_path, force, flag="--force")
     base_max, feat_min = _resolve_feature_zooms(max_zoom, features_min_zoom, include_features)

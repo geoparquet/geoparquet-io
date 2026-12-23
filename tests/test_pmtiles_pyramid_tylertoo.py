@@ -204,7 +204,7 @@ def test_a_failed_step_keeps_the_previous_archive(regions, tmp_path, monkeypatch
     else:
         options["max_zoom"] = 0
     with pytest.raises(
-        (OSError, RuntimeError), match="No space left|^tylertoo pyramid .*/old.pmtiles failed"
+        (OSError, RuntimeError), match="No space left|^tylertoo pyramid .*old.pmtiles failed"
     ):
         ops.create_pmtiles_pyramid(
             regions, output, force=True, temporary_directory=tmp_path, **options
@@ -274,6 +274,8 @@ def test_output_that_is_an_input_is_refused(
     ((_, overview),) = create_overviews(str(regions), levels="country")
     output = {"aggregate": regions, "features": features, "overview": overview}[target]
     before = open(output, "rb").read()
+    # The input is protected even when its own level is not in the pyramid.
+    options = {**STATED, "bands": "country:0"} if target == "aggregate" else STATED
     with pytest.raises(GeoParquetError, match="Cannot overwrite input"):
         ops.create_pmtiles_pyramid(
             regions,
@@ -282,7 +284,7 @@ def test_output_that_is_an_input_is_refused(
             force=True,
             include_features=True,
             features_source=features,
-            **STATED,
+            **options,
         )
     assert open(output, "rb").read() == before
 
@@ -314,7 +316,18 @@ def test_equals_signs_in_paths(regions, tmp_path, caplog):
         assert f"tiling {path} " in caplog.text
 
 
-@pytest.mark.parametrize("stem", ["a=b", "a:b", "a\\b", " a"])
+@pytest.mark.parametrize(
+    "stem",
+    [
+        "a=b",
+        "a:b",
+        " a",
+        pytest.param(
+            "a\\b",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="a separator on Windows"),
+        ),
+    ],
+)
 def test_a_layer_tylertoo_cannot_name_is_refused(regions, tmp_path, stem):
     with pytest.raises(InvalidParameterError, match="--backend tippecanoe"):
         ops.create_pmtiles_pyramid(
