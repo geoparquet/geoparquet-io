@@ -147,7 +147,7 @@ def test_top_zoom_follows_the_last_cell_level(
     source = write_regions(tmp_path / "cells.parquet", radius=0.01)
     # The rule reads the plan alone, so a grid extension is not needed. The input is
     # one level finer than the last band, as with --bands.
-    info = AggregateInfo(scheme, level + 1, "admin_code", "polygon", [], [])
+    info = AggregateInfo(scheme, "admin_code", level + 1, (), "polygon")
     monkeypatch.setattr(
         pyramid, "_detect_and_plan", lambda *_, **__: (info, [Band(level, start, None)])
     )
@@ -156,6 +156,17 @@ def test_top_zoom_follows_the_last_cell_level(
     ops.create_pmtiles_pyramid(source, output)
     assert bands(output) == [(level, "aggregate", start, end)]
     assert Reader(MemorySource(output.read_bytes())).header()["max_zoom"] == end
+
+
+def test_a_level_that_does_not_fit_the_grid_is_named(tmp_path, monkeypatch):
+    source = write_regions(tmp_path / "cells.parquet")
+    info = AggregateInfo("h3", "admin_code", 6, (), "polygon")
+    monkeypatch.setattr(pyramid, "_detect_and_plan", lambda *_, **__: (info, [Band("r5", 0, None)]))
+    monkeypatch.setattr(
+        "geoparquet_io.core.process.overview.run.detect_aggregate_info", lambda *_: info
+    )
+    with pytest.raises(InvalidParameterError, match="invalid h3 level 'r5'"):
+        ops.create_pmtiles_pyramid(source, tmp_path / "out.pmtiles")
 
 
 def test_features_starting_above_the_default_top_zoom(regions, features, tmp_path):
@@ -221,6 +232,10 @@ def test_only_point_features_are_kept_from_the_first_zoom(regions, tmp_path, kin
         "mixed": [shapely.buffer(point, 0.02) if i else point for i, point in enumerate(near)],
     }[kind]
     source = write_geo(tmp_path / "f.parquet", shapes, {"id": list(range(count))})
+    if kind == "points":  # a directory of parts is one source
+        source = tmp_path / "parts"
+        source.mkdir()
+        (tmp_path / "f.parquet").rename(source / "part.parquet")
     output, alone = tmp_path / "out.pmtiles", tmp_path / "alone.pmtiles"
     ops.create_pmtiles_pyramid(
         regions, output, include_features=True, features_source=source, **STATED
@@ -436,14 +451,16 @@ def test_every_child_uses_the_scratch_directory(regions, features, tmp_path, mon
 
 
 @pytest.mark.parametrize("verbose", [True, False])
-def test_verbosity_reaches_the_tiler(regions, tmp_path, caplog, verbose):
+def test_verbosity_reaches_the_tiler(regions, features, tmp_path, caplog, verbose):
     command = ["pmtiles", "pyramid", str(regions), str(tmp_path / "out.pmtiles")]
     command += ["--bands", "country:0,region:1", "--max-zoom", "1", *(["-v"] if verbose else [])]
+    command += ["--include-features", "--features-source", str(features)]
     result = CliRunner().invoke(cli, command)
     assert result.exit_code == 0, result.output
     # Progress is logged as progress, not as a warning.
     levels = {record.levelname for record in caplog.records if " INFO " in record.message}
     assert levels == ({"INFO"} if verbose else set())
+    assert (" z14 done" in caplog.text) is verbose  # only the features band goes that far
 
 
 def test_sort_advice_is_hidden_but_other_warnings_are_not(monkeypatch):

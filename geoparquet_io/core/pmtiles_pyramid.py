@@ -506,6 +506,8 @@ def create_pmtiles_pyramid(
             stated_bands,
             memory_limit=memory_limit,
         )
+        # First, because it also refuses a stated level that the grid does not have.
+        sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
         if backend == "tylertoo":
             if base_max is None:
                 last = plan[-1]
@@ -519,7 +521,6 @@ def create_pmtiles_pyramid(
                 base_max = max(top, last.minzoom)
             if feat_min is not None:
                 feat_max = max(_FEATURES_MAX_ZOOM, feat_min)
-        sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
         band_specs: list[str] = []
         band_files: list[str] = []
         for i, band in enumerate(plan):
