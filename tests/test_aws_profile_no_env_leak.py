@@ -440,6 +440,70 @@ def test_anonymous_read_builds_no_secret_and_sends_no_signature(fake_s3_endpoint
     assert seen[0]["authorization"] == ""
 
 
+@pytest.fixture
+def fresh_factory():
+    """The connection factory on a fresh shared database, so httpfs loads inside the test."""
+    duckdb_utils._reset_shared_database_for_tests()
+    yield duckdb_utils.get_duckdb_connection
+    duckdb_utils._reset_shared_database_for_tests()
+
+
+@pytest.mark.usefixtures("fake_aws_files")
+@pytest.mark.parametrize("load_httpfs", [True, None], ids=["loaded", "autoloaded"])
+def test_new_connection_signs_with_the_current_env_keys(
+    load_httpfs, fresh_factory, fake_s3_endpoint, monkeypatch
+):
+    """httpfs copies AWS_* once, at LOAD. A later connection must not reuse that copy (#1517).
+
+    Without ``load_httpfs``, DuckDB autoloads httpfs at the first ``s3_*`` setting.
+    """
+    endpoint, seen = fake_s3_endpoint
+
+    def signature():
+        seen.clear()
+        with s3_config_scope({"s3_endpoint": endpoint, "s3_use_ssl": False}):
+            con = fresh_factory(load_spatial=False, load_httpfs=load_httpfs)
+        try:
+            _read_s3(con)
+        finally:
+            con.close()
+        assert seen, "the read never reached the fake endpoint"
+        return seen[0]["authorization"]
+
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fakesecret")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+    for key in ("KEY-A", "KEY-B"):
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", key)
+        auth = signature()
+        assert f"Credential={key}/" in auth
+        assert "/eu-west-1/s3/" in auth
+        assert "x-amz-security-token" not in auth
+
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "it's a token")
+    monkeypatch.setenv("AWS_REGION", "eu-west-2")
+    auth = signature()
+    assert "/eu-west-2/s3/" in auth
+    assert "x-amz-security-token" in auth
+
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name)
+    assert signature() == ""
+
+
+@pytest.mark.usefixtures("fake_aws_files")
+def test_env_keys_do_not_load_httpfs_for_a_local_connection(fresh_factory, monkeypatch):
+    """Setting an s3_* option autoloads httpfs, so a local connection must not touch them."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _FAKE_ENV_KEY)
+    con = fresh_factory(load_spatial=False, load_httpfs=False)
+    try:
+        loaded = con.execute(
+            "SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'httpfs'"
+        ).fetchall()
+    finally:
+        con.close()
+    assert loaded in ([], [(False,)])
+
+
 class TestProfileOnlyAppliesToS3:
     @pytest.mark.parametrize(
         "path", ["gs://b/k.parquet", "https://example.com/k.parquet", "az://c/k.parquet"]
