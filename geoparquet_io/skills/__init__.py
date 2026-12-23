@@ -3,14 +3,14 @@
 import re
 from pathlib import Path
 
-_SKILLS_DIR = Path(__file__).parent
+SKILLS_DIR = Path(__file__).parent
 
 
 def get_skill_content(name: str = "geoparquet") -> str:
     """Get a skill, named without its .md extension, with its tables built from the CLI.
     Raises ``FileNotFoundError`` if the skill doesn't exist.
     """
-    template = _SKILLS_DIR / f"{name}.md"
+    template = SKILLS_DIR / f"{name}.md"
     if not template.is_file():
         raise FileNotFoundError(f"Skill '{name}' not found")
     return re.sub(
@@ -67,4 +67,4 @@ _SECTIONS = {
 
 def list_skills() -> list[str]:
     """List all available skill names, without the .md extension."""
-    return sorted(path.stem for path in _SKILLS_DIR.glob("*.md"))
+    return sorted(path.stem for path in SKILLS_DIR.glob("*.md"))

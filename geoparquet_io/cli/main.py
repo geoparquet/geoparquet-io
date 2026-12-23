@@ -150,7 +150,7 @@ def skills(show: bool, copy_to: str | None, name: str):
       # Or save a file for your LLM to read
       gpio skills --copy .
     """
-    from geoparquet_io.skills import get_skill_content, list_skills
+    from geoparquet_io.skills import SKILLS_DIR, get_skill_content, list_skills
 
     try:
         if show:
@@ -163,6 +163,10 @@ def skills(show: bool, copy_to: str | None, name: str):
             dest_dir = Path(copy_to)
             if not dest_dir.is_dir():
                 raise click.ClickException(f"Not a directory: {copy_to}")
+            if dest_dir.samefile(SKILLS_DIR):
+                raise click.ClickException(
+                    f"{copy_to} holds gpio's own skill templates. Choose another directory."
+                )
 
             dest = dest_dir / f"{name}.md"
             dest.write_text(get_skill_content(name), encoding="utf-8")

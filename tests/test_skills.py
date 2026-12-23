@@ -4,7 +4,7 @@ import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
-from geoparquet_io.skills import get_skill_content, list_skills
+from geoparquet_io.skills import SKILLS_DIR, get_skill_content, list_skills
 
 
 class TestSkillsPackage:
@@ -103,6 +103,18 @@ class TestSkillsCLI:
         result = runner.invoke(cli, ["skills", "--copy", str(nonexistent)])
         assert result.exit_code != 0
         assert "Not a directory" in result.output
+
+    def test_skills_copy_does_not_overwrite_the_template(self, runner):
+        """gpio skills --copy into the package's own folder should fail and change nothing."""
+        template = SKILLS_DIR / "geoparquet.md"
+        before = template.read_bytes()
+        try:
+            result = runner.invoke(cli, ["skills", "--copy", str(SKILLS_DIR)])
+            assert template.read_bytes() == before
+        finally:
+            template.write_bytes(before)
+        assert result.exit_code != 0
+        assert "Choose another directory" in result.output
 
     def test_skills_copy_with_name(self, runner, tmp_path):
         """gpio skills --copy --name should work."""
