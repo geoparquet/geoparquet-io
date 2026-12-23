@@ -584,6 +584,23 @@ def test_native_output_that_is_the_input_is_refused(points, tmp_path, args):
     assert points.read_bytes() == before
 
 
+def test_native_output_that_is_the_archive_is_refused(points, tmp_path):
+    """tylertoo would write it over the old archive early, then gpio would replace it."""
+    output, alias = tmp_path / "out.pmtiles", tmp_path / "alias.pmtiles"
+    alias.symlink_to(output)
+
+    def refused(*native):
+        result = create(points, output, "--force", "--max-zoom=0", "--", *native)
+        assert result.exit_code == 1 and "also the PMTiles output" in result.output
+
+    refused("--report", output)
+    refused("--keep-overview", alias)
+    assert not output.exists()
+    output.write_bytes(b"previous archive")
+    refused(f"--save-plan={alias}")
+    assert output.read_bytes() == b"previous archive"
+
+
 def test_abandoned_stage_beside_the_output_is_collected(points, tmp_path):
     stale, recent = (tmp_path / f".gpio-stage-4194303-{name}" for name in ("abcdefgh", "ijklmnop"))
     for stage in (stale, recent):

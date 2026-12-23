@@ -139,7 +139,7 @@ their levels. Empty input is an error. A failed or interrupted run preserves the
 previous archive and removes staged files; a killed run's stage is collected by a later run into
 the same directory once it is a day old. Use `--force` / `force=True` to replace
 an existing output. An output, or a native option's file, that is also an input
-is refused.
+is refused, and so is a native option's file that is the archive itself.
 
 #### Defaults and tuning
 

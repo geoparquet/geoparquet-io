@@ -943,7 +943,13 @@ def create_pmtiles_from_geoparquet(
     # tippecanoe probe, so a bad option is not reported as a missing binary.
     cols = split_column_list(include_cols, "--include-cols")
     scratch = resolve_scratch_directory(temporary_directory)
-    _refuse_writing_over_input(input_path, [output_path, *_native_outputs(tylertoo_args or [])])
+    native_outputs = list(_native_outputs(tylertoo_args or []))
+    _refuse_writing_over_input(input_path, [output_path, *native_outputs])
+    for target in native_outputs:
+        if is_same_file_path(target, output_path):
+            raise GeoParquetError(
+                f"A native tylertoo option writes {target}, also the PMTiles output"
+            )
     # tippecanoe (or tile-join, for --chunks) replaces the archive itself on
     # --force; refused here, before any tiling work, when the flag is absent.
     handle_output_overwrite(output_path, force, flag="--force")
