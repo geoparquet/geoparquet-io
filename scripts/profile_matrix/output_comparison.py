@@ -1,7 +1,5 @@
-"""Comparison-only normalization of fields observed varying on unchanged base.
-
-Raw outputs remain untouched. This policy applies only to the seeded matrix;
-all other commands and files retain their literal byte comparison.
+"""Normalize, for comparison only, the seeded matrix's fields that vary on an unchanged base.
+Raw outputs stay untouched; all other commands and files are compared byte for byte.
 """
 
 import json
@@ -37,9 +35,8 @@ def comparable_bytes(path, command):
     if command == "api-kdtree" and path.name == "result.parquet":
         import pyarrow.parquet as pq
 
-        # Approximate KD-tree uses unseeded reservoir sampling on base too.
-        # Keep literal encoded chunks for every other column. Only this column's
-        # payload/sizes/statistics and the consequent file offsets may vary.
+        # Approximate KD-tree uses unseeded reservoir sampling, so only this column's payload,
+        # sizes and statistics, and the resulting file offsets, may vary.
         parquet = pq.ParquetFile(path)
         cells = parquet.read(columns=["kdtree_cell"])["kdtree_cell"]
         assert cells.null_count == 0

@@ -168,8 +168,6 @@ jobs:
 
           echo "$COMPARISON_OUTPUT"
 
-          # A detected regression is now a hard gate. The PR-comment step runs
-          # with `if: always()` so results still post even when this step fails.
           # compare_results() prints per-operation deltas as "+{delta:.1f}% slower";
           # extract the largest and fail when it reaches 10%.
           MAX_REGRESSION=$(echo "$COMPARISON_OUTPUT" \

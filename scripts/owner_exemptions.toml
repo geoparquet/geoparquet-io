@@ -1,24 +1,7 @@
-# The one exemptions file for the owner guards of #1367 ("one owner per concept").
-#
-# Every check that bans a pattern outside its owner module keeps its exceptions
-# here, one entry per copy, each with a reason. tests/test_owner_guards.py pins
-# how many entries each check has and fails on an entry that no longer matches
-# anything, so a number only ever goes down, and only with a diff that shows it.
-# When you delete a copy, delete its entry and lower the count in
-# tests/test_owner_guards.py::EXPECTED_COUNTS in the same commit.
-#
-# Entry keys: path (from the repo root), optional name (the enclosing def's
-# dotted name, the banned API for G1.tid251, the def name for G2), optional
-# line_pattern (a regex on the source line), optional count (how many hits the
-# entry covers, default 1), and reason (mandatory).
-#
-# Never add an entry to make a new copy pass. Call the owner.
+# Every exception to an owner guard, with a reason; keys are read by tests/test_owner_guards.py.
+# Never add an entry for a new copy: call the owner. When a copy goes, drop its entry and count.
 
-# ---------------------------------------------------------------------------
-# G1: banned calls outside the owner (tests/test_owner_guards.py; ruff TID251)
-# ---------------------------------------------------------------------------
-# [[G1.tid251]] mirrors [tool.ruff.lint.per-file-ignores] in pyproject.toml:
-# one ignore line per file listed here.
+# G1: banned calls outside the owner. [[G1.tid251]] mirrors ruff's per-file-ignores, one per file.
 [G1]
 # Binary byte-unit arithmetic belongs exclusively to core/sizing.py.
 binary_mb = []
@@ -50,7 +33,7 @@ name = "httpx"
 count = 3
 reason = "permanent: WFS request, feature count, streaming page download and startIndex probe use httpx for its exception types and stream; retries run through http_retry"
 
-# Row-group count: core/parquet_writer.py owns the default and every resolver (#981, #1215).
+# Row-group count: core/parquet_writer.py owns the default and every resolver.
 [[G1.row_group_policy]]
 path = "geoparquet_io/core/benchmark.py"
 line_pattern = "ROW_GROUP_SIZE=100000"
@@ -65,8 +48,8 @@ reason = "permanent: 400 <= code < 500 and code != 429 picks which 4xx answers g
 path = "geoparquet_io/core/arcgis.py"
 name = "_is_page_pressure_error"
 reason = "permanent: ArcGIS JSON error-body code 500 marks page pressure (halve the page size), not an HTTP retry classification"
-# Bare json.dumps / json.dump in cli/ and core/: reports go through
-# core/json_output.dumps_json (#1226). Metadata serializers have exact counts.
+# Bare json.dumps / json.dump in cli/ and core/: reports go through core/json_output.dumps_json.
+# Metadata serializers have exact counts.
 [[G1.json_dumps]]
 path = "geoparquet_io/core/add/stac_metadata.py"
 count = 2
@@ -155,25 +138,18 @@ path = "geoparquet_io/core/write_strategies/duckdb_kv.py"
 count = 1
 reason = "permanent: metadata serialization, not a report: PROJJSON for SQL"
 
-# Who owns one key of a geo block's column entry (#1367 concept 4). The
-# geo_compose arm reads this table: an edit of a LISTED key in its module is the
-# composer's delegated step (step 5's CRS output rule, step 4's edges), not a
-# second composer. An ownership statement, not an exemption: it carries no
-# count, and any other key edited in these modules is still a hit.
+# Modules that own one key of a geo block's column entry, as the composer's delegated step.
+# Not an exemption: an edit of any other key in these modules is still a hit.
 [G1.geo_compose_entry_key_owners]
 "geoparquet_io/core/crs_utils.py" = ["crs"]
 "geoparquet_io/core/edges.py" = ["edges", "orientation"]
 
-# The modules that own the SHAPE of a schema-listing walk (G1.column_fold's
-# "tests or keys a column by name" check): the walk is not a hit there. An
-# ownership statement, not an exemption: a fold or a suffix loop in the same
-# module is still a hit.
+# Modules that own the shape of a schema-listing walk, so the walk is not a hit there.
+# Not an exemption: a fold or a suffix loop in the same module is still a hit.
 [G1.column_fold_walk_owners]
 modules = ["geoparquet_io/core/parquet_schema.py"]
 
-# A geometry column chosen outside core/geometry_detection.py (#1367 concept 7).
-# Seed baseline recorded when the arm was created (#1392 pass 3): counts only
-# go down from here; removing a copy removes its exemption.
+# A geometry column chosen outside core/geometry_detection.py. Counts only go down.
 [[G1.geometry_identity]]
 path = "geoparquet_io/core/geo_metadata.py"
 line_pattern = '\.get\("primary_column"\)'
@@ -234,13 +210,8 @@ path = "geoparquet_io/core/wfs.py"
 count = 1
 reason = "permanent: constant geometry filter, not a spatial join"
 
-# ---------------------------------------------------------------------------
-# G2: owner-only definitions (scripts/check_owner_defs.py)
-# ---------------------------------------------------------------------------
-# Each key is an fnmatch glob over a def name; only the listed modules may
-# define a name in its family anywhere under geoparquet_io/. A leading
-# underscore on either side is ignored (_is_geographic_crs is an
-# is_geographic*), and [G2.known_copies] adds renamed copies by exact name.
+# G2: owner-only definitions. Each key is a glob over def names that only the listed modules may
+# define; a leading underscore is ignored, and [G2.known_copies] adds renamed copies.
 [G2.owners]
 "warn_deprecated" = ["geoparquet_io/core/deprecation.py"]
 "run_sort" = ["geoparquet_io/core/sort_common.py"]
@@ -248,24 +219,19 @@ reason = "permanent: constant geometry filter, not a spatial join"
 "is_geographic*" = ["geoparquet_io/core/crs_utils.py"]
 "*crs_equal*" = ["geoparquet_io/core/crs_utils.py"]
 "resolve_*version*" = ["geoparquet_io/core/parquet_writer.py"]
-# T2b audit: the rest of the output-version family. `*_geoparquet_version*`
-# rather than `*geoparquet_version*`: the bare name is the public
-# `Table.geoparquet_version` property and `geoparquet_version_option` is the CLI
-# flag, neither a decision, and the rules allow no new exemption for them.
+# Not `*geoparquet_version*`: the public `Table.geoparquet_version` property and the CLI's
+# `geoparquet_version_option` are not version decisions.
 "*_geoparquet_version*" = ["geoparquet_io/core/parquet_writer.py"]
 "version_for_*" = ["geoparquet_io/core/parquet_writer.py"]
 "_version_of_*" = ["geoparquet_io/core/parquet_writer.py"]
 "*version_upgrade*" = ["geoparquet_io/core/parquet_writer.py"]
-# Every covering name: the composer (geo_metadata) and the covering lookups
-# (bbox_structure) own them. The checks, predicates and repairs that read a
-# covering elsewhere are named for what they check (``*cover*``), so the T0b
-# narrowing to builder shapes is gone (#1367 T3e, HANDOFFS row 16).
+# The composer and the covering lookups own every covering name. A check or repair that reads a
+# covering elsewhere is named ``*cover*``.
 "*covering*" = ["geoparquet_io/core/geo_metadata.py", "geoparquet_io/core/bbox_structure.py"]
 "parse_size*" = ["geoparquet_io/core/sizing.py"]
 "format_size*" = ["geoparquet_io/core/sizing.py"]
-# The one staging owner (#1367 T2f, concept 11): moved out of
-# write_strategies/base.py, which write_funnels and parquet_footer could not
-# both import without a cycle. No re-export.
+# The one staging owner. It lives in file_utils because write_funnels and parquet_footer both
+# import it, and any higher module would create a cycle.
 "atomic_write" = ["geoparquet_io/core/file_utils.py"]
 # T1c: the native-geo-type probe (was _is_geography_column, copied in validate.py) and
 # the query-schema probes (was geo_metadata.output_query_schema / LIMIT 0 / DESCRIBE copies).
@@ -296,8 +262,7 @@ reason = "permanent: constant geometry filter, not a spatial join"
 "_align*schema" = ["geoparquet_io/core/arrow_types.py"]
 "_unify*schema" = ["geoparquet_io/core/arrow_types.py"]
 "_reconcile*schema" = ["geoparquet_io/core/arrow_types.py"]
-# Owners T1a/T1b (#1375) created: DuckDB capability and connection plumbing in
-# duckdb_utils, the memory-limit display in sizing.
+# DuckDB capability and connection plumbing in duckdb_utils; the memory-limit display in sizing.
 "duckdb_capabilities" = ["geoparquet_io/core/duckdb_utils.py"]
 "complete_without_fetch" = ["geoparquet_io/core/duckdb_utils.py"]
 "resolve_load_spatial" = ["geoparquet_io/core/duckdb_utils.py"]
@@ -305,10 +270,8 @@ reason = "permanent: constant geometry filter, not a spatial join"
 "pin_duckdb_settings" = ["geoparquet_io/core/duckdb_utils.py"]
 "format_memory_limit" = ["geoparquet_io/core/sizing.py"]
 "nudged_size" = ["geoparquet_io/core/sizing.py"]
-# T3d (#1367 concept 6): the edges field's vocabulary, version gate, the one
-# precedence between a request, a carried block and a native type, and the key's
-# readers. The gatherers that read a file or a table stay with their callers
-# (write_funnels.collect_nonplanar_edges / table_nonplanar_edges).
+# The edges vocabulary, version gate, precedence and readers. Gatherers that read a file or table
+# stay with their callers (write_funnels.collect_nonplanar_edges / table_nonplanar_edges).
 "*edges_for_version*" = ["geoparquet_io/core/edges.py"]
 "detect_edges" = ["geoparquet_io/core/edges.py"]
 "requested_edges" = ["geoparquet_io/core/edges.py"]
@@ -337,23 +300,19 @@ reason = "permanent: constant geometry filter, not a spatial join"
 "requests_planar" = ["geoparquet_io/core/edges.py"]
 "implied_orientation" = ["geoparquet_io/core/edges.py"]
 "is_geoparquet_1x" = ["geoparquet_io/core/geo_metadata.py"]
-# The row-group policy (T2c): one resolver family, one MB -> rows measurement,
-# one vector snap. write_strategies/row_group_sizing.py carried a second
-# `_resolve_row_group_rows*` pair with its parameters swapped (#1030).
+# The row-group policy: one resolver family, one MB-to-rows measurement, one vector snap.
 "*resolve_row_group_rows*" = ["geoparquet_io/core/parquet_writer.py"]
 "*rows_for_*target*" = ["geoparquet_io/core/parquet_writer.py"]
 "estimate_row_size" = ["geoparquet_io/core/parquet_writer.py"]
 "align_to_writer_vector" = ["geoparquet_io/core/parquet_writer.py"]
-# Geometry-column and CRS detection: the owners answer them for files, tables
-# and schemas. A source-specific probe (a GDAL bind, a service's schema) is an
-# exemption with its reason, never a new wrapper around the owner.
+# Geometry-column and CRS detection. A source-specific probe (a GDAL bind, a service's schema) is
+# an exemption with its reason, never a new wrapper around the owner.
 "*detect_geometry_column*" = ["geoparquet_io/core/geometry_detection.py"]
 "*detect*crs*" = ["geoparquet_io/core/crs_utils.py"]
 "*source_crs*" = ["geoparquet_io/core/crs_utils.py"]
 
-# Renamed copies no glob sees, by the family they belong to (the #1367
-# Copies rows and the T0b audit). A name here is banned outside the owner even
-# once its last copy is deleted (the CRS ones are: T4c), so it cannot grow back.
+# Renamed copies no glob sees, by family. A name stays banned outside the owner after its last
+# copy is deleted, so it cannot grow back.
 [G2.known_copies]
 "resolve_*version*" = ["_detect_version_from_table", "extract_version_from_metadata", "detect_version_for_output"]
 "*crs_equal*" = ["_crs_are_equivalent", "_crs_matches"]
@@ -362,9 +321,8 @@ reason = "permanent: constant geometry filter, not a spatial join"
 # Owners named above that do not exist yet (none today).
 [G2.pending_owners]
 
-# Reviewed permanent name collisions outside the owner. count = how many defs
-# of that name the file holds (default 1); the check fails when the tree differs.
-# No deferred track-owned copies remain.
+# Reviewed permanent name collisions outside the owner. count = how many defs of that name the
+# file holds (default 1); the check fails when the tree differs.
 [[G2.exemptions]]
 path = "geoparquet_io/core/carto.py"
 name = "_fetch_with_retry"
@@ -386,22 +344,15 @@ path = "geoparquet_io/core/wfs.py"
 name = "_reconcile_source_crs"
 reason = "permanent: reconciles the CRS a WFS server declared against the srsName requested (reproject, raise or relabel, #499); not CRS detection"
 
-# ---------------------------------------------------------------------------
-# G3: near-duplicate functions (scripts/check_duplicates.py; pylint R0801)
-# ---------------------------------------------------------------------------
-# [[G3.pairs]] gives the reason for each line of scripts/duplicate_pairs_baseline.txt;
-# tests/test_owner_guards.py fails when the two lists differ.
+# G3: near-duplicate functions. [[G3.pairs]] gives the reason for each line of
+# scripts/duplicate_pairs_baseline.txt; tests/test_owner_guards.py fails when the lists differ.
 [G3]
 baseline = "scripts/duplicate_pairs_baseline.txt"
 # Every near-duplicate pair is gone; the list stays, empty, so a new one has nowhere to hide.
 pairs = []
 
-# pylint R0801 (scripts/check_pylint_duplicates.py, the pylint-duplicates hook).
-# One entry per reported block, keyed by the module and the function (or class,
-# or <module>) each side starts in (geoparquet_io. dropped), counted by report;
-# the wrapper fails when the tree differs, so swapping one copy for another
-# between the same two modules fails too. Most are keyword-argument lists forwarded to one callee:
-# R0801 counts lines, not logic, so those are permanent.
+# pylint R0801, one entry per block, keyed by module and function without the geoparquet_io prefix.
+# Forwarded keyword-argument lists are permanent: R0801 counts lines, not logic.
 [[G3.pylint]]
 block = "api.ops:aggregate_admin|api.table:Table.aggregate_admin"
 reason = "permanent: the same keyword-argument list forwarded to one callee (API/CLI facade or write-funnel call), not a second implementation"
@@ -442,17 +393,8 @@ reason = "permanent: the same keyword-argument list forwarded to one callee (API
 block = "core.process.raster.contour:contour_file|core.process.raster.polygonize:polygonize_file"
 reason = "permanent: the same keyword-argument list forwarded to one callee (API/CLI facade or write-funnel call), not a second implementation"
 
-# ---------------------------------------------------------------------------
-# G13: shared-option consistency (tests/test_cli_shared_options.py)
-# ---------------------------------------------------------------------------
-# Option names declared on more than one command whose type, default, callback,
-# multiple or is_flag differ, with the fields that differ. The set is exact: a
-# new difference fails, and a unified option must leave the list.
-# Not here: --bbox (every declaration is the same str; the parse layer has its
-# own arm, tests/test_cli_shared_options.py's inline_bbox_parsers, which finds
-# none since T5c routed them to core/bbox_parse.parse_bbox: add a
-# [[G13.bbox_parsers]] entry only if one must stay) and --json/--markdown
-# (declared repeatedly but identically).
+# G13: options shared by several commands whose type, default, callback, multiple or is_flag
+# differ. The set is exact: a new difference fails, and a unified option must leave the list.
 [[G13.options]]
 option = "--auto"
 fields = ["type", "is_flag"]
@@ -499,18 +441,13 @@ fields = ["default"]
 reason = "permanent: ArcGIS REST requires a where clause, so extract arcgis defaults to its select-all '1=1'"
 
 
-# ---------------------------------------------------------------------------
 # G4: dead code (vulture at min_confidence = 60)
-# ---------------------------------------------------------------------------
 [G4]
 whitelist = "scripts/vulture_whitelist.py"
 tests_whitelist = "scripts/vulture_whitelist_tests.py"
 reason = "Only names used dynamically remain; each line explains its dynamic dispatch. Package and tests are scanned separately so a test does not count as a production use. Delete a whitelist line when its dynamic use disappears. The version registry TypedDict keys duckdb_param and rewrite_metadata are read by string lookup; vulture does not recognize those reads."
 
-# ---------------------------------------------------------------------------
-# G5: core/common.py (tests/test_common_split_guards.py)
-# ---------------------------------------------------------------------------
-# No exemptions: the pinned name sets and the size ceilings live in the test.
+# G5: core/common.py has no exemptions; tests/test_common_split_guards.py pins its names and size.
 
 [[G1.raw_parquet_copy]]
 path = "geoparquet_io/core/admin_datasets.py"

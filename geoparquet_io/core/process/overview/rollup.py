@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
 """Rollup SQL builders for `gpio process overview`.
-
-Grid rollups walk the true cell hierarchy (``a5_cell_to_parent`` /
-``h3_cell_to_parent``) and regenerate parent geometry from the parent cell id
-via the same scheme templates the aggregate engine uses. Admin rollups collapse
-region codes to their ISO country prefix and attach cached Overture country
-polygons.
-
-Rollup exactness: ``count``, ``sum_*``, ``min_*``, ``max_*`` and breakdown
-``count_*`` columns roll up exactly. ``avg_*`` is count-weighted over the
-children that carry a value (``SUM(avg * count) / SUM(count) FILTER (avg IS
-NOT NULL)``), which is exact when the underlying metric had no NULLs --
-documented caveat. ``pct_*`` is recomputed exactly, as ``100 * SUM(sum_<col>)``
-over the *parent's* cell area, never as a mean of the children's percentages.
+``avg_*`` is count-weighted, so it is exact only when the metric had no NULLs.
 """
 
 from __future__ import annotations
@@ -53,21 +41,15 @@ def admin_parent_expr(cell_column: str) -> str:
 
 def build_rollup_agg_parts(info: AggregateInfo, cell_area_expr: str | None = None) -> list[str]:
     """Aggregate SELECT expressions for count + every rollup column, in order.
-
-    ``cell_area_expr`` is the *parent* cell's area in square metres (see
-    :func:`geoparquet_io.core.process.aggregate.grid_common.cell_area_expr`),
-    which a ``pct_<col>`` column is recomputed against. None drops such columns:
-    without the parent's own area there is no correct value to write, and the
-    children's mean is not it.
+    ``cell_area_expr`` is the *parent* cell's area in square metres; None drops ``pct_*``.
     """
     # SUM(BIGINT) widens to HUGEINT in DuckDB; cast back so count stays BIGINT.
     parts = ["CAST(SUM(count) AS BIGINT) AS count"]
     for col in info.rollup_columns:
         qcol = quote_identifier(col.name)
         if col.func == PCT_CELL_FUNC:
-            # 100 * (the parent's total) / (the parent's own cell area) -- never
-            # an average of the children's percentages, which would report a
-            # coarse cell as though it were the size of a fine one (#1181).
+            # 100 * (the parent's total) / (the parent's own cell area), never an average of the
+            # children's percentages.
             if cell_area_expr is None or not col.source_column:
                 continue
             qsum = quote_identifier(col.source_column)
@@ -78,9 +60,8 @@ def build_rollup_agg_parts(info: AggregateInfo, cell_area_expr: str | None = Non
             if col.cast_to_bigint:
                 expr = f"CAST({expr} AS BIGINT)"
         elif col.func == "avg":
-            # Count-weighted mean. Children with a NULL avg contribute nothing
-            # to the numerator, so they must not count in the denominator
-            # either -- otherwise they dilute the parent mean.
+            # Count-weighted mean. Children with a NULL avg must not count in the denominator, or
+            # they dilute the parent mean.
             expr = f"SUM({qcol} * count) / NULLIF(SUM(count) FILTER (WHERE {qcol} IS NOT NULL), 0)"
         elif col.func == "min":
             expr = f"MIN({qcol})"
@@ -116,12 +97,8 @@ def build_admin_rollup_sql(
     country_code_col: str | None,
     country_geom_expr: str | None,
 ) -> str:
-    """Roll a region-level admin aggregate up to country level.
-
-    ``country_ref`` (a FROM-able relation for the per-level country cache) may
-    be None only when ``info.out_geometry`` is ``none``. Countries split across
-    multiple cache rows are unioned (``ST_Union_Agg``); the 'unassigned' bucket
-    keeps a NULL geometry via the LEFT JOIN.
+    """Roll a region-level admin aggregate up to country level; 'unassigned' keeps a NULL geometry.
+    ``country_ref`` may be None only when ``info.out_geometry`` is ``none``.
     """
     qcol = quote_identifier(info.cell_column)
     agg_parts = [
@@ -211,7 +188,7 @@ def build_level_sql(
 
 
 def with_input_bbox(table: pa.Table, bbox_field: pa.Field | None) -> pa.Table:
-    """``table`` with ``bbox_field``'s column rebuilt over its ``geometry`` (#1121)."""
+    """``table`` with ``bbox_field``'s column rebuilt over its ``geometry``."""
     if bbox_field is None or bbox_field.name in table.column_names:
         return table
     column = bbox_struct_array(table, BUILT_GEOMETRY_COLUMN, bbox_field.type)
@@ -225,11 +202,8 @@ def rollup_table(
     scheme: str | None = None,
     memory_limit: str | None = None,
 ):
-    """Roll an in-memory aggregate Arrow table up to ``level``.
-
-    In-memory counterpart of one `gpio process overview` level, backing
-    ``Table.create_overviews``. Returns a new Arrow table. ``memory_limit``
-    bounds the DuckDB work (default: half the process's memory ceiling, #1179).
+    """Roll an in-memory aggregate Arrow table up to ``level``, returning a new table.
+    ``memory_limit`` bounds the DuckDB work (default: half the process's memory ceiling).
     """
     con = open_bounded_connection(load_spatial=True, load_httpfs=True, memory_limit=memory_limit)
     try:
@@ -242,7 +216,7 @@ def rollup_table(
         sql = build_level_sql(
             con, info, "SELECT * FROM __overview_input", level, memory_limit=memory_limit
         )
-        # The input's bbox column comes along, rebuilt over the parent cells (#1121).
+        # The input's bbox column comes along, rebuilt over the parent cells.
         bbox_field = None
         if info.out_geometry != "none":
             name = bbox_column_to_declare(

@@ -58,9 +58,7 @@ from geoparquet_io.core.write_funnels import write_aggregate_table
 def _get_admin_ref(dataset, level: str) -> str:
     """Return an SQL table-reference for the admin dataset at the given level.
 
-    For datasets with per-level caches (Overture), the pre-filtered
-    level-specific cache file; for others, the dataset's own source. Either
-    way :meth:`AdminDataset.table_reference` builds it, from a RAW path (#802).
+    Uses the pre-filtered per-level cache file when the dataset has one.
     """
     ref: str = dataset.table_reference(dataset.source_for_level(level))
     return ref
@@ -77,31 +75,9 @@ def _build_joined_sql(
     where: str | None = None,
     select_list: str = "*, ",
 ) -> str:
-    """Build the spatial-join SQL tagging each input feature with its admin region.
+    """Build the join SQL tagging each feature with one admin region (smallest code on overlap).
 
-    The admin geometry column is GEOMETRY type in all supported datasets, so it
-    is used directly in ST_Intersects.  ``input_pt_expr`` is a SQL expression
-    yielding the per-feature POINT used for the join (geometry centroid by
-    default; bbox center or an existing point column for --bucket-point, #567).
-    ``admin_ref`` contains a stable ``__bnd`` row key. Only that key travels
-    through the join; the polygon is attached after aggregation.
-
-    When admin_bbox_col is provided, a cheap point-in-bbox prefilter is added
-    to the ON clause so ST_Intersects is only evaluated for admin polygons whose
-    bounding box contains the feature point. The owner quotes every identifier
-    in it (#942 class), and keeps one admin region per input feature -- the
-    smallest admin code where polygons overlap -- so no feature is counted in
-    two regions (#543, see :func:`build_spatial_join_query`).
-
-    ``where`` is applied to the inner input scan, so the spatial join, metrics,
-    and breakdowns all see only the filtered rows (#568). The caller validates
-    the clause. Hive partition columns are visible to it (#612); see
-    :func:`aggregate_source_relation`. ``select_list`` is the prebuilt
-    passthrough part of the inner SELECT (see ``source_select_list``), ending in
-    ``", "``: it names only the columns the aggregation reads, so the rest are
-    neither scanned nor carried through the join, and it is built against the
-    relation so a geometry-less bbox-only input never trips a binder error on a
-    column it does not have.
+    ``where`` must be validated by the caller. ``select_list`` must end in ``", "``.
     """
     boundary_columns = list(dict.fromkeys((code_col, name_col, "__bnd")))
     code_ref = admin_column_ref(0, code_col)
@@ -198,40 +174,9 @@ def aggregate_by_admin(
     breakdown_metric: str | None = None,
     memory_limit: str | None = None,
 ) -> None:
-    """Aggregate input features by administrative region.
+    """Aggregate features by the admin region their centroid (or ``bucket_point``) falls in.
 
-    Spatially joins each input feature's centroid against admin boundary polygons
-    and rolls up per-region statistics (count + optional metrics and breakdowns).
-    Features whose centroid falls outside every region form one ``unassigned``
-    bucket (``admin_code='unassigned'``, null admin_name, null geometry).
-
-    Args:
-        input_parquet: Path to the input GeoParquet file.
-        output_parquet: Path for the output aggregated GeoParquet file.
-        level: Administrative level to aggregate at (e.g. ``country``, ``region``).
-        metric: Comma-separated ``func:column`` metric specs (e.g. ``sum:area``).
-        breakdown: Column name for pivot-style breakdown counts.
-        breakdown_limit: Maximum number of breakdown values to pivot (default 20).
-        out_geometry: One of ``polygon``, ``centroid``, ``both``, ``none``.
-        dataset: Admin boundary dataset to use (default ``overture``).
-        compression: Parquet compression codec (default ``ZSTD``).
-        compression_level: Optional compression level.
-        geoparquet_version: GeoParquet spec version to write.
-        verbose: Enable verbose debug logging.
-        show_sql: Log the final SQL query.
-        where: DuckDB WHERE clause filtering input rows before aggregation.
-        metric_nodata: NoData sentinel value(s) mapped to NULL in metric columns.
-        bucket_point: Where the per-feature join point comes from: ``geometry``
-            (centroid, default), ``bbox`` (center of a bbox covering column,
-            skips reading the geometry column), or the name of an existing
-            point column.
-        bbox_column: Bbox covering column for ``bucket_point='bbox'``
-            (auto-detected when omitted).
-        breakdown_metric: What each breakdown column holds: None/``count``
-            (default), or ``sum:col``/``min:col``/``max:col`` for a weighted
-            pivot named ``<func>_<col>_<value>``.
-        memory_limit: DuckDB memory limit for the join and aggregation (e.g.
-            ``"8GB"``). Default: half the process's memory ceiling.
+    Features outside every region form one ``unassigned`` bucket with null name and geometry.
     """
     compression_level = resolve_codec(compression, compression_level, context="process").level
     configure_verbose(verbose)
@@ -245,8 +190,7 @@ def aggregate_by_admin(
     bd_metric = parse_breakdown_metric(breakdown_metric)
     validate_breakdown_metric(breakdown, bd_metric)
     metrics, nodata_values = validate_metric_nodata(metric, metric_nodata, bd_metric)
-    # An admin region is not a grid cell and has no cell area, so `pct_cell`
-    # cannot mean anything here -- say so before the dataset setup (#1181).
+    # An admin region has no cell area, so refuse `pct_cell` before the dataset setup.
     reject_pct_cell_metrics(metrics)
     _validate_bucket_point_args(bucket_point, bbox_column)
     if bucket_point == "bbox":
@@ -265,10 +209,8 @@ def aggregate_by_admin(
     )
     mapping = admin_dataset.get_level_column_mapping()
     code_col = mapping[level]
-    # Overture per-level caches store only the code column (e.g. ISO-2 country code
-    # like "FR"), not a separate human-readable name.  admin_name will therefore
-    # equal the code value.  For richer datasets that expose a name column, override
-    # name_col here when get_level_column_mapping returns distinct name keys.
+    # Overture per-level caches store only the code column, so admin_name equals the code.
+    # Override name_col here for a dataset that has a separate name column.
     name_col = code_col
     admin_geom_col = admin_dataset.get_geometry_column()
     admin_bbox_col = admin_dataset.get_bbox_column()
@@ -289,15 +231,8 @@ def aggregate_by_admin(
 
         read_rel = aggregate_source_relation(input_url)
         if metrics or breakdown or bd_metric:
-            # Clear error (not a DuckDB binder error) for missing metric/breakdown
-            # columns -- especially `--metric count`, a no-op request since count
-            # is always emitted. Checked before _get_admin_ref so a typo fails now
-            # rather than after downloading the admin boundary cache, and before
-            # the type resolution below so a missing column reports as missing.
-            # The internal aliases are subtracted for the same reason the grid
-            # path subtracts them: the narrowed projection drops a requested name
-            # that collides with one, so validating against it would pass a column
-            # the query then cannot bind.
+            # Check columns before the admin download and the type resolution. Subtract the internal
+            # aliases: the narrowed projection drops a requested name that collides with one.
             cols = {name for name, _ in describe_query(con, f"SELECT * FROM {read_rel}")} - set(
                 _RESERVED_INTERNAL
             )
@@ -310,9 +245,8 @@ def aggregate_by_admin(
         )
         admin_ref = "__agg_admin"
 
-        # Resolve metric column types from the input so sentinel literals match the
-        # column's actual precision (REAL vs DOUBLE, #613) and non-numeric metric
-        # columns fail up-front instead of mid-query.
+        # Sentinel literals must match the column's precision (REAL or DOUBLE), and a
+        # non-numeric metric column should fail before the query runs.
         column_types = (
             resolve_metric_column_types(
                 con, f"SELECT * FROM {read_rel}", metrics + ([bd_metric] if bd_metric else [])
@@ -320,8 +254,8 @@ def aggregate_by_admin(
             if nodata_values
             else None
         )
-        # Admin boundaries are OGC:CRS84; reproject a non-CRS84 input so ST_Intersects
-        # does not fail on a CRS mismatch and the join point lands correctly (#525).
+        # Admin boundaries are OGC:CRS84. Reproject any other input, or ST_Intersects fails
+        # on the CRS mismatch.
         source_crs = crs_of(input_parquet, verbose, geometry_column=geom_col)
         input_pt_expr, exclude_cols = bucket_point_expr(
             con, read_rel, geom_col, source_crs, bucket_point, bbox_column
@@ -343,11 +277,8 @@ def aggregate_by_admin(
             ),
         )
 
-        # When a breakdown is requested, materialize the spatial join once so that
-        # resolve_breakdown_values and the aggregation both read from the same temp
-        # table rather than re-running the expensive ST_Intersects join twice. The
-        # join point has done its work by then -- the table is one row per input
-        # feature, so a POINT per row is pure weight.
+        # With a breakdown, materialize the join once: two later queries read it. Drop the join
+        # point, which is dead weight by then.
         if breakdown:
             con.execute(
                 f"CREATE TEMP TABLE __agg_joined AS SELECT * EXCLUDE (__cen) FROM ({joined_sql})"

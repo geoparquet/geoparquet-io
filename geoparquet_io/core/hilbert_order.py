@@ -31,10 +31,8 @@ from geoparquet_io.core.parquet_writer import (
 from geoparquet_io.core.sizing import BYTES_PER_MIB
 from geoparquet_io.core.sort_common import advised_output_version, run_sort
 
-# Bytes of output a gather batch builds at once. The chunk-wise gather holds at
-# most about twice this beyond the output, against a whole column for a
-# concatenate-then-take, and each output chunk stays far below the 2 GiB a
-# 32-bit offset addresses.
+# Bytes of output a gather batch builds at once. It bounds the memory held beyond the output
+# and keeps each chunk far below the 2 GiB that 32-bit offsets address.
 _GATHER_BATCH_BYTES = 16 * BYTES_PER_MIB
 _GATHER_THREADS = 4
 
@@ -87,11 +85,7 @@ def _gather_batch(chunks, starts, batch):
 
 def _gather_column(column: pa.ChunkedArray, indices) -> pa.ChunkedArray:
     """``column.take(indices)`` without concatenating ``column``'s chunks first.
-
-    pyarrow's ``take`` on a multi-chunk column concatenates the chunks, which
-    for a binary or string column past 2 GiB overflows its 32-bit offsets
-    (ArrowInvalid) and otherwise holds a second copy of the column. Gathering
-    each output batch straight from the chunks it touches avoids both.
+    pyarrow's ``take`` concatenates, which overflows 32-bit offsets past 2 GiB of binary data.
     """
     np = load_module("numpy")
 
@@ -116,12 +110,7 @@ def _gather_column(column: pa.ChunkedArray, indices) -> pa.ChunkedArray:
 
 
 def _take_rows(table: pa.Table, indices) -> pa.Table:
-    """``table`` reordered to ``indices`` (numpy int64, one per row).
-
-    Columns are gathered on a few threads (pyarrow releases the GIL), which
-    keeps the reorder as fast as ``Table.take``; each holds at most a couple
-    of batches beyond the output, so the transient stays bounded.
-    """
+    """``table`` reordered to ``indices`` (numpy int64, one per row)."""
     from concurrent.futures import ThreadPoolExecutor
 
     with ThreadPoolExecutor(max_workers=_GATHER_THREADS) as pool:
@@ -133,31 +122,8 @@ def hilbert_order_table(
     table: pa.Table,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Reorder an Arrow Table using Hilbert curve ordering.
-
-    This is the table-centric version for the Python API.
-
-    Empty or NULL geometries (and WKB that does not parse) are placed at the
-    end of the result, in their input order, since they have no spatial extent
-    and cannot be assigned a Hilbert curve index. Rows with equal Hilbert keys
-    keep their input order too, so the result is deterministic.
-
-    DuckDB sees only the geometry column and a row index, and hands back the
-    sorted *indices*; the result is then gathered from the caller's own Arrow
-    chunks (``_take_rows``). Round-tripping the whole table through DuckDB
-    instead — sort the full rows, ``read_all()`` the sorted copy — held three
-    copies of the data at once and peaked at ~11x the input file's size
-    (#1268). The gather also keeps what a round-trip destroyed: column order,
-    the geometry column's exact bytes and encoding, and every attribute's
-    Arrow type. The geometry bytes are not re-encoded, so EWKB stays EWKB.
-
-    Args:
-        table: Input PyArrow Table
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        New table with rows reordered by Hilbert curve
+    """Reorder an Arrow Table along a Hilbert curve; ties, empty and NULL rows keep input order.
+    Empty, NULL and unparsable geometries go last. Geometry bytes are not re-encoded.
     """
     geom_col = resolve_geometry_column(table, geometry_column, where="the table")
     idx_col = _row_index_name(geom_col)
@@ -166,15 +132,12 @@ def hilbert_order_table(
     con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
     try:
         read = register_geometry_column(con, "__input_table", table, geom_col, row_index=idx_col)
-        # One projection of the sort key, shared by both queries below. The
-        # owner's read expression, not the raw column: a GeoArrow coordinate
-        # struct is no argument to ST_IsEmpty or ST_Hilbert, and `expr` hands
-        # those its representative point instead of dying on it (#1438).
+        # Use the read expression, not the raw column: ST_IsEmpty and ST_Hilbert take no GeoArrow
+        # struct, and `expr` hands them its representative point.
         source_ref = f"(SELECT {quoted_idx}, {read.expr} AS __g FROM __input_table)"
 
-        # The empty/NULL count, then the owner's bounds of everything else. The
-        # bounds are measured on the column itself, so a GeoArrow extent is the
-        # geometry's and not its representative point's.
+        # Bounds are measured on the column itself, so a GeoArrow extent is the geometry's,
+        # not its representative point's.
         (empty_count,) = fetch_one(
             con.execute(f"SELECT COUNT(*) FROM {source_ref} WHERE __g IS NULL OR ST_IsEmpty(__g)")
         )
@@ -190,9 +153,8 @@ def hilbert_order_table(
             return table
         xmin, ymin, xmax, ymax = bbox
 
-        # Sorted row indices: non-empty geometries in Hilbert order, then the
-        # empty/NULL rows (a NULL key, sorted last); the index breaks every tie.
-        # DuckDB sorts (key, index) pairs — 16 bytes a row — never the rows.
+        # Sorted row indices: Hilbert order, then the empty/NULL rows; the index breaks every tie.
+        # DuckDB sorts only (key, index) pairs, never the rows.
         ordered = con.execute(f"""
             SELECT {quoted_idx} FROM {source_ref}
             ORDER BY CASE WHEN __g IS NULL OR ST_IsEmpty(__g) THEN NULL
@@ -224,28 +186,8 @@ def hilbert_order(
     *,
     report: bool = True,
 ) -> None:
-    """
-    Reorder a GeoParquet file using Hilbert curve ordering.
-
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Args:
-        input_parquet: Path to input GeoParquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        geometry_column: Name of geometry column (default: the primary geometry column)
-        add_bbox_flag: Add bbox column before sorting if not present
-        verbose: Print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group. When neither this
-            nor ``row_group_size_mb`` is given, the sort default
-            (``DEFAULT_ROW_GROUP_ROWS``) applies.
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for streaming writes (e.g., '2GB', '512MB')
+    """Reorder a GeoParquet file, or an Arrow IPC stream ("-"), along a Hilbert curve.
+    Without a row-group option, ``DEFAULT_ROW_GROUP_ROWS`` applies.
     """
     row_group_rows = resolve_row_group_rows(row_group_rows, row_group_size_mb)
     effective_version = advised_output_version(input_parquet, geoparquet_version, verbose, profile)

@@ -1,9 +1,4 @@
-"""
-Remote URL handling for S3, GCS, Azure, and HTTP/HTTPS.
-
-This module provides utilities for detecting and working with remote URLs
-in cloud object storage (S3, GCS, Azure) and HTTP/HTTPS endpoints.
-"""
+"""Remote URL handling for S3, GCS, Azure, and HTTP/HTTPS."""
 
 from __future__ import annotations
 
@@ -25,10 +20,8 @@ from geoparquet_io.core.exceptions import (
 from geoparquet_io.core.logging_config import debug, info, progress, success
 from geoparquet_io.core.sizing import bytes_to_mb
 
-#: Every URL scheme gpio reads or writes, and the store family it belongs to.
-#: The one scheme table (#1367): :func:`is_remote_url` and every family test
-#: below read it, and nothing outside this module spells a scheme out.
-#: Matching is case-sensitive, as DuckDB's own is.
+#: Every URL scheme gpio reads or writes, and its store family. The one scheme table:
+#: nothing outside this module spells a scheme out. Case-sensitive, as DuckDB's matching is.
 REMOTE_SCHEMES = {
     "http": "http",
     "https": "http",
@@ -45,9 +38,7 @@ REMOTE_SCHEMES = {
 
 def url_scheme(path) -> str | None:
     """The scheme of a remote URL as written (``"s3a"``, ``"https"``), else None.
-
-    None for a local path, ``file://``, an unknown scheme and anything that is
-    not a string.
+    None for a local path, ``file://``, an unknown scheme or a non-string.
     """
     if not isinstance(path, str):
         return None
@@ -61,11 +52,8 @@ def remote_family(path) -> str | None:
     return REMOTE_SCHEMES[scheme] if scheme else None
 
 
-#: The one spelling gpio's object-store code (upload, copy_file) addresses each
-#: family by: ``s3a://`` is ``s3://`` and ``gcs://`` is ``gs://`` everywhere.
-#: Azure is addressed only as ``az://<account>/<container>/<path>`` (#864); the
-#: ``azure://`` and ``abfs[s]://`` spellings put the account and container
-#: elsewhere and are refused by name, never respelled.
+#: The one spelling gpio's object-store code addresses each family by. Azure is only
+#: ``az://<account>/<container>/<path>``; its other spellings are refused, never respelled.
 STORE_SCHEME_FOR_FAMILY = {"s3": "s3", "gcs": "gs", "azure": "az"}
 
 
@@ -80,9 +68,9 @@ def is_account_first_azure_url(path) -> bool:
 
 
 def canonical_store_url(url: str) -> str:
-    """*url* under its family's store spelling: ``s3a://b/k`` -> ``s3://b/k``,
-    ``gcs://b/k`` -> ``gs://b/k``. Azure, HTTP(S) and local paths come back as
-    given."""
+    """*url* under its family's store spelling: ``s3a://`` -> ``s3://``, ``gcs://`` -> ``gs://``.
+    Azure, HTTP(S) and local paths come back as given.
+    """
     family = remote_family(url)
     if family is None or family == "azure":
         return url
@@ -94,10 +82,8 @@ def canonical_store_url(url: str) -> str:
 
 @contextmanager
 def open_url(path, mode: str = "rb"):
-    """Open a local path or a remote URL as a file object (fsspec underneath).
-
-    The one place gpio hands a URL to fsspec, so a filesystem picked by URL
-    prefix cannot grow up beside the scheme table (#1367 T2e).
+    """Open a local path or a remote URL as a file object.
+    The one place gpio hands a URL to fsspec.
     """
     import fsspec
 
@@ -107,9 +93,7 @@ def open_url(path, mode: str = "rb"):
 
 def has_http_scheme(url: str) -> bool:
     """Whether *url* parses with an ``http``/``https`` scheme, in any case.
-
-    For a service endpoint (CARTO's SQL API) that must be handed to an HTTP
-    client and nothing else: an empty, ``file://`` or object-store scheme fails.
+    For an endpoint that must go to an HTTP client and nothing else.
     """
     from urllib.parse import urlparse
 
@@ -117,75 +101,27 @@ def has_http_scheme(url: str) -> bool:
 
 
 def is_remote_url(path):
-    """
-    Check if path is a remote URL that DuckDB can read.
-
-    Supports:
-    - HTTP/HTTPS: http://, https://
-    - AWS S3: s3://, s3a://
-    - Azure: az://, azure://, abfs://, abfss://
-    - Google Cloud Storage: gs://, gcs://
-
-    Args:
-        path: File path or URL to check
-
-    Returns:
-        bool: True if path is a remote URL, False otherwise
-    """
+    """Check if path is a remote URL that DuckDB can read (HTTP(S), S3, Azure or GCS)."""
     return url_scheme(path) is not None
 
 
 def is_s3_url(path):
-    """
-    Check if path is an S3 URL.
-
-    Args:
-        path: File path or URL to check
-
-    Returns:
-        bool: True if path is S3
-    """
+    """Check if path is an S3 URL."""
     return remote_family(path) == "s3"
 
 
 def is_azure_url(path):
-    """
-    Check if path is an Azure Blob Storage URL.
-
-    Args:
-        path: File path or URL to check
-
-    Returns:
-        bool: True if path is Azure
-    """
+    """Check if path is an Azure Blob Storage URL."""
     return remote_family(path) == "azure"
 
 
 def is_gcs_url(path):
-    """
-    Check if path is a Google Cloud Storage URL.
-
-    Args:
-        path: File path or URL to check
-
-    Returns:
-        bool: True if path is GCS
-    """
+    """Check if path is a Google Cloud Storage URL."""
     return remote_family(path) == "gcs"
 
 
 def needs_httpfs(path):
-    """
-    Check if path requires httpfs extension (S3, Azure, GCS).
-
-    HTTP/HTTPS work without httpfs, but cloud storage protocols need it.
-
-    Args:
-        path: File path or URL to check
-
-    Returns:
-        bool: True if httpfs extension is needed
-    """
+    """Check if path requires the httpfs extension (S3, Azure, GCS); HTTP/HTTPS do not."""
     return remote_family(path) not in (None, "http")
 
 
@@ -205,16 +141,8 @@ def resolve_s3_config(
     s3_no_ssl: bool = False,
     aws_profile: str | None = None,
 ) -> dict:
-    """Resolve S3 configuration from explicit params with env var fallbacks.
-
-    Resolution order (highest wins):
-    1. Explicit params
-    2. AWS env vars (AWS_ENDPOINT_URL, AWS_REGION/AWS_DEFAULT_REGION, AWS_PROFILE)
-    3. Defaults (no endpoint, no region, SSL on, no profile)
-
-    ``profile_from_env`` is True when the profile is only the exported
-    ``AWS_PROFILE``. The AWS SDK lets env keys beat an exported ``AWS_PROFILE``
-    but not ``--profile``, so the DuckDB secret needs to know which one it got.
+    """Resolve S3 configuration: explicit params, then AWS env vars, then defaults.
+    ``profile_from_env`` matters: env keys beat an exported ``AWS_PROFILE`` but not ``--profile``.
     """
     endpoint = s3_endpoint or os.environ.get("AWS_ENDPOINT_URL") or None
     region = s3_region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
@@ -242,23 +170,7 @@ def resolve_s3_config(
 
 
 def validate_profile_for_urls(profile, *urls):
-    """
-    Validate that profile parameter is only used with S3 URLs.
-
-    The --profile flag sets AWS credentials for S3 operations. Using it with
-    other cloud providers (GCS, Azure) would be confusing since they use
-    different authentication mechanisms.
-
-    Args:
-        profile: AWS profile name or None
-        *urls: Variable number of file paths to validate
-
-    Raises:
-        InvalidParameterError: If profile is used with non-S3 remote URLs
-
-    Example:
-        validate_profile_for_urls(profile, input_file, output_file)
-    """
+    """Raise InvalidParameterError if an AWS profile is used with a non-S3 remote URL."""
     if not profile:
         return
 
@@ -272,15 +184,8 @@ def validate_profile_for_urls(profile, *urls):
             )
 
 
-# ---------------------------------------------------------------------------
-# The remote-access options object (#1436)
-# ---------------------------------------------------------------------------
-
-
-#: Click parameter -> ``RemoteOptions`` field, for every remote-access flag.
-#: ``--aws-profile`` is spelled ``profile`` here and ``--s3-no-ssl`` is the
-#: *negation* of ``s3_use_ssl``, inverted by :meth:`RemoteOptions.from_cli`. A
-#: parameter absent from this table is not a remote-access flag and is ignored.
+#: Click parameter -> ``RemoteOptions`` field, for every remote-access flag. ``--s3-no-ssl``
+#: is the *negation* of ``s3_use_ssl``, inverted by :meth:`RemoteOptions.from_cli`.
 _CLI_SPELLINGS = {
     "aws_profile": "profile",
     "s3_endpoint": "s3_endpoint",
@@ -291,36 +196,17 @@ _CLI_SPELLINGS = {
 
 @dataclass(frozen=True, kw_only=True)
 class RemoteOptions:
-    """How gpio reaches an object store, as one value (``gpio.RemoteOptions``, #1436).
-
-    The second per-concern options object, after
-    :class:`~geoparquet_io.core.parquet_writer.WriteOptions` (#761). Every CLI
-    command that reads or writes a remote path builds exactly one from its
-    flags and the root group's (:meth:`from_cli` plus
-    ``cli.decorators.pack_remote_options``), and the Python API takes one
-    directly, so a credential cannot be accepted by one door and dropped on the
-    way to the store (#627, #663).
-
-    Every field defaults to ``None``, which means "not asked": :meth:`resolved`
-    then falls back to the AWS environment variables and finally to gpio's
-    defaults (no endpoint, no region, SSL on, no profile). A field is asked for
-    exactly when it is not None, so :meth:`merge` can let a command's own flag
-    beat the root group's without a second sentinel.
-
-    Attributes:
-        profile: AWS profile name, as ``--aws-profile``. S3 only;
-            :func:`validate_profile_for_urls` refuses it for another store.
-        s3_endpoint: Custom S3-compatible endpoint, as ``--s3-endpoint``
-            (e.g. ``"minio.example.com:9000"``). A scheme is stripped by
-            :meth:`resolved`, which reads ``http://`` as ``s3_use_ssl=False``.
-        s3_region: S3 region, as ``--s3-region``.
-        s3_use_ssl: Whether to speak HTTPS to the endpoint. ``--s3-no-ssl`` is
-            its negation; None means "not asked", which resolves to True.
+    """How gpio reaches an object store, as one value (``gpio.RemoteOptions``).
+    None means "not asked": :meth:`resolved` then tries the AWS env vars, then gpio's defaults.
     """
 
+    #: AWS profile name; S3 only.
     profile: str | None = None
+    #: S3-compatible endpoint, such as ``"minio.example.com:9000"``; ``http://`` turns SSL off.
     s3_endpoint: str | None = None
+    #: S3 region.
     s3_region: str | None = None
+    #: Whether to speak HTTPS to the endpoint; None resolves to True.
     s3_use_ssl: bool | None = None
 
     @classmethod
@@ -337,14 +223,7 @@ class RemoteOptions:
     @classmethod
     def from_cli(cls, **params: Any) -> RemoteOptions:
         """The one ``RemoteOptions`` a CLI command builds from its Click parameters.
-
-        ``--aws-profile`` is ``profile`` and ``--s3-no-ssl`` is the negation of
-        ``s3_use_ssl``: the flag's ``False`` is "not asked", so it leaves the
-        field unset rather than asking for SSL. Every other parameter is
-        ignored -- ``profile`` above all, because ``gpio check --profile`` is a
-        row-group size band and ``gpio benchmark --profile`` turns profiling on.
-        Neither is a credential, and reading them here would hand an AWS
-        profile named ``"balanced"`` to the credential chain.
+        Ignores ``profile``: in ``gpio check`` and ``gpio benchmark`` it is not a credential.
         """
         values: dict[str, Any] = {}
         for name, value in params.items():
@@ -357,12 +236,7 @@ class RemoteOptions:
         return cls.pick(values)
 
     def merge(self, other: RemoteOptions | None) -> RemoteOptions:
-        """This value with *other*'s asked-for fields on top.
-
-        How a command's own ``--aws-profile`` beats the root group's: the root
-        options are the base and the command's are *other*. A None field of
-        *other* was not asked for and leaves this one as it is.
-        """
+        """This value with *other*'s asked-for (non-None) fields on top."""
         if other is None:
             return self
         return replace(self, **{name: getattr(other, name) for name in other.asked()})
@@ -376,12 +250,7 @@ class RemoteOptions:
         return bool(self.asked())
 
     def resolved(self) -> dict:
-        """The S3 config dict :func:`resolve_s3_config` builds from these options.
-
-        The one bridge to the ambient config every DuckDB connection and the
-        obstore store read, so an endpoint given here and an exported
-        ``AWS_ENDPOINT_URL`` are reconciled in one place.
-        """
+        """The S3 config dict :func:`resolve_s3_config` builds from these options."""
         return resolve_s3_config(
             s3_endpoint=self.s3_endpoint,
             s3_region=self.s3_region,
@@ -391,12 +260,7 @@ class RemoteOptions:
 
     @contextmanager
     def activate(self) -> Iterator[dict]:
-        """Make these options the ambient S3 config for the duration of the block.
-
-        Yields the resolved config, as ``cli._shared._activate_s3`` did, so a
-        caller that has to hand the individual values to a non-DuckDB client
-        (obstore, in ``upload``) reads them from the same resolution.
-        """
+        """Make these options the ambient S3 config for the block, yielding the resolved config."""
         from geoparquet_io.core.duckdb_utils import s3_config_scope
 
         config = self.resolved()
@@ -404,9 +268,8 @@ class RemoteOptions:
             yield config
 
 
-#: Deprecated API keyword -> ``RemoteOptions`` field. ``gpio.read_partition``
-#: spells the profile ``aws_profile`` and everything else spells it ``profile``;
-#: the warning has to name the keyword the caller actually wrote.
+#: Deprecated API keyword -> ``RemoteOptions`` field. ``gpio.read_partition`` spells it
+#: ``aws_profile``, and the warning must name the keyword the caller wrote.
 _KEYWORD_FIELDS = {
     "profile": "profile",
     "aws_profile": "profile",
@@ -421,25 +284,8 @@ def remote_options_from_keywords(
     remote: RemoteOptions | None,
     **legacy: Any,
 ) -> RemoteOptions:
-    """*remote*, or one built from the deprecated per-keyword spellings.
-
-    The migration path off the loose credential keywords (#1436). An entry point
-    that used to take ``profile=``/``s3_endpoint=``/``s3_region=``/``s3_use_ssl=``
-    keeps taking them: each is folded into the returned ``RemoteOptions`` and
-    warned about once per process, under the horizon "removed in the next
-    minor". Naming a field both in *remote* and as a keyword is a ``TypeError``,
-    as ``Table.write`` already refuses a write field set twice.
-
-    ``s3_use_ssl=True`` is the old signature's default, not a request, so it is
-    not treated as asked for; ``s3_use_ssl=False`` is.
-
-    Args:
-        where: The entry point's name, for the warning and the error message.
-        remote: The new spelling, or None.
-        **legacy: The old keywords, by their old names.
-
-    Returns:
-        The one ``RemoteOptions`` the entry point should pass on.
+    """*remote*, or one built from the deprecated per-keyword spellings, each warned about once.
+    A field set both ways is a ``TypeError``. ``s3_use_ssl=True`` does not count as asked for.
     """
     asked = {
         name: value
@@ -453,9 +299,8 @@ def remote_options_from_keywords(
     fields_asked = {_KEYWORD_FIELDS[name]: value for name, value in asked.items()}
     both = sorted(fields_asked.keys() & base.asked())
     if both:
-        # Named as the caller wrote it: `read_partition(aws_profile=)` sets
-        # `profile`, and quoting the field sends them looking for a keyword
-        # their call does not have.
+        # Named as the caller wrote it: `read_partition(aws_profile=)` sets `profile`, a keyword
+        # that call does not have.
         named = ", ".join(sorted(name for name in asked if _KEYWORD_FIELDS[name] in both))
         raise TypeError(
             f"{where}() got {named} both in remote= and as a keyword; set each field in one place"
@@ -473,13 +318,7 @@ def remote_options_from_keywords(
 
 
 def show_remote_read_message(file_path, verbose=False):
-    """
-    Show consistent message when reading from remote files.
-
-    Args:
-        file_path: Path to check (local or remote)
-        verbose: If True, show detailed message
-    """
+    """Show a consistent message when reading from remote files."""
     if not is_remote_url(file_path):
         return
 
@@ -531,17 +370,7 @@ def _store_credentials(file_path: str) -> str:
 
 
 def get_remote_error_hint(error: BaseException, file_path: str = "") -> str:
-    """Guidance for a failed remote read, from the one failure classification.
-
-    Args:
-        error: The exception DuckDB (or another library) raised.
-        file_path: The remote file path/URL that failed
-
-    Returns:
-        str: User-friendly message with troubleshooting hints. A 401/403/404 uses
-        the shared status sentence (:func:`~geoparquet_io.core.exceptions.fatal_status_message`)
-        with the object store's own credential remedy.
-    """
+    """Guidance for a failed remote read, from the one failure classification."""
     verdict = classify_failure(error)
     if verdict.kind is FailureKind.HTTP_STATUS and verdict.status is not None:
         message = fatal_status_message(
@@ -557,19 +386,7 @@ def get_remote_error_hint(error: BaseException, file_path: str = "") -> str:
 
 
 def upload_if_remote(local_path, remote_path, profile=None, is_directory=False, verbose=False):
-    """
-    Upload local file/dir to remote path if remote_path is a remote URL.
-
-    Args:
-        local_path: Local file or directory path to upload
-        remote_path: Remote URL or local path
-        profile: AWS profile name (S3 only, optional)
-        is_directory: Whether local_path is a directory
-        verbose: Whether to print verbose output
-
-    Returns:
-        bool: True if upload was performed, False if not remote
-    """
+    """Upload a local file or directory if remote_path is a remote URL; returns whether it did."""
     if not is_remote_url(remote_path):
         return False
 
@@ -606,27 +423,8 @@ def upload_if_remote(local_path, remote_path, profile=None, is_directory=False, 
 
 @contextmanager
 def remote_write_context(output_path, is_directory=False, verbose=False):
-    """
-    Context manager for remote writes with automatic temp file/dir cleanup.
-
-    Yields actual write path (temp for remote, original for local).
-    Handles cleanup automatically on exit.
-
-    Args:
-        output_path: Output path (local or remote URL)
-        is_directory: Whether output is a directory (for partitioning)
-        verbose: Whether to print verbose output
-
-    Yields:
-        tuple: (actual_write_path, is_remote)
-            - actual_write_path: Path to write to (temp for remote, original for local)
-            - is_remote: Boolean indicating if output is remote
-
-    Example:
-        with remote_write_context('s3://bucket/file.parquet', verbose=True) as (path, is_remote):
-            # Write to path
-            write_file(path)
-            # Cleanup and upload handled automatically
+    """Yield ``(actual_write_path, is_remote)``: a temp path for remote output, else the original.
+    Cleans up the temp file or directory on exit.
     """
     is_remote = is_remote_url(output_path)
     if not is_remote:

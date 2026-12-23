@@ -1,9 +1,4 @@
-"""
-GeoParquet file validation against specification requirements.
-
-Validates GeoParquet files against versions 1.0, 1.1, 2.0, and Parquet native
-geospatial types according to their respective specifications.
-"""
+"""GeoParquet file validation against specification requirements."""
 
 import contextlib
 import math
@@ -173,9 +168,7 @@ class ValidationResult:
 VALID_ENCODINGS = ["WKB", "wkb"]
 
 
-# GeoArrow encoding -> the spec geometry_types name it can hold. The encoding
-# fixes the geometry type of every value in the column, so a data scan does not
-# need to reconstruct geometries to know what is in there.
+# GeoArrow encoding -> the one spec geometry_types name it can hold.
 _GEOARROW_ENCODING_TYPE = {
     "point": "Point",
     "linestring": "LineString",
@@ -195,10 +188,6 @@ VALID_GEOMETRY_TYPES = [
     "GeometryCollection",
 ]
 
-# =============================================================================
-# Core Metadata Checks (GeoParquet 1.0+)
-# =============================================================================
-
 
 def _check_geo_key_exists(kv_metadata: dict) -> ValidationCheck:
     """Check 1: file must include a 'geo' metadata key."""
@@ -216,10 +205,7 @@ def _check_geo_key_exists(kv_metadata: dict) -> ValidationCheck:
 def _check_geo_key_unique(geo_entry_count: int) -> ValidationCheck:
     """The footer must carry exactly one 'geo' entry.
 
-    Readers resolve a repeated key differently (pyarrow keeps one, DuckDB
-    another), so two entries make the file mean different things to different
-    tools. A DuckDB COPY that supplies its own `geo` beside a non-NONE
-    GEOPARQUET_VERSION writes exactly this (#1225, #1229).
+    Readers resolve a repeated key differently, so two entries give the file two meanings.
     """
     unique = geo_entry_count == 1
     return ValidationCheck(
@@ -235,11 +221,7 @@ def _check_geo_key_unique(geo_entry_count: int) -> ValidationCheck:
 def _geo_entry_count(parquet_file: str) -> int | None:
     """How many `geo` entries the footer carries, or None when it cannot be read.
 
-    A local file is read from its raw footer, because DuckDB refuses a footer
-    whose `geo` value it cannot parse, and those are files this validator must
-    still report on. Anything else (remote, a directory, a glob) goes through
-    DuckDB. None skips the uniqueness check; the other checks already say what
-    is wrong with a footer that cannot be read.
+    A local file is read raw: DuckDB refuses a footer whose `geo` value it cannot parse.
     """
     try:
         if Path(parquet_file).is_file():
@@ -293,10 +275,7 @@ def _check_primary_column_present(geo_meta: dict) -> ValidationCheck:
 def _checkable_column_entries(geo_meta: dict) -> dict:
     """The ``columns`` entries the per-column checks can actually read.
 
-    A ``geo`` block is arbitrary JSON written by some other tool, and every
-    per-column check indexes its entry as an object. The shapes that are not one
-    are reported by :func:`_check_columns_present` and then left out here, so a
-    malformed block gets diagnosed instead of crashing the diagnosis (#968).
+    Non-object entries are left out here; :func:`_check_columns_present` reports them.
     """
     columns = geo_meta.get("columns")
     if not isinstance(columns, dict):
@@ -307,10 +286,7 @@ def _checkable_column_entries(geo_meta: dict) -> dict:
 def _check_columns_present(geo_meta: dict) -> ValidationCheck:
     """Check 5: metadata must include a 'columns' object of per-column objects.
 
-    The spec requires each value in ``columns`` to be an object too, and every
-    per-column check below reads it as one. Reporting a non-object entry here
-    is what lets those checks skip it instead of crashing ``check spec`` with
-    ``'str' object has no attribute 'get'`` (#968).
+    Must report non-object entries, because every per-column check skips them.
     """
     columns = geo_meta.get("columns")
     if not isinstance(columns, dict):
@@ -363,26 +339,16 @@ def _check_primary_column_in_columns(geo_meta: dict) -> ValidationCheck:
     )
 
 
-# =============================================================================
-# Column Metadata Checks (GeoParquet 1.0+)
-# =============================================================================
-
-
 def _is_geoarrow_encoding(encoding: Any) -> bool:
     """True for one of the spec's single-geometry-type GeoArrow encodings.
 
-    The spec spells these lowercase, and unlike "WKB"/"wkb" there is no
-    established lenient casing to honour, so the match is exact.
+    The match is exact: the spec spells these lowercase, with no lenient casing.
     """
     return isinstance(encoding, str) and encoding in GEOARROW_ENCODINGS
 
 
 def _geoarrow_encoding_allowed(geo_version: Any) -> bool:
-    """True for versions whose spec text permits the GeoArrow encodings.
-
-    Only GeoParquet 1.1 does: 1.0 says WKB "is the only current option" and
-    the 2.0 draft says "The only supported value is "WKB"".
-    """
+    """True for versions whose spec text permits the GeoArrow encodings: only GeoParquet 1.1."""
     return _version_at_least(geo_version, 1, 1) and not _version_at_least(geo_version, 2, 0)
 
 
@@ -467,17 +433,15 @@ def _check_geometry_types_list(meta: ColumnMeta, col_name: str) -> ValidationChe
     )
 
 
-# CRS type values allowed by the PROJJSON v0.7 schema's "crs" definition.
-# Shared with the convert write path so gpio never writes a CRS its own
-# validator rejects (see crs_utils.normalize_projjson_crs).
+# CRS type values the PROJJSON v0.7 schema allows. Shared with the convert write path, so
+# gpio never writes a CRS its own validator rejects.
 _PROJJSON_CRS_TYPES = PROJJSON_CRS_TYPES
 
 
 def _check_crs_valid(meta: ColumnMeta, col_name: str) -> ValidationCheck:
     """Check 9: optional 'crs' must be null or a PROJJSON object.
 
-    Note the spec distinction: an omitted ``crs`` key defaults to OGC:CRS84,
-    while an explicit ``"crs": null`` means the CRS is *unknown*.
+    An omitted ``crs`` means OGC:CRS84; an explicit ``"crs": null`` means *unknown*.
     """
     if (problem := meta.problems.get("crs")) is not None:
         return _column_verdict(f"crs_valid_{col_name}", CheckStatus.FAILED, problem)
@@ -502,9 +466,7 @@ def _check_crs_valid(meta: ColumnMeta, col_name: str) -> ValidationCheck:
             category="column_metadata",
         )
 
-    # Check if it's a valid PROJJSON object. The PROJJSON schema requires a
-    # "type" member drawn from its known CRS type set; JSON without it (or
-    # with a made-up type) is not PROJJSON.
+    # The PROJJSON schema requires a "type" member from its known CRS type set.
     if isinstance(crs, dict):
         if "type" not in crs:
             return ValidationCheck(
@@ -565,10 +527,7 @@ def _check_orientation_valid(meta: ColumnMeta, col_name: str) -> ValidationCheck
 def _version_at_least(version: Any, major: int, minor: int = 0) -> bool:
     """True when a GeoParquet version string is >= major.minor.
 
-    Parses instead of comparing lexicographically (which breaks on "1.10.0"
-    vs "1.2.0"). Handles "2.0", "2.0.0", and pre-release forms like
-    "1.0.0-beta.1" (the pre-release tag is ignored). Non-string or
-    unparsable versions return False.
+    Ignores a pre-release tag. Non-string or unparsable versions return False.
     """
     if not isinstance(version, str):
         return False
@@ -587,8 +546,7 @@ def _check_edges_valid(
 ) -> ValidationCheck:
     """Check 11: optional 'edges' must be a valid string.
 
-    GeoParquet 2.0 widened the vocabulary from planar/spherical to include the
-    four ellipsoidal-geodesic algorithms; 1.x keeps the narrow set.
+    2.0 also allows four ellipsoidal algorithms; 1.x allows only planar and spherical.
     """
     # The owner's reader, not the model's typed value: a wrong-typed edges is
     # judged against the version's vocabulary, which only this check knows.
@@ -618,17 +576,9 @@ def _check_edges_valid(
 def _check_edges_spherical_on_projected_crs(
     parquet_file: str, meta: ColumnMeta, col_name: str
 ) -> ValidationCheck | None:
-    """Warn when a non-planar ``edges`` sits on a projected CRS (#601).
+    """Warn when a non-planar ``edges`` sits on a projected CRS, where edges are straight lines.
 
-    Great-circle (or geodesic) edges are only meaningful on an ellipsoid: in a
-    projected CRS the vertices are plane coordinates and the edge between two of
-    them is a straight line, so ``spherical`` has no coherent interpretation
-    there. Files with this combination exist in the wild — reprojectors that
-    move vertices without densifying carry the declaration along — so this is a
-    warning, not a failure.
-
-    Returns ``None`` when there is nothing to say (planar or absent edges, or a
-    geographic/unknown CRS), so conformant files gain no output line.
+    Returns ``None`` when there is nothing to say, so conformant files gain no output line.
     """
     edges = meta.edges
     if not is_geodesic(edges):
@@ -657,8 +607,7 @@ def _check_bbox_valid(
 ) -> ValidationCheck:
     """Check 12: optional 'bbox' must be an array of 4, 6 or 8 numbers.
 
-    The 8-element (XYZM) form is spec text only on the 2.0 line; the released
-    1.x schemas allow only 4 or 6 elements.
+    The 8-element (XYZM) form is 2.0 only; the 1.x schemas allow 4 or 6 elements.
     """
     if (problem := meta.problems.get("bbox")) is not None:
         return _column_verdict(f"bbox_valid_{col_name}", CheckStatus.FAILED, problem)
@@ -717,9 +666,8 @@ def _check_epoch_valid(meta: ColumnMeta, col_name: str) -> ValidationCheck:
     if epoch is None:
         return _result(CheckStatus.PASSED, f'column "{col_name}" has no epoch')
 
-    # A coordinate epoch only makes sense for a dynamic CRS. The default
-    # (absent crs = OGC:CRS84) and static datums do not support one. An
-    # explicit null crs is distinct from absent: there is no CRS to judge.
+    # A coordinate epoch only makes sense for a dynamic CRS. An explicit null crs is
+    # distinct from an absent one (OGC:CRS84): there is no CRS to judge.
     crs = crs_from_column_meta(meta.raw)
     if crs is None:
         return _result(
@@ -736,11 +684,8 @@ def _check_epoch_valid(meta: ColumnMeta, col_name: str) -> ValidationCheck:
             f'column "{col_name}" declares epoch {epoch} but the CRS datum '
             "could not be resolved for epoch validation",
         )
-    # Dynamic frames (ITRF...) fully support epochs. A datum ensemble
-    # (EPSG:4326, OGC:CRS84) cannot carry one — there is no single frame
-    # the epoch could refer to. A specific static frame (e.g. GDA2020) is
-    # tolerated with a warning: epochs are commonly attached there in
-    # practice (plate-motion workflows) even though the frame is static.
+    # A datum ensemble (EPSG:4326, OGC:CRS84) has no single frame an epoch could refer to. A
+    # static frame (e.g. GDA2020) only warns: plate-motion workflows often attach epochs there.
     if "Ensemble" in datum_type:
         return _result(
             CheckStatus.FAILED,
@@ -780,10 +725,8 @@ def _check_version_known(geo_meta: dict) -> ValidationCheck:
             details="Known versions are 1.x and 2.x",
             category="core_metadata",
         )
-    # Policy: prefix-match known majors so any 1.x/2.x patch release passes
-    # (the corpus depends on this). Versions from a future major hard-FAIL:
-    # their semantics are unknown and must not silently validate against
-    # today's rules.
+    # Prefix-match known majors so any 1.x/2.x patch release passes. A future major must
+    # FAIL, not validate against rules that may not apply.
     if version.startswith(_KNOWN_VERSION_MAJORS):
         return ValidationCheck(
             name="version_known",
@@ -803,11 +746,7 @@ def _check_version_known(geo_meta: dict) -> ValidationCheck:
 def _columns_declaring_cover(geo_meta: dict) -> list[str]:
     """Names of geometry columns whose metadata declares the 'covering' key (added in 1.1).
 
-    A ``columns`` that is not an object declares no columns, so it declares no
-    ``covering`` either — the truthful answer, and the one ``columns_present``
-    is already reporting as a failure beside this check. ``or {}`` only covered
-    the falsy shapes; an array or a string reached ``.items()`` and crashed the
-    one command a user runs to be *told* their file is malformed (#968).
+    A ``columns`` that is not an object declares none; ``columns_present`` reports that failure.
     """
     columns = geo_meta.get("columns")
     if not isinstance(columns, dict):
@@ -865,20 +804,12 @@ def _check_version_features(parquet_file: str, geo_meta: dict) -> ValidationChec
     return _result(CheckStatus.PASSED, "declared features match the declared version")
 
 
-# =============================================================================
-# Parquet Schema Checks (GeoParquet 1.0+)
-# =============================================================================
-
-
 def _check_geometry_not_grouped(
     schema_info: list, geom_col: str, encoding: Any = "WKB"
 ) -> ValidationCheck:
     """Check 14: geometry columns must not be grouped.
 
-    The spec's "MUST NOT be a group field" rule is about nesting the geometry
-    inside another column; the GeoArrow encodings store coordinates in a
-    (repeated) group by design, so for those the requirement that survives is
-    that the column sits at the root of the schema.
+    GeoArrow encodings are groups by design, so for those only require a root-level column.
     """
     # Find the geometry column in schema
     index = _schema_index(schema_info, geom_col)
@@ -892,10 +823,8 @@ def _check_geometry_not_grouped(
                 "group at the schema root",
                 category="parquet_schema",
             )
-        # A group field is one the listing renders as nested, whether or not
-        # it renders child rows: the pyarrow fast path gives a list or map
-        # column no children at all, so counting them would wave through a
-        # geometry column stored as a list under a declared "WKB" encoding.
+        # Do not count child rows: the pyarrow path gives a list or map column none, which
+        # would pass a geometry column stored as a list under a declared "WKB" encoding.
         if schema_entry_is_group(col):
             return ValidationCheck(
                 name=f"geometry_not_grouped_{geom_col}",
@@ -918,31 +847,8 @@ def _check_geometry_not_grouped(
     )
 
 
-# GeoArrow encoding -> number of LIST levels wrapping the coordinate struct.
-#
-# Depth alone is not a unique key. Two pairs share a level and hold identical
-# coordinate data:
-#   linestring <-> multipoint      (depth 1)
-#   polygon    <-> multilinestring (depth 2)
-#
-# What separates them is the set of names on the coordinate nesting, which
-# geoarrow renders into the type string this module already reads via
-# get_schema_info():
-#   linestring       list<vertices: struct<x,y>>
-#   multipoint       list<points:   struct<x,y>>
-#   polygon          list<vertices: list<rings:       struct<x,y>>>
-#   multilinestring  list<vertices: list<linestrings: struct<x,y>>>
-#   multipolygon     list<vertices: list<rings: list<polygons: struct<x,y>>>>
-# _GEOARROW_LIST_FIELDS below pins those, so a column labelled "multipoint" but
-# stored as a linestring is rejected rather than passing on equal depth.
-#
-# The names are not stored in the Parquet file (its fields are the generic
-# "element"); they are how geoarrow.pyarrow renders the extension type, which it
-# resolves from the ARROW:extension:name field metadata gpio's writer emits. So
-# both signals exist only on get_schema_info()'s local/pyarrow path. On the
-# DuckDB path (remote files) parquet_schema() reports the group node with no
-# type at all, and neither check can run — absence of the name is therefore
-# never treated as a mismatch.
+# GeoArrow encoding -> LIST levels around the coordinate struct. linestring/multipoint and
+# polygon/multilinestring share a depth, so _GEOARROW_LIST_FIELDS must separate them.
 _GEOARROW_LIST_DEPTH = {
     "point": 0,
     "linestring": 1,
@@ -953,19 +859,8 @@ _GEOARROW_LIST_DEPTH = {
 }
 
 
-# The set of LIST field names each encoding's coordinate nesting carries, as
-# get_schema_info() renders it. This is what separates the two pairs that share
-# a list depth and are therefore invisible to _GEOARROW_LIST_DEPTH alone:
-# linestring/multipoint (depth 1) and polygon/multilinestring (depth 2).
-#
-# Matched as a SET, deliberately. get_schema_info()'s pyarrow path renders the
-# names in the reverse of geoarrow.pyarrow's own nesting order -- a polygon
-# reads as list<vertices: list<rings: ...>> here but as
-# list<rings: list<vertices: ...>> from arr.type.storage_type -- so an ordered
-# comparison would encode that quirk and break if it were ever normalised. The
-# five sets are pairwise distinct, so order buys no discrimination anyway.
-#
-# "point" has no list level and needs no entry: depth 0 already identifies it.
+# The LIST field names get_schema_info() renders per encoding, on its local pyarrow path only.
+# Compare as a SET: that path reverses geoarrow.pyarrow's nesting order.
 _GEOARROW_LIST_FIELDS = {
     "linestring": frozenset({"vertices"}),
     "multipoint": frozenset({"points"}),
@@ -976,18 +871,15 @@ _GEOARROW_LIST_FIELDS = {
 
 _GEOARROW_FIELDS_ENCODING = {v: k for k, v in _GEOARROW_LIST_FIELDS.items()}
 
-# Every name the map above can produce. A type string naming anything outside
-# this set came from a source that does not use geoarrow's names (the generic
-# list<element: ...>, or DuckDB's typeless group node), and is not evidence of a
-# wrong encoding either way.
+# A type string naming anything outside this set does not use geoarrow's names, so it is
+# no evidence of a wrong encoding.
 _KNOWN_LIST_FIELDS = {fold(name) for names in _GEOARROW_LIST_FIELDS.values() for name in names}
 
 
 def _list_field_names(physical_type: str) -> frozenset[str] | None:
     """The LIST field names in a type string, when they are geoarrow's own.
 
-    Returns None when any LIST level carries a name geoarrow never emits, which
-    must not be read as a mismatch.
+    None when any level has another name, which must not be read as a mismatch.
     """
     found = re.findall(r"LIST<\s*([A-Za-z_][A-Za-z0-9_]*)\s*:", physical_type)
     if not found or any(fold(name) not in _KNOWN_LIST_FIELDS for name in found):
@@ -998,9 +890,7 @@ def _list_field_names(physical_type: str) -> frozenset[str] | None:
 def _check_geoarrow_layout(physical_type: str, geom_col: str, encoding: str) -> ValidationCheck:
     """Check 15 for GeoArrow columns: a (repeated) group of DOUBLE coordinates.
 
-    The BYTE_ARRAY requirement the spec states is scoped to WKB columns; native
-    encodings instead MUST store "the actual coordinates ... as native numbers,
-    i.e. using the DOUBLE parquet type in a (repeated) group of fields".
+    The spec's BYTE_ARRAY requirement covers WKB columns only.
     """
     name = f"geometry_byte_array_{geom_col}"
 
@@ -1029,10 +919,8 @@ def _check_geoarrow_layout(physical_type: str, geom_col: str, encoding: str) -> 
                 category="parquet_schema",
             )
 
-        # Depth ties linestring/multipoint and polygon/multilinestring, so the
-        # coordinate nesting's field names are what actually separate them.
-        # Only judge them when they are names geoarrow emits: a generic or
-        # absent field name says nothing about the encoding either way.
+        # Depth ties linestring/multipoint and polygon/multilinestring, so judge the field names,
+        # but only names geoarrow emits: a generic or absent one says nothing.
         expected_fields = _GEOARROW_LIST_FIELDS.get(encoding)
         found_fields = _list_field_names(physical_type)
         if expected_fields and found_fields is not None and found_fields != expected_fields:
@@ -1120,17 +1008,8 @@ def _check_geometry_not_repeated(schema_info: list, geom_col: str) -> Validation
     )
 
 
-# =============================================================================
-# Data Validation Checks (GeoParquet 1.0+)
-# =============================================================================
-
-
 def _geoarrow_zm_suffix(col_type: str) -> str:
-    """Dimension suffix implied by a GeoArrow coordinate struct's fields.
-
-    GeoArrow keeps dimensionality in the struct layout (x/y/z/m fields), not in
-    a per-value header, so the suffix is a property of the column type.
-    """
+    """Dimension suffix implied by a GeoArrow coordinate struct's x/y/z/m fields."""
     match = re.search(r"STRUCT\(([^)]*)\)", col_type or "", re.IGNORECASE)
     if not match:
         return ""
@@ -1148,10 +1027,7 @@ def _geoarrow_zm_suffix(col_type: str) -> str:
 def _geoarrow_bounds_subquery(raw_url: str, geom_col: str, encoding: str, limit_clause: str) -> str:
     """Per-row GeoArrow coordinate bounds, with empty geometries filtered out.
 
-    For the per-row contains-data comparison only; the column's bounds come from
-    ``geo_metadata.bounds_of``. Empty GeoArrow values are either an empty
-    coordinate list (NULL bounds) or, for "point", NaN coordinates; neither has
-    an extent to compare, so the isfinite() guard drops both.
+    An empty value has NULL bounds, or NaN for "point"; the isfinite() guard drops both.
     """
     from geoparquet_io.core.geo_metadata import _envelope_columns, _finite_sql, _located_sql
     from geoparquet_io.core.geometry_detection import GeometryRead
@@ -1183,12 +1059,7 @@ def _geoarrow_layout_error(
 def _check_geoarrow_encoding_matches_data(
     raw_url: str, geom_col: str, encoding: str, con, limit_clause: str
 ) -> ValidationCheck:
-    """Check 17 for GeoArrow columns: the stored nesting must fit the encoding.
-
-    There is nothing to parse per value — a native column either exposes the
-    coordinate path its encoding implies (a "polygon" column being a list of
-    rings of x/y structs) or it does not, which is the mismatch this reports.
-    """
+    """Check 17 for GeoArrow columns: the stored nesting must fit the encoding."""
     name = f"encoding_matches_data_{geom_col}"
     quoted_geom = quote_identifier(geom_col)
     xmin, _, _, _, _, _ = _geoarrow_coord_exprs(quoted_geom, encoding)
@@ -1228,9 +1099,8 @@ def _check_encoding_matches_data(
 
     name = f"encoding_matches_data_{geom_col}"
     try:
-        # Count the values that are not WKB rather than abort on the first.
-        # A non-NULL count is not a check: a GEOMETRY column decodes lazily, so
-        # a count passes bytes it never read (#1064, #1082).
+        # Count the values that are not WKB rather than abort on the first. A non-NULL count is no
+        # check: a GEOMETRY column decodes lazily, so it passes bytes it never read.
         read = _geometry_read(con, raw_url, geom_col)
         mismatch = _declared_wkb_mismatch(read, encoding)
         if mismatch:
@@ -1316,9 +1186,7 @@ def _validation_geometry_read(con, raw_url: str, geom_col: str) -> GeometryRead:
 
 
 def _geometry_read(con, raw_url: str, geom_col: str) -> GeometryRead:
-    """How the data checks read ``geom_col``, raising when it cannot be read.
-
-    The owner describes the file and decides the read (#1367 concept 7)."""
+    """How the data checks read ``geom_col``, raising when it cannot be read."""
     read = _validation_geometry_read(con, raw_url, geom_col)
     if not read.readable:
         raise ValueError(read.problem)
@@ -1364,18 +1232,9 @@ def _compare_geometry_types(
 def _check_geoarrow_geometry_types(
     raw_url: str, geom_col: str, declared_types: list, con, limit_clause: str, encoding: str
 ) -> ValidationCheck:
-    """Check 18 for GeoArrow columns.
+    """Check 18 for GeoArrow columns: types follow from the declared encoding, not a data scan.
 
-    A single-geometry-type encoding pins the geometry type of every value in the
-    column, and the coordinate struct pins its dimensionality, so the types
-    present follow from the column type rather than from a per-value scan.
-
-    The type therefore comes from the *declared* encoding, which check 15 has
-    already reconciled against the stored nesting depth. Since depth does not
-    separate linestring from multipoint (nor polygon from multilinestring, see
-    _GEOARROW_LIST_DEPTH for both the limitation and the way to close it), a
-    column mislabeled as its structural twin is reported here as that twin — a
-    missed detection, never a false rejection.
+    A structural twin (linestring for multipoint) can be missed, but never falsely rejected.
     """
     quoted_geom = quote_identifier(geom_col)
     found = _GEOARROW_ENCODING_TYPE[encoding] + _geoarrow_zm_suffix(
@@ -1400,9 +1259,8 @@ def _check_geometry_types_match_data(
 ) -> ValidationCheck:
     """Check 18: all geometry types must be included in 'geometry_types' metadata."""
 
-    # A `geometry_types` that is not a list of strings is one defect, and
-    # `geometry_types_list` already FAILs it. Comparing it anyway read the
-    # string "Point" as the set of its letters and FAILed a second time (#1080).
+    # `geometry_types_list` already FAILs a value that is not a list of strings, so do not
+    # report it twice.
     if not isinstance(declared_types, list):
         return ValidationCheck(
             name=f"geometry_types_match_data_{geom_col}",
@@ -1428,10 +1286,8 @@ def _check_geometry_types_match_data(
             WHERE {read.present_sql}
             {limit_clause}
         """
-        # The owner's types (dimension suffix included: "LineString" and
-        # "LineString ZM" are distinct geometry_types per spec), under the one
-        # degenerate-geometry policy the writers use: an EMPTY geometry has no
-        # type to declare, so it cannot be an undeclared one either.
+        # Types include the dimension suffix: "LineString" and "LineString ZM" are distinct. An
+        # EMPTY geometry has no type to declare, so it cannot be undeclared.
         facts = (
             con.sampled_geometry_facts(raw_url, geom_col, limit_clause, sample)
             if isinstance(con, _ReopeningConnection)
@@ -1457,13 +1313,9 @@ def _check_geometry_types_match_data(
 
 
 def _polygon_orientation_violations(polygon_wkbs: list, geodesic: bool = False) -> tuple[int, int]:
-    """(violations, checked): polygons whose exterior ring is not counterclockwise or whose
-    holes are not clockwise, and how many polygons could be judged.
+    """(violations, checked) for ring winding: exterior counterclockwise, holes clockwise.
 
-    Ring orientation is the sign of the shoelace sum (positive is counterclockwise).
-    Rings with fewer than four vertices or zero area cannot be oriented and are ignored.
-    With geodesic edges a ring spanning more than 180 degrees of longitude crosses the
-    antimeridian or encloses a pole, where planar winding is meaningless; it is ignored too.
+    Skips rings with < 4 vertices or zero area, and geodesic ones over 180 degrees wide.
     """
     import geoarrow.pyarrow as ga
     import pyarrow as pa
@@ -1519,12 +1371,8 @@ def _check_orientation_matches_data(
 
     limit_clause = f"LIMIT {sample_size}" if sample_size > 0 else ""
     try:
-        # RAW, like every sibling caller: resolve_geometry_read and sql_path each
-        # escape their own argument, so handing them a pre-escaped
-        # safe_file_url() value escaped it twice and failed this check on any
-        # valid file whose path contains an apostrophe (#937, the #718 class).
-        # Resolved inside the try so an unreadable path stays a FAILED check
-        # rather than an exception, as it was before.
+        # RAW: resolve_geometry_read and sql_path each escape their own argument. Resolved inside
+        # the try so an unreadable path is a FAILED check, not an exception.
         raw_url = resolve_file_url(parquet_file, verbose=False)
         read = _geometry_read(con, raw_url, geom_col)
         rows = con.execute(f"""
@@ -1573,11 +1421,7 @@ def _sql_float(value: Any) -> str:
 def _x_within_sql(geom_expr: str, xmin, xmax) -> str:
     """SQL predicate: every X of the geometry lies within the bbox X range.
 
-    When xmin > xmax the bbox crosses the antimeridian (RFC 7946, 5.2): the
-    allowed longitudes are [xmin, 180] and [-180, xmax], checked per vertex.
-    A segment whose interior spans the gap between two in-range vertices is
-    undecidable from vertices alone; RFC 7946 tells producers to cut such
-    geometries at the antimeridian.
+    xmin > xmax crosses the antimeridian (RFC 7946, 5.2). Vertices only, so not segment interiors.
     """
     lo, hi = _sql_float(xmin), _sql_float(xmax)
     if xmin <= xmax:
@@ -1594,19 +1438,7 @@ def _build_bbox_query(
     limit_clause: str,
     encoding: Any = "WKB",
 ) -> str:
-    """Build SQL query to check if geometries fall within bbox.
-
-    Args:
-        raw_url: RAW file path; ``sql_path`` escapes it at the SQL boundary
-        geom_col: Name of geometry column
-        col_type: DuckDB column type (to determine if GEOMETRY or binary)
-        bbox: Tuple of (xmin, ymin, xmax, ymax)
-        limit_clause: SQL LIMIT clause or empty string
-        encoding: Declared GeoParquet encoding for the column
-
-    Returns:
-        SQL query string that returns (total, within_bbox) counts
-    """
+    """Build the SQL that returns ``(total, within_bbox)`` counts; ``raw_url`` is RAW."""
     xmin, ymin, xmax, ymax = bbox
 
     if _is_geoarrow_encoding(encoding):
@@ -1621,10 +1453,8 @@ def _build_bbox_query(
             FROM ({_geoarrow_bounds_subquery(raw_url, geom_col, encoding, limit_clause)})
         """
 
-    # Use geometry column directly if native type, otherwise convert from WKB
-    # A NULL or zero-length value has nothing to compare; `expr` maps the
-    # latter to NULL, so NOT ST_IsEmpty drops both however DuckDB orders the
-    # conjuncts. Empties have no extent and are filtered out pre-LIMIT too.
+    # `expr` maps a zero-length value to NULL, so NOT ST_IsEmpty drops NULLs and empties
+    # in any conjunct order, before the LIMIT.
     read = GeometryRead.for_type(geom_col, col_type)
     geom_expr = read.expr
 
@@ -1646,15 +1476,7 @@ def _build_bbox_query(
 
 
 def _interpret_bbox_result(result: tuple | None, geom_col: str) -> ValidationCheck:
-    """Interpret bbox check result and return appropriate ValidationCheck.
-
-    Args:
-        result: Tuple of (total, within_bbox) or None
-        geom_col: Name of geometry column for check naming
-
-    Returns:
-        ValidationCheck with PASSED, FAILED, or SKIPPED status
-    """
+    """Turn a ``(total, within_bbox)`` result, or None, into a ValidationCheck."""
     if result:
         total, within = result
         if total == 0:
@@ -1708,9 +1530,7 @@ def _check_bbox_contains_data(
 ) -> ValidationCheck:
     """Check 20: all geometries must fall within 'bbox' metadata.
 
-    ``crs`` is the column's declared crs value (None means the CRS84 default):
-    xmin > xmax is read as an antimeridian-crossing extent (RFC 7946, 5.2) only
-    for a geographic CRS -- for a projected CRS it is broken metadata.
+    xmin > xmax is an antimeridian crossing only for a geographic ``crs`` (None means CRS84).
     """
     if bbox is None:
         return ValidationCheck(
@@ -1774,11 +1594,6 @@ def _check_bbox_contains_data(
         )
 
 
-# =============================================================================
-# GeoParquet 1.1 Checks
-# =============================================================================
-
-
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -1799,9 +1614,7 @@ def _cover_bbox_column(
 ) -> tuple[str, int] | ValidationCheck:
     """``(column, root schema index)`` the covering points at, or the verdict that stops the check.
 
-    The three column-resolving checks share this prologue so a shape guard
-    cannot be dropped from one of them. A malformed ``covering.bbox`` is
-    ``covering_bbox_paths``' one FAILED; these skip it (#1089).
+    A malformed ``covering.bbox`` is skipped here: ``covering_bbox_paths`` reports it.
     """
     ref = meta.covering_bbox
     if ref is None:
@@ -1835,26 +1648,7 @@ def _check_cover_is_object(meta: ColumnMeta, col_name: str) -> ValidationCheck:
 def _check_cover_has_bbox(meta: ColumnMeta, col_name: str) -> ValidationCheck:
     """Check 1.1-1b: a 'covering' object must carry the 'bbox' encoding.
 
-    GeoParquet 1.1, ``covering``: "The keys of the 'covering' object MUST be a
-    supported encoding. Currently the only supported encoding is 'bbox'."
-
-    FAILED rather than WARNING, because the file does not open: geopandas
-    indexes ``covering["bbox"]["xmin"][0]`` unguarded, so every such file dies
-    with ``KeyError: 'bbox'`` in ``geopandas.read_parquet``. gpio wrote this
-    shape itself until #954 (``gpio add h3/s2/a5/quadkey/kdtree`` and
-    ``gpio partition <index> --keep-*-column`` over a bbox-less input), and the
-    write gate alone does not help the files already published -- which scored
-    "24 passed, 0 warnings, 0 failed" here (#1173).
-
-    An index entry *beside* a bbox member is not judged: gpio records
-    h3/s2/a5/quadkey/kdtree entries there deliberately (#694/#738), and every
-    reader that matters keys off ``bbox``.
-
-    The test itself is ``geo_metadata.covering_lacks_bbox``, the one definition
-    of the illegal shape, shared with the write gate
-    (``strip_bboxless_covering``) and the ``--fix`` repair
-    (``check_fixes.fix_bboxless_cover``) so that what gpio refuses to write,
-    what it fails here, and what it repairs cannot drift apart.
+    FAILED, not WARNING: geopandas cannot open such a file. Extra index entries are allowed.
     """
     check_name = f"covering_has_bbox_{col_name}"
     covering = meta.covering
@@ -1961,13 +1755,8 @@ def _check_cover_bbox_column_exists(
     )
 
 
-#: The field orders a ``covering.bbox`` column may have, keyed by field count.
-#:
-#: Read off the writers' own table rather than retyped, so the shapes gpio
-#: declares and the shapes gpio accepts cannot drift. They did: the write side
-#: tested membership with ``issubset`` while this one compares an ordered list,
-#: so gpio declared coverings over Overture-order structs and then failed its
-#: own output here (#1035).
+#: The field orders a ``covering.bbox`` column may have, keyed by field count. Read off
+#: the writers' own table, so what gpio declares and what it accepts cannot drift.
 _BBOX_FIELDS = {len(order): list(order) for order in BBOX_COVERING_FIELD_ORDERS}
 
 
@@ -2063,11 +1852,6 @@ def _check_file_extension(file_path: str) -> ValidationCheck:
             message=f"unusual file extension: {ext}",
             category="geoparquet_1_1",
         )
-
-
-# =============================================================================
-# Parquet Native Geo Types Checks
-# =============================================================================
 
 
 def _check_native_geo_type_present(schema_info: list, geom_col: str) -> ValidationCheck:
@@ -2212,10 +1996,9 @@ def _check_geography_edges_valid(schema_info: list, geom_col: str) -> Validation
 
 
 def _validate_geography_bounds(min_x, max_x, min_y, max_y) -> list[str]:
-    """Check coordinate bounds and return list of issues found.
+    """Issues for bounds that are not finite or are outside X [-180, 180], Y [-90, 90].
 
-    Every value must be finite and inside its canonical range (X in
-    [-180, 180], Y in [-90, 90]); a missing value is not checked.
+    A missing value is not checked.
     """
     issues = []
     for label, value, limit in (
@@ -2309,16 +2092,10 @@ def _execute_bounds_query(con, raw_url: str, geom_col: str, limit_clause: str):
     return None if bbox is None else (bbox[0], bbox[2], bbox[1], bbox[3])
 
 
-# =============================================================================
-# Row Group Statistics Checks
-# =============================================================================
-
-
 def _geography_bbox_issues(chunks: list[dict]) -> list[str]:
     """Canonical-range violations in GEOGRAPHY row-group boxes, as messages.
 
-    ``xmin > xmax`` is legal (the antimeridian wrap, RFC 7946 5.2); Y never
-    wraps, and every value must be finite and in [-180, 180] x [-90, 90].
+    ``xmin > xmax`` is legal (the antimeridian wrap, RFC 7946 5.2); Y never wraps.
     """
     issues = []
     for chunk in chunks:
@@ -2367,11 +2144,9 @@ def _geography_stats_gate(
 def _check_geography_stats_bbox(
     parquet_file: str, geom_col: str, schema_info: list | None
 ) -> ValidationCheck:
-    """A GEOGRAPHY bounding box must stay in the canonical lon/lat ranges (#1272).
+    """A GEOGRAPHY bounding box must stay in X [-180, 180] and Y [-90, 90].
 
-    Parquet's ``Geospatial.md``: for GEOGRAPHY, X is restricted to [-180, 180]
-    and Y to [-90, 90], with ``xmin > xmax`` meaning the box wraps the
-    antimeridian -- so the wrap passes and everything out of range fails.
+    An antimeridian wrap (``xmin > xmax``) passes, as Parquet's ``Geospatial.md`` allows.
     """
     name = f"geography_stats_bbox_{geom_col}"
     chunks, gate = _geography_stats_gate(parquet_file, geom_col, schema_info, name)
@@ -2556,10 +2331,7 @@ def _geojson_of(con, wkb):
 def _oracle_plan(groups: list, sample_size: int) -> tuple[list, int, int | None]:
     """``(row groups to check, rows each, edges each)`` under one file-wide budget.
 
-    ``sample_size`` rows and :data:`_ORACLE_EDGE_BUDGET` edges are split across
-    the row groups, each keeping a small floor; past :data:`_ORACLE_MAX_GROUPS`
-    groups only evenly spaced ones are checked. ``sample_size`` 0 checks every
-    row of every group, with no budget.
+    Past :data:`_ORACLE_MAX_GROUPS` groups, checks evenly spaced ones; ``sample_size`` 0 checks all.
     """
     if sample_size <= 0 or not groups:
         return groups, 0, None
@@ -2576,9 +2348,7 @@ def _oracle_plan(groups: list, sample_size: int) -> tuple[list, int, int | None]
 def _group_samples(reader, group: int, geom_col: str, con, rows: int, edge_quota: int | None):
     """``(points, edges, geometries)`` of one row group's sample, edges cut at the quota.
 
-    The quota is enforced per geometry: once it is spent no further rows are
-    read, and a geometry larger than what is left contributes only its first
-    edges (every vertex is still compared).
+    A geometry over the quota gives only its first edges, but all its vertices.
     """
     points: list = []
     edges: list = []
@@ -2603,14 +2373,9 @@ def _group_samples(reader, group: int, geom_col: str, con, rows: int, edge_quota
 def _geodesic_escapes(
     parquet_file: str, geom_col: str, con, sample_size: int, geod, chunks: list[dict]
 ) -> tuple[list[str], int, str]:
-    """Row groups whose box misses a densified point of its own sampled geometries.
+    """``(problems, geometries checked, groups checked)``: boxes that miss a densified edge point.
 
-    The oracle is independent of gpio's writer: DuckDB reads the geometry,
-    ``pyproj.Geod`` walks each edge's geodesic, and every sampled point must be
-    inside its own row group's box (a pole a polygon encloses is not sampled;
-    only its boundary is). The work is bounded by one file-wide budget
-    (:func:`_oracle_plan`), not per row group. Returns ``(problems, geometries
-    checked, which row groups were checked)``.
+    Must stay independent of gpio's writer. A pole a polygon encloses is not sampled.
     """
     import pyarrow.parquet as pq
 
@@ -2643,15 +2408,9 @@ def _geodesic_escapes(
 def _check_geography_stats_cover_edges(
     parquet_file: str, geom_col: str, schema_info: list | None, con, sample_size: int
 ) -> ValidationCheck:
-    """Warn when a GEOGRAPHY bounding box does not cover its geodesic edges (#1272).
+    """Warn when a GEOGRAPHY bounding box does not cover its geodesic edges.
 
-    A geodesic edge can leave the box of its vertices -- a long east-west edge
-    at high latitude bulges poleward -- and a reader pruning row groups by a
-    vertex-only box can then skip rows that really match. Each row group's
-    box is compared with its own sampled rows (a file-wide union can hide a
-    bad row group), and the comparison is an independent oracle: the sampled
-    edges densified along their geodesics by ``pyproj.Geod``, not the bound
-    gpio's writer computes.
+    An edge can leave the box of its vertices, so a vertex-only box makes readers skip rows.
     """
     name = f"geography_stats_cover_edges_{geom_col}"
     chunks, gate = _geography_stats_gate(parquet_file, geom_col, schema_info, name)
@@ -2700,9 +2459,7 @@ def _check_geography_stats_cover_edges(
 def _is_bbox_valid(geo_bbox: dict) -> bool:
     """Check if bbox values are reasonable (not garbage from parsing errors).
 
-    On some platforms (e.g., Windows with certain DuckDB versions), native geo
-    statistics can be read incorrectly, resulting in extreme values like 10^300.
-    This function validates that bbox values are within a reasonable range.
+    Some platforms misread native geo statistics, giving extreme values like 10^300.
     """
     if not geo_bbox:
         return False
@@ -2730,18 +2487,9 @@ def _check_native_geo_statistics(
     geom_col: str,
     schema_info: list | None = None,
 ) -> ValidationCheck:
-    """Check that geometry column has native Parquet GeospatialStatistics (geo_bbox).
+    """Check that a geometry column has native Parquet GeospatialStatistics (geo_bbox).
 
-    A GEOGRAPHY column without a bounding box is not warned about: a box of the
-    vertices does not bound a geodesic edge, so Arrow writes none for one.
-    gpio's own GEOGRAPHY outputs carry a geodesic box (#1272), computed over
-    the edges, with the drop kept as the fallback when nothing can bound a
-    column; ``geography_stats_bbox_*`` and ``geography_stats_cover_edges_*``
-    validate the box when there is one.
-
-    ``crs`` is the column's declared CRS, the one the sibling
-    ``native_geo_stats_contains_data`` check is given, so a validation run
-    decides "geographic" once per column; without it the file's CRS is read.
+    No warning for a GEOGRAPHY without one: a vertex box does not bound a geodesic edge.
     """
     from geoparquet_io.core.duckdb_metadata import (
         aggregate_native_geo_stats,
@@ -2788,8 +2536,7 @@ def _check_native_geo_statistics(
                 f"[{geo_bbox['xmin']:.2f}, {geo_bbox['ymin']:.2f}, "
                 f"{geo_bbox['xmax']:.2f}, {geo_bbox['ymax']:.2f}]"
             )
-            # These values may now wrap the antimeridian (#886), and a bare
-            # xmin > xmax reads as corrupt metadata; say which it is.
+            # A bare xmin > xmax reads as corrupt metadata, so say when it is an antimeridian wrap.
             wraps = BBox(
                 geo_bbox["xmin"], geo_bbox["ymin"], geo_bbox["xmax"], geo_bbox["ymax"]
             ).crosses_antimeridian(geographic)
@@ -2830,11 +2577,7 @@ def _check_native_geo_statistics(
 
 
 def _projected_inverted_row_group(chunks: list[dict], crs) -> int | None:
-    """The first row group whose statistics have xmin > xmax under a projected CRS, or None.
-
-    The one arm for a projected wrap: the fold of a projected extent is plain
-    min/max, so it is never inverted unless a chunk is.
-    """
+    """The first row group whose statistics have xmin > xmax under a projected CRS, or None."""
     if is_geographic(crs):
         return None
     for chunk in chunks:
@@ -2862,13 +2605,7 @@ def _check_native_geo_stats_contains_data(
 ) -> ValidationCheck:
     """Check that sampled geometries fall within declared geospatial statistics (geo_bbox).
 
-    ``crs`` is the column's declared crs value (None means the CRS84 default), read
-    the same way :func:`_check_bbox_contains_data` reads it: xmin > xmax is an
-    antimeridian-crossing extent (RFC 7946, 5.2) only for a geographic CRS. The
-    gate is the CRS and not the GEOGRAPHY logical type -- a GEOMETRY column in a
-    geographic CRS wraps just as legally, and parquet-format's own rule is that
-    "this wraparound occurs only when the corresponding bounding box crosses the
-    antimeridian line".
+    xmin > xmax is an antimeridian wrap by geographic CRS, for a GEOMETRY as much as a GEOGRAPHY.
     """
     from geoparquet_io.core.duckdb_metadata import (
         aggregate_native_geo_stats,
@@ -2900,9 +2637,7 @@ def _check_native_geo_stats_contains_data(
         if inverted is not None:
             return _projected_wrap_failure(geom_col, f" (row group {inverted})")
 
-        # The sample below spans the whole file, so it is judged against the
-        # whole file's statistics -- the union over every row group, not the
-        # bounds of whichever one happens to come first.
+        # The sample spans the whole file, so judge it against the union over every row group.
         stats = aggregate_native_geo_stats(chunks, geographic=is_geographic(crs))
 
         if not stats:
@@ -2947,10 +2682,8 @@ def _check_native_geo_stats_contains_data(
         ymin = geo_bbox["ymin"]
         xmax = geo_bbox["xmax"]
         ymax = geo_bbox["ymax"]
-        # Parquet's geospatial statistics may legally wrap the antimeridian
-        # (xmin > xmax), the same reading _check_bbox_contains_data applies --
-        # and, like there, only for a geographic CRS (a projected wrap was
-        # refused per row group above); BBox.crosses_antimeridian is the rule.
+        # Parquet's geospatial statistics may legally wrap the antimeridian (xmin > xmax), but
+        # only for a geographic CRS.
         wrapped = BBox(xmin, ymin, xmax, ymax).crosses_antimeridian(is_geographic(crs))
         if xmin > xmax and not wrapped:
             return ValidationCheck(
@@ -3098,11 +2831,6 @@ def _check_native_geo_types_match(
             message=f"could not check geo_types: {e}",
             category="parquet_geo_types",
         )
-
-
-# =============================================================================
-# GeoParquet 2.0 Checks
-# =============================================================================
 
 
 def _check_native_columns_in_metadata(schema_info: list, columns: dict) -> ValidationCheck:
@@ -3305,33 +3033,14 @@ def _check_v2_crs_in_parquet_type(
     )
 
 
-# The Parquet logical type's spelling of "this column's CRS is unknown" is
-# ``crs_utils.PARQUET_UNKNOWN_CRS`` (``srid:0``), the one constant every reader
-# and writer shares. The GeoParquet spec pairs it with a geo-metadata
-# ``"crs": null``: "When the GeoParquet column-metadata crs is null, the Parquet
-# logical-type crs property SHOULD be set to the string srid:0", and its
-# conformance table lists ``srid:0 | null`` as "CRS undefined or unknown". Since
-# an explicit null is not the OGC:CRS84 default, this pairing is the *only* way
-# a GeoParquet 2.0 file can declare an unknown CRS, so it has to compare equal.
+# ``crs_utils.PARQUET_UNKNOWN_CRS`` (``srid:0``) pairs with a geo-metadata ``"crs": null``
+# per the 2.0 spec, so the two must compare equal.
 
 
 def _schema_crs_for_consistency(schema_info: list, geom_col: str, parquet_file: str) -> Any:
-    """The Parquet geo type's CRS, expressed in the geo-metadata vocabulary.
+    """The geo type's CRS: :data:`CRS_ABSENT` (OGC:CRS84), ``None`` (unknown) or PROJJSON.
 
-    Returns :data:`CRS_ABSENT` when the logical type declares no CRS (the
-    Parquet spec defines that as OGC:CRS84, the same "absent means default" rule
-    as the geo metadata), ``None`` for ``srid:0`` (unknown, the pair for an
-    explicit ``"crs": null``), else the parsed CRS value.
-
-    A bare ``<authority>:<code>`` (``crs=EPSG:32633``) and an ``srid:<id>``
-    reference (which the Parquet spec defines as EPSG:<id>) are resolved to
-    PROJJSON here, because the geo-metadata side of the comparison is always
-    PROJJSON and a string would never compare equal to it (#814).
-
-    A ``projjson:<key>`` reference names a key in the file's own metadata, which
-    this function never sees, so it is deliberately left as the raw string: it
-    compares unequal and the check reports a mismatch rather than guessing.
-    Conservative, but never a silent false PASS.
+    A ``projjson:<key>`` reference stays a string and so reports a mismatch, never a false PASS.
     """
 
     index = _schema_index(schema_info, geom_col)
@@ -3363,9 +3072,8 @@ def _check_v2_crs_consistency(
     metadata_crs = crs_from_column_meta(meta.raw)
     schema_crs = _schema_crs_for_consistency(schema_info, geom_col, parquet_file)
 
-    # An absent CRS on either side means the default, OGC:CRS84. Resolve both
-    # sides before comparing so explicit-CRS84 vs absent doesn't false-fail.
-    # An explicit null is NOT the default -- it says the CRS is unknown.
+    # An absent CRS on either side means OGC:CRS84, so resolve both before comparing.
+    # An explicit null is NOT the default: it says the CRS is unknown.
     if _is_crs84_equivalent(metadata_crs) and _is_crs84_equivalent(schema_crs):
         return ValidationCheck(
             name=f"v2_crs_consistency_{geom_col}",
@@ -3397,12 +3105,7 @@ def _check_v2_crs_consistency(
 def _schema_crs_display(schema_crs: Any) -> str:
     """The Parquet geo type's CRS, as it should read in a mismatch message.
 
-    A value still in string form is one gpio could not resolve to a CRS -- the
-    Parquet ``crs`` property is free-form, so it may be anything from a
-    ``projjson:<key>`` this check cannot look up to ``WGS 84`` or raw WKT. Print
-    it verbatim *and* say it was not recognized: on its own the literal reads
-    like a CRS gpio understood and rejected, which is the opposite of what
-    happened (#866).
+    A value still in string form is unresolved, so print it verbatim *and* say so.
     """
     if isinstance(schema_crs, str):
         return f"{schema_crs} (unrecognized CRS form, compared as-is)"
@@ -3436,12 +3139,8 @@ def _check_v2_edges_consistency(
     is_geography, is_planar_geometry, schema_algorithm = _edges_schema_facts(schema_info, geom_col)
 
     if not is_geography:
-        # The Parquet GEOMETRY logical type is defined as planar; a metadata
-        # claim of spherical/ellipsoidal edges contradicts it for readers that
-        # only honor the logical type. The 2.0 metadata schema still permits
-        # this shape (most writers cannot emit the GEOGRAPHY logical type and
-        # carry edges in geo metadata instead — gpio's own convert does), so
-        # this is an interoperability warning, not a spec violation.
+        # Parquet GEOMETRY is planar by definition, so readers that honor only it disagree with
+        # geodesic metadata. A warning, not a failure: the 2.0 schema permits this shape.
         if is_planar_geometry and is_geodesic(metadata_edges):
             return ValidationCheck(
                 name=f"v2_edges_consistency_{geom_col}",
@@ -3475,11 +3174,6 @@ def _check_v2_edges_consistency(
         details=f"Metadata edges: {metadata_edges}, Schema algorithm: {schema_algorithm}",
         category="geoparquet_2_0",
     )
-
-
-# =============================================================================
-# Parquet-geo-only Checks
-# =============================================================================
 
 
 def _check_parquet_geo_only_crs(
@@ -3529,11 +3223,8 @@ def _check_parquet_geo_only_crs(
         # Resolve CRS reference if needed for further checks
         crs = resolve_crs_reference(parquet_file, raw_crs)
 
-        # Still a string means nothing resolved it: the Parquet crs property
-        # is free-form, so this is a value like "4326" or "WGS 84" that no
-        # reader can be relied on to interpret. Report it before the
-        # geographic classification below; unsupported metadata must still be
-        # reported even when pyproj can interpret the free-form label (#866).
+        # Still a string means unresolved: the Parquet crs property is free-form. Report it before
+        # the geographic classification, even if pyproj can interpret the label.
         if isinstance(crs, str):
             return ValidationCheck(
                 name=f"parquet_geo_only_crs_{geom_col}",
@@ -3579,11 +3270,6 @@ def _check_parquet_geo_only_crs(
         message=f'column "{geom_col}" not found',
         category="parquet_geo_types",
     )
-
-
-# =============================================================================
-# CRS Coordinate Bounds Validation
-# =============================================================================
 
 
 def _extract_epsg_from_dict(crs: dict) -> int | None:
@@ -3632,10 +3318,8 @@ def _get_bounds_from_pyproj(epsg_code: int) -> tuple[float, float, float, float]
 
         if is_geographic(pyproj_crs):
             if area.west > area.east:
-                # The area of use crosses the antimeridian (EPSG:4269 NAD83 runs
-                # 167.65 east to -40.73 west): the valid longitudes are the union
-                # [west, 180] U [-180, east], which a min/max sample cannot test
-                # against. Keep the latitude test and let any longitude through (#906).
+                # The area of use crosses the antimeridian, so valid longitudes are a union that a
+                # min/max sample cannot test. Test latitude only.
                 return (-180.0, area.south, 180.0, area.north)
             return (area.west, area.south, area.east, area.north)
 
@@ -3679,10 +3363,8 @@ def _get_crs_bounds(crs: Any) -> tuple[float, float, float, float] | None:
 
     Returns (xmin, ymin, xmax, ymax) or None if bounds cannot be determined.
     """
-    # Default CRS (absent key) or an explicit OGC:CRS84 - geographic. ``None``
-    # here is an unset Parquet type CRS, which is the default as well. An
-    # unknown CRS (geo ``crs: null`` or a ``srid:0`` type) never gets this far,
-    # _check_coordinates_valid_for_crs skips it (#1277 review).
+    # ``None`` here is an unset Parquet type CRS, which is the default. An unknown CRS never
+    # gets this far: _check_coordinates_valid_for_crs skips it.
     if crs is CRS_ABSENT or crs is None or _is_ogc_crs84(crs):
         return _GEOGRAPHIC_BOUNDS
 
@@ -3705,8 +3387,7 @@ def _check_geographic_bounds(
 ) -> list[str]:
     """Check if actual bounds are within expected geographic bounds.
 
-    Uses a small tolerance to handle floating-point precision issues
-    (e.g., -180.00000001 should be treated as valid -180.0).
+    A small tolerance allows floating-point error such as -180.00000001.
     """
     actual_xmin, actual_xmax, actual_ymin, actual_ymax = actual
     expected_xmin, expected_ymin, expected_xmax, expected_ymax = expected
@@ -3782,9 +3463,8 @@ def _get_geometry_bounds(
 ) -> tuple[float, float, float, float, int] | None:
     """``(min_x, max_x, min_y, max_y, rows checked)`` of the sampled geometries, or None."""
     if _is_geoarrow_encoding(encoding):
-        # The owner reads a GeoArrow coordinate struct itself: an EMPTY (NaN or
-        # no coordinates) is skipped and an infinite coordinate raises, as on
-        # every other path.
+        # An EMPTY GeoArrow value (NaN or no coordinates) is skipped, and an infinite
+        # coordinate raises.
         quoted = quote_identifier(geom_col)
         sample = f"""
             SELECT {quoted} FROM read_parquet({sql_path(raw_url)})
@@ -3867,10 +3547,8 @@ def _check_coordinates_valid_for_crs(
             issues = _check_geographic_bounds(actual, crs_bounds)
         else:
             issues = _check_projected_bounds(actual, crs_bounds)
-            # Geographic-looking coords in a projected CRS is only a heuristic:
-            # small legitimate projected values (near the origin) look identical
-            # to misdeclared lon/lat, so it warns instead of failing. The
-            # deterministic mismatch detection is v2_crs_consistency.
+            # Only a heuristic, so it warns instead of failing: small projected values near the
+            # origin look the same as misdeclared lon/lat.
             geo_warning = _detect_geographic_in_projected(actual)
 
         if issues:
@@ -3921,23 +3599,10 @@ def _check_coordinates_valid_for_crs(
         )
 
 
-# =============================================================================
-# Helper Functions
-# =============================================================================
-
-
-# =============================================================================
-# Main Validation Function
-# =============================================================================
-
-
 def _is_read_failure(exc: BaseException | None) -> bool:
-    """True when an exception chain indicates an I/O/read failure.
+    """True when an exception chain indicates an I/O/read failure, not corrupt content.
 
-    Distinguishes "the file could not be fetched" (missing path, permissions,
-    network) from "the file's content is corrupt" so remote read failures are
-    not misreported as corruption. Walks __cause__/__context__ because
-    GeoParquetError wraps the underlying error.
+    Walks __cause__/__context__ because GeoParquetError wraps the underlying error.
     """
     import duckdb
 
@@ -3955,9 +3620,7 @@ def _is_read_failure(exc: BaseException | None) -> bool:
 def _open_validation_connection(parquet_file: str):
     """A spatial connection whose data checks read the bytes the file stores.
 
-    With DuckDB's GeoParquet conversion on, a ``geo``-declared WKB column is
-    typed GEOMETRY and decoded inside the scan, where one bad value aborts the
-    query with nothing to count (#1064, #1082).
+    With DuckDB's GeoParquet conversion on, one bad WKB value would abort the whole scan.
     """
     from geoparquet_io.core import duckdb_utils
 
@@ -4011,10 +3674,10 @@ def _validation_crs_unknown(parquet_file: str, column: str, schema_info: list) -
 
 
 class _ReopeningConnection:
-    """Forwards to a validation connection, and replaces it once a statement has
-    left it unusable (a DuckDB InternalException invalidates the database). One
-    check's failure then cannot turn every later check into "database has been
-    invalidated" (#1082). The failing statement's own error is still raised."""
+    """A validation connection that is replaced once a statement leaves it unusable.
+
+    A DuckDB InternalException invalidates the database. The statement's own error still raises.
+    """
 
     def __init__(self, parquet_file: str):
         self._parquet_file = parquet_file
@@ -4025,8 +3688,7 @@ class _ReopeningConnection:
     def sampled_geometry_facts(self, raw_url, column, limit_clause, sample):
         """Share successful type/bounds facts for the identical present-value sample.
 
-        Bounds can fail where types succeed (non-finite coordinates). On any
-        failure the checks run their original independent queries and diagnostics.
+        On any failure the checks run their own queries: bounds can fail where types succeed.
         """
         key = (raw_url, column, limit_clause)
         if key not in self._sampled_facts:
@@ -4055,9 +3717,8 @@ class _ReopeningConnection:
             return self._con.execute(*args)
         except Exception as e:
             if is_interrupt(e):
-                # Every check turns its own errors into a verdict with
-                # ``except Exception``. Ctrl-C must stop the whole validation,
-                # so it leaves as a KeyboardInterrupt, which none of them catch.
+                # Every check catches ``Exception``. Ctrl-C must stop the whole validation, so it
+                # leaves as a KeyboardInterrupt, which none of them catch.
                 raise KeyboardInterrupt(str(e)) from e
             if isinstance(e, duckdb.Error) and not self._usable():
                 self._try_reopen()
@@ -4099,18 +3760,9 @@ def validate_geoparquet(
     sample_size: int = 1000,
     verbose: bool = False,
 ) -> ValidationResult:
-    """
-    Validate a GeoParquet file against specification requirements.
+    """Validate a GeoParquet file against specification requirements.
 
-    Args:
-        parquet_file: Path to the parquet file
-        target_version: Optional version to validate against (auto-detect if None)
-        validate_data: If True, validate geometry data against metadata claims
-        sample_size: Number of rows to sample for data validation (0 = all)
-        verbose: Print verbose output
-
-    Returns:
-        ValidationResult with all check results
+    ``target_version`` None auto-detects; ``sample_size`` 0 checks all rows.
     """
     from geoparquet_io.core.duckdb_metadata import (
         detect_geometry_columns,
@@ -4166,14 +3818,10 @@ def validate_geoparquet(
             if version_check.status == CheckStatus.FAILED:
                 return result
 
-    # Get metadata. Corrupt metadata (e.g. invalid UTF-8 in the geo value) must
-    # yield a FAILED report, never an exception — rejecting such files is this
-    # function's job.
+    # Corrupt metadata must yield a FAILED report, never an exception.
     try:
         kv_metadata = get_kv_metadata(parquet_file)
         # The dict above collapses a repeated key, so count the raw entries.
-        # The raw diagnostic decoder: what the key literally holds, and why
-        # it could not be decoded when it could not.
         raw_geo = read_raw_geo(kv_metadata)
         geo_entry_count = _geo_entry_count(parquet_file) if raw_geo.present else None
         geo_meta = raw_geo.value
@@ -4191,20 +3839,16 @@ def validate_geoparquet(
         )
         return result
 
-    # Before the file-type dispatch: an empty `geo` object reads as no
-    # GeoParquet metadata, and a forced parquet-geo-only target skips the
-    # GeoParquet checks, but a repeated key is wrong either way. Those runs
-    # only report the failure, a single key is not theirs to vouch for.
+    # Before the file-type dispatch: a repeated key is wrong even for runs that skip the
+    # GeoParquet checks. Those runs report only the failure.
     runs_geoparquet_checks = target_version != "parquet-geo-only" and file_type_info[
         "file_type"
     ] in ("geoparquet_v1", "geoparquet_v2")
     if geo_entry_count and (geo_entry_count > 1 or runs_geoparquet_checks):
         result.checks.append(_check_geo_key_unique(geo_entry_count))
 
-    # A geo key that exists but doesn't parse to a JSON object must fail in
-    # ANY mode; without this, auto-detect classifies the file as plain
-    # parquet-geo-only and a corrupt file passes validation — and valid-JSON
-    # non-object values (list, string, number) would crash downstream checks.
+    # A geo key that is not a JSON object must fail in ANY mode, or auto-detect would call
+    # the file plain parquet-geo-only and pass it.
     if raw_geo.present and raw_geo.block is None:
         result.checks.append(
             ValidationCheck(
@@ -4378,16 +4022,12 @@ def _run_parquet_geo_only_checks(
         return checks
 
     for geom_col in geo_columns.keys():
-        # Parquet native geo type checks. Spec validation asks for native
-        # GeospatialStatistics; whether a bbox *column*'s row-group min/max
-        # exist is a best-practice question, answered by `check optimization`'s
-        # geo_bbox_stats, not a spec check (a `_check_row_group_bbox_statistics`
-        # was written for it once, never registered, and removed in #1038).
+        # Spec validation asks only for native GeospatialStatistics. A bbox *column*'s row-group
+        # min/max is a best-practice question for `check optimization`.
         checks.append(_check_native_geo_type_present(schema_info, geom_col))
         checks.append(_check_geography_edges_valid(schema_info, geom_col))
-        # The declared CRS decides whether xmin > xmax in the statistics is an
-        # antimeridian wrap or broken metadata; here it comes from the Parquet
-        # logical type, the only place a geo-only file declares it.
+        # The CRS decides whether xmin > xmax is an antimeridian wrap or broken metadata. A
+        # geo-only file declares it only in the Parquet logical type.
         crs = crs_of(parquet_file, geometry_column=geom_col, quiet=True)
         checks.append(_check_native_geo_statistics(parquet_file, geom_col, schema_info))
         checks.append(_check_geography_stats_bbox(parquet_file, geom_col, schema_info))
@@ -4428,12 +4068,9 @@ def _run_parquet_geo_only_checks(
 
 
 def _layout_encoding(meta: ColumnMeta, geo_version: Any) -> Any:
-    """The encoding the schema and data checks lay the column out by.
+    """The encoding the schema and data checks lay the column out by; absent reads as WKB.
 
-    A GeoArrow encoding the file's version does not permit is reported by
-    _check_encoding_valid; the layout-aware checks must not then treat the
-    column as native, or they would endorse the invalid combination. An absent
-    encoding is read as WKB; a wrong-typed one (encoding_valid FAILs it) is taken as written.
+    A GeoArrow encoding the version does not permit is not native here, or it would be endorsed.
     """
     encoding = _as_written(meta, "encoding") if "encoding" in meta.raw else "WKB"
     if _is_geoarrow_encoding(encoding) and not _geoarrow_encoding_allowed(geo_version):
@@ -4453,7 +4090,7 @@ def _column_metadata_checks(
         _check_orientation_valid(meta, name),
         _check_edges_valid(meta, name, geo_version),
     ]
-    # Only reports when there is something to report (#601).
+    # Only reports when there is something to report.
     edges_crs_check = _check_edges_spherical_on_projected_crs(parquet_file, meta, name)
     if edges_crs_check:
         checks.append(edges_crs_check)
@@ -4472,11 +4109,7 @@ def _declared_geometry_types(meta: ColumnMeta) -> list[str] | None:
 
 
 def _as_written(meta: ColumnMeta, key: str) -> Any:
-    """``key``'s value as the file holds it when the model found it malformed.
-
-    For the layout and data checks that quote an unusable declaration
-    (``encoding``, ``bbox``, ``orientation``); a well-typed value comes from the model.
-    """
+    """``key``'s value as the file holds it when the model found it malformed."""
     return meta.raw[key] if key in meta.problems else getattr(meta, key)
 
 
@@ -4485,9 +4118,8 @@ def _column_data_checks(
 ) -> list[ValidationCheck]:
     """Checks 17-21: the column's data against what its model declares."""
     name = meta.name
-    # The declared crs value (None for the CRS84 default as for null). A
-    # malformed one names no CRS, so it is unknown, spelled the way the Parquet
-    # type spells it -- never read as the lon/lat default.
+    # None is the CRS84 default as well as null. A malformed crs is unknown, spelled as the
+    # Parquet type spells it, never the lon/lat default.
     crs = PARQUET_UNKNOWN_CRS if "crs" in meta.problems else meta.crs
     # An unknown CRS (a null or empty crs, or no crs key over a srid:0 type)
     # is spelled the same way, so the range check skips it.
@@ -4518,10 +4150,8 @@ def _column_data_checks(
 def _cover_checks(meta: ColumnMeta, schema_info: list) -> list[ValidationCheck]:
     """GeoParquet 1.1 covering checks on one column's model."""
     name = meta.name
-    # A covering that is an object but has no `bbox` member is the one defect
-    # the four path/column/struct/type checks below cannot see: they skip a
-    # column that declares no bbox covering, so the file passed clean while
-    # geopandas could not open it (#1173).
+    # The path/column/struct/type checks below skip a column that declares no bbox covering,
+    # so only this one sees a covering object without `bbox`, which geopandas cannot open.
     checks = [_check_cover_is_object(meta, name), _check_cover_has_bbox(meta, name)]
     if meta.covering_bbox is not None:
         checks.append(_check_cover_bbox_paths(meta, name))
@@ -4545,9 +4175,8 @@ def _native_geo_checks(
         _check_geometry_types_match_stats(parquet_file, name, _declared_geometry_types(meta)),
     ]
     if con:
-        # A 2.0 column may declare its CRS in the GeoParquet metadata, in the
-        # Parquet logical type, or both; either one rules out reading
-        # xmin > xmax as an antimeridian wrap when it is projected.
+        # A 2.0 column may declare its CRS in the metadata, the Parquet logical type, or both; a
+        # projected one rules out reading xmin > xmax as an antimeridian wrap.
         stats_crs = crs_of(parquet_file, geometry_column=name, quiet=True)
         checks += [
             _check_native_geo_types_match(parquet_file, name, sample_size, con),
@@ -4610,11 +4239,8 @@ def _run_geoparquet_checks(
         return checks
     checks += _core_metadata_checks(parquet_file, geo_meta)
 
-    # `_check_columns_present` above already FAILs both a `columns` that is not
-    # an object and an entry inside it that is not one, naming each; the
-    # entries that are objects are parsed once here, and every check below
-    # reads the model (#968, #1089). A validation reader guards and reports --
-    # it does not sanitize, and nothing usable is hidden.
+    # `_check_columns_present` already FAILs non-object entries, so parse only the objects. A
+    # validation reader reports; it does not sanitize.
     metas = {
         name: parse_column_meta(name, entry)
         for name, entry in _checkable_column_entries(geo_meta).items()
@@ -4634,12 +4260,8 @@ def _run_geoparquet_checks(
                 parquet_file, meta, encoding, schema_info, data_con, sample_size
             )
 
-    # `covering` was introduced in 1.1 and is not part of the 2.0 spec text, but
-    # 2.0 readers must tolerate unknown fields -- so a 2.0 file may still carry
-    # one. Where it does, it has to be *correct*: a covering naming a column that
-    # does not exist makes readers prune away rows that genuinely match. Gating
-    # these checks at "1.1 only" meant gpio validated coverings at 1.1 and
-    # skipped the identical defect at 2.0 (#738).
+    # `covering` is not in the 2.0 spec text, but a 2.0 file may carry one, and a wrong one
+    # makes readers prune matching rows. So check it from 1.1 up.
     if _version_at_least(geo_version, 1, 1):
         for meta in metas.values():
             checks += _cover_checks(meta, schema_info)
@@ -4649,11 +4271,6 @@ def _run_geoparquet_checks(
     if file_type_info["file_type"] == "geoparquet_v2":
         checks += _v2_checks(parquet_file, metas, schema_info, data_con, sample_size)
     return checks
-
-
-# =============================================================================
-# Output Formatting
-# =============================================================================
 
 
 def format_terminal_output(result: ValidationResult) -> None:
@@ -4772,7 +4389,7 @@ def format_json_output(result: ValidationResult) -> str:
         "detected_version": result.detected_version,
         "target_version": result.target_version,
         "is_valid": result.is_valid,
-        # The exit-code verdict (#1241): "pass", "warning" or "failure".
+        # The exit-code verdict: "pass", "warning" or "failure".
         "verdict": validation_verdict(
             failed=result.failed_count, warnings=result.warning_count
         ).label,

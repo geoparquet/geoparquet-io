@@ -1,37 +1,5 @@
 """Chunked tiling: split a large file into a centroid grid, tile each part, join.
-
-tippecanoe's scratch scales with the feature count, not the output: 168M
-polygons reached ~270GB against a ~34GB archive (#1116). Tiling a spatial
-subset at a time bounds peak scratch by the chunk.
-
-The split is one DuckDB ``COPY ... PARTITION_BY`` pass over the input, the
-same single-scan write ``gpio partition`` uses, into ``<output>.parts/`` as one
-GeoParquet file per non-empty cell. Each chunk is then tiled through the
-ordinary streaming path (``gpio convert geojson <chunk> | tippecanoe``) and the
-per-chunk archives are merged with tile-join. That shape is what makes the
-feature deliver what it promises:
-
-* Memory stays bounded. Filtering the input with ``--where`` per chunk would
-  route every chunk through ``gpio extract``, whose stream output
-  materialises the whole selection in Arrow -- several GB per chunk on the
-  motivating input -- so tippecanoe's scratch would have been traded for
-  Python heap.
-* The input is scanned once, not once per cell for a count, once for the
-  repair pass and once for the stream.
-* Empty cells (ocean) are simply absent, and every row lands in exactly one
-  cell: the cell index is clamped to the grid, so a centroid that a float32
-  bbox covering or a stale footer places just outside the bounds still tiles.
-* The parts directory is the resume state. Chunk archives are tiled to a
-  temporary name and renamed on tippecanoe's success, so a file with the
-  final name is complete (tippecanoe writes its SQLite scratch at the output
-  path from the first second, so existence alone proves nothing). A manifest
-  records the input, grid, filters and tiling flags; a re-run with different
-  options is refused rather than joining a stale grid into the archive.
-
-Not composed with ``--bbox``: filter with ``gpio extract --bbox`` first, then
-chunk the result. ``--max-zoom`` is required: tippecanoe's ``-zg`` would guess
-a zoom per chunk and the sparse chunks would have no tiles above their own
-guess while the joined header claimed the dense chunk's maximum.
+tippecanoe's scratch scales with the feature count, so chunks bound the peak.
 """
 
 from __future__ import annotations
@@ -97,9 +65,9 @@ _CHUNK_PREFIX = "chunk_"
 
 
 def parse_chunks(spec: str) -> tuple[int, int]:
-    """``"4x3"`` -> ``(4, 3)``. ``auto`` is not offered: choosing a grid means
-    modelling tippecanoe's scratch against free space, and an uncalibrated
-    guess fills the disk -- the failure chunking exists to prevent."""
+    """``"4x3"`` -> ``(4, 3)``.
+    ``auto`` is not offered: a wrong guess at the grid fills the disk.
+    """
     try:
         nx, ny = (int(part) for part in spec.strip().lower().split("x"))
     except ValueError:
@@ -116,12 +84,8 @@ def parse_chunks(spec: str) -> tuple[int, int]:
 def chunk_key_sql(
     geometry_column: str, bounds: tuple[float, float, float, float], nx: int, ny: int
 ) -> str:
-    """SQL naming each row's cell, ``chunk_<iy>_<ix>``, by geometry centroid.
-
-    Centroid, not intersection: a polygon straddling a cell edge would be
-    tiled by both neighbours and appear twice in the join -- a visible seam
-    under translucent fills. The index is clamped to ``[0, n-1]`` so every
-    centroid lands in some cell, including one the bounds do not quite cover.
+    """SQL naming each row's cell, ``chunk_<iy>_<ix>``, by geometry centroid, clamped to the grid.
+    Not by intersection: a polygon on a cell edge would appear twice in the join.
     """
     minx, miny, maxx, maxy = bounds
     col = quote_identifier(geometry_column)
@@ -186,12 +150,8 @@ def _manifest(
 
 
 def _prepare_parts_dir(parts_dir: str, manifest: dict[str, Any]) -> bool:
-    """Create the parts directory or check an existing one is ours.
-
-    Returns whether the split into chunk files already completed, so a re-run
-    goes straight to tiling. Refuses a directory holding parts built with
-    other options: joining a 2x2 grid's leftovers into a 3x3 run duplicated
-    27 of 42 features silently, exit 0.
+    """Create the parts directory or check an existing one is ours; True if the split completed.
+    Refuses parts built with other options: joining them would silently duplicate features.
     """
     if os.path.lexists(parts_dir):
         if os.path.islink(parts_dir) or not os.path.isdir(parts_dir):
@@ -248,11 +208,7 @@ def _split_input(
     verbose: bool,
 ) -> None:
     """One partitioned COPY of the input into ``<parts_dir>/chunk_<iy>_<ix>.parquet``.
-
-    Staging goes through DuckDB's fast transient format and each cell is then
-    rewritten as a proper GeoParquet file carrying the input's metadata (CRS
-    included, which ``--src-crs`` tiling of the chunk depends on) -- the same
-    two steps ``gpio partition`` takes, for the same reasons.
+    Each cell is rewritten with the input's metadata, because ``--src-crs`` tiling needs its CRS.
     """
     input_url = resolve_file_url(input_path, verbose)
     metadata, _ = get_parquet_metadata(input_path, verbose)
@@ -301,11 +257,7 @@ def _tile_chunks(
     verbose: bool,
 ) -> list[str]:
     """Tile each chunk file to its archive, reusing the complete ones.
-
-    The archive is staged by ``file_utils.atomic_write`` and published on
-    success, so a part with the final name is one tippecanoe finished.
-    ``.pmtiles`` stays the suffix because tippecanoe picks the output format
-    from it.
+    Published on success only. Keep the ``.pmtiles`` suffix: tippecanoe picks the format from it.
     """
     parts: list[str] = []
     for n, chunk in enumerate(chunk_files, start=1):
@@ -340,11 +292,7 @@ def create_pmtiles_chunked(
     tiling: dict[str, Any],
 ) -> None:
     """Tile ``input_path`` in an ``NxM`` grid of chunks and join them into ``output_path``.
-
-    ``tiling`` holds the per-chunk ``create_pmtiles_from_geoparquet`` options
-    (zooms, simplification, size cap, repair, src_crs, layer_by_column,
-    precision, temporary_directory). See the module docstring for why the
-    input is split on disk first and what makes a part resumable.
+    ``tiling`` holds the per-chunk ``create_pmtiles_from_geoparquet`` options.
     """
     nx, ny = parse_chunks(chunks)
     layer_by_column = tiling.get("layer_by_column")

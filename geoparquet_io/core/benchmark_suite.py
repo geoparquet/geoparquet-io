@@ -23,11 +23,7 @@ from geoparquet_io.core.sizing import bytes_to_mb
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkResult:
-    """Result from a single benchmark run.
-
-    Immutable (frozen) to prevent accidental mutation after creation.
-    Uses slots for ~10-20% memory savings.
-    """
+    """Result from a single benchmark run."""
 
     operation: str
     file: str
@@ -48,20 +44,7 @@ def _save_profile_stats(
     iteration: int,
     details: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """
-    Save profiler stats and update details dict.
-
-    Args:
-        profiler: cProfile.Profile object with collected data
-        profile_dir: Directory for profile output
-        operation: Operation name
-        input_path: Input file path
-        iteration: Iteration number
-        details: Existing details dict (or None)
-
-    Returns:
-        Updated details dict with profile_path added
-    """
+    """Save profiler stats and return the details dict with profile_path added."""
     profiler.disable()
     profile_path = profile_dir / f"{operation}_{input_path.stem}_{iteration}.prof"
     save_profile_data(profiler, profile_path)
@@ -83,24 +66,8 @@ def run_single_operation(
     profile: bool = False,
     profile_dir: Path | None = None,
 ) -> BenchmarkResult:
-    """
-    Run a single benchmark operation with timing and memory tracking.
-
-    Tracks total process RSS (psutil) which includes PyArrow/DuckDB C memory.
-    Python's tracemalloc is not used since PyArrow and DuckDB allocate
-    memory in C/Rust which tracemalloc cannot see.
-
-    Args:
-        operation: Name of the operation to run
-        input_path: Path to input file
-        output_dir: Directory for output files
-        iteration: Iteration number (for multiple runs)
-        memory_limit_mb: Optional memory limit context
-        profile: Enable cProfile profiling (default: False)
-        profile_dir: Directory for profile output (required if profile=True)
-
-    Returns:
-        BenchmarkResult with timing and memory data
+    """Run a single benchmark operation with timing and memory tracking.
+    Memory is process RSS: tracemalloc cannot see what PyArrow and DuckDB allocate.
     """
     op_info = get_operation(operation)
     run_func = op_info["run"]
@@ -226,22 +193,7 @@ def run_benchmark_suite(
     profile: bool = False,
     profile_dir: Path | None = None,
 ) -> SuiteResult:
-    """
-    Run the full benchmark suite.
-
-    Args:
-        input_files: List of input files to benchmark
-        operations: Operations to run (default: core operations)
-        iterations: Number of iterations per operation
-        memory_limit_mb: Memory limit context (for reporting)
-        warmup: Run a warmup iteration first (discarded from results)
-        verbose: Show progress output
-        profile: Enable cProfile profiling (default: False)
-        profile_dir: Directory for profile output (required if profile=True)
-
-    Returns:
-        SuiteResult with all benchmark data
-    """
+    """Run the full benchmark suite; `memory_limit_mb` is only reported, not enforced."""
     from geoparquet_io.benchmarks.config import CORE_OPERATIONS
 
     if operations is None:

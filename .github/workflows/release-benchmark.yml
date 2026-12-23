@@ -1,6 +1,5 @@
-# Release Benchmark Comparison
-# Compares performance against the previous release before publishing
-# Results are posted to the release notes
+# Compares performance against the previous release and posts the results
+# to the release notes.
 name: Release Benchmark
 
 on:

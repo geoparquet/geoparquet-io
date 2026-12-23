@@ -1,19 +1,6 @@
-"""
-Framework-agnostic exceptions for geoparquet-io core modules.
+"""Framework-agnostic exceptions for geoparquet-io core modules.
 
-Core modules must NOT import click or raise click exceptions.
-These exceptions are converted to click exceptions at the CLI boundary
-by the cli/exception_handler.py module.
-
-Exception Hierarchy:
-    GeoParquetError (base)
-    ├── FileNotFoundGeoParquetError - file/path not found
-    ├── InvalidParameterError - invalid function argument
-    ├── RemoteAccessError - S3/GCS/Azure access issues
-    ├── GeometryError - geometry column issues
-    ├── PartitionError - partitioning failures
-    ├── ValidationError - spec validation failures
-    └── VariantExportError - this DuckDB cannot export VARIANT over Arrow
+Core must NOT import or raise click exceptions: cli/exception_handler.py converts these.
 """
 
 from __future__ import annotations
@@ -30,9 +17,7 @@ from typing import NamedTuple, TypeGuard
 def _url_without_credentials(url: str) -> str:
     """Remove URL secrets from diagnostic text, including malformed URLs.
 
-    URL parsers treat an unescaped slash as a path delimiter, even in a leaked
-    password. Diagnostics deliberately over-redact through the last @ in the
-    whitespace-delimited URL token; quotes cannot delimit an untrusted secret.
+    Deliberately over-redacts through the last @: a leaked password may hold an unescaped slash.
     """
 
     parts = re.split(r"(\s+)", url)
@@ -57,27 +42,15 @@ def _url_without_credentials(url: str) -> str:
 
 
 def sanitize_url_for_logging(url: str) -> str:
-    """Remove credentials and query params from URL for safe logging.
+    """Remove credentials and query params from a URL for safe logging.
 
-    Presigned URLs contain credentials in query parameters that should
-    not be logged. This function strips the query string and truncates
-    long paths for readability while preserving the filename.
-
-    Args:
-        url: URL that may contain sensitive query parameters
-
-    Returns:
-        Sanitized URL safe for logging, with long paths truncated but
-        filename preserved (e.g., "s3://bucket/prefix/.../file.parquet")
+    Truncates a long path but keeps its filename.
     """
     if not url:
         return url
     url = _url_without_credentials(url)
-    # Truncate very long paths but keep filename for debugging. A directory
-    # URL ends in "/" and has no filename to keep: the elision would leave
-    # `s3://bucket/datasets/.../`, which names nothing a user can act on --
-    # the destination of a partial upload came out that way (#1025 review).
-    # The credentials, if any, were in the query string, already gone.
+    # A directory URL ends in "/" and has no filename to keep: truncating it would leave
+    # `s3://bucket/datasets/.../`, which names nothing.
     parts = url.split("/")
     if len(parts) > 5 and parts[-1]:
         return "/".join(parts[:4]) + "/..." + "/" + parts[-1]
@@ -110,21 +83,9 @@ def redact_credentials(text: str) -> str:
 
 
 def clean_error_text(text: str) -> str:
-    """The one policy for text that reaches a user, a log line or a gpio error.
+    """Clean text that reaches a user, a log line or a gpio error.
 
-    Two things can ride into an error message from outside gpio, and none is
-    safe to echo verbatim:
-
-    * **Credentials in URLs.** DuckDB names the URL it failed on, query string and
-      all -- ``HTTP GET error on 'https://bucket/x.parquet?X-Amz-Signature=...'``.
-      Userinfo and the query string (where a presigned URL's signature and an
-      Azure SAS ``sig=`` ride) are removed; the rest of the URL is kept, because
-      a gpio error that names the destination on purpose must not elide it.
-    * **Control characters.** DuckDB quotes the offending value back in a
-      conversion or parse error, so a value a *file* chose reaches the terminal.
-      ANSI escapes in it can rewrite the line, so an input could author a clean
-      ``Error:`` line of its own choosing. ANSI formatting is removed; other
-      controls become spaces to preserve boundaries. Tab and newline stay.
+    Removes URL credentials and query strings, ANSI escapes and controls except tab and newline.
     """
     if not text:
         return text
@@ -135,10 +96,8 @@ class GeoParquetError(Exception):
     """Base exception for all geoparquet-io errors."""
 
     def __init__(self, message: str) -> None:
-        # The one place a gpio error's text is cleaned: whatever a caller
-        # interpolated into it (an httpx / OWSLib / DuckDB message that names
-        # the request URL, credentials and all) is sanitized here, once, so
-        # ``str(error)`` is safe for the CLI and the API alike (#1034).
+        # The one place a gpio error's text is cleaned, so ``str(error)`` is safe for the CLI
+        # and the API alike.
         self.message = clean_error_text(message)
         super().__init__(self.message)
 
@@ -181,12 +140,7 @@ class GeometryError(GeoParquetError):
 class PartitionError(GeoParquetError):
     """Raised when partitioning operations fail.
 
-    Attributes:
-        result: The run this failure came out of, when there is one. A directory
-            sub-partition run (`ops.sub_partition_by_*`) processes many files and
-            raises only at the end, so the caller needs what succeeded as well as
-            what failed (#811). ``None`` for a single-file partition failure,
-            which has no partial run to report.
+    ``result`` is the partial run of a directory sub-partition, None for a single file.
     """
 
     def __init__(self, message: str, result: dict | None = None) -> None:
@@ -201,25 +155,9 @@ class ValidationError(GeoParquetError):
 
 
 class VariantExportError(GeoParquetError):
-    """Raised when this DuckDB cannot export a VARIANT column over Arrow (#1370).
+    """Raised when this DuckDB cannot export a VARIANT column over Arrow; 1.5 cannot, 2.0 can.
 
-    DuckDB 1.5 has no Arrow representation for VARIANT, so handing such a
-    column to ``.arrow()`` or ``to_arrow_reader()`` raises a bare ``OSError:
-    Not implemented Error: Unsupported Arrow type VARIANT`` -- an unhandled
-    traceback out of a write that was going fine. DuckDB 2.0 exports it as the
-    ``arrow.parquet.variant`` extension struct, and the default duckdb-kv
-    strategy never crosses Arrow with the data at all (#1362 rescued its LIMIT-0
-    schema probe), so there are two ways out and this names both.
-
-    ``geoparquet_version`` is the output version when that version is what
-    *chose* the Arrow strategy: 1.1-geoarrow is written by the streaming
-    writer, so a user who asked only for it never typed ``--write-strategy``
-    and "use the default strategy" alone would not say what to change.
-
-    ``duckdb_version`` is data the raiser passes in, not something this module
-    looks up: ``duckdb_capabilities`` lives in ``duckdb_utils``, which imports
-    this module, so asking it here closes an import cycle the
-    ``core-common-split-layers`` contract refuses.
+    Pass ``geoparquet_version`` only when that version is what chose the Arrow strategy.
     """
 
     def __init__(
@@ -264,33 +202,15 @@ class VariantExportError(GeoParquetError):
         )
 
 
-# DuckDB's own text for "this extension is not built/published for your DuckDB".
-# The HTTP status is the whole signal. Verified against DuckDB 1.5.5:
-#
-#   unpublished  HTTPException: 'HTTP Error: Failed to download extension
-#                "geography" at URL "..." (HTTP 404)'
-#   offline      IOException:   'IO Error: Failed to download extension
-#                "..." at URL "..." (ERROR Could not establish connection)'
-#
-# Both say "Failed to download extension", so that phrase decides nothing -- it
-# was matching an offline user's error and telling them to wait for an upstream
-# republication that has nothing to do with their problem (#778). Only the 404
-# means the registry answered and does not have this build.
-#
-# DuckDB 2.0 adds a second shape: the community a5 build downloads and loads,
-# then its init refuses because a5 for 2.0+ is "distributed from the Query.Farm
-# extension repository, not the DuckDB community repository". Equally not a
-# network problem. gpio installs a5 from Query.Farm itself on 2.0+ (#1347), so
-# this shape only appears when the community stub was installed outside gpio.
+# DuckDB's text for "not published for your DuckDB". Only the 404 is a signal: an offline error
+# also says "Failed to download extension". 2.0's community a5 stub gives the second phrase.
 _NOT_PUBLISHED_SIGNATURES = ("http 404", "not the duckdb community repository")
 
 
 def is_unpublished_extension_error(exc: BaseException | str | None) -> bool:
     """True when `exc` carries DuckDB's "not published for this version" signature.
 
-    Accepts an exception (whose ``__cause__``/``__context__`` chain is walked) or
-    the raw error text. Deliberately does NOT match gpio's own wording, which is
-    present on every :class:`ExtensionUnavailableError` regardless of cause.
+    Must not match gpio's own wording, which is on every :class:`ExtensionUnavailableError`.
     """
     if exc is None:
         return False
@@ -308,9 +228,8 @@ def is_unpublished_extension_error(exc: BaseException | str | None) -> bool:
     return any(sig in blob for sig in _NOT_PUBLISHED_SIGNATURES)
 
 
-# Extension-specific guidance, shown only when the extension really is
-# unpublished. Only add an entry when we know something the generic message
-# cannot say.
+# Shown only when the extension really is unpublished. Add an entry only for what the
+# generic message cannot say.
 _UNPUBLISHED_EXTENSION_HINTS = {
     "a5": (
         "For DuckDB 2.0 and later, gpio installs a5 automatically from the "
@@ -338,20 +257,9 @@ _EXTENSION_NAME_IN_ERROR = re.compile(r'extension\s+"([^"]+)"')
 
 
 def unpublished_extension_hint(exc: BaseException | str | None) -> str | None:
-    """gpio's guidance for DuckDB's "not published for this version" 404, or ``None``.
+    """Guidance to append for DuckDB's "not published for this version" 404, or ``None``.
 
-    The same shape as
-    :func:`~geoparquet_io.core.duckdb_utils.spill_space_hint`: a paragraph to
-    append to DuckDB's own message, or ``None`` when this is not that failure.
-
-    It exists because the 404 arrives as an ``HTTPException``, which hangs below
-    ``IOException`` and so is otherwise classified as "the input file is
-    unreachable" -- true of the extension registry, useless to a user who named
-    a perfectly good file. :class:`ExtensionUnavailableError` already says the
-    right thing wherever the ``INSTALL`` is wrapped, but three sites are not
-    (``core/duckdb_utils._install_and_load_extension``,
-    ``core/extract_bigquery``, ``core/partition/admin_hierarchical``), and their
-    failures reach the CLI raw.
+    Needed because that ``HTTPException`` otherwise reads as an unreachable input file.
     """
     if not is_unpublished_extension_error(exc):
         return None
@@ -372,10 +280,7 @@ def unpublished_extension_hint(exc: BaseException | str | None) -> str | None:
 class ExtensionUnavailableError(GeoParquetError):
     """Raised when a required DuckDB community extension cannot be installed/loaded.
 
-    Community extensions (e.g. ``geography`` for S2 support) are built per
-    DuckDB release. When a new DuckDB version ships before an extension has
-    been rebuilt for it, ``INSTALL ... FROM community`` fails with an opaque
-    HTTP 404. This exception surfaces an actionable message instead.
+    Such extensions are built per DuckDB release, so a new release may not have one yet.
     """
 
     def __init__(
@@ -386,10 +291,10 @@ class ExtensionUnavailableError(GeoParquetError):
         feature: str | None = None,
         query_farm: bool = False,
     ) -> None:
-        """``query_farm``: the install routed to the Query.Farm repository
-        (``duckdb_utils._installs_from_query_farm``), so reachability guidance
-        must name https://duckdb-extensions.query.farm, not the community
-        registry this install never talked to."""
+        """``query_farm``: the install went to the Query.Farm repository.
+
+        Its guidance must name https://duckdb-extensions.query.farm, not the community registry.
+        """
         self.name = name
         self.duckdb_version = duckdb_version
         self.feature = feature
@@ -437,22 +342,14 @@ class ExtensionUnavailableError(GeoParquetError):
 class OptionalDependencyError(GeoParquetError):
     """Raised when an optional Python package a command needs is not installed.
 
-    The commands backed by optional extras (``simplify``, ``raster`` — see
-    ADR-0007) import their packages lazily through
-    :mod:`geoparquet_io.core.optional_deps`, so ``import geoparquet_io`` and
-    every other command keep working without them. The message carries the
-    exact install commands for the missing package.
+    The message carries the exact install commands for the missing package.
     """
 
 
 class BatchTooLargeError(GeoParquetError):
     """Raised when a server refused a page of features because of its size.
 
-    This typically happens when a server's actual payload limit is lower than
-    its advertised maxRecordCount: the page comes back as a non-JSON body, as
-    an ArcGIS JSON error envelope (code 500, "Error performing query
-    operation"), or as a 5xx that survives every same-size retry. The caller
-    should retry the same offset with a smaller batch.
+    The caller should retry the same offset with a smaller batch.
     """
 
     def __init__(self, url: str, batch_size: int, reason: str) -> None:
@@ -462,13 +359,8 @@ class BatchTooLargeError(GeoParquetError):
         super().__init__(f"Batch size {batch_size} too large for {self.url}: {self.reason}")
 
 
-# ---------------------------------------------------------------------------
-# Failure classification: one table, keyed on exception type and structured
-# fields (#1020, #1034). The message of an HTTP or DuckDB failure embeds the
-# request URL, which embeds the user's own layer name, filter and API key, so a
-# substring test on it lets input decide the verdict. Text is read in two bounded
-# places only (see `classify_failure`). Every service and the CLI ask here.
-# ---------------------------------------------------------------------------
+# Classify on exception type and structured fields, not message text: a message embeds the
+# request URL, and so the user's own layer name, filter and API key.
 
 
 class FailureKind(enum.Enum):
@@ -499,10 +391,9 @@ class FailureClass(NamedTuple):
 
 
 def _status_of(exc: BaseException) -> int | None:
-    """The HTTP status a library exception carries as a structured field.
+    """The HTTP status a library exception carries as a structured field, or None.
 
-    ``duckdb.HTTPException.status_code`` reports 0 when the request produced no
-    status of its own (some auth failures do this), so 0 reads as "none".
+    ``duckdb.HTTPException.status_code`` is 0 when the request got no status, which reads as None.
     """
     response = getattr(exc, "response", None)
     code = getattr(response, "status_code", None)
@@ -513,31 +404,24 @@ def _status_of(exc: BaseException) -> int | None:
     return None
 
 
-#: The phrases DuckDB and pyarrow use for "this is not a Parquet file". Neither
-#: library gives a structured field for it, so this one predicate reads the text;
-#: every "is it Parquet" question in gpio asks :func:`classify_failure` for
-#: :attr:`FailureKind.NOT_PARQUET` instead of keeping its own copy.
+#: DuckDB's and pyarrow's phrases for "this is not a Parquet file": neither gives a
+#: structured field. Ask :func:`classify_failure`, do not copy this.
 _NOT_PARQUET_TEXT = re.compile(
     r"no magic bytes found|not a parquet file|magic bytes not found|too small to be a parquet"
     r"|smaller than the minimum file footer",
     re.IGNORECASE,
 )
 
-#: A quoted run or a URL: user-chosen text inside a DuckDB message (the path, the
-#: layer, the SQL). Removed before :func:`_duckdb_io_verdict` reads the rest, so
-#: a file or table *named* "forbidden" cannot decide the verdict (#1020).
+#: A quoted run or a URL: user-chosen text inside a DuckDB message. Removed first, so a
+#: file or table *named* "forbidden" cannot decide the verdict.
 _USER_TEXT_IN_MESSAGE = re.compile(r"'[^']*'|\"[^\"]*\"|" + r"\S*://\S*")
 _HTTP_STATUS_TEXT = re.compile(r"\(HTTP (\d{3})\)|\bHTTP(?: error)?[ :]+(\d{3})\b", re.IGNORECASE)
 
 
 def _duckdb_io_verdict(exc: BaseException) -> FailureClass | None:
-    """DuckDB's remote-read failure, read from its text -- the one place that is done.
+    """DuckDB's remote-read failure, read from its text, which is its only account of the cause.
 
-    A remote ``read_parquet`` fails as a plain ``IOException`` whose only account
-    of what happened is its message ("... (HTTP 403)", "Timeout was reached").
-    That is the one place gpio reads exception text for an HTTP verdict, it is
-    confined to DuckDB's IO exception types, and the user's own path/URL/SQL is
-    cut out of the text first.
+    Only for DuckDB's IO exception types; the user's own path, URL and SQL are cut out first.
     """
     import duckdb
 
@@ -607,7 +491,7 @@ def _classify_one(exc: BaseException) -> FailureClass:
 
 
 def _derives_from(exc: BaseException, package: str, class_name: str) -> bool:
-    """Whether ``exc`` is ``<package>...<class_name>`` or a subclass, by name, without importing it."""
+    """Whether ``exc`` is ``<package>...<class_name>`` or a subclass, without importing it."""
     return any(
         base.__name__ == class_name and base.__module__.split(".")[0] == package
         for base in type(exc).__mro__
@@ -635,13 +519,7 @@ _MALFORMED_RESPONSE_TYPES: tuple[type[BaseException], ...] = (
 def classify_failure(exc: BaseException, *, follow_chain: bool = True) -> FailureClass:
     """Classify a caught exception by its type and structured fields.
 
-    Unless ``follow_chain=False``, the exception and its ``__cause__`` / ``__context__`` chain are walked
-    and the first recognised link decides, so a library error wrapped by
-    another still classifies. Message text is read in two bounded places only:
-    the Parquet-magic phrases (:attr:`FailureKind.NOT_PARQUET`) and the
-    status/timeout wording of a DuckDB IO failure, which has no structured field
-    (see :func:`_duckdb_io_verdict`; the user's own path, URL and SQL are cut
-    out first, so the same exception classifies the same way everywhere).
+    With ``follow_chain`` the first recognised link of its cause/context chain decides.
     """
     seen: set[int] = set()
     cur: BaseException | None = exc
@@ -654,11 +532,8 @@ def classify_failure(exc: BaseException, *, follow_chain: bool = True) -> Failur
     return FailureClass(FailureKind.UNKNOWN)
 
 
-#: The statuses that are the *caller's* problem and never worth a retry, and
-#: the sentence each one gets. One mapping for WFS, ArcGIS and Carto: they used
-#: to carry three, each with its own wording. Lives here (not in ``http_retry``)
-#: because it classifies a status into gpio's vocabulary; ``http_retry`` only
-#: decides whether to try again.
+#: The statuses that are the *caller's* problem and never worth a retry, with the sentence
+#: each one gets. WFS, ArcGIS and Carto share it.
 FATAL_STATUS_MESSAGES: dict[int, str] = {
     401: "Authentication required for {subject}. {credentials}",
     403: "Access denied to {subject}. {credentials}",
@@ -667,24 +542,14 @@ FATAL_STATUS_MESSAGES: dict[int, str] = {
 
 
 def is_auth_status(status: int | None) -> TypeGuard[int]:
-    """Whether ``status`` means "this needs a credential" (401 or 403).
-
-    ``FailureClass.status`` is only ever set for an HTTP status, so a verdict's
-    status can be passed as is.
-    """
+    """Whether ``status`` means "this needs a credential" (401 or 403)."""
     return status in (401, 403)
 
 
 def fatal_status_message(status: int, *, subject: str, credentials: str) -> str | None:
     """The message for a 401/403/404, or ``None`` for any other status.
 
-    Args:
-        status: HTTP status the server answered with.
-        subject: What was asked for, e.g. ``"the WFS service"`` or
-            ``"table 'cities'"``; its first letter is capitalized when it
-            opens the 404 sentence.
-        credentials: The service-specific remedy for 401/403 (which flag or
-            variable carries the credential).
+    ``subject`` is what was asked for; ``credentials`` is the remedy to name for 401/403.
     """
     template = FATAL_STATUS_MESSAGES.get(status)
     if template is None:
@@ -695,10 +560,9 @@ def fatal_status_message(status: int, *, subject: str, credentials: str) -> str 
 
 
 def status_message(status: int, *, subject: str, credentials: str, reason: str = "") -> str:
-    """The sentence for any HTTP status: the fatal one, else ``HTTP error <n> <reason> for <subject>``.
+    """The sentence for any HTTP status, fatal or not.
 
-    The one wording every service shares; ``reason`` is the response's reason
-    phrase (never ``str(exc)``, which spells out the full request URL).
+    ``reason`` must be the response's reason phrase, never ``str(exc)``, which has the full URL.
     """
     return fatal_status_message(status, subject=subject, credentials=credentials) or (
         f"HTTP error {status} {reason}".rstrip() + f" for {subject}"
@@ -706,11 +570,7 @@ def status_message(status: int, *, subject: str, credentials: str, reason: str =
 
 
 def not_parquet_file_error(path: str | None) -> GeoParquetError:
-    """The one answer to "this file is not Parquet", naming the file.
-
-    Every site that finds out (``duckdb_metadata``'s readers, ``inspect``,
-    ``check``) raises or returns this, so the wording is one, not one per place.
-    """
+    """The one answer to "this file is not Parquet", naming the file."""
     subject = f"The file '{path}'" if path else "This file"
     if not path or not path.lower().endswith(".parquet"):
         return GeoParquetError(

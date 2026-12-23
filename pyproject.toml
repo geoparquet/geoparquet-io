@@ -28,33 +28,8 @@ dependencies = [
     "click>=8.0.0",
     "click-plugins>=1.1.1",  # Plugin system for extending CLI
     "pyarrow>=23.0.1",  # PYSEC-2026-113 fix
-    # Floor at 1.5.5: it is the DuckDB release the 'geography' community
-    # extension is published for, so S2 (`gpio add s2`, `gpio partition s2`)
-    # works on every supported version rather than only some of them (#737).
-    # The floor also has to stay above 1.5.1, which applies the selection vector
-    # twice in TRY() under conditional execution (duckdb/duckdb-spatial#858):
-    # TRY() over a blob segfaults and over a fixed-width type can silently
-    # return another row's value, crashing geometry repair on ordinary
-    # extractions (#737) and why core/geometry_repair.py counts invalid
-    # geometry in layers (#645).
-    #
-    # 1.5.6 raises the floor past a 1.5.5 regression where ST_Read_Meta
-    # segfaults on a JSON file GDAL cannot open as a vector layer (an array of
-    # records, a {"data": [...]} wrapper), killing `gpio convert` with no
-    # message (#1102, duckdb/duckdb-spatial#860). The 'geography' extension is
-    # published for 1.5.6 too, so the S2 guarantee above still holds.
-    #
-    # The <1.6 cap is unchanged from #778. Keeping it is what makes the S2
-    # claim above hold: community extensions are built per DuckDB release, so
-    # if 1.6 ships before 'geography' is published for it, an uncapped range
-    # would let `uv sync` pull a DuckDB that silently breaks S2. Lift it in a
-    # deliberate step once the extension is published for the next release.
-    #
-    # That release is 2.0 (2026-10-21; 1.6 never left dev builds). The code
-    # runs on both 1.5.x and 2.0, and the `test-duckdb-2` CI job exercises 2.0
-    # on every push (not a required check yet)
-    # (#1345), but 'geography' is not published for 2.0 yet, so the cap stays
-    # until it is (#1346).
+    # The floor avoids a segfault in ST_Read_Meta on 1.5.5 (duckdb/duckdb-spatial#860). Keep <1.6
+    # until the 'geography' extension (S2) is published for the next release, 2.0.
     "duckdb>=1.5.6,<1.6",
     "pandas>=1.0.0",
     "fsspec>=2023.9.0",
@@ -65,12 +40,8 @@ dependencies = [
     "obstore>=0.8.2",
     "aiohttp>=3.13.4",  # Required by fsspec for HTTP/HTTPS support (CVE-2026-* fixes)
     "s3fs>=2023.9.0",  # Required by fsspec for S3 support
-    # Resolves the full AWS credential chain (SSO, assume-role, credential_process,
-    # instance metadata) for object-store writes and copies (#865). Already present
-    # transitively via s3fs -> aiobotocore; declared here because gpio imports it.
-    # boto3 is deliberately not used: botocore alone carries the chain.
-    # Floor is the feature floor, not uv.lock's 1.43.0: aiobotocore pins
-    # botocore<1.43.1, so a >=1.43.0 floor would pin every user to one release.
+    # Resolves the full AWS credential chain; boto3 is not needed. Do not raise the floor to
+    # 1.43.0: aiobotocore pins botocore<1.43.1, which would leave users one release.
     "botocore>=1.34.0",
     "geoarrow-pyarrow>=0.1.0",  # Required for CRS handling in Parquet native geo types
     "pyproj>=3.0.0",  # Required for CRS handling and PROJJSON generation
@@ -137,8 +108,7 @@ simplify = [
 ]
 raster = [
     # contourrs ships wheels only for CPython 3.12-3.14; the marker keeps
-    # `uv sync --all-extras` and `pip install 'geoparquet-io[raster]'` working on
-    # 3.11 (core/optional_deps.py explains the floor at runtime there).
+    # `uv sync --all-extras` and `pip install 'geoparquet-io[raster]'` working on 3.11.
     "contourrs>=0.8.0; python_version >= '3.12'",  # raster polygonize/contour
     "rasterio>=1.3",  # GeoTIFF input for gpio process polygonize/contour
 ]
@@ -165,26 +135,11 @@ pythonpath = ["."]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
-# The fast lane's per-test cap; the slow, docs-examples and network jobs pass
-# their own --timeout in .github/workflows/tests.yml. timeout_method is left
-# unset on purpose: pytest-timeout then uses SIGALRM where it exists (an expiry
-# is a failing test with a traceback) and falls back to its thread method only
-# on Windows. Setting "signal" here would break Windows, where the plugin does
-# not fall back from an explicit method; "thread" calls os._exit and xdist
-# reports a dead worker with no traceback.
+# The fast lane's per-test cap; other lanes pass --timeout. Leave timeout_method unset:
+# "signal" breaks Windows, and "thread" kills the xdist worker with no traceback.
 timeout = 60
-# Coverage flags deliberately absent: a plain `uv run pytest` should be fast and
-# green. Instrumenting every run (including every spawned subprocess) cost 39-49%
-# on single-file dev runs, and a partial run can never clear the whole-suite floor,
-# so the default local invocation always exited 1 on a gate that measured nothing.
-# The floor is enforced where it is meaningful — the one COVERAGE_JOB leg in
-# .github/workflows/tests.yml passes --cov=geoparquet_io --cov-report=term-missing
-# --cov-report=xml over the whole fast suite, reads [tool.coverage.report]
-# fail_under below as the floor, and feeds Codecov plus the 90% diff-cover gate.
-# Locally, opt in with:
-#   uv run pytest --cov=geoparquet_io --cov-report=term-missing --cov-fail-under=0
-# (--cov-fail-under=0 is required on a subset: [tool.coverage.report].fail_under
-# re-arms the floor on any --cov run, which a partial run can never clear.)
+# No coverage flags here: a partial run can never clear the whole-suite floor, which CI's
+# COVERAGE_JOB leg enforces. For local coverage, also pass --cov-fail-under=0.
 addopts = [
     "-v",
     "--tb=short",
@@ -215,7 +170,7 @@ select = [
     "B",   # flake8-bugbear
     "C4",  # flake8-comprehensions
     "UP",  # pyupgrade
-    "TID", # flake8-tidy-imports: TID251 banned-api is guard G1's import layer (#1367)
+    "TID", # flake8-tidy-imports: TID251 banned-api enforces one owner module per concept
 ]
 ignore = [
     "E501",  # line too long (handled by formatter)
@@ -223,11 +178,8 @@ ignore = [
     "C901",  # too complex
 ]
 
-# Guard G1 of #1367, import layer: each concept below has one owner module, and
-# a call elsewhere is a second implementation of it. The owners, and the files
-# that still hold a copy, are exempted under [tool.ruff.lint.per-file-ignores];
-# every copy is listed with its reason in scripts/owner_exemptions.toml, and
-# tests/test_owner_guards.py fails if the two disagree.
+# Each concept has one owner module, exempted under [tool.ruff.lint.per-file-ignores].
+# tests/test_owner_guards.py fails if that disagrees with scripts/owner_exemptions.toml.
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "pyarrow.parquet.write_table".msg = "Write through core/write_funnels.py or core/parquet_writer.py; a private writer re-decides row groups, codec and the geo key (#1030, #1026, #1335)."
 "pyarrow.parquet.ParquetWriter".msg = "Write through core/write_funnels.py, core/parquet_writer.py or a core/write_strategies module (#1030, #1026, #1335)."
@@ -262,9 +214,8 @@ ignore = [
 # vulture's whitelist format is bare names, never executed (guard G4).
 "scripts/vulture_whitelist.py" = ["F821", "B018"]
 "scripts/vulture_whitelist_tests.py" = ["F821", "B018"]
-# G1 copies that exist today, one line per file; each is listed with its
-# reason in scripts/owner_exemptions.toml ([[G1.tid251]]). Delete the line
-# with the copy.
+# Existing copies, one line per file, each with its reason in scripts/owner_exemptions.toml
+# ([[G1.tid251]]). Delete the line with the copy.
 "geoparquet_io/api/ops.py" = ["TID251"]
 "geoparquet_io/core/add/kdtree.py" = ["TID251"]
 "geoparquet_io/core/arcgis.py" = ["TID251"]
@@ -289,16 +240,8 @@ strict_equality = true
 # Suppress errors from libraries that don't ship type stubs
 ignore_missing_imports = true
 
-# Per-module overrides for files with known type issues.
-# These suppress errors in complex modules until they are incrementally fixed.
-# TODO: Remove overrides as type annotations are added to each module.
-#
-# The public Python API -- `api.table`, `api.ops`, `api.check` -- is NOT on this
-# list and must not go back on it: it is the surface the py.typed marker
-# promises, and tests/test_mypy.py type-checks a consumer's module against the
-# installed package to prove the promise holds. Typing the core modules behind
-# it is #1012.
-#
+# TODO: Remove overrides as type annotations are added to each module. Never add `api.table`,
+# `api.ops` or `api.check`: the py.typed marker promises that surface is typed.
 [[tool.mypy.overrides]]
 module = [
     "geoparquet_io.benchmarks.profile_report",
@@ -361,14 +304,8 @@ module = [
 ]
 ignore_errors = true
 
-# The group modules split out of "geoparquet_io.cli.main" inherited its blanket
-# suppression. Narrowed to the two codes they actually emit (17 errors: add 4,
-# extract 5, partition 8 — benchmark now emits none) so any OTHER type error in
-# this new layer is reported. The cause is not the CLI wrappers: Click hands a
-# command `float | None` / `tuple[float, ...] | None` where the core function it
-# calls is annotated `int | None` / a fixed-length tuple, i.e. core annotations
-# narrower than their implementations. Widening those annotations removes the
-# need for this override entirely — tracked in a follow-up issue.
+# Click passes `float | None` or `tuple[float, ...] | None` where the core annotations are
+# narrower than the implementations. Widening those annotations removes this override.
 [[tool.mypy.overrides]]
 module = [
     "geoparquet_io.cli.commands.add",
@@ -377,29 +314,16 @@ module = [
 ]
 disable_error_code = ["arg-type", "index"]
 
-# Same story for the "check" group, moved out of "geoparquet_io.cli.main" by
-# #920: it inherited that module's blanket suppression, so these 7 errors were
-# never reported and this override only keeps them that way. Narrowed to the
-# four codes it actually emits (union-attr 4, arg-type 1, index 1, misc 1) so
-# any OTHER type error in the module is still reported. Two independent causes,
-# neither introduced by the move: `check_spatial_order` is annotated
-# `float | dict | None` while every caller treats the `return_results=True`
-# result as a dict (union-attr/index/arg-type), and `check bbox --fix` defines
-# `bbox_fix_func` once per branch with different keyword defaults (misc).
-# Fixing them belongs with the rest of the CLI typing cleanup, not here.
+# `check_spatial_order` is annotated `float | dict | None` but callers treat it as a dict,
+# and `check bbox --fix` defines `bbox_fix_func` once per branch with different defaults.
 [[tool.mypy.overrides]]
 module = [
     "geoparquet_io.cli.commands.check",
 ]
 disable_error_code = ["arg-type", "index", "misc", "union-attr"]
 
-# contourrs pins numpy>=2.5.3, whose stubs use PEP 695 `type` statements that
-# mypy's python_version = "3.11" target refuses to parse — and duckdb's stubs
-# import numpy, so on a Python >= 3.12 venv every mypy run loads them and dies
-# on numpy's own files (the 3.11 CI meta leg resolves numpy 2.4.6 and never
-# saw this). Skipping types numpy as Any, the same footing as any unstubbed
-# dependency; `follow_imports` alone is not enough because mypy always follows
-# .pyi stubs unless follow_imports_for_stubs is set too.
+# numpy's stubs use PEP 695 `type` statements, which mypy's 3.11 target cannot parse.
+# `follow_imports` alone does not cover .pyi stubs; follow_imports_for_stubs is needed too.
 [[tool.mypy.overrides]]
 module = ["numpy"]
 follow_imports = "skip"
@@ -409,9 +333,8 @@ follow_imports_for_stubs = true
 exclude_dirs = ["tests", ".venv", "docs"]
 skips = [
     "B608",  # SQL injection false positives: DuckDB is an embedded OLAP database;
-             # all SQL queries use internally-derived column names (from schema detection),
-             # not untrusted user input. Parameterised queries are not supported for
-             # column/table identifiers in DuckDB's Python API.
+             # queries use column names from schema detection, not untrusted input, and
+             # DuckDB's Python API cannot parameterise column or table identifiers.
     "B110",  # try/except/pass: all instances are intentional (race-condition guards for
              # DuckDB extension installation, optional cleanup, optional metadata ops).
     "B112",  # try/except/continue: intentional in iteration over optional schema columns.
@@ -427,18 +350,14 @@ name = "cz_conventional_commits"
 version = "1.8.0"
 version_files = ["pyproject.toml:^version"]
 tag_format = "v$version"
-# Off: the changelog is generated from merged pull requests by
-# scripts/release_notes.py (see .claude/skills/release/), which writes the
-# house style. Letting cz regenerate it from commit subjects would fight that,
-# and would overwrite the reviewed section with a second, unreviewed one.
+# Off: scripts/release_notes.py generates the changelog from merged pull requests, and cz
+# would overwrite the reviewed section.
 update_changelog_on_bump = false
 changelog_file = "CHANGELOG.md"
 major_version_zero = true
 
-# Guard G3 of #1367, second layer: pylint runs only R0801 (duplicate-code),
-# 8 or more similar lines with comments, docstrings and imports ignored. The
-# pairs it reports today are pinned in scripts/owner_exemptions.toml [G3.pylint];
-# scripts/check_pylint_duplicates.py fails when the count differs.
+# pylint runs only R0801 (duplicate-code). scripts/check_pylint_duplicates.py fails when the
+# pairs differ from those pinned in scripts/owner_exemptions.toml [G3.pylint].
 [tool.pylint.main]
 disable = ["all"]
 enable = ["R0801"]
@@ -449,12 +368,8 @@ ignore-comments = true
 ignore-docstrings = true
 ignore-imports = true
 
-# Guard G4 of #1367. At 80 vulture reports only unused imports and arguments;
-# unused functions score 60, so 80 let a function with no caller pass. The
-# findings that existed when the level dropped are the whitelist, whose entry
-# count tests/test_owner_guards.py pins (it can only go down). The package is
-# scanned alone, so a name only a test calls is still dead; the test tree has
-# its own run and whitelist (the vulture-tests pre-push hook).
+# 60 is needed to report unused functions; 80 reports only unused imports and arguments. The
+# package is scanned alone, so a name that only a test calls is still dead.
 [tool.vulture]
 min_confidence = 60
 paths = ["geoparquet_io", "scripts/vulture_whitelist.py"]
@@ -462,60 +377,24 @@ sort_by_size = true
 verbose = false
 
 [tool.codespell]
-# site/ (zensical build) is a gitignored build artifact; scanning it made
-# test_codespell_passes fail on any machine that had built docs locally.
-# *.csv and *.geojson are sample data, not prose: real-world place names and
-# addresses carry their own misspellings, which are data to be preserved
-# verbatim, not mistakes to be fixed.
-#
-# Skipping by extension, not by directory, because a directory pattern does not
-# work here. codespell matches each candidate against its basename and against
-# the path string it walked, and a whole-repo run walks from "." - so
-# "tests/data/*" never matches "./tests/data/canonical/places.csv" and skips
-# nothing at all. (That entry was dead config and has been removed; the tree it
-# claimed to exclude has been spell-checked all along, and passes.) Matching by
-# extension also keeps prose that lives beside the data - notably
-# tests/data/canonical/README.md - checked, which a working directory skip
-# would have swallowed.
+# Skip sample data by extension: codespell walks from ".", so a pattern such as "tests/data/*"
+# never matches "./tests/data/...", and prose beside the data stays checked.
 skip = ".git,*.lock,*.parquet,*.json,*.csv,*.geojson,geoparquet-testing,.venv,uv.lock,site"
 ignore-words-list = "nd,ot,crs,inout,hel,bu"
 check-filenames = true
 
 [tool.coverage.run]
 source = ["geoparquet_io"]
-# Branch coverage on: the line figure hid partial branches -- an `if` whose body
-# ran and whose fall-through never did. Two consumers see the difference: the
-# fail_under floor below now measures the COMBINED line+branch figure, and the
-# diff-cover gate in tests.yml counts a partial branch on a changed line as
-# uncovered -- but only because it is passed --branch-coverage; without that
-# flag diff-cover ignores the condition data coverage.xml carries.
+# fail_under measures the combined line+branch figure. The diff-cover gate counts partial
+# branches only because tests.yml passes it --branch-coverage.
 branch = true
 omit = [
     "geoparquet_io/__init__.py",
 ]
 
 [tool.coverage.report]
-# Trailing ratchet: the floor sits two points under the measured full-fast-suite
-# number (89.243% on 2026-09-13, `-m "not slow and not network and not meta"`),
-# so it catches real regressions without flaking on run-to-run noise. When the
-# measured number moves up, raise the floor to follow it (measured minus two,
-# rounded down); never lower it to admit a regression. The move is one command,
-# `uv run python scripts/coverage_floor.py --apply`, which re-measures and
-# rewrites this value, the dated figure above, and the prose that repeats it
-# This is the ONE place the number lives: pytest-cov reads it
-# on the CI coverage leg because COV_ARGS passes no --cov-fail-under, and
-# tests/test_coverage_job.py asserts that stays so (and that branch = true
-# stays on, since turning it off would silently turn this into a looser
-# line-only floor).
-#
-# That measured number is the COMBINED line+branch figure, because
-# [tool.coverage.run] branch = true. It is several points under the line figure
-# - re-measure, don't convert, when you next move this.
-#
-# pytest-cov rounds the total to a whole number before comparing, so the exit
-# status enforces "> floor - 0.5", while its summary line compares unrounded;
-# in that half-point band the log says FAIL and the job passes. Cosmetic, but
-# read the exit status, not the line.
+# Two points under the combined line+branch fast-suite figure (89.243% on 2026-09-13, rounded down).
+# `scripts/coverage_floor.py --apply` raises it and its echoes. Never lower it or pass --cov-fail-under.
 fail_under = 87
 show_missing = true
 skip_covered = false
@@ -540,7 +419,7 @@ forbidden_modules = ["click"]
 ignore_imports = [
     "geoparquet_io.core.benchmark_suite -> geoparquet_io",
 ]
-# Alert when ignored patterns no longer match any actual imports (stale ignores)
+# Alert when an ignored pattern matches no actual import (stale ignores)
 unmatched_ignore_imports_alerting = "warn"
 
 [[tool.importlinter.contracts]]
@@ -556,10 +435,8 @@ name = "Command group modules must not import cli.main"
 type = "forbidden"
 source_modules = ["geoparquet_io.cli.commands"]
 forbidden_modules = ["geoparquet_io.cli.main"]
-# Same transitive edge core-no-click already ignores: benchmark_suite imports
-# __version__ from the package root, whose __init__ re-exports cli.main. The
-# import is version-info only and the _get_version indirection behind it is dead
-# weight — removing it drops this ignore. Tracked in a follow-up issue.
+# benchmark_suite imports __version__ from the package root, whose __init__ re-exports
+# cli.main. Removing that import drops this ignore.
 ignore_imports = [
     "geoparquet_io.core.benchmark_suite -> geoparquet_io",
 ]
@@ -589,50 +466,35 @@ ignore_imports = [
 ]
 unmatched_ignore_imports_alerting = "warn"
 
-# The common.py split (#1010, #1066, #1083). Layers are listed top to bottom; a
-# module may import anything below it and nothing above it, directly or through
-# any other module -- function-level imports count, so a deferred import cannot
-# be used to sneak a back-edge past this contract. `|` separates siblings that
-# must stay independent of each other; `:` separates siblings that may import
-# each other (the metadata readers below the split are a pre-existing tangle
-# -- crs_utils <-> duckdb_metadata, geo_metadata -> geometry_detection -> ...
-# -- that the split did not create and this contract does not pretend to fix).
+# Layers run top to bottom: a module may import only what is below it, and function-level
+# imports count. `|` separates independent siblings; `:` siblings may import each other.
 [[tool.importlinter.contracts]]
 id = "core-common-split-layers"
 name = "The common.py split is layered: nothing imports upward through it"
 type = "layers"
 layers = [
-    # The stage-C residue: get_parquet_metadata, add_computed_column, the SQL
-    # geometry-type helpers, auto-version resolution, bounds. It imports the
-    # whole stack below; nothing below may import it.
+    # Imports the whole stack below; nothing below may import it.
     "geoparquet_io.core.common",
     # The two write funnels; the only module that needs both geo-block builders.
     "geoparquet_io.core.write_funnels",
-    # The geo block for an Arrow table / for a written file. Independent by
-    # construction (#1010): neither reaches the other.
+    # The geo block for an Arrow table / for a written file. Neither reaches the other.
     "geoparquet_io.core.arrow_geo_metadata | geoparquet_io.core.derive_geo_from_file",
     "geoparquet_io.core.bbox_structure",
-    # parquet_writer: the write facade's decisions (#990), the output version
-    # among them, which asks file_type what kind of GeoParquet the input is
-    # (#1367 concept 1). file_type never needs the facade.
+    # The write facade asks file_type what kind of GeoParquet the input is; file_type
+    # never needs the facade.
     "geoparquet_io.core.parquet_writer",
     "geoparquet_io.core.file_type",
-    # The geo-metadata readers. geo_metadata owns the WKB type-code tables that
-    # arrow_geo_metadata and derive_geo_from_file consume, which is why it sits
-    # below both of them.
+    # geo_metadata owns the WKB type-code tables that arrow_geo_metadata and
+    # derive_geo_from_file consume, so it sits below both.
     "geoparquet_io.core.geo_metadata : geoparquet_io.core.crs_utils : geoparquet_io.core.duckdb_metadata : geoparquet_io.core.geometry_detection",
     # Leaves.
     "geoparquet_io.core.duckdb_utils : geoparquet_io.core.arrow_types : geoparquet_io.core.compression : geoparquet_io.core.sizing",
-    # The edges vocabulary and its rules (#1367 concept 6), below the leaves:
-    # duckdb_utils relabels GeoArrow edge types with it and geo_metadata gates
-    # a block's edges by version with it, so it imports nothing above.
+    # duckdb_utils and geo_metadata both use the edges rules, so this module
+    # imports nothing above it.
     "geoparquet_io.core.edges",
 ]
-# Each ignored edge is a deferred import of a stage-C resident that has not
-# moved out of common.py yet (#1010's "Stages C and D" table). Deleting the
-# resident's block from common.py removes the edge, and the `error` alerting
-# below then fails the build until its line here is deleted too -- the ignore
-# list is meant to shrink to nothing, never to grow.
+# Deferred imports of helpers that still live in common.py. Moving a helper out makes its
+# line here fail the `error` alerting below; this list only shrinks.
 ignore_imports = [
     # add/computed_column: add_computed_column
     "geoparquet_io.core.constants -> geoparquet_io.core.common",

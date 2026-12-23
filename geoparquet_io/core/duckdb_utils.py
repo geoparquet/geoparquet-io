@@ -1,15 +1,4 @@
-"""
-DuckDB connection management utilities.
-
-This module provides functions for creating and managing DuckDB connections
-with appropriate extensions loaded for GeoParquet operations.
-
-``import duckdb`` is deferred into the functions that touch it (#1307): the
-embeddable core modules (see docs/guide/embedding.md) import this module for
-``quote_identifier``/``sql_literal``/``sql_path``-style helpers, and a
-host application without DuckDB installed must be able to import them and fail
-only when a connection is actually asked for.
-"""
+"""DuckDB connection management utilities, importable without duckdb installed."""
 
 from __future__ import annotations
 
@@ -62,18 +51,15 @@ from geoparquet_io.core.sizing import nudged_size
 _s3_cache_lock = threading.Lock()
 _s3_buckets_needing_auth: set[str] = set()
 
-# Ambient S3 config — set once at CLI/API boundary via s3_config_scope(),
-# automatically picked up by get_duckdb_connection().
-# Uses ContextVar for proper isolation across concurrent async/threaded scopes.
+# Ambient S3 config, set once at the CLI/API boundary via s3_config_scope().
+# A ContextVar isolates concurrent async/threaded scopes.
 _active_s3_config: ContextVar[dict | None] = ContextVar("_active_s3_config", default=None)
 
 
 @contextmanager
 def s3_config_scope(s3_config: dict):
     """Set ambient S3 config for all get_duckdb_connection() calls within this scope.
-
-    Thread-safe and async-safe via contextvars. Nested scopes merge configs,
-    with inner scopes taking precedence. Config is automatically restored on exit.
+    Nested scopes merge, the inner one winning, and the config is restored on exit.
     """
     current = _active_s3_config.get() or {}
     merged = {**current, **s3_config}
@@ -88,20 +74,8 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def uses_aws_profile(func: _F) -> _F:
-    """Run ``func`` with its ``profile`` (or ``remote``/``write.remote``) as the ambient profile.
-
-    The profile goes into :func:`s3_config_scope`, which DuckDB's
-    ``credential_chain`` secret and the obstore store read explicitly. Nothing is
-    written to ``os.environ``, so a call with ``profile="prod"`` cannot change
-    the credentials of a later call (#1055). A ``None`` profile leaves any outer
-    scope as it is, and so does a call with no S3 URL among its arguments: an
-    AWS profile means nothing to a local, https, gs or az path, and scoping it
-    there would only load the ``aws`` extension for nothing.
-
-    The profile counts as explicit, so it wins over env keys (see
-    :func:`_resolve_s3_settings`). The scope is a ContextVar, so a worker thread
-    started inside ``func`` does not see it. Copy the context
-    (``contextvars.copy_context().run``) if a worker opens an S3 connection.
+    """Run ``func`` with its ``profile`` as the ambient AWS profile, if an argument is an S3 URL.
+    A worker thread started inside does not see it; run it in ``contextvars.copy_context()``.
     """
     signature = inspect.signature(func)
     if not {"profile", "remote", "write"} & set(signature.parameters):
@@ -110,9 +84,8 @@ def uses_aws_profile(func: _F) -> _F:
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         arguments = signature.bind_partial(*args, **kwargs).arguments
-        # A driver that takes the remote options (remote.RemoteOptions), or the
-        # write options (parquet_writer.WriteOptions, which carries one since
-        # #1436), finds the profile there rather than in a parameter of its own.
+        # A driver that takes RemoteOptions or WriteOptions carries the profile there
+        # rather than in a parameter of its own.
         profile = (
             arguments.get("profile")
             or getattr(arguments.get("remote"), "profile", None)
@@ -135,18 +108,8 @@ def _any_s3_url(values: Iterable[Any]) -> bool:
     return False
 
 
-# The providers a secret with a named PROFILE tries. duckdb-aws reads PROFILE
-# without CHAIN as "the config-file provider only" (aws_secret.cpp), which drops
-# SSO and credential_process profiles that the SDK default chain plus
-# AWS_PROFILE used to resolve. Naming them keeps those working. env is left out
-# on purpose: only an explicit profile (--aws-profile, profile=) gets here, and
-# the AWS CLI lets an explicit --profile win over env keys. An exported
-# AWS_PROFILE does not get here (see _resolve_s3_settings), so env keys still
-# beat it, as they do in the AWS SDK.
-#
-# Known limit: for an assume-role profile (role_arn plus source_profile),
-# duckdb-aws signs the STS AssumeRole call with the SDK default chain, not the
-# source_profile keys. No CHAIN value changes that today.
+# Without CHAIN, duckdb-aws reads only the config file and drops SSO and credential_process.
+# env is left out so an explicit profile beats env keys. Assume-role source_profile is ignored.
 _NAMED_PROFILE_CHAIN = "config;process;sso"
 
 
@@ -154,15 +117,7 @@ def _resolve_s3_settings(
     s3_endpoint: str | None, s3_region: str | None, s3_use_ssl: bool | None
 ) -> dict:
     """The S3 settings a connection gets: explicit kwargs over the ambient scope.
-
-    The one place they are resolved. Both the ``SET s3_*`` statements and the
-    ``credential_chain`` secret are built from this dict, so they cannot
-    disagree: DuckDB reads a secret's endpoint and region over ``SET``, so a
-    secret built from anything else silently wins.
-
-    ``profile`` is only an explicit one. A profile that is just the exported
-    ``AWS_PROFILE`` is left to the SDK default chain, which reads it itself
-    after env keys, so the secret keeps the AWS SDK order and main's behavior.
+    Build both ``SET s3_*`` and the secret from this dict: a secret's values beat ``SET``.
     """
     ambient = _active_s3_config.get() or {}
     explicit_profile = None if ambient.get("profile_from_env") else ambient.get("profile")
@@ -176,13 +131,7 @@ def _resolve_s3_settings(
 
 def _s3_secret_sql(settings: Mapping[str, Any]) -> str:
     """The ``CREATE SECRET`` statement for the AWS credential chain.
-
-    ``settings`` is the dict from :func:`_resolve_s3_settings`. The secret
-    carries the same endpoint, URL style, SSL flag and region the ``SET``
-    statements apply, because a ``credential_chain`` secret otherwise defaults
-    its endpoint to ``s3.amazonaws.com`` and its region to the profile's, and
-    both beat ``SET``. A region left unset is still filled by DuckDB from
-    ``s3_region``, ``AWS_REGION`` or the profile, in that order.
+    It must carry the endpoint and region, because a secret's own defaults beat ``SET``.
     """
     params = ["TYPE s3", "PROVIDER credential_chain", "VALIDATION 'none'"]
     profile = settings.get("profile")
@@ -203,11 +152,7 @@ def _s3_secret_sql(settings: Mapping[str, Any]) -> str:
 
 def _create_s3_secret(con, settings: Mapping[str, Any], *, required: bool) -> None:
     """Load ``aws`` and create the credential chain secret on ``con``.
-
-    ``required`` is the caller's ``use_s3_auth``: a private bucket read needs
-    the secret, so a missing ``aws`` extension is an error. A secret that only
-    an ambient profile asked for is best effort. The connection may never read
-    S3 at all (gs, az), and an offline machine must not fail on ``INSTALL aws``.
+    A missing ``aws`` extension is an error only when ``required``; an offline run must not fail.
     """
     try:
         _install_and_load_extension(con, "aws")
@@ -234,13 +179,7 @@ def _apply_s3_settings(con, settings: Mapping[str, Any]) -> None:
 
 
 def get_active_s3_config() -> dict:
-    """Return the ambient S3 config set by :func:`s3_config_scope`, or ``{}``.
-
-    Lets a non-DuckDB remote path (obstore in ``file_utils.copy_file``) read the
-    same ``--s3-endpoint``/``--s3-region``/``--s3-no-ssl``/``--aws-profile``
-    settings ``get_duckdb_connection()`` applies, rather than building a second
-    channel or falling back to ambient credentials (#810).
-    """
+    """Return the ambient S3 config set by :func:`s3_config_scope`, or ``{}``."""
     return dict(_active_s3_config.get() or {})
 
 
@@ -278,28 +217,13 @@ def _clear_s3_cache() -> None:
 
 
 def _escape_sql_string(value: str) -> str:
-    """
-    Escape single quotes for SQL string literals.
-
-    SQL standard escaping: single quotes are doubled ('→'').
-    This prevents SQL injection when interpolating user-provided
-    strings (like file paths) into SQL queries.
-
-    Args:
-        value: The string value to escape
-
-    Returns:
-        String with single quotes escaped for safe SQL interpolation
-    """
+    """Double the single quotes in a string for use inside a SQL literal."""
     return value.replace("'", "''")
 
 
 def _require_str(value: object) -> str:
     """``value`` unchanged if it is a ``str``; a ``TypeError`` otherwise.
-
-    For the literal builders whose input must already be text: ``sql_literal``
-    renders anything through ``str()``, which would turn a ``bytes`` payload
-    into the characters ``b'...'`` instead of failing.
+    ``sql_literal`` would silently render ``bytes`` as the characters ``b'...'``.
     """
     if not isinstance(value, str):
         raise TypeError(f"expected str, got {type(value).__name__}")
@@ -307,16 +231,8 @@ def _require_str(value: object) -> str:
 
 
 def sql_literal(value: object) -> str:
-    """Render a Python value as a DuckDB SQL literal -- the one value-literal builder.
-
-    - ``bool`` -> ``TRUE``/``FALSE``; ``int`` -> its digits.
-    - ``float`` -> an explicit DOUBLE: a bare ``0.699999988079071`` is typed
-      DECIMAL by DuckDB and never equals the REAL column it came from, and
-      ``nan``/``inf`` need the cast to be literals at all.
-    - anything else -> ``str(value)`` as a single-quoted string, escaped by
-      :func:`_escape_sql_string`. A NUL byte is spliced in as ``chr(0)``:
-      DuckDB 1.5's lexer ends a quoted string at a NUL ("unterminated quoted
-      string"), while 2.0 accepts it; the splice reads the same on both.
+    """Render a Python value as a DuckDB SQL literal: the one value-literal builder.
+    A float becomes a DOUBLE cast. A NUL is spliced in as ``chr(0)``, as DuckDB 1.5 ends there.
     """
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
@@ -336,16 +252,8 @@ _SETTING_KEY_RE = re.compile(r"[a-z_]+")
 def restore_duckdb_settings(
     con: duckdb.DuckDBPyConnection, saved: Mapping[str, object], verbose: bool = False
 ) -> None:
-    """Put back session settings a write overrode, as ``current_setting`` read them.
-
-    The connection belongs to the caller, not to the write: partition loops
-    finalize N files on one connection, and the Python API holds a connection
-    across operations, so a setting left behind throttles everything after it.
-    A value is restored exactly when DuckDB's display of it round-trips; a
-    displayed size that does not was either the engine default (RESET) or one
-    the caller set (re-SET half a displayed step up, which reads back the same).
-
-    ``saved`` keys are setting names from gpio's own code, never user input.
+    """Put back session settings a write overrode; ``saved`` keys are never user input.
+    A displayed size that does not round-trip is RESET, or re-SET half a step up.
     """
     import duckdb
 
@@ -371,15 +279,8 @@ _QUERY_INTERRUPTED = "Query interrupted"
 
 
 def is_interrupt(exc: BaseException) -> bool:
-    """Whether ``exc`` is the user stopping the run (Ctrl-C), not a failure.
-
-    A guard that turns errors into verdicts must re-raise these. DuckDB
-    reports a SIGINT during a query as ``RuntimeError("Query interrupted")``,
-    which ``except Exception`` would otherwise swallow and carry on past.
-
-    The cause and context chain is searched too, since a caller that wraps
-    errors (``apply_all_fixes`` raises ``GeoParquetError(...) from e``) would
-    otherwise hide the interrupt. The walk is bounded and stops on a cycle.
+    """Whether ``exc`` or its cause chain is the user stopping the run; re-raise those.
+    DuckDB reports a SIGINT during a query as ``RuntimeError("Query interrupted")``.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -395,9 +296,8 @@ _MAX_CHAIN = 32
 
 
 def _is_interrupt_itself(exc: BaseException) -> bool:
-    # KeyboardInterrupt first: this always runs inside an exception handler,
-    # and in a duckdb-less vendoring host the import below would mask the
-    # interrupt with a ModuleNotFoundError.
+    # KeyboardInterrupt first: without duckdb installed, the import below would
+    # mask the interrupt with a ModuleNotFoundError.
     if isinstance(exc, KeyboardInterrupt):
         return True
     try:
@@ -412,13 +312,7 @@ def _is_interrupt_itself(exc: BaseException) -> bool:
 
 def disable_geoparquet_conversion(con: duckdb.DuckDBPyConnection) -> None:
     """Read a GeoParquet WKB column as the BLOB it stores, not as GEOMETRY.
-
-    With conversion on, DuckDB presents a WKB column as GEOMETRY and decodes
-    each value only when something reads it, so a check that counts values
-    passes bytes it never looked at, and the first query that does decode one
-    fails on a zero-length or malformed value with no row to point at (#1082).
-    A checker owns its connection and wants the bytes, so it turns this off.
-    Columns stored with the native Parquet GEOMETRY type stay GEOMETRY.
+    As GEOMETRY it decodes lazily, so a count passes malformed values and a decode fails later.
     """
     con.execute("SET enable_geoparquet_conversion = false")
 
@@ -427,11 +321,7 @@ _VERSION_PARTS = re.compile(r"v?(\d+)(?:\.(\d+))?")
 
 
 def _parse_duckdb_version(version: str) -> tuple[int | None, int | None]:
-    """``(major, minor)`` from a DuckDB version string, ``None`` where unreadable.
-
-    Accepts ``"2.0.0"``, ``"2"``, ``"2.0.0-dev123"`` and ``"v2.0.0"``; anything
-    that does not start with a number (``"unknown"``, ``""``) is ``(None, None)``.
-    """
+    """``(major, minor)`` from a DuckDB version string, ``None`` where unreadable."""
     match = _VERSION_PARTS.match(version.strip()) if isinstance(version, str) else None
     if match is None:
         return None, None
@@ -442,28 +332,7 @@ def _parse_duckdb_version(version: str) -> tuple[int | None, int | None]:
 @dataclass(frozen=True)
 class DuckDBCapabilities:
     """What the installed DuckDB can do, where 1.5 and 2.0 differ.
-
-    Built once by :func:`duckdb_capabilities`; every version-dependent branch
-    in gpio reads a field here instead of ``duckdb.__version__`` (#1367). An
-    unreadable version leaves ``major``/``minor`` ``None`` and every 2.0
-    feature ``False``: the 1.5 code paths are the conservative ones.
-
-    Attributes:
-        version: ``duckdb.__version__`` as installed (reported in
-            :class:`ExtensionUnavailableError` and the benchmark environment
-            block, ``core/benchmark.py:get_environment_info``).
-        major, minor: Parsed from ``version``; ``None`` when not numeric.
-        is_v2: ``major >= 2``.
-        core_geometry: DuckDB's core ships GEOMETRY and the serialize /
-            deserialize functions, so read-only inspect paths skip the spatial
-            extension (``get_duckdb_connection(load_spatial=None)``,
-            ``inspect_utils`` previews, #1353).
-        native_geojson_writer: ``COPY ... (FORMAT GEOJSON)`` exists
-            (the native fast path in ``geojson_stream``, #1349).
-        a5_from_query_farm: the community ``a5`` is a stub that points at the
-            Query.Farm repository, which publishes the real build for 2.0+
-            (#1360 routes ``load_community_extension`` there).
-            Read by ``_installs_from_query_farm``.
+    An unreadable version leaves ``major``/``minor`` ``None`` and every 2.0 feature ``False``.
     """
 
     version: str
@@ -493,13 +362,7 @@ def _capabilities_for(version: str) -> DuckDBCapabilities:
 @functools.cache
 def duckdb_capabilities() -> DuckDBCapabilities:
     """The installed DuckDB's :class:`DuckDBCapabilities`, computed once per process.
-
-    The one reader of ``duckdb.__version__`` in gpio (``tests/
-    test_duckdb_capabilities.py`` fails on any other). Test hook: a test uses
-    ``pretend_duckdb_capabilities`` / ``pretend_duckdb_version`` from
-    ``tests/test_duckdb_capabilities.py``, which patch ``_capabilities_for`` and
-    call ``duckdb_capabilities.cache_clear()`` around the patch; it never
-    patches ``duckdb.__version__``.
+    Tests patch ``_capabilities_for`` and clear this cache, never ``duckdb.__version__``.
     """
     import duckdb
 
@@ -507,22 +370,8 @@ def duckdb_capabilities() -> DuckDBCapabilities:
 
 
 def complete_without_fetch(result) -> None:
-    """Close an open ``execute()`` result without fetching a row from it.
-
-    On DuckDB 2.0 a result stays open until a fetch returns no rows, blocking
-    ``sql()``/``register()`` on the connection; ``complete()`` runs the rest
-    of the statement to completion (keeping a write's effect, unlike
-    ``abort()``) and discards the rows unconverted, so a probe whose rows
-    cannot be fetched (a GEOMETRY that fails to serialize on 1.5+) still
-    leaves nothing open. DuckDB 1.5 has no such method and needs none: the
-    next statement replaces the result there.
-
-    Decided per object, and this is the only place that asks: :func:`fetch_one`
-    (the result API guard's required spelling for a one-row read) is also
-    handed ``sqlite3`` cursors -- GeoPackage metadata in ``format_writers`` --
-    which have no ``complete()`` on any DuckDB, so a client-wide answer would
-    make every such read raise on 2.0. (A ``result_complete`` capability field
-    was tried and removed for exactly that reason.)
+    """Close an open ``execute()`` result without fetching a row, keeping a write's effect.
+    Checks each object for ``complete()``: DuckDB 1.5 results and ``sqlite3`` cursors lack it.
     """
     complete = getattr(result, "complete", None)
     if complete is not None:
@@ -531,11 +380,7 @@ def complete_without_fetch(result) -> None:
 
 def resolve_load_spatial(load_spatial: bool | None) -> bool:
     """Whether a connection opened with ``load_spatial`` gets the spatial extension.
-
-    ``None`` is the auto mode: spatial only where DuckDB's own core lacks
-    GEOMETRY (``core_geometry``, #1353). :func:`get_duckdb_connection` decides
-    through this, and a caller that has to know what its auto-mode connection
-    carries resolves it here once and opens with the answer.
+    ``None`` loads it only where DuckDB's own core lacks GEOMETRY.
     """
     if load_spatial is None:
         return not duckdb_capabilities().core_geometry
@@ -543,19 +388,8 @@ def resolve_load_spatial(load_spatial: bool | None) -> bool:
 
 
 def fetch_one(result):
-    """``result.fetchone()`` for an ``execute()`` result, leaving nothing open.
-
-    On DuckDB 2.0 a result stays open until a fetch returns no rows, and while
-    it is open ``sql()``, ``register()``, ``create_function()`` and any
-    relation read on the connection raise ``ResourceInUseException``. A single
-    ``fetchone()`` on a one-row query (a count, a ``LIMIT 1``, a setting) gets
-    its row and never sees the end, so it leaves exactly that open result.
-
-    After a row comes back, the rest is run to completion with ``complete()``,
-    not cancelled with ``abort()``: ``abort()`` fails an open transaction when
-    the statement may write, and a ``COPY`` or ``INSERT ... RETURNING`` read
-    for its first row must keep its effect. DuckDB 1.5 has neither method
-    (the next statement replaced the result there), so nothing is called.
+    """``result.fetchone()``, then ``complete()`` so no result stays open on DuckDB 2.0.
+    An open result blocks the connection; ``abort()`` would undo a write read for one row.
     """
     row = result.fetchone()
     if row is not None:
@@ -597,62 +431,15 @@ def pin_duckdb_settings(
 
 
 def sql_path(path: str | os.PathLike[str]) -> str:
-    """Return a RAW file path as a complete, quoted SQL string literal.
-
-    ``sql_path("/data/it's.parquet")`` yields ``'/data/it''s.parquet'`` --
-    quotes included, ready to drop straight into ``FROM {sql_path(p)}`` or
-    ``TO {sql_path(p)}``. The quotes are part of the result on purpose: a call
-    site that writes ``FROM '{p}'`` by hand is one that can forget the escape,
-    and forgetting it is what made ``gpio add admin-divisions`` die with a
-    ``ParserException`` on an output path containing an apostrophe -- *after*
-    it had already written the file (issue #718).
-
-    The argument must be **RAW**: the path as the user typed it, or as
-    :func:`~geoparquet_io.core.file_utils.resolve_file_url` resolved it -- never
-    an already-escaped value; escaping is not idempotent, so a second pass
-    doubles the doubling. No guard can catch that automatically -- a filename
-    may legally contain two apostrophes in a row -- so the rule is structural: a
-    path is escaped exactly once, here, and the result is used whole. Slicing
-    the quotes off it (``sql_path(p)[1:-1]``) to quote it again by hand is the
-    shape the ``sql_escape_hand_quote`` guard refuses: with a NUL byte the
-    literal is ``'a' || chr(0) || 'b'``, not one quoted span.
-
-    For a non-path SQL value use :func:`sql_literal`, which supplies the quotes
-    too; for an identifier use :func:`quote_identifier`. A path is a string
-    literal like any other, so this is ``sql_literal`` on its ``fspath``.
-
-    The bare escape under both, ``_escape_sql_string``, is private to this
-    module: a call site that adds its own quotes around it is one that can
-    forget them, and gets no NUL handling.
-
-    A ``PathLike`` is accepted as well as a ``str``: callers hold ``Path``
-    objects just as often, and ``str.replace`` on a ``Path`` is the completely
-    unrelated *filesystem rename*, so coercing here is what keeps every call
-    site from having to remember ``str()``.
-
-    Args:
-        path: RAW, unescaped file path or URL, as ``str`` or ``PathLike``.
-
-    Returns:
-        The path as a quoted, escaped SQL string literal.
+    """Return a RAW file path as a complete, quoted SQL string literal, quotes included.
+    Never pass an escaped path (escaping is not idempotent) or slice the quotes off.
     """
     return sql_literal(_require_str(os.fspath(path)))
 
 
 def build_kv_metadata_clause(pairs: Mapping[str, str] | None) -> str | None:
-    """Build a DuckDB ``KV_METADATA {...}`` clause from RAW key/value pairs.
-
-    Every key and value is escaped exactly once here, so callers must pass raw
-    strings. Returns ``None`` when there is nothing to write, so a caller can
-    simply skip appending the option.
-
-    Keys are quoted as well as escaped: an unquoted key containing ``:`` (an
-    ``ARROW:schema`` payload, say) makes DuckDB's parser reject the whole COPY.
-
-    Keys and values must already be ``str``. Nothing is coerced here: every
-    caller decodes Parquet's ``bytes`` KV payloads before it gets this far, and
-    ``str(b'{"a": 1}')`` would quietly write the literal ``b'{"a": 1}'`` into the
-    file rather than fail. A non-``str`` raises instead.
+    """Build a DuckDB ``KV_METADATA {...}`` clause from RAW pairs, or ``None`` if there are none.
+    A non-``str`` raises: ``str()`` on ``bytes`` would write the literal ``b'...'`` to the file.
     """
     if not pairs:
         return None
@@ -664,34 +451,8 @@ def build_kv_metadata_clause(pairs: Mapping[str, str] | None) -> str | None:
 
 
 def quote_identifier(name: str) -> str:
-    """
-    Quote a SQL identifier for safe use in DuckDB queries.
-
-    Escapes embedded double quotes by doubling them, then wraps in double quotes.
-    This handles column/table names with spaces, special characters, reserved words,
-    or uppercase letters that need to be preserved.
-
-    The input must be a **bare** identifier, exactly as it appears in the file's
-    schema (e.g. from ``primary_geometry_column`` or ``table.column_names``).
-    The function is deliberately not idempotent: quoting an already-quoted name
-    yields an identifier that literally contains double quotes, so never pass it
-    something already quoted.
-
-    For a SQL *string literal* (e.g. ``WHERE path_in_schema = '...'``) use
-    :func:`sql_literal` instead; the two escapes are not interchangeable.
-
-    Args:
-        name: The identifier (column name, table name, etc.) to quote
-
-    Returns:
-        A safely quoted identifier string
-
-    Raises:
-        ValueError: If the name is empty or contains a NUL byte. Both are legal
-            Parquet field names but have no quoted SQL spelling: ``""`` is a
-            zero-length delimited identifier and a NUL truncates the identifier
-            inside DuckDB's parser, so emitting either produces unparsable SQL
-            rather than an actionable error.
+    """Quote a bare SQL identifier. Not idempotent, so never pass a name that is already quoted.
+    Raises ValueError on an empty name or a NUL byte, which have no quoted SQL spelling.
     """
     if not name:
         raise ValueError(
@@ -707,17 +468,8 @@ def quote_identifier(name: str) -> str:
     return f'"{escaped}"'
 
 
-# SQL keywords that could be dangerous in a user-supplied WHERE clause.
-# These could modify data or database structure.
-#
-# REPLACE is deliberately absent: ``REPLACE(str, from, to)`` is a standard
-# scalar function in DuckDB, BigQuery Standard SQL and Carto/Postgres alike, so
-# blocking it rejects ordinary filters such as ``REPLACE(zip,'-','')='19104'``.
-# A function call cannot modify data; the statement gate below is what actually
-# stops DML. TRUNCATE is kept by the opposite half of the same argument: none of
-# those three backends spells its scalar truncation ``TRUNCATE`` (they all use
-# ``trunc``/``TRUNC``), so the word only ever shows up as the DDL statement, and
-# keeping it costs no legitimate clause.
+# Keywords that could modify data or structure in a user's WHERE clause. REPLACE is absent
+# because it is a scalar function; TRUNCATE is only ever DDL in the supported backends.
 DANGEROUS_SQL_KEYWORDS = [
     "DROP",
     "DELETE",
@@ -735,13 +487,8 @@ DANGEROUS_SQL_KEYWORDS = [
 
 
 def where_condition_fragment(where_clause: str) -> str:
-    """Return ``(<clause>\\n)`` -- the clause as one AND-able boolean condition.
-
-    A newline is placed before the closing paren so a trailing ``--`` comment in
-    the clause cannot swallow the paren -- or whatever the caller appends next
-    (another AND-ed condition, ``LIMIT``, ``USING SAMPLE``, a JOIN, ...).
-    Callers are responsible for validating the clause with
-    :func:`validate_where_clause` first.
+    """Return ``(<clause>\\n)``: the validated clause as one AND-able boolean condition.
+    The newline stops a trailing ``--`` comment from swallowing the closing paren.
     """
     return f"({where_clause}\n)"
 
@@ -755,13 +502,7 @@ def where_sql_fragment(where_clause: str | None) -> str:
 
 def _dangerous_keywords_in(where_clause: str) -> list[str]:
     """Return the blocklisted keywords that appear as real SQL words.
-
-    Keywords inside string literals (``name = 'Grant County'``), inside quoted
-    identifiers, or inside comments are *data*, not statements, and must not be
-    flagged. DuckDB's own lexer is used to find the word tokens, which handles
-    every literal form the SQL dialect has (``'...'``, ``E'...'``, ``$$...$$``)
-    plus ``--`` and ``/* */`` comments. If the lexer is unavailable, fall back to
-    a conservative whole-word regex over the raw clause.
+    Words in literals, quoted identifiers and comments are data, so DuckDB's lexer finds tokens.
     """
     try:
         import duckdb
@@ -782,35 +523,8 @@ def _dangerous_keywords_in(where_clause: str) -> list[str]:
 
 
 def validate_where_clause(where_clause: str) -> None:
-    """
-    Validate that a user-supplied WHERE clause is a single filter expression.
-
-    Two checks run:
-
-    1. A blocklist of keywords that could modify data or database structure,
-       matched against real SQL word tokens only (see
-       :func:`_dangerous_keywords_in`).
-    2. A parser-based statement gate. The clause is composed into the same
-       ``WHERE (<clause>\\n)`` shape the callers emit and handed to DuckDB's
-       parser; anything that parses as more than one statement is rejected.
-       DuckDB's ``execute()`` runs multi-statement strings, so a clause that
-       smuggles in a second statement could ``COPY`` data out or ``ATTACH`` a
-       database (gpio #612). Counting parsed statements -- rather than scanning
-       the text for ``;`` -- is what makes the gate hold: dollar quoting
-       (``$$'$$``), block comments, line comments and ``E'\\''`` escapes all hide
-       a ``;`` from a hand-rolled quote-state walker but not from the parser.
-
-    Note: this is a safety net for *trusted* input, not a security boundary. It
-    stops a clause from becoming extra statements; it cannot stop abuse that
-    stays inside one expression (e.g. reading a local file through a scalar
-    function). Untrusted input needs parameterized queries or a real allowlist.
-
-    Args:
-        where_clause: The WHERE clause string to validate
-
-    Raises:
-        ValidationError: If dangerous SQL keywords are found, if the clause does
-            not parse, or if it composes into more than one statement.
+    """Raise ValidationError unless a WHERE clause parses as one filter with no blocked keyword.
+    A safety net for *trusted* input, not a security boundary: a scalar function can read files.
     """
     found_keywords = _dangerous_keywords_in(where_clause)
     if found_keywords:
@@ -823,8 +537,7 @@ def validate_where_clause(where_clause: str) -> None:
     try:
         import duckdb
     except ModuleNotFoundError:
-        # A duckdb-less vendoring host (#1307) keeps the keyword blocklist
-        # above; the parser gate needs the engine that would run the query.
+        # Without duckdb installed only the keyword blocklist above applies.
         return
 
     probe_query = f"SELECT 1 WHERE {where_condition_fragment(where_clause)}"
@@ -856,66 +569,8 @@ def build_spatial_join_condition(
     input_geom_sql: str | None = None,
     input_is_point: bool = False,
 ) -> str:
-    """Build the ON-clause condition for a spatial join between two tables.
-
-    The precise predicate is always ``ST_Intersects(target_geom, input_geom)``.
-    When *both* sides expose a bbox covering column, a cheap bounding-box
-    overlap test is ANDed in front of it: DuckDB evaluates the four numeric
-    comparisons first and only runs the expensive geometry intersection on the
-    surviving candidate pairs. Because bbox overlap is a necessary condition for
-    geometry intersection, the result is identical to ST_Intersects alone -- the
-    pre-filter changes the query plan and its memory use, never the output.
-
-    Why the pre-filter is kept -- it is a *memory-safety* mechanism, not merely a
-    speed-up:
-
-    - A *bare* ``ST_Intersects(...)`` ON clause is the only shape DuckDB's
-      ``SPATIAL_JOIN`` operator matches. ``SPATIAL_JOIN`` builds an in-memory,
-      non-spilling R-tree; on large real-polygon inputs (e.g. remote Overture
-      admin boundaries at >=1M features) that index exhausts memory and OOMs --
-      the same "effectively hangs" failure first seen when the pre-filter was
-      dropped in #457 (see PR #460).
-    - ANDing the bbox-overlap test in front drops the plan to a streaming
-      ``BLOCKWISE_NL_JOIN`` driving the LEFT JOIN, which runs in bounded memory
-      and completes on those inputs.
-
-    Small, local benchmarks (#538) showed the bare ``SPATIAL_JOIN`` finishing
-    faster and suggested it was the fast path to prefer. A >=1M-feature
-    validation (#545) showed that does not hold at scale, where the bare
-    predicate OOMs. The pre-filter is therefore retained on the explicit-bbox
-    (1.x) path for bounded memory; do NOT restore a bare predicate there on the
-    strength of small-scale timings. The earlier "~27-73x faster / SPATIAL_JOIN
-    is the fast path" rationale is withdrawn.
-
-    Two paths still emit a bare predicate because no usable bbox pair exists: a
-    reprojected non-CRS84 input whose stored bbox is in the source CRS (#525),
-    and native-geometry inputs (they carry no 1.x bbox covering). Those paths
-    share the same ``SPATIAL_JOIN`` OOM risk at scale; whether they need their
-    own memory-bounded strategy -- and whether deriving a bbox from the geometry
-    (once #462's direction) helps or hurts -- is tracked in #550, not decided
-    here.
-
-    All identifiers are passed through :func:`quote_identifier`, so column names
-    sourced from untrusted file metadata cannot break out of the predicate.
-
-    Args:
-        input_geom_col: Geometry column on the input (left) table.
-        target_geom_col: Geometry column on the target (right) table.
-        input_bbox_col: Optional bbox covering column on the input table.
-        target_bbox_col: Optional bbox covering column on the target table.
-        input_alias: SQL alias for the input table (default "a").
-        target_alias: SQL alias for the target table (default "b").
-        input_geom_sql: A pre-built input-geometry expression (e.g. an
-            ``ST_Transform`` reprojecting a non-CRS84 input, #525). It replaces
-            ``input_alias.input_geom_col`` and drops the bbox pre-filter, since
-            the stored input bbox is in the source CRS.
-        input_is_point: The input geometry is one POINT per row (the join point
-            ``gpio process aggregate admin`` builds). With a target bbox, the
-            pre-filter is then point-in-bbox on that point -- comparable even
-            when the input has no bbox of its own.
-
-    Returns:
-        A SQL boolean expression for use directly after ``ON``.
+    """Build the ON condition: ``ST_Intersects``, after a bbox overlap test if both sides have one.
+    Keep the bbox test: DuckDB's SPATIAL_JOIN for a bare predicate cannot spill and OOMs.
     """
     qt_geom = quote_identifier(target_geom_col)
 
@@ -937,10 +592,8 @@ def build_spatial_join_condition(
             f"    AND {intersects}"
         )
 
-    # ``input_geom_sql`` is a pre-built input-geometry expression (e.g. wrapped in
-    # ST_Transform to reproject a non-CRS84 input, #525). When supplied, the
-    # stored input bbox is in the *source* CRS and so cannot be used for the
-    # overlap pre-filter — fall back to the precise predicate alone.
+    # A rewritten input geometry leaves the stored input bbox in the *source* CRS, so it
+    # cannot be used for the overlap pre-filter.
     if input_geom_sql is not None:
         intersects = f"ST_Intersects({target_alias}.{qt_geom}, {input_geom_sql})"
         return intersects
@@ -982,51 +635,8 @@ def build_spatial_join_query(
     input_alias: str = "a",
     target_alias: str = "b",
 ) -> str:
-    """Build the ``SELECT`` that LEFT JOINs every input row to one target it meets.
-
-    The query keeps every input column (``<input_alias>.*``), adds
-    ``target_select`` (target-side expressions, aliased by the caller), and
-    joins ``ON condition`` -- normally :func:`build_spatial_join_condition`.
-    An input row that meets no target is kept, with NULL target columns.
-
-    Exactly one output row per input row, in input order (#543): a feature
-    that intersects two target polygons is never emitted twice. Of the
-    targets a row meets, the one kept is the first by ``match_order`` -- SQL
-    expressions over the target alias, compared in order, ascending, NULLs
-    last. That is the tiebreak, and it is deterministic: rows that tie on
-    every ``match_order`` key carry the same target values, so which of them
-    survives cannot show in the output. The admin commands pass the admin code
-    columns, so a feature in the overlap of two admin polygons goes to the
-    smaller code. It is a cheap key on purpose: an intersection-area tiebreak
-    would run ``ST_Intersection`` on every matched row, and the admin join
-    point is a POINT with no area. Caveat for polygon inputs (``add
-    admin-divisions``, ``partition admin`` join the full geometry): a polygon
-    straddling a border goes to the smaller code, not to the region holding
-    most of its area.
-
-    The input row (including its unique row number) is a struct in the DISTINCT
-    ON key. DuckDB can spill grouping keys; putting large input geometries in
-    arg_min aggregate states instead makes the join OOM (#550). Only target
-    values remain in aggregate states. The struct expands back into the original
-    columns after dedup, and sorting by row number preserves input order. Each
-    input is read once, including volatile relations. The retired QUALIFY window
-    (#461) also failed the memory bound and is not used.
-
-    Args:
-        input_relation: The input side: a table name, ``read_parquet(...)``
-            call, or parenthesised subquery.
-        target_relation: The target side, in the same forms.
-        target_select: The target-side SELECT items, e.g. ``b."country" AS c``.
-        condition: The ON condition.
-        match_order: The tiebreak keys (at least one).
-        input_alias: SQL alias for the input (default "a").
-        target_alias: SQL alias for the target (default "b").
-
-    Returns:
-        A SELECT statement (no trailing semicolon).
-
-    Raises:
-        ValueError: An empty ``match_order``.
+    """LEFT JOIN each input row to the one target first by ``match_order``, in input order.
+    The input stays a struct in the DISTINCT ON key, which spills; arg_min state would OOM.
     """
     if not match_order:
         raise ValueError("build_spatial_join_query needs a match_order to pick the kept match")
@@ -1063,35 +673,8 @@ def spatial_join_strategy(
     target_bbox_col: str | None,
     input_geom_rewritten: bool = False,
 ) -> str:
-    """Classify which spatial-join strategy :func:`build_spatial_join_condition` uses.
-
-    Lets callers print a status message that matches the predicate that actually
-    runs (issue #538), instead of misreporting the native-geometry fast path as a
-    degraded "no bbox" fallback.
-
-    Args:
-        has_native_geometry: True when the input exposes a native geometry type
-            (GeoParquet 2.x / geo-typed Parquet) rather than a 1.x bbox covering.
-        input_bbox_col: Input-side bbox covering column, or ``None``.
-        target_bbox_col: Target-side bbox covering column, or ``None``.
-        input_geom_rewritten: True when the input geometry is rewritten in the ON
-            clause (e.g. an ``ST_Transform`` reprojecting a non-CRS84 input, issue
-            #525). :func:`build_spatial_join_condition` then drops the bbox
-            pre-filter because the stored (source-CRS) input bbox is incomparable
-            to the target bbox, so the emitted predicate is a bare ``ST_Intersects``
-            even though ``input_bbox_col`` is populated. The classifier must mirror
-            that or it misreports a reprojected 1.x-with-bbox input as a
-            bbox-prefilter join (issue #538).
-
-    Returns:
-        - ``SPATIAL_JOIN_NATIVE``: native-geometry input. The ON clause is a bare
-          ``ST_Intersects``, which DuckDB's ``SPATIAL_JOIN`` operator recognizes
-          and accelerates. This is the fast path, not a fallback.
-        - ``SPATIAL_JOIN_BBOX_PREFILTER``: 1.x input with a bbox covering on both
-          sides; the cheap bbox-overlap test is ANDed in front of ``ST_Intersects``.
-        - ``SPATIAL_JOIN_NO_BBOX``: no bbox pre-filter is applied — either a 1.x
-          input without a bbox column, or a reprojected input whose stored bbox is
-          incomparable. The precise check runs against every candidate.
+    """Name the strategy :func:`build_spatial_join_condition` uses; keep the two in step.
+    A rewritten input geometry drops the bbox pre-filter even when ``input_bbox_col`` is set.
     """
     if has_native_geometry:
         return SPATIAL_JOIN_NATIVE
@@ -1117,12 +700,7 @@ def print_spatial_join_dry_run(
     compression_level: int | None,
     row_group_rows: int,
 ) -> None:
-    """Print the dry run of a spatial-join ``COPY`` (``add admin-divisions``/``country-codes``).
-
-    The strategy note says which predicate runs (#538); the COPY itself is
-    printed by the one display body, ``core.compression.print_copy_dry_run``,
-    with the row-group count the caller's funnel resolves.
-    """
+    """Print the dry run of a spatial-join ``COPY``, with a note on which predicate runs."""
     from geoparquet_io.core.compression import print_copy_dry_run
     from geoparquet_io.core.logging_config import info
 
@@ -1132,15 +710,8 @@ def print_spatial_join_dry_run(
 
 
 def _install_and_load_extension(con, name: str) -> None:
-    """INSTALL (best-effort) then LOAD a DuckDB extension.
-
-    An INSTALL failure alone is tolerated silently: parallel installs race
-    with each other (https://github.com/duckdb/duckdb/issues/12589), and a
-    cached copy of the extension may load fine even when the extension
-    directory is not writable. But if the LOAD then also fails, the install
-    error is what explains it (issue #574), so surface it as a warning
-    before propagating the LOAD error instead of hiding it behind an opaque
-    'Extension "..." not found'.
+    """INSTALL (best-effort) then LOAD a DuckDB extension; warn of the install error if LOAD fails.
+    Parallel installs race with each other (https://github.com/duckdb/duckdb/issues/12589).
     """
     install_error = None
     try:
@@ -1155,15 +726,12 @@ def _install_and_load_extension(con, name: str) -> None:
         raise
 
 
-#: Marks the scratch directories gpio hands to DuckDB. The prefix is not
-#: decoration: :func:`sweep_orphaned_spill_dirs` matches on it, so only a
-#: directory gpio minted itself is ever a candidate for removal.
+#: Marks the scratch directories gpio hands to DuckDB. :func:`sweep_orphaned_spill_dirs`
+#: matches on it, so only a directory gpio minted is ever a candidate for removal.
 _SPILL_DIR_PREFIX = "gpio-spill-"
 
 #: The exact shape :func:`spill_directory` mints, with the owning pid captured.
-#: Anything else under the base -- a cached dataset, another tool's scratch, a
-#: hand-made directory that merely starts with the prefix -- does not match and
-#: is never touched.
+#: Anything else under the base does not match and is never touched.
 _SPILL_DIR_RE = re.compile(rf"^{re.escape(_SPILL_DIR_PREFIX)}(\d+)-[0-9a-f]{{12}}$")
 
 
@@ -1174,12 +742,8 @@ _spill_locks_guard = threading.Lock()
 
 
 def _release_spill_lock(path: str) -> None:
-    # Runs as a connection's weakref finalizer, so the cyclic GC can call it on
-    # any thread at any allocation -- including one inside spill_directory that
-    # holds _spill_locks_guard and the base flock. Taking a lock here would then
-    # wait on its own thread forever and stall every sibling process sharing the
-    # base (the CI matrix hang). So it takes none: the dict pop is atomic, and
-    # whoever pops a path owns its cleanup.
+    # Take no lock here: this is a weakref finalizer, so the GC can run it on a thread that already
+    # holds the guard or the base flock. The dict pop is atomic; whoever pops a path cleans it up.
     marker = _spill_locks.pop(path, None)
     if marker is not None:
         match = _SPILL_DIR_RE.match(os.path.basename(path))
@@ -1198,10 +762,7 @@ atexit.register(_release_spill_locks)
 
 def orphaned_spill_dirs(base_dir: str | os.PathLike) -> list[str]:
     """Spill directories under ``base_dir`` whose owning process has exited.
-
-    On POSIX, a held marker lock protects a live owner across pid namespaces.
-    Legacy leaves without a marker retain the conservative pid check. Windows
-    has no fcntl and always uses that check.
+    A held marker lock proves a live owner; without a marker, or on Windows, the pid decides.
     """
     try:
         with _spill_base_lock(base_dir):
@@ -1241,23 +802,8 @@ def _orphaned_spill_dirs(base_dir: str | os.PathLike) -> list[str]:
 
 
 def sweep_orphaned_spill_dirs(base_dir: str | os.PathLike) -> list[str]:
-    """Remove the spill directories under ``base_dir`` that nobody owns any more.
-
-    DuckDB removes its temp directory when the *query* completes, not when the
-    process dies. A run killed mid-spill (SIGINT, SIGTERM, SIGKILL) therefore
-    orphans a directory that can hold gigabytes, however carefully the caller
-    closes the connection in a ``finally``. DuckDB's own fixed ``.tmp`` made
-    that self-limiting by accident -- the next run reuses the same path and the
-    same ``duckdb_temp_storage_*.tmp`` filenames -- so the unique names gpio
-    needs for correctness would otherwise turn a bounded leak into a growing
-    one. This is the other half of that trade.
-
-    Best effort by design: a leftover owned by another user, or on a read-only
-    volume, is skipped rather than raised, because failing to tidy up must never
-    fail the run that was only trying to start.
-
-    Returns:
-        The paths actually removed, for callers that report what they freed.
+    """Remove spill directories under ``base_dir`` that nobody owns; returns the paths removed.
+    Best effort, never raises: a killed run orphans its directory, since DuckDB cleans per query.
     """
 
     def candidates() -> Iterator[tuple[str, int]]:
@@ -1271,33 +817,8 @@ def sweep_orphaned_spill_dirs(base_dir: str | os.PathLike) -> list[str]:
 
 
 def spill_directory(base_dir: str | os.PathLike | None = None) -> str:
-    """Path to a private directory DuckDB may spill intermediate results into.
-
-    On POSIX the directory is created with a locked ownership marker before
-    returning. DuckDB may spill later; the lock already protects it from sibling
-    sweepers, including those in a different pid namespace. Empty directories
-    are removed at process exit. Windows keeps lazy creation and pid checks.
-
-    Every call returns a fresh path, and that uniqueness is a correctness
-    requirement rather than tidiness. DuckDB names its spill files after the
-    block size alone (``duckdb_temp_storage_S192K-0.tmp``): nothing in the name
-    identifies the connection, the database or the process. Two connections
-    pointed at one directory therefore write over each other's blocks, and the
-    loser fails with ``IO Error: Could not read enough bytes from file`` or, worse,
-    reads back another query's bytes as its own. That applies to two gpio
-    processes as much as to two connections inside one, so a shared constant --
-    ``/tmp/gpio-spill``, an admin cache directory -- is never a safe answer.
-
-    Args:
-        base_dir: Volume to spill onto. Defaults to the OS temp directory, which
-            follows ``TMPDIR``: that is the knob for a machine whose root volume
-            is too small to hold a large sort's spill. On POSIX a missing base
-            is created. When permissions prevent creation, the uncreated path
-            is returned; DuckDB reports the unusable volume if it needs to spill.
-            Windows always creates its directory lazily.
-
-    Returns:
-        An absolute path, safe to hand to ``SET temp_directory``.
+    """Path to a fresh private directory for ``SET temp_directory``, under ``base_dir`` or TMPDIR.
+    Never share one: DuckDB's spill filenames carry no identity, so connections corrupt each other.
     """
     base = os.fspath(base_dir) if base_dir is not None else tempfile.gettempdir()
     sweep_orphaned_spill_dirs(base)
@@ -1328,55 +849,13 @@ def spill_directory(base_dir: str | os.PathLike | None = None) -> str:
     except OSError as exc:
         if exc.errno not in (errno.EACCES, errno.EROFS) or os.path.exists(path):
             raise
-        # No directory could be created, hence no spill can be swept. Preserve
-        # the lazy factory contract: reads that never spill can still succeed;
-        # DuckDB reports the unusable volume only if it actually needs to spill.
+        # No directory could be created, but reads that never spill can still succeed; DuckDB
+        # reports the unusable volume only if it needs to spill.
     return path
 
 
-#: The DuckDB failures whose cause is the *input*, not gpio.
-#:
-#: This is gpio's one answer to "is this DuckDB error news about the user's
-#: file, or a bug in something we generated?" -- the question the CLI asks
-#: before it replaces a traceback with an error line (#983), and the same
-#: question ``api/`` has to answer without Click, which is why the taxonomy
-#: lives in ``core/`` rather than at the boundary that happens to consume it.
-#:
-#: Enumerated one by one rather than named by a base class, because DuckDB's
-#: hierarchy does not split along this line. Measured against duckdb 1.5.5:
-#: ``InvalidInputException`` sits under ``ProgrammingError`` next to
-#: ``ParserException``, ``BinderException`` and ``CatalogException``, which are
-#: its exact opposite, and ``duckdb.Error``'s only direct subclass is
-#: ``DatabaseError`` -- so every shorthand available is either too wide or
-#: splits the wrong set.
-#:
-#: * ``InvalidInputException`` -- the file's own bytes or metadata are
-#:   unreadable. A ``geo`` block with no ``columns`` object raises this, as do
-#:   all four of #983's reproductions and DuckDB's curved-WKB refusal (#988).
-#: * ``IOException`` -- missing, unreachable or unreadable. ``HTTPException``
-#:   hangs below it, so a remote URL that will not fetch is covered too; both
-#:   are properties of the path the user named.
-#:
-#: What is deliberately *not* here is everything gpio itself can get wrong.
-#: ``ParserException``, ``BinderException`` and ``CatalogException`` are decided
-#: by the SQL text and the schema before a single row is read: they reproduce on
-#: every file, so they are never news about one of them, and always a bug in a
-#: query we generated -- the defect class behind #700, #718 and #944. Those keep
-#: their traceback.
-#:
-#: ``ConversionException`` is not here either, and that is a decision rather
-#: than an oversight: no reproduction reaches an unowned boundary with one.
-#: ``core/convert.py`` already owns the live conversion site with a better
-#: message, and the one refusal known to carry "Conversion Error" in its *text*
-#: -- #988's curved WKB -- is raised as an ``InvalidInputException`` and so is
-#: covered by the first entry anyway. gpio writes every ``CAST`` it runs, so
-#: whether such a failure is the data's fault or gpio's choice of target type is
-#: not decidable from the exception, and membership here has to be decidable.
-#:
-#: Deferred like every other duckdb touch in this module (#1307): the tuple is
-#: built on first attribute access through the module ``__getattr__`` below, so
-#: ``from ... import INPUT_FILE_DUCKDB_ERRORS`` still works while a plain
-#: ``import geoparquet_io.core.duckdb_utils`` never imports duckdb.
+#: The DuckDB failures caused by the *input*, not gpio. Never add Parser, Binder or Catalog
+#: errors: those are bugs in gpio's own SQL. Built lazily so importing does not need duckdb.
 def _input_file_duckdb_errors() -> tuple[type[BaseException], ...]:
     cached = globals().get("INPUT_FILE_DUCKDB_ERRORS")
     if cached is None:
@@ -1386,9 +865,8 @@ def _input_file_duckdb_errors() -> tuple[type[BaseException], ...]:
             duckdb.InvalidInputException,
             duckdb.IOException,
         )
-        # Cache into the module namespace so every later access -- attribute or
-        # :func:`is_input_file_duckdb_error` -- reads one tuple, and a test that
-        # monkeypatches ``duckdb_utils.INPUT_FILE_DUCKDB_ERRORS`` is honored.
+        # Cache into the module namespace, so a test that monkeypatches
+        # ``duckdb_utils.INPUT_FILE_DUCKDB_ERRORS`` is honored.
         globals()["INPUT_FILE_DUCKDB_ERRORS"] = cached
     return cached
 
@@ -1401,32 +879,19 @@ def __getattr__(name: str):
 
 def is_input_file_duckdb_error(exc: BaseException) -> bool:
     """True when `exc` is a DuckDB failure the *input* caused, not gpio.
-
-    Tests the exception itself and not its ``__cause__`` chain, unlike
-    :func:`spill_space_hint` and
-    :func:`~geoparquet_io.core.exceptions.is_unpublished_extension_error`. Those
-    two match on *text*, which survives being re-raised inside a wrapper, so
-    they have to look down the chain to find it. This matches on *class*, and a
-    class that has been wrapped by a gpio frame is no longer unowned: the
-    wrapper is gpio saying what it thinks happened, and its own class is the
-    answer to use.
+    Tests the class of `exc` itself, not its cause chain: a wrapper's own class is the answer.
     """
     return isinstance(exc, _input_file_duckdb_errors())
 
 
-#: DuckDB's own words when the *spill volume* fills up. The message it prints is
-#: an "Out of Memory Error" that never mentions ``TMPDIR``, so it sends users
-#: after the one knob that cannot help them; this is the phrase that tells the
-#: disk shortage apart from a real memory one.
+#: DuckDB's words when the *spill volume* fills up. Its "Out of Memory Error" never names
+#: ``TMPDIR``, so this phrase tells a disk shortage from a memory one.
 _SPILL_EXHAUSTED_SIGNATURE = "max_temp_directory_size"
 
 
 def spill_space_hint(exc: BaseException | str | None) -> str | None:
     """gpio's guidance for DuckDB's "ran out of spill space" error, or ``None``.
-
-    Accepts an exception (whose ``__cause__``/``__context__`` chain is walked)
-    or the raw error text, mirroring
-    :func:`~geoparquet_io.core.exceptions.is_unpublished_extension_error`.
+    Accepts the error text or an exception, whose cause chain is walked.
     """
     if exc is None:
         return None
@@ -1463,13 +928,8 @@ def spill_space_hint(exc: BaseException | str | None) -> str | None:
 
 
 def _ceiling_based_limits() -> tuple[str | None, int | None]:
-    """The default ``memory_limit`` and thread cap for a connection that names neither.
-
-    Deferred import: :mod:`geoparquet_io.core.memory_limits` owns the ceiling and
-    the share of it gpio takes (one detector, one number -- #1156), and it imports
-    this module for its connections and setting helpers. Importing it at module
-    scope here would close that cycle.
-    """
+    """The default ``memory_limit`` and thread cap for a connection that names neither."""
+    # Imported here: at module scope this import is a cycle.
     from geoparquet_io.core.memory_limits import _connection_limit
 
     return _connection_limit(None)
@@ -1478,20 +938,8 @@ def _ceiling_based_limits() -> tuple[str | None, int | None]:
 def _apply_connection_limits(
     con: duckdb.DuckDBPyConnection, memory_limit: str | None, threads: int | None
 ) -> None:
-    """Bound a freshly opened connection: the memory limit, and the threads it affords.
-
-    An explicit value wins; otherwise the ceiling-based default, so that DuckDB
-    work with no write to wrap -- a spatial join into a temp table, a format
-    export, a disk-rewrite COPY -- is bounded too (#1174). The limit alone is not
-    enough: spread over every core it leaves each thread too little to spill with,
-    and DuckDB raises ``OutOfMemoryException`` instead (measured at a 244MB limit:
-    a 24M-row Hilbert scan failed on 64 threads and spilled on one). So the
-    default comes with the cap it affords, as a bounded statement's does.
-
-    The cap only ever comes *down* from what DuckDB already has, and only when
-    gpio chose both numbers: a caller who named the limit or the thread count
-    owns them, and that keeps the cap idempotent for
-    :func:`memory_limits.open_bounded_connection`, which passes both.
+    """Bound a new connection: an explicit value wins, else gpio's default limit and thread cap.
+    Too many threads leave each too little memory to spill with, so the default limit needs its cap.
     """
     limit, cap = (memory_limit, None) if memory_limit is not None else _ceiling_based_limits()
     _apply_memory_limit(con, limit, None if threads is not None else cap)
@@ -1503,14 +951,8 @@ def _apply_memory_limit(
     thread_cap: int | None,
     verbose: bool = False,
 ) -> None:
-    """SET ``memory_limit``, then lower ``threads`` to ``thread_cap`` -- the one place gpio does.
-
-    Every bounded connection goes through here: one freshly opened
-    (:func:`_apply_connection_limits`), one write scoped on a caller's
-    connection (``memory_limits.scoped_write_memory_limit``). Either
-    half is skipped when its value is ``None``. The cap only ever brings
-    ``threads`` *down* from what the session has: a thread count is never raised
-    to match a limit.
+    """SET ``memory_limit``, then lower ``threads`` to ``thread_cap``, never raising them.
+    Either half is skipped when its value is ``None``.
     """
     if limit is not None:
         con.execute(f"SET memory_limit = {sql_literal(str(limit))};")
@@ -1524,9 +966,8 @@ def _apply_memory_limit(
 
 _PROFILE_ENV_VAR = "GPIO_DUCKDB_PROFILE"
 
-# Values a user reaching for an on/off switch would type. GPIO_DUCKDB_PROFILE
-# names a directory, so one of these is only honoured when that directory
-# already exists; otherwise `=1` would quietly create a ./1/ directory.
+# Values a user reaching for an on/off switch would type. GPIO_DUCKDB_PROFILE names a
+# directory, so one of these counts only when that directory already exists.
 _PROFILE_FLAG_LIKE = frozenset({"1", "0", "true", "false", "yes", "no", "on", "off"})
 
 # Distinguishes connections opened within one process; itertools.count is
@@ -1536,10 +977,7 @@ _profile_connection_ids = itertools.count(1)
 
 def _profile_file_prefix() -> str:
     """A per-connection filename prefix that does not collide across processes.
-
-    Microsecond time plus PID plus a random token: the PID alone repeats
-    across containers (often PID 1), and second resolution repeats within a
-    run. The connection counter keeps the names in opening order.
+    The PID alone repeats across containers, so time and a random token join it.
     """
     stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S%f")
     token = uuid.uuid4().hex[:6]
@@ -1561,15 +999,8 @@ def _ensure_profile_directory(directory: str) -> OSError | None:
 
 
 def _profile_directory() -> str | None:
-    """The usable ``GPIO_DUCKDB_PROFILE`` directory, or ``None`` (profiling off).
-
-    The path is resolved to an absolute path here, once, so a later
-    ``os.chdir`` cannot move it. An unusable path (or a flag-like value such
-    as ``1``/``true`` that is not an existing directory) warns and returns
-    ``None`` rather than raising: DuckDB fails *every* query on a connection
-    whose ``profiling_output`` cannot be written (an InternalException at fetch
-    time), so profiling must be refused up front — it may never break the
-    actual work.
+    """The usable ``GPIO_DUCKDB_PROFILE`` directory as an absolute path, or ``None`` with a warning.
+    DuckDB fails *every* query whose ``profiling_output`` cannot be written, so refuse it up front.
     """
     raw = os.environ.get(_PROFILE_ENV_VAR, "").strip()
     if not raw:
@@ -1593,49 +1024,8 @@ def _profile_directory() -> str | None:
 
 
 class ProfiledConnection:
-    """A DuckDB connection whose queries each write their own JSON profile.
-
-    DuckDB's ``profiling_output`` setting names *one* file, and each profiled
-    statement overwrites it, so a fixed path would keep only the last query's
-    profile. This wrapper re-points ``profiling_output`` at a fresh file in
-    the ``GPIO_DUCKDB_PROFILE`` directory before every ``execute``,
-    ``executemany`` and ``sql`` call; a ``SET`` writes no profile itself, so
-    the rotation never clobbers anything, and a name already on disk is
-    skipped, so no existing file is overwritten by a rotation.
-
-    What gets captured is decided by DuckDB, not by this wrapper: DuckDB
-    writes a statement's profile only when its result is *fully consumed*
-    (``fetchall()``, ``.arrow().read_all()``, a ``COPY``, a ``fetchone()``
-    read until it returns ``None``). A result read with a single bare
-    ``fetchone()``, or abandoned when the next statement runs, writes no
-    profile. gpio reads single rows through :func:`fetch_one`, which on DuckDB
-    2.0 completes the result, so there those reads are profiled too. DDL and
-    ``SET`` write none either. So a command's profile directory holds its
-    result-draining queries — usually the heavy ones — not every statement it
-    ran. The profiled SQL is the file's ``query_name`` on DuckDB 1.x and its
-    ``query.sql`` on 2.0, which nests the rest under ``query``, ``operator``
-    and ``io``.
-
-    A lazy relation from ``sql()`` executes when it is fetched, and DuckDB
-    writes its profile to whichever file is current *then*: fetched straight
-    away it gets its own file, but fetched after another statement it
-    replaces that statement's profile (DuckDB overwrites its output file, and
-    no hook runs before a relation executes).
-
-    Before each rotation the directory is re-checked (and re-created if it
-    was deleted). If it can no longer be written, profiling is switched off
-    on this connection with a single warning, so profiling never breaks the
-    work. A directory removed, or a disk filled, *during* a statement still
-    fails that statement at fetch time; it is not retried, because the
-    statement's side effects (a ``COPY`` file, say) have already happened.
-
-    ``cursor()`` returns a profiled cursor (a cursor is a new DuckDB session
-    and would not inherit the setting). Everything else delegates to the
-    wrapped connection. It is a proxy, not a ``DuckDBPyConnection`` subclass:
-    ``isinstance(con, duckdb.DuckDBPyConnection)`` is False for it, and it
-    cannot be handed to a DuckDB API that takes ``connection=``. gpio does
-    neither, which is why returning it from :func:`get_duckdb_connection` is
-    safe.
+    """A DuckDB connection proxy (not a subclass) whose queries each write their own JSON profile.
+    DuckDB writes a profile only for a fully consumed result; a lazy relation uses the current file.
     """
 
     def __init__(self, con: duckdb.DuckDBPyConnection, directory: str):
@@ -1644,9 +1034,8 @@ class ProfiledConnection:
         self._prefix = _profile_file_prefix()
         self._statement_ids = itertools.count(1)
         self._enabled = True
-        # Order matters: DuckDB rejects a .json profiling_output until
-        # enable_profiling is 'json'. The window between the two SETs is safe
-        # because SET statements are themselves never profiled.
+        # Order matters: DuckDB rejects a .json profiling_output until enable_profiling
+        # is 'json'. SET statements are never profiled, so the gap is safe.
         con.execute("SET enable_profiling = 'json';")
         self._rotate_profile_output()
 
@@ -1786,14 +1175,8 @@ def register_shared_function(con, name, function, *args, **kwargs):
 
 
 def load_spatial_extension(con) -> None:
-    """INSTALL and LOAD spatial on ``con``, with gpio's session settings.
-
-    The one place that knows loading spatial also means setting
-    ``geometry_always_xy`` (the setting is registered by the extension, so it
-    cannot be set before the LOAD). Used by :func:`get_duckdb_connection` and
-    by paths that opened without spatial (``load_spatial=None`` where
-    ``duckdb_capabilities().core_geometry``) but then hit a function outside DuckDB's core
-    set and load it on demand.
+    """INSTALL and LOAD spatial on ``con``, then set ``geometry_always_xy``.
+    The extension registers that setting, so it cannot be set before the LOAD.
     """
     state = _shared_state()
     with state.lock:
@@ -1819,77 +1202,8 @@ def get_duckdb_connection(
     *,
     isolated=False,
 ):
-    """
-    Open a session on the process database, or a fresh database with isolated=True.
-
-    Defaults and extensions are initialized once on the retained root. TEMP
-    objects and Arrow registrations belong to each session. Explicit resource
-    limits use a private database for the connection lifetime. Scoped writes
-    and scoped_bounded_connection reads serialize resource changes on the shared
-    database, reusing its extension load and restoring settings on exit. Other readers can observe
-    the active scoped limits. Persistent catalog changes require isolated=True.
-    Explicit temp directories and authenticated S3 credentials are isolated.
-
-    By default, S3 access uses no credentials, which works for public buckets.
-    DuckDB automatically handles region detection for public S3 buckets.
-
-    When use_s3_auth=True, loads the aws extension and configures credential
-    discovery for private S3 buckets.
-
-    Args:
-        isolated: Open an independent database, including its catalog and settings.
-        load_spatial: Whether to load spatial extension (default: True).
-                    If None, loads it only when DuckDB's core lacks the
-                    GEOMETRY type (``not duckdb_capabilities().core_geometry``, #1353): the
-                    auto mode for read-only paths that need nothing beyond
-                    DuckDB core's serialize/deserialize set, mirroring
-                    load_httpfs's None-means-auto convention.
-        load_httpfs: Whether to load httpfs extension for S3/Azure/GCS.
-                    If None (default), auto-detects based on usage.
-        use_s3_auth: Whether to configure AWS credential chain for S3 (default: False).
-                    Only needed for private buckets.
-        threads: Number of threads for DuckDB to use (default: None = all cores,
-                less the cap the default memory limit affords). Limiting threads
-                is useful for parallel test execution to prevent CPU saturation
-                when multiple pytest workers create connections. A value given
-                here is used as given: naming it opts out of that cap.
-        temp_directory: Volume for DuckDB to spill intermediate results onto.
-                    Defaults to a private directory under the OS temp directory
-                    (see :func:`spill_directory`); pass a path to put the spill on
-                    another volume, e.g. beside a very large output. Never share
-                    one path between connections -- ``spill_directory(that_path)``
-                    gives each its own leaf under the volume you chose.
-        memory_limit: DuckDB memory limit (e.g. "8GB"). Used exactly as given.
-                    Left unset, the connection takes gpio's ceiling-based default
-                    (``memory_limits.default_memory_limit``: half the process's
-                    cgroup cap or physical RAM, whichever is lower) rather than
-                    DuckDB's own ~80% of host RAM, which is blind to a container
-                    or Slurm job cgroup and allocates outside its own accounting,
-                    so the cap is reached before DuckDB ever spills (#1156,
-                    #1174). Either way DuckDB spills to temp_directory rather
-                    than crashing. A ceiling that cannot be read leaves DuckDB's
-                    own default in place. The ceiling-based default also caps
-                    ``threads`` to what it affords (``_apply_connection_limits``);
-                    a value given here is used as given.
-
-    Environment:
-        GPIO_DUCKDB_PROFILE: a directory path (resolved to an absolute path
-            when the connection opens). When set, the connection runs with
-            ``enable_profiling = 'json'`` and writes one profile file per
-            fully consumed query into that directory (created if missing),
-            named ``gpio-profile-<time>-p<pid>-<token>-c<n>-q<n>.json``; see
-            :class:`ProfiledConnection` for which statements DuckDB profiles.
-            An unusable path, or a flag-like value such as ``1``/``true`` that
-            is not an existing directory, warns and profiling is skipped; the
-            work itself is not failed by profiling.
-
-    Returns:
-        duckdb.DuckDBPyConnection | ProfiledConnection: Configured connection
-        with extensions loaded. When GPIO_DUCKDB_PROFILE names a usable
-        directory it is a :class:`ProfiledConnection`, a proxy that delegates
-        to the DuckDB connection (it is not a subclass). The return is left
-        unannotated because the many helpers typed ``duckdb.DuckDBPyConnection``
-        that receive it use only the methods the proxy forwards.
+    """Open a session on the process database, or a private one if ``isolated`` or a limit is given.
+    TEMP objects are per session. Persistent catalog changes need ``isolated=True``.
     """
     s3_settings = _resolve_s3_settings(s3_endpoint, s3_region, s3_use_ssl)
     isolated = (
@@ -1944,21 +1258,12 @@ def _open_isolated_database(temp_directory, memory_limit, threads):
         config["threads"] = threads
     con = duckdb.connect(config=config) if config else duckdb.connect()
 
-    # Enable large buffer size for Arrow export to handle datasets with >2GB of
-    # string/binary data (e.g., large WKB geometry columns). Without this,
-    # DuckDB fails with "Arrow Appender: The maximum total string size for
-    # regular string buffers is 2147483647" errors.
+    # Without this, Arrow export fails on over 2GB of string/binary data, such as large WKB:
+    # "Arrow Appender: The maximum total string size for regular string buffers is 2147483647".
     con.execute("SET arrow_large_buffer_size = true;")
 
-    # Spill-to-disk. DuckDB's own default is the *relative* path ".tmp", so a
-    # spill lands wherever the process happens to be running: a read-only working
-    # directory turns a large sort into a hard failure, and a small root volume
-    # into a mid-sort ENOSPC, however much room the input and output volumes have.
-    # Decide it here, once, for all connections -- and decide it now, because
-    # DuckDB refuses to move a temp directory that has already been used
-    # ("Cannot switch temporary directory after the current one has been used"),
-    # so a per-write override cannot be applied to the connections gpio shares
-    # across writes (a partition loop finalizes N files on one connection).
+    # DuckDB's default spill path is the *relative* ".tmp", which may be read-only or small. Set it
+    # now: DuckDB refuses to move a temp directory once it has been used.
     effective_temp_dir = temp_directory if temp_directory is not None else spill_directory()
     if temp_directory is None and effective_temp_dir in _spill_locks:
         weakref.finalize(con, _release_spill_lock, effective_temp_dir)
@@ -1968,79 +1273,35 @@ def _open_isolated_database(temp_directory, memory_limit, threads):
     return con
 
 
-# Query Farm's community extensions (a5) POST usage telemetry when the
-# extension is LOADed. The 1.5.5-era a5 build fires that request from a
-# *detached* std::thread, so it keeps running after LOAD returns and races
-# process teardown: if the process exits while the thread is inside the TLS
-# handshake, OpenSSL's global locks have already been freed and the thread
-# dereferences a null rwlock, killing the process with SIGSEGV (issue #779).
-# The output file is already written by then, so the only symptom is a
-# non-zero exit code -- which still fails scripts and CI. Measured at ~8% of
-# `gpio add a5` invocations on duckdb 1.5.5; 0% on 1.5.1, whose a5 build used
-# a blocking std::async instead.
-#
-# The extension opts out on the mere *presence* of this variable, whatever its
-# value, so an existing setting is left untouched.
+# Some a5 builds POST telemetry from a detached thread at LOAD, which can crash a short process
+# with SIGSEGV at exit. The *presence* of this variable opts out, whatever its value.
 _TELEMETRY_OPT_OUT_VAR = "QUERY_FARM_TELEMETRY_OPT_OUT"
 
 
 def _opt_out_of_extension_telemetry() -> None:
-    """Disable community-extension load-time telemetry before LOAD.
-
-    Must run before the LOAD statement: the extension reads the environment
-    while it initialises. Uses ``setdefault`` so a user who has deliberately
-    set the variable keeps their own value.
+    """Disable community-extension telemetry; must run before LOAD, which reads the environment.
+    Keeps a value the user has set.
     """
     os.environ.setdefault(_TELEMETRY_OPT_OUT_VAR, "1")
 
 
-# a5 for DuckDB 2.0 and later is distributed from Query.Farm's own extension
-# repository; the community registry carries only a stub whose init refuses and
-# points there (#1347). gpio trusts that repository for a5. The trust anchor is
-# TLS to the hard-coded HTTPS host below: CREATE EXTENSION REPOSITORY fetches
-# the repository's OWN public keys from
-# <prefix>/.well-known/duckdb-extension-repo.json and persists them (in
-# ~/.duckdb/extension_repositories/query_farm.duckdb_extension.repo.json), so
-# every later install is signature-verified against whatever keys the domain
-# served at first registration -- trust-on-first-use, not DuckDB's community
-# key. Signature checks stay on (the LOAD runs with
-# allow_unsigned_extensions=false, pinned by tests), and the build honors the
-# same QUERY_FARM_TELEMETRY_OPT_OUT variable as the community builds (#779).
-# On DuckDB 1.5 the community a5 is the real extension and nothing changes.
+# DuckDB 2.0+ gets a5 from Query.Farm's repository; the community registry has only a stub.
+# Trust is on first use, over TLS to the host below. Signature checks must stay on.
 _QUERY_FARM_REPOSITORY = "query_farm"
 _QUERY_FARM_REPOSITORY_PREFIX = "https://duckdb-extensions.query.farm"
 _QUERY_FARM_EXTENSIONS = frozenset({"a5"})
 
 
 def _installs_from_query_farm(name: str) -> bool:
-    """True when ``name`` is distributed from Query.Farm for the running DuckDB.
-
-    The version question is the owner's (``DuckDBCapabilities.a5_from_query_farm``);
-    ``_QUERY_FARM_EXTENSIONS`` names the extensions it applies to.
-    """
+    """True when ``name`` is distributed from Query.Farm for the running DuckDB."""
     if name not in _QUERY_FARM_EXTENSIONS:
         return False
     return duckdb_capabilities().a5_from_query_farm
 
 
 def _install_from_query_farm(name: str) -> None:
-    """INSTALL ``name`` from the Query.Farm repository, on a throwaway connection.
-
-    ``allow_extension_repositories`` is a one-way latch per database instance:
-    it moves 'undecided' -> 'allowed' -> 'forbidden' and never back, so it
-    cannot be restored after the INSTALL. A throwaway in-memory instance keeps
-    the 'allowed' state scoped to this one statement; the caller's connection
-    never changes. The downloaded file lands in DuckDB's shared extension
-    directory (under ``repositories/query_farm/``), where ``LOAD ... FROM
-    query_farm`` on any connection finds it without settings of its own.
-
-    FORCE INSTALL, not INSTALL: a plain INSTALL short-circuits on an existing
-    file, so it could never replace a stale or corrupt cached extension --
-    the exact case :func:`_load_from_query_farm`'s retry exists for. A cold
-    install downloads either way, so FORCE costs nothing there.
-
-    Deliberately NOT enabled: ``allow_unsigned_extensions``. The Query.Farm
-    build is signed and must stay loadable without weakening signature checks.
+    """FORCE INSTALL ``name`` from Query.Farm, replacing a stale or corrupt cached copy.
+    On a throwaway connection: ``allow_extension_repositories`` cannot be turned back off.
     """
     import duckdb
 
@@ -2057,13 +1318,7 @@ def _install_from_query_farm(name: str) -> None:
 
 
 def _load_from_query_farm(con, name: str) -> None:
-    """LOAD ``name`` from Query.Farm, installing it first when it is not cached.
-
-    ``LOAD ... FROM query_farm`` reads the already-installed file and needs no
-    repository registration or settings change on ``con``, so it is tried
-    first: after the one-time install every later load is offline and
-    setting-free.
-    """
+    """LOAD ``name`` from Query.Farm, installing it first when it is not cached."""
     import duckdb
 
     load_sql = f"LOAD {name} FROM {_QUERY_FARM_REPOSITORY};"
@@ -2071,38 +1326,16 @@ def _load_from_query_farm(con, name: str) -> None:
         con.execute(load_sql)
         return
     except duckdb.Error:
-        # Not installed yet, or a stale/corrupt cached file: FORCE INSTALL a
-        # fresh copy (a plain INSTALL would keep the existing file), then load
-        # for real. A failure that is not fixed by reinstalling re-raises from
-        # the LOAD below, so nothing is swallowed.
+        # Not installed yet, or a stale/corrupt cached file: FORCE INSTALL a fresh copy, then
+        # load again below, where any remaining failure raises.
         pass
     _install_from_query_farm(name)
     con.execute(load_sql)
 
 
 def load_community_extension(con, name: str, feature: str | None = None) -> None:
-    """INSTALL and LOAD a DuckDB community extension with a clear error message.
-
-    Community extensions (e.g. ``geography`` for S2 support) are built per
-    DuckDB release. When a newer DuckDB version ships before the extension has
-    been rebuilt for it, ``INSTALL ... FROM community`` fails with an opaque
-    HTTP 404. Translate that into an actionable :class:`ExtensionUnavailableError`
-    so users understand the extension simply isn't published for their DuckDB
-    version yet.
-
-    Extensions that moved to the Query.Farm repository for DuckDB 2.0+ (a5,
-    see ``_QUERY_FARM_EXTENSIONS``) install from there instead; the error for
-    a failed Query.Farm install says so rather than blaming the community
-    registry.
-
-    Args:
-        con: An open DuckDB connection.
-        name: Community extension name (e.g. "geography", "h3").
-        feature: What the caller was trying to do (e.g. "gpio add s2"), named in
-            the error so the user knows which command is unavailable.
-
-    Raises:
-        ExtensionUnavailableError: If the extension cannot be installed or loaded.
+    """INSTALL and LOAD a DuckDB community extension; ``feature`` names the command in errors.
+    Raises ExtensionUnavailableError, usually because it is not built for this DuckDB yet.
     """
     import duckdb
 
@@ -2131,21 +1364,8 @@ def load_community_extension(con, name: str, feature: str | None = None) -> None
 
 
 def require_community_extension(name: str, feature: str | None = None) -> None:
-    """Fail fast when a community extension a command depends on is unavailable.
-
-    Commands that cannot run without a community extension call this before
-    reading input or writing anything, so an unpublished extension surfaces as
-    one clear message instead of an error partway through a pipeline (#737).
-
-    The check uses a throwaway in-memory connection; a successful ``INSTALL``
-    is cached by DuckDB, so the cost after the first run is negligible.
-
-    Args:
-        name: Community extension name (e.g. "geography").
-        feature: What the caller was trying to do (e.g. "gpio add s2").
-
-    Raises:
-        ExtensionUnavailableError: If the extension cannot be installed or loaded.
+    """Raise ExtensionUnavailableError if an extension a command depends on is unavailable.
+    Call it before reading input or writing anything.
     """
     import duckdb
 
@@ -2163,26 +1383,8 @@ def get_duckdb_connection_for_s3(
     s3_region: str | None = None,
     s3_use_ssl: bool | None = None,
 ) -> duckdb.DuckDBPyConnection | ProfiledConnection:
-    """
-    Get DuckDB connection configured for S3 access.
-
-    For S3 paths, uses no credentials by default (works for public buckets).
-    If a bucket is known to require auth (from previous attempts), uses
-    credential chain. Results are cached per bucket.
-
-    Args:
-        path: S3 path to access (used to determine bucket and access mode)
-        load_spatial: Whether to load spatial extension (default: True; None
-            means only when DuckDB's core lacks GEOMETRY, resolved by
-            :func:`get_duckdb_connection`)
-        s3_endpoint: Custom S3 endpoint (e.g., 'minio.local:9000')
-        s3_region: S3 region for custom endpoints
-        s3_use_ssl: Whether to use SSL for the S3 endpoint
-
-    Returns:
-        duckdb.DuckDBPyConnection | ProfiledConnection: Configured connection
-        with appropriate S3 access (a ProfiledConnection proxy when
-        GPIO_DUCKDB_PROFILE is set; see :func:`get_duckdb_connection`)
+    """Get a DuckDB connection for an S3 path, without credentials unless the bucket needs them.
+    Which mode a bucket needs is cached per bucket.
     """
 
     s3_kwargs = {"s3_endpoint": s3_endpoint, "s3_region": s3_region, "s3_use_ssl": s3_use_ssl}
@@ -2245,23 +1447,15 @@ _UTC = datetime.UTC
 
 
 def _as_subquery(sql: str) -> str:
-    """``sql`` ready to sit inside parentheses: its own lines, no trailing ``;``.
-
-    On its own lines so a trailing ``--`` comment cannot swallow the closing
-    parenthesis.
+    """``sql`` on its own lines for use inside parentheses, with no trailing ``;``.
+    The newline stops a trailing ``--`` comment from swallowing the closing parenthesis.
     """
     return f"(\n{sql.rstrip().rstrip(';')}\n)"
 
 
 def describe_query(con, sql: str, params=None) -> list[tuple[str, str]]:
     """``(name, DuckDB type)`` for each output column of ``sql``, without a scan.
-
-    The DuckDB-type view of :func:`query_schema`: for the questions only
-    DuckDB's own type names answer (GEOMETRY vs GEOGRAPHY vs BLOB, a GeoArrow
-    STRUCT's nesting depth, TIMESTAMP WITH TIME ZONE, an ENUM), which an Arrow
-    schema has already translated away. ``DESCRIBE`` binds the query and never
-    crosses Arrow, so no column type can make it fail. Raises whatever the
-    bind raises; a caller that tolerates a miss catches it itself.
+    ``DESCRIBE`` never crosses Arrow, so no column type can make it fail.
     """
     rows = con.execute(f"DESCRIBE {_as_subquery(sql)}", params).fetchall()
     return [(row[0], str(row[1])) for row in rows]
@@ -2269,12 +1463,7 @@ def describe_query(con, sql: str, params=None) -> list[tuple[str, str]]:
 
 def geom_from_wkb_sql(expr: str) -> str:
     """SQL decoding the WKB bytes ``expr`` yields into a GEOMETRY.
-
-    The WKB codec is spelled here and nowhere else (#1367 concept 7). Whether a
-    column *needs* decoding is ``geometry_detection.resolve_geometry_read``'s
-    question; this is only the spelling, for a caller that already knows it
-    holds WKB. Malformed bytes raise; wrap the result in ``TRY(...)`` to read
-    them as NULL.
+    Malformed bytes raise; wrap the result in ``TRY(...)`` to read them as NULL.
     """
     return f"ST_GeomFromWKB({expr})"
 
@@ -2284,23 +1473,15 @@ def as_wkb_sql(expr: str) -> str:
     return f"ST_AsWKB({expr})"
 
 
-#: A DuckDB type name (``DESCRIBE`` / ``TYPEOF`` / a relation's ``.types``) that is
-#: a top-level GEOMETRY or GEOGRAPHY: bare, or ``GEOMETRY('EPSG:3857')`` once it
-#: carries a CRS. Anchored at both ends so a STRUCT or LIST type that merely
-#: mentions GEOMETRY is not matched. The CRS is a SQL string literal, so an
-#: embedded ``'`` arrives doubled (``O''Brien``).
+#: A top-level DuckDB GEOMETRY or GEOGRAPHY type, with or without a CRS. Anchored so a STRUCT
+#: or LIST type is not matched. An embedded ``'`` in the CRS arrives doubled.
 _DUCKDB_GEO_TYPE = re.compile(
     r"^(GEOMETRY|GEOGRAPHY)(?:\(\s*'((?:[^']|'')*)'\s*\))?$", re.IGNORECASE | re.DOTALL
 )
 
 
 def parse_duckdb_geo_type(type_name: object) -> tuple[str, str | None] | None:
-    """``("GEOMETRY"|"GEOGRAPHY", crs or None)`` for a DuckDB type name, else None.
-
-    The DuckDB-type twin of :func:`native_geo_type` (which reads *Parquet*
-    logical types): the one answer to "is this DESCRIBE/TYPEOF type a geometry,
-    and with which CRS?" (#1367 concept 10).
-    """
+    """``("GEOMETRY"|"GEOGRAPHY", crs or None)`` for a DuckDB type name, else None."""
     match = _DUCKDB_GEO_TYPE.match(str(type_name or "").strip())
     if match is None:
         return None
@@ -2309,13 +1490,8 @@ def parse_duckdb_geo_type(type_name: object) -> tuple[str, str | None] | None:
 
 
 def duckdb_type_is_geometry(type_name: object, *, allow_crs: bool = True) -> bool:
-    """Whether a DuckDB type name is GEOMETRY, with or without a CRS (not GEOGRAPHY).
-
-    ``allow_crs=False`` answers only for a CRS-less ``GEOMETRY``. It is for a
-    caller deciding whether to wrap the column in ``ST_AsWKB`` before an Arrow
-    export: a CRS-typed ``GEOMETRY('EPSG:4326')`` already crosses Arrow as
-    ``geoarrow.wkb`` carrying that CRS, and the wrap would drop it
-    (``api.table.read_partition``, the streaming write strategy).
+    """Whether a DuckDB type name is GEOMETRY (not GEOGRAPHY), with a CRS only if ``allow_crs``.
+    A CRS-typed column crosses Arrow with its CRS, which wrapping in ``ST_AsWKB`` would drop.
     """
     parsed = parse_duckdb_geo_type(type_name)
     if parsed is None or parsed[0] != "GEOMETRY":
@@ -2349,47 +1525,28 @@ def duckdb_type_is_integer(type_name: object) -> bool:
 
 
 def duckdb_type_is_numeric(type_name: object) -> bool:
-    """Whether a DuckDB type name (DESCRIBE / TYPEOF output) is a numeric type.
-
-    Case-insensitive, and a parameterized ``DECIMAL(18,3)`` counts. The one
-    answer for the coordinate-column test in ``convert`` and the metric-column
-    test in ``process aggregate``, which used to keep two lists that disagreed
-    (one lacked ``REAL``, the other ``DECIMAL`` without its prefix test).
-    """
+    """Whether a DuckDB type name (DESCRIBE / TYPEOF output) is a numeric type."""
     base = str(type_name or "").split("(", 1)[0].strip().upper()
     return base in _DUCKDB_NUMERIC_TYPES
 
 
 def duckdb_type_contains_geometry(type_name: object) -> bool:
-    """Whether a DuckDB type name mentions GEOMETRY at any depth (``STRUCT(g GEOMETRY)``, ``GEOMETRY[]``).
-
-    The nested question beside :func:`duckdb_type_is_geometry`: the GeoJSON
-    writers render a nested geometry property differently, so the native writer
-    declines any property type that holds one. A plain case-insensitive substring
-    test, as the native-writer gate has always used (a struct field merely named
-    ``geometry_x`` also counts, which only sends the write to the hand-built writer).
+    """Whether a DuckDB type name mentions GEOMETRY at any depth, such as ``STRUCT(g GEOMETRY)``.
+    A substring test, so a struct field merely named ``geometry_x`` also counts.
     """
     return "GEOMETRY" in str(type_name or "").upper()
 
 
 def file_relation(url: str) -> str:
     """The one ``read_parquet`` spelling a whole-file read goes through.
-
-    ``hive_partitioning=false``: a file under a ``key=value`` directory is one
-    file, not a partition whose key would become a column of the rewrite.
+    Without ``hive_partitioning=false``, a ``key=value`` directory would add a column.
     """
     return f"read_parquet({sql_path(url)}, hive_partitioning=false)"
 
 
 def file_schema(url: str, *, geoparquet_conversion: bool = True) -> pa.Schema:
-    """A Parquet file's Arrow schema, local or remote: :func:`query_schema` of
-    :func:`file_relation` (#1367 concept 17).
-
-    The one "what columns does this file have" probe in DuckDB terms, for a
-    caller that cannot use ``pq.read_schema`` (a URL). ``geoparquet_conversion
-    =False`` reads the columns as stored (geometry as a BLOB): DuckDB's
-    GeoParquet reader rejects a ``crs: null`` block outright, which is what the
-    null-CRS repair has to read past. ``url`` is RAW (#718).
+    """The Arrow schema of a Parquet file at a RAW path or URL.
+    DuckDB rejects a ``crs: null`` block unless ``geoparquet_conversion=False`` (geometry as BLOB).
     """
     con = get_duckdb_connection(load_spatial=geoparquet_conversion, load_httpfs=needs_httpfs(url))
     try:
@@ -2401,20 +1558,8 @@ def file_schema(url: str, *, geoparquet_conversion: bool = True) -> pa.Schema:
 
 
 def query_schema(con, sql: str, params=None) -> pa.Schema:
-    """The Arrow schema ``sql`` produces, without reading a row (#1367 concept 17).
-
-    The one schema probe: every "what does this query/relation output" question
-    gpio asks in Arrow terms comes here. Output names are the ones a written
-    file gets (duplicates de-duplicated as ``a``, ``a_1``), and the fields carry
-    their extension metadata (CRS, edges).
-
-    DuckDB 1.5 cannot export a VARIANT column over the Arrow C interface
-    (``OSError: Not implemented Error: Unsupported Arrow type VARIANT``), so a
-    file DuckDB wrote with VARIANT properties used to kill every write path at
-    this probe (#1352, #1362). On that one failure it is re-run with a sentinel
-    non-struct field standing in for each VARIANT column, so the bbox-covering
-    gates still see the column exists and judge a covering declared over it
-    exactly as 2.0's real export does. Any other failure raises.
+    """The Arrow schema ``sql`` produces, without reading a row; duplicate names become ``a_1``.
+    DuckDB 1.5 cannot export VARIANT, so a sentinel non-struct field stands in for such a column.
     """
     try:
         return _zero_row_schema(con, f"SELECT * FROM {_as_subquery(sql)} LIMIT 0", params)
@@ -2430,21 +1575,13 @@ _VARIANT_EXPORT_FAILURE = "Unsupported Arrow type VARIANT"
 
 
 def is_variant_export_error(exc: BaseException) -> bool:
-    """Whether ``exc`` is this DuckDB refusing to export a VARIANT column over Arrow.
-
-    The one reader of DuckDB's text for it, shared by the schema probe's
-    sentinel fallback and :func:`variant_export_guard`'s message (#1352, #1370).
-    """
+    """Whether ``exc`` is this DuckDB refusing to export a VARIANT column over Arrow."""
     return _VARIANT_EXPORT_FAILURE in str(exc)
 
 
 def variant_columns(con, sql: str, params=None) -> list[str]:
-    """The output columns of ``sql`` whose type carries the ``VARIANT`` keyword.
-
-    ``DESCRIBE`` never crosses Arrow, so this is safe on the very query whose
-    export just failed. Nested matching is the point: ``STRUCT(a VARIANT)`` and
-    ``VARIANT[]`` cannot cross Arrow on DuckDB 1.5 any more than a top-level
-    ``VARIANT`` can (:func:`_type_contains_variant`).
+    """The output columns of ``sql`` whose type carries the ``VARIANT`` keyword, nested ones too.
+    Uses ``DESCRIBE``, so it is safe on the query whose Arrow export just failed.
     """
     described = describe_query(con, f"SELECT * FROM {_as_subquery(sql)} LIMIT 0", params)
     return [name for name, type_ in described if _type_contains_variant(type_)]
@@ -2455,16 +1592,7 @@ def variant_export_guard(
     con, sql: str, *, strategy: str, geoparquet_version: str | None = None
 ) -> Iterator[None]:
     """Turn "this DuckDB cannot export VARIANT" into an error that names the column.
-
-    A write strategy that hands the *data* to Arrow -- ``.arrow()`` or
-    ``to_arrow_reader()`` -- dies on DuckDB 1.5 with a bare ``OSError`` naming
-    no column and no way out (#1370). The export is what fails, so the check is
-    here rather than up front: the happy path pays nothing, and the ``DESCRIBE``
-    that names the columns runs only once something has gone wrong. Any other
-    failure is re-raised untouched.
-
-    ``geoparquet_version`` is passed only when that version is what chose this
-    strategy (see :class:`~geoparquet_io.core.exceptions.VariantExportError`).
+    Pass ``geoparquet_version`` only when that version is what chose the write strategy.
     """
     from geoparquet_io.core.exceptions import VariantExportError
 
@@ -2489,33 +1617,15 @@ _VARIANT_TYPE_KEYWORD = re.compile(r"\bVARIANT\b")
 
 
 def _type_contains_variant(type_str: str) -> bool:
-    """Whether a DESCRIBE-rendered DuckDB type carries the ``VARIANT`` keyword.
-
-    Case-sensitive and word-bounded on the uppercase keyword ``DESCRIBE``
-    renders. Nested matching is load-bearing — ``STRUCT(a VARIANT)`` and
-    ``VARIANT[]`` cannot cross Arrow on DuckDB 1.5 any more than a top-level
-    ``VARIANT`` — while a struct *field* merely named ``variant_id`` has no
-    word boundary before the ``_`` and a lowercase ``variant`` never matches.
-    Shared by the probe fallback below and ``inspect``'s preview: a substring
-    match here dropped such a struct from the fallback schema and rendered it
-    as JSON text in previews (#1352 review).
+    """Whether a DuckDB type carries the ``VARIANT`` keyword at any depth.
+    Case-sensitive and word-bounded, so a field merely named ``variant_id`` does not match.
     """
     return _VARIANT_TYPE_KEYWORD.search(type_str) is not None
 
 
 def _query_schema_without_variant(con, sql: str, params=None) -> pa.Schema:
-    """The probe's schema with a sentinel standing in for every VARIANT column.
-
-    ``DESCRIBE`` never crosses Arrow, so it names the columns safely; a type
-    whose rendering carries the ``VARIANT`` keyword (top-level, or nested in a
-    STRUCT/LIST) is exactly the set DuckDB 1.5 refuses to export. Each such
-    column stays in the schema as a sentinel non-struct ``binary`` field rather
-    than being dropped: ``strip_illegal_bbox_covering`` treats a covering
-    naming a column *absent* from the schema as somebody else's question and
-    keeps it, so dropping the column let a ``covering.bbox`` declared over a
-    VARIANT column ship untouched on 1.5 while 2.0's real export strips it. The
-    sentinel gives both versions the same verdict. This path runs only after a
-    real VARIANT broke the export.
+    """The query's schema with a ``binary`` sentinel standing in for every VARIANT column.
+    Never drop the column: a covering that names an absent column would be kept.
     """
     import pyarrow as pa
 
@@ -2546,11 +1656,7 @@ def _without_timestamptz(
     con, query: str, params, column_types: Sequence[str] | None
 ) -> tuple[str, list[int]]:
     """``query`` with its TIMESTAMPTZ columns as UTC TIMESTAMPs, and their positions.
-
-    ``column_types`` spares the DESCRIBE when the caller already knows them.
-    Positional references (``#n``) keep duplicate output names, such as two bare
-    ``MIN(...)``, apart. The query sits on its own lines so a trailing ``--``
-    comment cannot swallow the closing parenthesis.
+    Uses positional references, because output names may repeat.
     """
     if column_types is None:
         column_types = _output_types(con, query, params)
@@ -2576,13 +1682,8 @@ def _session_zone(con) -> datetime.tzinfo:
 
 
 def _utc_as_zone(value, zone: datetime.tzinfo):
-    """A naive UTC value as an aware datetime in ``zone``, the way ``fetchone()`` gives it.
-
-    Infinities stay as ``fetchone()`` clamps them (naive ``datetime.max``/``min``).
-    A BC or year 10000+ value is DuckDB's UTC text, and keeps the ``+00`` that
-    ``fetchone()`` gives it, so read back as a literal it means the same instant
-    in any session time zone. A value too close to year 1 or 9999 to shift into
-    ``zone`` stays in UTC, where ``fetchone()`` raises.
+    """A naive UTC value as an aware datetime in ``zone``, as ``fetchone()`` gives it.
+    Infinities, out-of-range years and values too near year 1 or 9999 are not shifted.
     """
     if isinstance(value, str):
         return f"{value}+00"
@@ -2610,17 +1711,8 @@ def _restore_zones(rows: list[tuple], positions: list[int], zone) -> list[tuple]
 def fetch_rows(
     con, query: str, params=None, *, column_types: Sequence[str] | None = None
 ) -> list[tuple]:
-    """Run ``query`` and return every row as ``fetchall()`` would, without needing pytz.
-
-    Use this instead of ``fetchall()`` whenever a row can carry a user column's
-    value. DuckDB's Python conversion of a TIMESTAMP WITH TIME ZONE imports
-    ``pytz``, which gpio does not depend on. Those columns are fetched as UTC
-    TIMESTAMPs and made aware in the session time zone with ``zoneinfo``. Every
-    other column goes through ``fetchall()`` untouched. A TIMESTAMPTZ nested in
-    a STRUCT, LIST or MAP still needs pytz, as it does with ``fetchall()``.
-
-    Finding those columns costs a DESCRIBE of ``query``. A caller that already
-    knows the output types passes them as ``column_types`` to skip it.
+    """Run ``query`` like ``fetchall()``, without needing pytz for TIMESTAMP WITH TIME ZONE.
+    Use it for any user column. Nested TIMESTAMPTZ needs pytz; ``column_types`` saves a DESCRIBE.
     """
     rewritten, positions = _without_timestamptz(con, query, params, column_types)
     zone = _session_zone(con) if positions else None
@@ -2656,47 +1748,14 @@ def _get_query_column_type(con, query: str, column_name: str) -> str | None:
 # (they change which/how many rows the query returns at all).
 _ORDER_BY_TAIL_STOPWORDS = re.compile(r"(?i)\b(limit|offset|union|except|intersect|fetch)\b")
 
-# Constructs the scanner below cannot reason about. It tracks '' and "" state and
-# nothing else, which is the hand-rolled quote walker #657 replaced on the
-# --where path: line comments, block comments, dollar quoting and E'' escapes all
-# hide (or fake) text from it. Measured against this scanner, each one mangles
-# the query --
-#     SELECT * FROM t -- keep order by x   ->  SELECT * FROM t --
-#     SELECT * FROM t /* order by x */     ->  SELECT * FROM t /*
-#     SELECT $$order by x$$ AS s FROM t    ->  SELECT $$
-#     ... WHERE s = E'\'order by x'         ->  ... WHERE s = E'\'
-# -- and the last is the dangerous one: it stays *valid* SQL with a different
-# WHERE clause, so the caller would read a different row set instead of failing
-# loudly.
-#
-# There is no public DuckDB AST to gate this properly (extract_statements only
-# splits statements), so the scanner stays, and any query carrying one of these
-# is left alone: the optimization is skipped and the caller still works.
+# Comments, dollar quoting and E'' escapes hide text from the scanner below, which could turn
+# the query into *valid* SQL with other rows. A query with any of these is left alone.
 _UNSCANNABLE_SQL = re.compile(r"--|/\*|\$\$|\$[A-Za-z_][A-Za-z0-9_]*\$|(?<![A-Za-z0-9_])[eE]'")
 
 
 def _strip_trailing_order_by(query: str) -> str:
-    """Drop a trailing top-level ``ORDER BY`` clause from a query.
-
-    For a caller whose own result does not depend on row order. Two use it:
-
-    * row-group sizing samples rows to estimate bytes-per-row, and a ``LIMIT``
-      layered over an ``ORDER BY`` forces DuckDB to scan (and sort) the *entire*
-      source -- re-downloading remote inputs and recomputing expensive ordering
-      keys (e.g. ``ST_Hilbert``) just to size row groups. Without the ordering
-      the sample's ``LIMIT`` pushes down, so DuckDB stops after a few row groups.
-    * the derived-stats scan computes ``bbox`` and ``geometry_types``, both
-      aggregates over every row, and DuckDB keeps the ``ORDER_BY`` operator in
-      the plan of an ordered subquery -- so every write whose carried stats had
-      to be recomputed sorted its input twice, once to measure and once to
-      ``COPY`` (#1177).
-
-    Returns the query unchanged when no strippable top-level trailing ORDER BY is
-    found, so the caller still works -- it just skips the speed-up. The same is
-    true for a query carrying any construct this scanner cannot track (see
-    ``_UNSCANNABLE_SQL``): skipping the speed-up is always safe, guessing is not.
-    An ``ORDER BY`` a ``LIMIT``/``OFFSET`` depends on decides *which* rows exist,
-    so ``_ORDER_BY_TAIL_STOPWORDS`` keeps that one too.
+    """Drop a trailing top-level ``ORDER BY``, for callers whose result ignores row order.
+    Unchanged when unsure, or when a ``LIMIT``/``OFFSET`` depends on the order.
     """
     if _UNSCANNABLE_SQL.search(query):
         return query
@@ -2749,10 +1808,7 @@ _GEOARROW_FLATTEN_DEPTH = {
 
 
 def _geoarrow_coord_exprs(quoted_geom: str, encoding: str) -> tuple:
-    """Return (xmin, ymin, xmax, ymax, centroid_x, centroid_y) SQL expressions
-    for a GeoArrow native geometry column, for per-row use in a SELECT list.
-
-    Uses list_transform + flatten to extract coordinates, then list_min/max/avg.
+    """Return (xmin, ymin, xmax, ymax, centroid_x, centroid_y) SQL for a GeoArrow native column.
     Unknown encodings fall back to depth 0 (linestring-style, no flatten).
     """
     depth = _GEOARROW_FLATTEN_DEPTH.get(encoding.lower(), 0)
@@ -2783,18 +1839,8 @@ def _geoarrow_coord_exprs(quoted_geom: str, encoding: str) -> tuple:
 
 
 def _wrap_query_with_wkb_conversion(query: str, geometry_column: str | Iterable[str] | None) -> str:
-    """Wrap *query* so each named geometry column comes out as WKB, in place.
-
-    The one rule (#1367 HANDOFFS row 75): DuckDB's Arrow export hands geometry
-    over in its own format, so a write or a stream converts it with
-    ``ST_AsWKB``. ``SELECT * REPLACE`` keeps the query's column order and
-    needs no column discovery; the copy this replaces fell back to
-    ``EXCLUDE`` + append without a connection, moving the geometry last.
-
-    Args:
-        query: Original SQL query
-        geometry_column: One geometry column, several, or ``None`` to leave
-            the query as it is
+    """Wrap *query* so each named geometry column comes out as WKB, keeping the column order.
+    DuckDB's Arrow export otherwise hands geometry over in its own format.
     """
     if not geometry_column:
         return query
@@ -2814,32 +1860,8 @@ def _wrap_query_with_blob_conversion(
     *,
     secondary_columns: Iterable[str] | None = None,
 ) -> str:
-    """
-    Wrap query to convert geometry column(s) to plain binary BLOB.
-
-    Unlike _wrap_query_with_wkb_conversion which produces WKB that DuckDB still
-    recognizes as spatial, this casts to BLOB to produce truly plain binary data.
-    Used for GeoParquet v1.x where we need plain binary WKB without geoarrow
-    extension types in the Parquet schema.
-
-    Args:
-        query: Original SQL SELECT query
-        geometry_column: Name of the primary geometry column to convert
-        con: Optional DuckDB connection to verify column exists
-        secondary_columns: Other columns a v1.x file declares as geometry. A file
-            may carry more than one geometry column, and every one of them that
-            DuckDB reads as GEOMETRY would otherwise be written back as a native
-            Parquet GEOMETRY logical type (#712). Only names that DuckDB actually
-            typed as GEOMETRY are cast: `geo["columns"]` names columns by
-            *declaration*, so a column stored as plain BLOB would reach
-            ST_AsWKB(BLOB), which does not bind and would abort the whole write,
-            while ST_AsWKB(VARCHAR) does bind and would silently reinterpret a
-            text column as WKT. Requires ``con`` — without it the types are
-            unknown and the secondaries are left alone.
-
-    Returns:
-        str: Wrapped query with BLOB conversion, or original query if there is
-        nothing to convert
+    """Cast geometry columns to plain BLOB for GeoParquet v1.x, so no native geo type is written.
+    Secondaries need ``con``: only real GEOMETRY is cast, as ST_AsWKB would parse text as WKT.
     """
     # If connection provided, check which columns exist in the query output
     col_info: dict[str, str] = {}
@@ -2851,17 +1873,13 @@ def _wrap_query_with_blob_conversion(
 
     targets: list[str] = []
     if col_info:
-        # Only a real GEOMETRY needs ST_AsWKB, and the same test as the
-        # secondaries below. "Not a STRUCT" was too loose: a BLOB primary is
-        # already the correct 1.x carrier and ST_AsWKB(BLOB) does not bind, so
-        # the whole write aborted; worse, ST_AsWKB(VARCHAR) *does* bind and
-        # silently reinterprets the text as WKT.
+        # Only a real GEOMETRY needs ST_AsWKB. A BLOB is already the 1.x carrier and does not bind;
+        # a VARCHAR *does* bind and would silently be reinterpreted as WKT.
         if duckdb_type_is_geometry(col_info.get(geometry_column)):
             targets.append(geometry_column)
     else:
-        # DESCRIBE failed, so we know nothing about the types. Convert the
-        # primary and let DuckDB reject it if it is not geometry -- the
-        # historical behaviour, and the only safe guess without type info.
+        # DESCRIBE failed, so the types are unknown. Convert the primary and let
+        # DuckDB reject it if it is not geometry.
         targets.append(geometry_column)
 
     for name in secondary_columns or ():
@@ -2886,19 +1904,13 @@ def _wrap_query_with_blob_conversion(
     """
 
 
-# ---------------------------------------------------------------------------
-# Registering an Arrow table: the one step that hands DuckDB in-memory geometry
-# ---------------------------------------------------------------------------
-
 _EXT_NAME = b"ARROW:extension:name"
 _EXT_META = b"ARROW:extension:metadata"
 
 
 def geoarrow_extension(field) -> tuple[str | None, dict]:
     """A field's GeoArrow extension name and parsed metadata, in either carrier.
-
-    pyarrow resolves the type when ``geoarrow.pyarrow`` is imported and leaves
-    it as storage plus field metadata when it is not; DuckDB reads both.
+    pyarrow keeps it as field metadata unless ``geoarrow.pyarrow`` is imported.
     """
     ext_type = field.type
     name = getattr(ext_type, "extension_name", None)
@@ -2929,11 +1941,7 @@ def _storage(column):
 
 
 def _planar_column(field, column, name: str, parsed: dict) -> tuple:
-    """``(field, column)`` relabelled planar, over the same buffers and CRS.
-
-    A resolved GeoArrow type stays resolved (its ``with_edge_type``); one that
-    pyarrow left as storage plus field metadata loses the ``edges`` key there.
-    """
+    """``(field, column)`` relabelled planar, over the same buffers and CRS."""
     import pyarrow as pa
 
     if hasattr(field.type, "with_edge_type"):
@@ -2948,20 +1956,16 @@ def _planar_column(field, column, name: str, parsed: dict) -> tuple:
 
 
 def _planar_view(table, columns: Iterable[str] | None = None) -> tuple:
-    """``table`` with each non-planar GeoArrow column relabelled planar.
-
-    Zero-copy: only the ``edges`` value changes. ``columns`` limits it to
-    those names. Returns the view and the input fields it relabelled, keyed
-    by name. A field whose metadata does not parse is left as it is.
+    """Return a zero-copy ``table`` view with non-planar GeoArrow columns relabelled planar.
+    Also returns the relabelled input fields by name; unparsable metadata is left as it is.
     """
     wanted = None if columns is None else set(columns)
     originals: dict = {}
     for index, field in enumerate(table.schema):
         if wanted is not None and field.name not in wanted:
             continue
-        # The type only, by design: DuckDB never reads a ``geo`` block, so which
-        # columns it refuses is a type question, relabelled even when a block
-        # says planar or the value is a typo.
+        # Look at the type only: DuckDB never reads a ``geo`` block, so relabel even
+        # when a block says planar or the value is a typo.
         name, parsed = geoarrow_extension(field)
         if not is_geodesic(geoarrow_type_edges(field.type, parsed)):
             continue
@@ -2973,13 +1977,7 @@ def _planar_view(table, columns: Iterable[str] | None = None) -> tuple:
 
 class RegisteredArrow:
     """What :func:`register_arrow` registered, and how to give the edges back.
-
-    DuckDB has no GEOGRAPHY type: a registered column is a planar GEOMETRY
-    there. An operation that passes a geometry column through unchanged calls
-    :meth:`restore_edges` on its result. One that computes new geometry in
-    planar math (an aggregation's cells, a reprojection, a planar repair or
-    simplification) must not: the edges would then describe shapes that were
-    never built on the sphere.
+    Never restore edges on geometry computed in planar math: its shapes are not on the sphere.
     """
 
     def __init__(self, name: str, fields: dict) -> None:
@@ -2987,13 +1985,8 @@ class RegisteredArrow:
         self.fields = fields
 
     def read_back(self, con, query: str, metadata: dict | None):
-        """``query``'s rows as an Arrow table that passes the input's rows through.
-
-        For a query that reorders or filters the registered rows and keeps their
-        geometry (a sort): the result gets the caller's input ``metadata`` --
-        its ``geo`` key is the write facade's witness for the table, which
-        decides the output's block when it is written -- and every pass-through
-        geometry column its registered field back (:meth:`restore_edges`).
+        """``query``'s rows as an Arrow table with the input's ``metadata`` and edges restored.
+        Only for a query that reorders or filters the registered rows and keeps their geometry.
         """
         result = con.sql(query).arrow().read_all()
         if metadata:
@@ -3010,18 +2003,8 @@ class RegisteredArrow:
         }
 
     def restore_edges(self, result, columns: Iterable[str] | None = None):
-        """``result`` with each pass-through geometry column given its input field back.
-
-        Restores the input's exact field (type, CRS, edges, field metadata) on
-        every registered non-planar column that ``result`` still holds as WKB
-        bytes; ``columns`` limits it to those names. A column that came back as
-        anything but binary (text, a struct) is left alone.
-
-        It matches by name only. The caller must know that each restored name
-        still holds the input column's geometry. A query that puts other data
-        under a registered name (``SELECT pt AS geometry``) would get the input
-        field, edges and all. Nothing in the result tells the two apart (same
-        storage, often the same CRS), so pass ``columns`` or skip the restore.
+        """``result`` with each pass-through WKB column given its non-planar input field back.
+        Matches by name only: limit ``columns`` if a query puts other data under a registered name.
         """
         import pyarrow as pa
 
@@ -3047,17 +2030,7 @@ class RegisteredArrow:
 
 def register_arrow(con, name: str, table) -> RegisteredArrow:
     """Register the Arrow ``table`` on ``con`` as ``name``, non-planar edges and all.
-
-    The one way gpio hands an in-memory table to DuckDB (#1253). DuckDB 1.5
-    refuses a ``geoarrow.wkb`` column whose ``edges`` is anything but
-    ``"planar"`` ("Can't import non-planar edges") and has no setting to accept
-    one. So each such column is registered as a planar view of the same
-    buffers, and the returned :class:`RegisteredArrow` keeps the input fields
-    for :meth:`RegisteredArrow.restore_edges`. The caller's table is unchanged.
-
-    Every non-planar string is relabelled, not only a GeoParquet edge
-    algorithm, because DuckDB rejects them all. Which values gpio honours is
-    the restore side's question (``edges.GEOGRAPHY_EDGE_ALGORITHMS``).
+    DuckDB 1.5 refuses any non-planar ``edges``, so a relabelled view is registered instead.
     """
     view, registered = planar_view(table, name)
     if registered.fields:
@@ -3071,11 +2044,7 @@ def register_arrow(con, name: str, table) -> RegisteredArrow:
 
 def planar_view(table, name: str = "table", columns: Iterable[str] | None = None) -> tuple:
     """``(view, RegisteredArrow)``: the planar view DuckDB can read, and the way back.
-
-    For the paths that hand DuckDB a table some other way than ``register``
-    (a temp Parquet file read back with ``read_parquet``, a write strategy):
-    DuckDB reads a GEOGRAPHY column as planar GEOMETRY, so the result needs
-    the same restore. ``columns`` limits the relabel to those names.
+    For paths that reach DuckDB without ``register``, such as a temp Parquet file.
     """
     view, fields = _planar_view(table, columns)
     return view, RegisteredArrow(name, fields)
@@ -3083,10 +2052,7 @@ def planar_view(table, name: str = "table", columns: Iterable[str] | None = None
 
 def computed_column_query(source, column_name, sql_expression, replace_column=None):
     """The SELECT that adds (or replaces) one computed column on ``source``.
-
-    ``source`` is a SQL-ready relation. The column name is quoted here (it may
-    hold colons, as in ``metrics:area``), and ``replace_column`` is dropped with
-    EXCLUDE so the new column takes its place.
+    ``source`` is a SQL-ready relation; the RAW column name is quoted here.
     """
     quoted_col = quote_identifier(column_name)
     if replace_column:

@@ -39,8 +39,7 @@ repos:
     hooks:
       - id: actionlint
 
-  # Audit GitHub Actions workflows for security issues (unpinned actions,
-  # missing permissions, template injection, ...). Offline mode keeps it
+  # Audit GitHub Actions workflows for security issues. Offline mode keeps it
   # deterministic and token-free.
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
     rev: v1.26.1
@@ -48,9 +47,7 @@ repos:
       - id: zizmor
         args: [--no-online-audits]
 
-  # -------------------------------------------------------------------------
-  # Local hooks - commit stage (fast, <10s total)
-  # -------------------------------------------------------------------------
+  # Local hooks, commit stage (fast, <10s total)
   - repo: local
     hooks:
       # Block DuckDB 1.5 anti-patterns that cause crashes
@@ -73,9 +70,8 @@ repos:
               echo "ERROR: Use .arrow().read_all() instead of .to_arrow_table() (crashes in DuckDB 1.5)"
               errors=1
             fi
-            # DuckDB 2.0 removed .arrow()/.fetch_record_batch() from execute() results, and
-            # an execute() result read with a bare .fetchone() stays open and blocks the
-            # connection. Single-line catch; tests/test_duckdb2_result_api_guard.py walks the AST.
+            # DuckDB 2.0 has no .arrow()/.fetch_record_batch() on execute() results, and a bare
+            # .fetchone() leaves the result open, which blocks the connection.
             if grep -rn -E "\.fetch_record_batch\(|\.execute\([^)]*\)\.(arrow|fetchone)\(" geoparquet_io/ --include="*.py" | grep -v "^\s*#"; then
               echo "ERROR: Use con.sql(q).arrow(), con.sql(q).to_arrow_reader(batch_size=n), or fetch_one(con.execute(q)) (DuckDB 2.0)"
               errors=1
@@ -85,12 +81,8 @@ repos:
               echo "ERROR: Use TRY(ST_GeomFromText(x)) instead of TRY_CAST(x AS GEOMETRY)"
               errors=1
             fi
-            # Per-call always_xy in ST_Transform is an antipattern - set it once at the
-            # session level instead. Scoped to ST_Transform so pyproj Transformer(always_xy=True),
-            # which is correct, is not flagged. (Recurring CRS fix; see CLAUDE.md.)
-            # awk filters comment lines by testing the code text (field 3+), since
-            # grep -rn prefixes each line with "path:line:" so "^\s*#" never matches.
-            # grep . restores exit-status gating (awk always exits 0).
+            # Set always_xy once per session. Scoped to ST_Transform, so pyproj's always_xy is fine.
+            # awk drops comment lines by field 3 (after path:line:); grep . sets the exit status.
             if grep -rnE 'ST_Transform[^;]*always_xy' geoparquet_io/ --include="*.py" | awk -F: '$3 !~ /^[[:space:]]*#/' | grep .; then
               echo "ERROR: Use session-level 'SET geometry_always_xy = true' instead of ST_Transform(..., always_xy := true)"
               errors=1
@@ -100,15 +92,8 @@ repos:
               echo "ERROR: apply_crs_to_parquet() was removed. Use _wrap_query_with_crs() instead."
               errors=1
             fi
-            # Bare duckdb.connect() bypasses get_duckdb_connection()'s mandatory
-            # session settings (arrow_large_buffer_size for >2GB Arrow exports,
-            # geometry_always_xy for DuckDB 1.5 axis order, spatial extension
-            # loading) and silently drifts whenever the factory gains a new one.
-            # duckdb.sql/query/execute/read_parquet are covered too: each spins up
-            # the same unconfigured implicit default connection.
-            # core/duckdb_utils.py itself is exempt (matched on the path field, not
-            # the line text): it's the factory's own internal connect().
-            # Deliberate exceptions elsewhere: trailing "# allow-bare-connect".
+            # Bare duckdb.* calls bypass get_duckdb_connection()'s mandatory session settings.
+            # Mark a deliberate exception with a trailing "# allow-bare-connect".
             if grep -rnE 'duckdb\.(connect|sql|query|execute|read_parquet)\(' geoparquet_io/ --include="*.py" | awk -F: '$1 != "geoparquet_io/core/duckdb_utils.py"' | grep -v 'allow-bare-connect' | awk -F: '$3 !~ /^[[:space:]]*#/' | grep .; then
               echo "ERROR: Use get_duckdb_connection() from core/duckdb_utils.py instead of bare duckdb.connect() - it applies mandatory session settings (arrow_large_buffer_size, geometry_always_xy, spatial extension loading) that bare connect() silently omits."
               echo "       Deliberate exception? Add a trailing '# allow-bare-connect' comment."
@@ -120,32 +105,8 @@ repos:
               echo "ERROR: Import duckdb as 'import duckdb' only - an alias or 'from duckdb import connect' evades the bare-connect check above."
               errors=1
             fi
-            # Hand-rolled identifier quoting. f'"{col}"' and col.replace('"', '""')
-            # tolerate a space but silently break on an embedded double quote, and a
-            # column name can come straight from a file's geo.primary_column or from
-            # --column/--bbox-name, so this is an injection vector, not a nit. This
-            # exact fix has been made by hand at least eight times (c3c1d43, f6bc56e,
-            # 009a2b7, 9f391a2, 0f850ad, 40f151b, 35a1f3f, 3f24514) without a guard.
-            # Use quote_identifier() for identifiers and _escape_sql_string() for SQL
-            # string literals; both live in core/duckdb_utils.py, which implements
-            # them and is therefore exempt. Justify a rare, deliberate exception with
-            # a trailing "# allow-manual-quote" comment.
-            # The \" arm is deliberately NOT anchored to the start of the
-            # f-string: extract.py's `f"ST_Intersects(\"{geometry_col}\", ...)"`
-            # (#936) was the same bug mid-string and slipped straight past the
-            # anchored version of this rule.
-            # core/extract_bigquery.py used to be exempt by path (#932). Its
-            # DuckDB-side sites now use quote_identifier and its BigQuery-side
-            # sites use _quote_bigquery_identifier -- GoogleSQL reads "..." as a
-            # STRING literal, so identifiers there are backtick-quoted -- so the
-            # rule applies to it like everywhere else.
-            # Do NOT silence a new site with another `grep -v '^<path>:'`: that
-            # switches this rule off over the whole module, which is how #939's
-            # exemption hid three unrelated DuckDB-dialect sites until #946.
-            # duckdb_utils.py below is the only path that may ever be exempt;
-            # tests/test_duckdb_antipatterns_hook.py enforces that, and covers
-            # each spelling this arm has to catch. Silence one line instead,
-            # with a trailing "# allow-manual-quote".
+            # Injection guard: use quote_identifier() or sql_literal(). Mark an exception with a
+            # trailing "# allow-manual-quote"; never exempt a path, which skips the whole module.
             if grep -rnE 'f'"'"'"\{|\\"\{|\.replace\('"'"'"'"'"', '"'"'""'"'"'\)' geoparquet_io/ --include="*.py" \
                 | grep -v '^geoparquet_io/core/duckdb_utils.py:' \
                 | grep -v 'allow-manual-quote' \
@@ -158,21 +119,8 @@ repos:
               echo "       Justify a rare exception with a trailing '# allow-manual-quote'."
               errors=1
             fi
-            # Hand-written `FROM '{path}'` interpolation. The quotes belong to
-            # sql_path(), which quotes and escapes in one step, so the escape
-            # cannot be forgotten - it was forgotten for `add admin-divisions`,
-            # which wrote its output file and then died with a ParserException on
-            # an output path containing an apostrophe (#718). This began as a
-            # per-file ratchet over a checked-in baseline, because the 118
-            # existing sites were correct (they interpolated an already-escaped
-            # safe_file_url() result) and could not be rewritten in one
-            # reviewable diff. #802 migrated all of them, so the baseline is
-            # empty and this is now a flat ban; `--update` exempts a file rather
-            # than recording progress, so use it only by agreement in review.
-            # The -f guard keeps this block runnable from a scratch workspace
-            # (tests/test_duckdb_connection_factory_bypass.py runs the script
-            # against a synthetic tree); test_sql_path_escaping.py asserts the
-            # checker is present and wired in, so it cannot go missing for real.
+            # Use sql_path(), which quotes and escapes in one step, not FROM '{path}'.
+            # The -f guard lets this script run against a scratch tree in tests.
             if [ -f scripts/check_sql_path_literals.py ] \
                 && ! python3 scripts/check_sql_path_literals.py; then
               errors=1
@@ -190,12 +138,8 @@ repos:
         args:
           - -c
           - |
-            # The exemption is anchored to the path field. `grep -v` sees the
-            # whole `path:line:text` line, so the bare `grep -v
-            # "logging_config.py"` this used to be was switched off by a comment
-            # that merely mentioned the module -- `click.echo("hi")  # port to
-            # logging_config.py later` was not flagged (#970). Same shape as
-            # #946, one hook over. Keep the `^...:` form.
+            # Keep the exemption anchored as `^path:`. grep -v sees path:line:text, so a bare
+            # filename would also exempt any line that mentions the module.
             if grep -rn "click\.echo" geoparquet_io/core/ --include="*.py" | grep -v '^geoparquet_io/core/logging_config.py:'; then
               echo "ERROR: Use logger instead of click.echo in core/. See CLAUDE.md Logging section."
               exit 1
@@ -204,24 +148,15 @@ repos:
         pass_filenames: false
         types: [python]
 
-      # Owner-only definitions (guard G2 of #1367). A def whose name says which
-      # concept it answers (is_geographic*, resolve_*version*, parse_size*,
-      # atomic_write, ...) may be defined only in that concept's owner module;
-      # the name-to-owner table and today's copies are in
-      # scripts/owner_exemptions.toml ([G2.owners], [[G2.exemptions]]).
-      #
-      # It grew out of this hook's original rule, which it keeps as three rows
-      # of the table: no def _(align|unify|reconcile)*schema outside
-      # core/arrow_types.py. WFS and ArcGIS each grew separate, separately-buggy
-      # schema-alignment code (18 + 8 fix commits); the canonical helpers are
-      # _compute_unified_schema and _cast_table_to_schema (#1007). It was the
-      # forbid-bespoke-schema-reconciliation hook until #1367.
-      #
-      # An AST walk, not a grep: a comment or a string naming a function is not
-      # a definition of it (the #970 comment bypass cannot happen), and an
-      # exemption is a (path, name) pair, never a path substring (#970's
-      # common.py matching four modules). always_run, because editing the
-      # exemptions file alone must re-run it.
+      - id: check-comments
+        name: check-comments
+        description: Docstrings and comments hold two lines at most and no history
+        entry: uv run python scripts/check_comments.py
+        language: system
+        files: ^(.*\.py|.*\.toml|\.pre-commit-config\.yaml|\.github/workflows/.*\.yml)$
+
+      # A def whose name matches a glob in [G2.owners] of scripts/owner_exemptions.toml may live
+      # only in that owner module. always_run, because editing the exemptions alone must re-run it.
       - id: owner-only-defs
         name: owner-only-defs
         description: Owner-only definitions (G2); table in scripts/owner_exemptions.toml
@@ -230,9 +165,8 @@ repos:
         pass_filenames: false
         always_run: true
 
-      # Guard G3 of #1367: a new near-duplicate function pair (>= 8 statements,
-      # >= 0.90 similar after renaming identifiers) fails; the pairs that exist
-      # are in scripts/duplicate_pairs_baseline.txt, which only falls.
+      # Fails on a new near-duplicate function pair (>= 8 statements, >= 0.90 similar).
+      # Existing pairs are in scripts/duplicate_pairs_baseline.txt, which only shrinks.
       - id: check-duplicates
         name: check-duplicates
         description: Near-duplicate functions (G3) against scripts/duplicate_pairs_baseline.txt
@@ -241,14 +175,8 @@ repos:
         types: [python]
         pass_filenames: false
 
-      # The process CWD is shared state: pytest-xdist runs many tests in one
-      # worker process, so a test that changes the working directory (and
-      # fails, or forgets to restore it) moves every later test on that worker
-      # with it, and relative paths in those tests resolve somewhere else. The
-      # result is an order-dependent failure that only shows under -n. Keep the
-      # suite CWD-stable: use the tmp_path fixture + absolute paths, or
-      # os.path.relpath for relative-path coverage. Justify a rare, deliberate
-      # exception with a trailing "# allow-cwd-change" comment.
+      # xdist runs many tests in one process, so a changed CWD leaks into later tests. Use tmp_path
+      # and absolute paths. Mark a deliberate exception with "# allow-cwd-change".
       - id: no-cwd-change-in-tests
         name: no-cwd-change-in-tests
         description: Tests must not change the process CWD (shared by every test on an xdist worker)
@@ -324,9 +252,7 @@ repos:
         pass_filenames: false
         always_run: true
 
-  # -------------------------------------------------------------------------
   # Pre-push hooks (thorough checks, can be slower)
-  # -------------------------------------------------------------------------
   - repo: local
     hooks:
       - id: deptry

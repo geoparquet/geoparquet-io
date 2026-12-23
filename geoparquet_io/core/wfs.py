@@ -1,16 +1,6 @@
-"""
-WFS (Web Feature Service) to GeoParquet conversion.
+"""WFS (Web Feature Service) to GeoParquet conversion.
 
-This module provides functionality to download features from OGC WFS services
-and convert them to GeoParquet format. Supports WFS 1.0.0, 1.1.0, and 2.0.0.
-
-Key features:
-- Fast extraction via Python httpx download + DuckDB local parsing (~10x faster)
-- Server-side bbox filtering
-- CRS negotiation with EPSG variant handling
-- Hilbert curve sorting and bbox column generation
-- Auto-pagination and parallel workers for large datasets
-- Auto-tile mode to bypass server startIndex limits
+Supports WFS 1.0.0, 1.1.0 and 2.0.0.
 """
 
 from __future__ import annotations
@@ -108,11 +98,8 @@ from geoparquet_io.core.logging_config import (
 from geoparquet_io.core.reproject import reproject_table
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
-# Bounds for DuckDB's ``maximum_object_size`` when parsing a GeoJSON response.
-# A FeatureCollection is one JSON object, so the limit must reach the payload's
-# own size; but DuckDB's reader allocates a multiple of the limit per active
-# reader, so a fixed 1 GiB ran small responses out of memory on modest hosts
-# (#1344). The limit is sized per response, with a floor, and capped at 1 GiB.
+# Bounds for DuckDB's ``maximum_object_size``. A FeatureCollection is one object, so the limit
+# must reach the payload size, but DuckDB allocates a multiple of it per active reader.
 _MIN_JSON_OBJECT_SIZE = 16 * BYTES_PER_MIB
 _MAX_JSON_OBJECT_SIZE = 1073741824
 
@@ -163,8 +150,7 @@ class WFSAuthenticationError(WFSError):
         super().__init__(message)
 
 
-# What gpio requests when a service advertises no output formats at all, which
-# is also what it requested unconditionally before issue #818.
+# What gpio requests when a service advertises no output formats at all.
 DEFAULT_OUTPUT_FORMAT: Final[str] = "application/json"
 
 # GeoJSON output format identifiers (in preference order)
@@ -176,13 +162,8 @@ GEOJSON_FORMATS = [
     "application/vnd.geo+json",
 ]
 
-# GML output format identifiers (fallback, in preference order).
-#
-# Servers spell these with wildly inconsistent whitespace and version suffixes
-# (``application/gml+xml;version=3.2`` from NextGIS vs
-# ``application/gml+xml; version=3.1`` from GeoServer), so matching is done on a
-# whitespace-stripped, lowercased form and falls back to a prefix match — see
-# _detect_best_output_format.
+# GML outputFormat fallbacks, in preference order. Servers vary the whitespace, case and
+# version suffix, so _detect_best_output_format matches a normalized form.
 GML_FORMATS = [
     "gml3",
     "text/xml; subtype=gml/3.1.1",
@@ -195,11 +176,8 @@ GML_FORMATS = [
     "text/xml; subtype=gml/2.1.2",
 ]
 
-# Schema-metadata key under which the CRS declared by the server in its GeoJSON
-# response (the FeatureCollection ``crs`` member) is carried up from the fetch
-# layer to wfs_to_table. This is the authoritative statement of which CRS the
-# server actually honored — far more reliable than guessing from a bbox. See
-# https://github.com/geoparquet/geoparquet-io/issues/499
+# Schema-metadata key carrying the CRS the server declared in its response. It says which CRS
+# the server honored, so it outranks any guess from a bbox.
 _SERVER_CRS_METADATA_KEY = b"_wfs_server_crs"
 
 
@@ -216,9 +194,8 @@ class WFSLayerInfo:
     sortable_attribute: str | None = None
 
 
-# A GetFeature page can take minutes on a large layer; the startIndex probe
-# asks for one feature. Both are passed per request, never only to the shared
-# client, which keeps the timeout of whichever caller built it (#1184).
+# Pass both timeouts per request: the shared client keeps the timeout of whichever caller
+# built it, and a GetFeature page can take minutes.
 _PAGE_TIMEOUT = 600.0
 #: What a 401/403 tells the user to fix: WFS has no credential flags, the key rides in the URL.
 WFS_CREDENTIALS_HINT = "Check the credentials in the URL."
@@ -226,27 +203,12 @@ _PROBE_TIMEOUT = 30.0
 
 
 def _clean_service_url(url: str) -> str:
-    """
-    Clean WFS service URL by removing GetCapabilities parameters.
-
-    Some URLs come with ?service=WFS&request=GetCapabilities which
-    interferes with subsequent requests.
-
-    Args:
-        url: Input URL (may include query parameters)
-
-    Returns:
-        Clean base URL for the WFS service
-    """
+    """Clean a WFS service URL by removing GetCapabilities parameters."""
     parsed = urlparse(url)
     params = parse_qs(parsed.query, keep_blank_values=True)
 
-    # Remove WFS request-control params that shouldn't persist, in any casing:
-    # WFS KVP keys are case-insensitive per the OGC spec, so ``typeName``
-    # (the canonical 1.1 casing users copy from a browser URL) must be
-    # stripped just like ``typename``, or it survives next to the
-    # ``typeNames`` gpio sets and the server picks a layer from conflicting
-    # duplicate keys. Everything else (apikeys, tokens, vendor params) stays.
+    # WFS KVP keys are case-insensitive, so strip control params in any casing; a leftover
+    # ``typeName`` conflicts with ``typeNames``. Everything else (apikeys, tokens) stays.
     wfs_control_keys = {
         "service",
         "request",
@@ -277,26 +239,9 @@ def _clean_service_url(url: str) -> str:
 
 
 def _merge_query_params(url: str, params: dict) -> str:
-    """
-    Merge additional query params into a URL that may already have a query string.
+    """Merge query params into a URL that may already have a query string.
 
-    Building the final URL by naive string concatenation (``f"{url}?{...}"``)
-    corrupts any pre-existing query string (e.g. ``?apikey=mykey``) by adding
-    a second ``?``, which has no delimiter meaning in a query string — the
-    server sees a single, garbled query and everything after the first ``?``
-    (including the real ``apikey`` value) is misparsed (Issue #828).
-
-    New params take precedence over any same-named param already present in
-    ``url`` (WFS control params like ``service``/``request``/``version``
-    should always reflect the request being built, not a stale value carried
-    over from the caller's URL).
-
-    Args:
-        url: Base URL, with or without an existing query string.
-        params: Additional query params to merge in.
-
-    Returns:
-        URL with a single, correctly merged query string.
+    New params win over same-named ones, and the rest (such as an ``apikey``) are kept.
     """
     parsed = urlparse(url)
     existing_params = parse_qs(parsed.query, keep_blank_values=True)
@@ -319,16 +264,7 @@ def _merge_query_params(url: str, params: dict) -> str:
 
 
 def get_wfs_capabilities(service_url: str, version: str = "1.1.0"):
-    """
-    Get WFS capabilities using OWSLib.
-
-    Args:
-        service_url: WFS service URL
-        version: WFS version (1.0.0 or 1.1.0)
-
-    Returns:
-        OWSLib WebFeatureService object
-    """
+    """Get WFS capabilities as an OWSLib WebFeatureService object."""
     try:
         from owslib.wfs import WebFeatureService
     except ImportError as e:
@@ -342,9 +278,8 @@ def get_wfs_capabilities(service_url: str, version: str = "1.1.0"):
         wfs = WebFeatureService(url=clean_url, version=version)
         return wfs
     except Exception as e:
-        # Classified by exception type and status (`exceptions.classify_failure`),
-        # never by the message: OWSLib's text embeds the request URL, so the
-        # user's own layer name or filter could decide the verdict (#1034).
+        # Classify by exception type and status, never by message: OWSLib's text embeds the
+        # request URL, so a layer name or filter could decide the verdict.
         verdict = classify_failure(e)
         if verdict.kind in (FailureKind.UNREACHABLE, FailureKind.TIMEOUT):
             raise WFSError(f"Could not connect to WFS service: {clean_url}\nError: {e}") from e
@@ -372,18 +307,9 @@ WFS_VERSIONS = ["2.0.0", "1.1.0", "1.0.0"]
 
 
 def negotiate_wfs_version(service_url: str, preferred_version: str = "auto"):
-    """
-    Negotiate the best WFS version to use with the server.
+    """Return ``(negotiated_version, wfs_capabilities_object)`` for the server.
 
-    Args:
-        service_url: WFS service URL
-        preferred_version: "auto" to try all versions, or specific version
-
-    Returns:
-        Tuple of (negotiated_version, wfs_capabilities_object)
-
-    Raises:
-        WFSError: If no supported version works
+    Raises WFSError if no supported version works.
     """
     if preferred_version != "auto":
         # User specified version, use it directly
@@ -412,15 +338,9 @@ def negotiate_wfs_version(service_url: str, preferred_version: str = "auto"):
 
 
 def _normalize_crs(crs: str) -> str:
-    """
-    Normalize a CRS string to the short ``EPSG:<code>`` form.
+    """Normalize a CRS string to the short ``EPSG:<code>`` form, or return it as-is.
 
-    Reads every URN and URL form ``epsg_code_of_label`` reads. CRS84 becomes
-    EPSG:4326 (the short form is read lon/lat in practice, like CRS84).
-    Anything else is returned as-is.
-
-    Returns:
-        Normalized EPSG string (e.g., "EPSG:4326")
+    CRS84 becomes EPSG:4326, whose short form is read lon/lat in practice.
     """
     code = epsg_code_of_label(crs)
     if code:
@@ -435,14 +355,7 @@ def _normalize_crs(crs: str) -> str:
 
 
 def _with_server_crs(table: pa.Table, server_crs: str | None) -> pa.Table:
-    """Attach the server-declared CRS to a table's schema metadata.
-
-    Carries the CRS the server reported in its response up through the
-    fetch/concat/type-inference pipeline so wfs_to_table can trust it instead of
-    guessing from coordinates. The source is the GeoJSON ``crs`` member or, for
-    a GML body, the CRS GDAL reports on the geometry column. No-op when
-    ``server_crs`` is None.
-    """
+    """Attach the server-declared CRS to a table's schema metadata; no-op when it is None."""
     if not server_crs:
         return table
     metadata = dict(table.schema.metadata or {})
@@ -451,7 +364,7 @@ def _with_server_crs(table: pa.Table, server_crs: str | None) -> pa.Table:
 
 
 def _read_server_crs(table: pa.Table) -> str | None:
-    """Read the server-declared CRS previously attached via _with_server_crs."""
+    """Read the server-declared CRS that _with_server_crs attached."""
     metadata = table.schema.metadata or {}
     value = metadata.get(_SERVER_CRS_METADATA_KEY)
     return value.decode() if value else None
@@ -460,18 +373,7 @@ def _read_server_crs(table: pa.Table) -> str | None:
 def _estimate_crs_from_bbox(
     bbox: tuple[float, float, float, float],
 ) -> str | None:
-    """
-    Estimate CRS from coordinate ranges (rough heuristic).
-
-    This is a best-effort detection for common mismatches.
-    Returns None if unable to determine.
-
-    Args:
-        bbox: (xmin, ymin, xmax, ymax)
-
-    Returns:
-        Estimated EPSG code or None
-    """
+    """Estimate the EPSG code from coordinate ranges (rough heuristic), or None."""
     xmin, ymin, xmax, ymax = bbox
 
     # WGS84 / EPSG:4326: lon in [-180, 180], lat in [-90, 90]
@@ -499,18 +401,9 @@ def _validate_crs_coordinates(
     requested_crs: str,
     strict: bool = False,
 ) -> tuple[bool, str | None]:
-    """
-    Validate that table coordinates match the requested CRS.
+    """Return ``(is_valid, detected_crs_if_mismatch)`` for coordinates against the requested CRS.
 
-    Computes bbox from geometries and checks if coordinates are in expected range.
-
-    Args:
-        table: PyArrow table with geometry column
-        requested_crs: CRS that was requested from WFS
-        strict: If True, raise error on mismatch; if False, warn and return detected CRS
-
-    Returns:
-        Tuple of (is_valid, detected_crs_if_mismatch)
+    ``strict`` raises on a mismatch instead of warning.
     """
     if table.num_rows == 0:
         return True, None
@@ -542,13 +435,8 @@ def _validate_crs_coordinates(
             if not (2_000_000 < xmin < 7_500_000 and 1_000_000 < ymin < 5_500_000):
                 mismatch = True
         elif detected and detected != normalized_crs:
-            # The bbox heuristic can reliably distinguish coordinate *categories*
-            # (geographic degrees vs. projected meters) but NOT one projected CRS
-            # from another — e.g. EPSG:22174 (POSGAR 98 / Argentina 4) and
-            # EPSG:3857 both use large metric coordinates. Only treat this as a
-            # mismatch when the categories disagree; otherwise trust the
-            # server-honored CRS rather than relabel it on a guess, which silently
-            # corrupts downstream reprojection (issue #499).
+            # The heuristic separates degrees from projected meters, but NOT one projected CRS from
+            # another. Relabel only on a category mismatch, or later reprojection corrupts data.
             requested_geographic = is_geographic(normalized_crs)
             detected_geographic = crs_equal(detected, "EPSG:4326")
             if requested_geographic != detected_geographic:
@@ -588,14 +476,9 @@ def _reconcile_source_crs(
     strict_crs: bool,
     origin: str,
 ) -> tuple[pa.Table, str]:
-    """Reconcile a known source CRS against the requested CRS.
+    """Reconcile the CRS the data is actually in against the requested CRS.
 
-    ``source_crs`` is the CRS the data is actually in (from the server's GeoJSON
-    ``crs`` member, or — as a last resort — guessed from coordinates). When it
-    matches what we requested, the data is trusted as-is. When it genuinely
-    differs, the server ignored ``srsName``; we reproject to ``output_crs`` if
-    one was given, raise under ``strict_crs``, else label the output with the
-    real ``source_crs`` rather than silently mislabeling it (issue #499).
+    On a mismatch: reproject to ``output_crs``, raise under ``strict_crs``, else relabel.
     """
     if crs_equal(source_crs, requested_crs):
         return table, requested_crs
@@ -626,16 +509,9 @@ def _resolve_crs_for_output(
     output_crs: str | None,
     strict_crs: bool,
 ) -> tuple[pa.Table, str]:
-    """Decide the CRS to label (and optionally reproject) the fetched data to.
+    """Return ``(table, crs)`` for the output; ``table`` may have been reprojected.
 
-    Trust order:
-      1. The CRS the server declared in its response — authoritative.
-         When present we never second-guess it with coordinate heuristics.
-      2. A bbox-coordinate guess — last resort, only when the server declared
-         nothing. The guess cannot tell two projected CRSs apart, so it is used
-         conservatively (see _validate_crs_coordinates).
-
-    Returns ``(table, crs)`` where ``table`` may have been reprojected.
+    The CRS the server declared is authoritative. Guess from coordinates only when it has none.
     """
     server_crs = _read_server_crs(table)
     if server_crs:
@@ -656,10 +532,8 @@ def _resolve_crs_for_output(
     crs_valid, detected_crs = _validate_crs_coordinates(table, requested_crs, strict=strict_crs)
     if crs_valid or not detected_crs:
         return table, requested_crs
-    # A real mismatch under strict_crs already raised inside
-    # _validate_crs_coordinates, so reconciliation here is only ever reached in
-    # non-strict mode — pass strict_crs=False to keep that the single source of
-    # truth and avoid a redundant raise.
+    # Under strict_crs a real mismatch already raised in _validate_crs_coordinates, so only
+    # non-strict mode gets here.
     return _reconcile_source_crs(
         table,
         source_crs=detected_crs,
@@ -671,30 +545,9 @@ def _resolve_crs_for_output(
 
 
 def _describe_schema(wfs, typename: str) -> dict | None:
-    """
-    Fetch one layer's DescribeFeatureType schema, naming it per the WFS version.
+    """Fetch one layer's DescribeFeatureType schema, or None when the server describes nothing.
 
-    OWSLib builds the DescribeFeatureType request with the WFS 1.x parameter
-    ``typeName`` whatever the negotiated version is. WFS 2.0.0 defines
-    ``typeNames``; a server that only reads the 2.0.0 spelling ignores the
-    request's ``typeName``, describes every feature type it serves, and OWSLib
-    returns the first one's schema. Every layer of such a service then looks
-    like the first: ``sortBy`` was auto-detected as ``land_id`` for a layer
-    whose columns are ``gemarkung_id``/``flurnummer``, and the server refused
-    every page with HTTP 400 ``Illegal property name`` (owsproxy.lgl-bw.de,
-    2026-09-22, Issue #1144). GeoServer accepts both spellings, which is why
-    this went unnoticed.
-
-    For 2.x the layer is named with ``typeNames`` in the URL handed to OWSLib's
-    schema parser; OWSLib still appends its ``typeName``, which a 2.0.0 server
-    that honours both reads consistently. 1.x keeps OWSLib's own request.
-
-    Args:
-        wfs: OWSLib WebFeatureService object
-        typename: Layer typename
-
-    Returns:
-        OWSLib schema dict, or None when the server describes nothing
+    OWSLib sends only the 1.x ``typeName``; a 2.0.0 server may ignore it and describe every layer.
     """
     version = str(getattr(wfs, "version", "") or "")
     if not version.startswith("2."):
@@ -702,10 +555,8 @@ def _describe_schema(wfs, typename: str) -> dict | None:
     else:
         from owslib.feature.schema import get_schema
 
-        # OWSLib only adds service/request/version when the URL lacks them, so
-        # state them here: a URL still carrying request=GetCapabilities or a
-        # stale version would otherwise describe nothing or the wrong layer.
-        # _merge_query_params lets these override same-named params.
+        # OWSLib adds service/request/version only when the URL lacks them, so state them here to
+        # override a leftover request=GetCapabilities or a stale version.
         url = _merge_query_params(
             str(wfs.url),
             {
@@ -720,19 +571,9 @@ def _describe_schema(wfs, typename: str) -> dict | None:
 
 
 def _detect_sortable_attribute(wfs, typename: str) -> str | None:
-    """
-    Detect a sortable (non-geometry) attribute from DescribeFeatureType.
+    """Return the first non-geometry attribute from DescribeFeatureType, or None.
 
-    GeoServer requires a sortBy parameter for stable pagination on layers
-    without a primary key. This function finds the first non-geometry
-    attribute that can be used for sorting.
-
-    Args:
-        wfs: OWSLib WebFeatureService object
-        typename: Layer typename
-
-    Returns:
-        First sortable attribute name, or None if none found
+    GeoServer needs a sortBy for stable pagination on layers without a primary key.
     """
     try:
         schema = _describe_schema(wfs, typename)
@@ -758,12 +599,7 @@ def _detect_sortable_attribute(wfs, typename: str) -> str | None:
 def _lookup_parameter_ci(parameters: dict, name: str) -> list | None:
     """Read an operation parameter's allowed values, ignoring capitalization.
 
-    OWSLib keys ``operation.parameters`` by the literal ``name`` attribute in
-    the capabilities XML. The WFS 2.0 spec writes ``outputFormat``, but NextGIS
-    and deegree publish ``OutputFormat``, so a case-sensitive lookup reported
-    *no* advertised formats for those servers — after which gpio fell back to
-    demanding GeoJSON from a GML-only service.
-    See https://github.com/geoparquet/geoparquet-io/issues/818
+    The spec writes ``outputFormat``, but NextGIS and deegree publish ``OutputFormat``.
     """
     if not parameters:
         return None
@@ -777,17 +613,7 @@ def _lookup_parameter_ci(parameters: dict, name: str) -> list | None:
 
 
 def get_layer_info(service_url: str, typename: str, version: str = "1.1.0") -> WFSLayerInfo:
-    """
-    Get metadata for a specific WFS layer.
-
-    Args:
-        service_url: WFS service URL
-        typename: Layer typename (with or without namespace prefix)
-        version: WFS version
-
-    Returns:
-        WFSLayerInfo dataclass with layer metadata
-    """
+    """Get metadata for one WFS layer; ``typename`` may omit the namespace prefix."""
     wfs = get_wfs_capabilities(service_url, version)
 
     # Find the layer (handle namespace variations)
@@ -853,7 +679,7 @@ def get_layer_info(service_url: str, typename: str, version: str = "1.1.0") -> W
         except Exception:
             pass
 
-    # Detect sortable attribute for stable pagination (Issue #488)
+    # Detect sortable attribute for stable pagination
     sortable_attribute = _detect_sortable_attribute(wfs, matched_typename)
 
     return WFSLayerInfo(
@@ -868,16 +694,7 @@ def get_layer_info(service_url: str, typename: str, version: str = "1.1.0") -> W
 
 
 def list_available_layers(service_url: str, version: str = "1.1.0") -> list[dict]:
-    """
-    List available layers in a WFS service.
-
-    Args:
-        service_url: WFS service URL
-        version: WFS version
-
-    Returns:
-        List of dicts with layer info (name, typename, title, abstract, bbox)
-    """
+    """List available layers as dicts of name, typename, title, abstract and bbox."""
     wfs = get_wfs_capabilities(service_url, version)
 
     layers = []
@@ -898,13 +715,7 @@ def list_available_layers(service_url: str, version: str = "1.1.0") -> list[dict
 
 
 def _normalize_output_format(fmt: str) -> str:
-    """Fold an outputFormat string to a comparable form.
-
-    Servers differ only cosmetically: ``application/gml+xml;version=3.2`` and
-    ``application/gml+xml; version=3.2`` are the same format, and case is not
-    significant in a media type. Lowercasing and dropping all whitespace makes
-    those variants compare equal.
-    """
+    """Fold an outputFormat string to a comparable form: lowercase, without whitespace."""
     return re.sub(r"\s+", "", fmt).lower()
 
 
@@ -913,15 +724,7 @@ def _first_matching_format(
 ) -> str | None:
     """Return the caller's spelling of the most preferred format on offer.
 
-    Two passes: exact (normalized) equality first, so a server advertising both
-    ``gml3`` and ``gml32`` still gets the preference order below honored, then a
-    parameter match so an unlisted version suffix (``…;version=3.2.1``) still
-    resolves to its family instead of being missed.
-
-    The second pass is deliberately not a plain prefix test: that would read
-    ``application/json-seq`` (JSON *text sequences*, which are not a
-    FeatureCollection) as ``application/json``, and ``gml3-something`` as
-    ``gml3``. Only a media-type parameter -- the part after ``;`` -- may differ.
+    Only a parameter after ``;`` may differ: ``application/json-seq`` is not ``application/json``.
     """
     for want in preferred:
         want_norm = _normalize_output_format(want)
@@ -944,48 +747,15 @@ _CONTROL_CHARACTERS: Final = re.compile(r"[\x00-\x1f\x7f]")
 def _sanitize_output_format(fmt: str) -> str:
     """Drop control characters from a format string the server advertised.
 
-    A capabilities document is server-controlled text, and a value such as
-    ``application/json;\\r\\nX-Evil: 1`` matches ``application/json`` on the
-    normalized comparison (which drops whitespace) while being returned in the
-    server's own spelling. Echoed back unchanged it is not an injection -- h11
-    rejects an illegal header value before it reaches the socket -- but the user
-    pays three retries to reach an opaque "Illegal header value" (issue #838).
-
-    Sanitizing here, at the single point where a negotiated format is produced,
-    rather than inside ``_accept_header_for``, is deliberate: the same value is
-    also sent back as the ``outputFormat=`` query parameter, where urlencode
-    would percent-encode the control bytes into the URL instead of rejecting
-    them.
+    The value goes back in both the Accept header and the ``outputFormat=`` query parameter.
     """
     return _CONTROL_CHARACTERS.sub("", fmt)
 
 
 def _detect_best_output_format(available_formats: list[str]) -> str | None:
-    """
-    Detect the best output format from available formats.
+    """Pick the best advertised format gpio can read (GeoJSON first, then GML), or None.
 
-    Prefers GeoJSON for faster parsing, falls back to GML.
-
-    The two ways of not finding a match are answered differently, because they
-    say different things (issue #818):
-
-    * The server advertised formats and none is one gpio can read. Returning
-      ``None`` omits ``outputFormat`` from the request so the server answers in
-      its own default. Naming a format the server has just said it does not
-      support is how gpio used to demand GeoJSON from a GML-only service, and
-      picking the first advertised one instead is no better — on GeoServer that
-      can be ``SHAPE-ZIP``.
-    * The server advertised nothing at all, so there is nothing to honor. gpio
-      keeps asking for ``application/json``, which is what it has always sent
-      and what every GeoJSON-capable service answers. A server that ignores the
-      parameter and replies with GML is now parsed on the response content type
-      rather than rejected, so this costs nothing when the guess is wrong.
-
-    Args:
-        available_formats: List of format strings from capabilities
-
-    Returns:
-        Best format string to request, or None to let the server decide
+    None omits ``outputFormat``: never request one the server lacks. No list at all means JSON.
     """
     if not available_formats:
         return DEFAULT_OUTPUT_FORMAT
@@ -1000,21 +770,7 @@ def _detect_best_output_format(available_formats: list[str]) -> str | None:
 
 
 def _negotiate_crs(layer_info: WFSLayerInfo, output_crs: str | None = None) -> str:
-    """
-    Negotiate the best CRS to request from the WFS server.
-
-    Strategy:
-    1. If output_crs specified and supported -> use it
-    2. Try EPSG:4326 variants (most universal)
-    3. Fall back to server default
-
-    Args:
-        layer_info: Layer metadata with CRS list
-        output_crs: User-requested output CRS
-
-    Returns:
-        CRS string to use in requests
-    """
+    """Pick the CRS to request: a supported ``output_crs``, then EPSG:4326, then the default."""
     crs_list = layer_info.crs_list
 
     # If user specified CRS, check if supported
@@ -1048,19 +804,7 @@ def _determine_bbox_strategy(
     bbox_mode: str,
     layer_info: WFSLayerInfo,
 ) -> bool:
-    """
-    Determine whether to use server-side bbox filtering.
-
-    Unlike BigQuery, WFS doesn't easily expose row counts, so auto mode
-    defaults to server-side filtering (conservative for remote services).
-
-    Args:
-        bbox_mode: "auto", "server", or "local"
-        layer_info: Layer metadata (reserved for future use)
-
-    Returns:
-        True if server-side filtering should be used
-    """
+    """Whether to filter the bbox server-side; "auto" does, as WFS rarely exposes row counts."""
     # layer_info reserved for future use (e.g., checking server capabilities)
     _ = layer_info
 
@@ -1101,13 +845,9 @@ _EAST_FIRST_AXIS_NAMES: Final = ("easting", "westing", "longitude")
 
 
 def _first_axis_is_north(axis_info) -> bool:
-    """The authority lists northing or latitude first.
+    """The authority lists northing or latitude first; the axis name decides.
 
-    The axis name decides. The direction alone is not enough, because a polar
-    stereographic CRS (EPSG:3031, 3413, 3995, 5041) lists easting first while
-    both its axes point north or south. Without a known name, the first axis
-    counts as northing only when it points north or south and the second axis
-    points east or west.
+    Direction alone is not enough: both axes of a polar stereographic CRS point north or south.
     """
     name = axis_info[0].name.lower()
     if any(word in name for word in _NORTH_FIRST_AXIS_NAMES):
@@ -1136,10 +876,9 @@ def _bbox_axes(crs: str) -> _BboxAxes | None:
 
 
 def _x_axis_word(axis_info, north_first: bool) -> str:
-    """The axis gpio holds first in x,y, by its name, then its direction.
+    """The axis gpio holds first in x,y (east or west), by its name, then its direction.
 
-    gpio holds the east or west axis first, so for a north-first CRS that is
-    the authority's second axis. Krovak (EPSG:5513) holds westing first.
+    For a north-first CRS that is the second axis. Krovak (EPSG:5513) holds westing first.
     """
     axis = axis_info[1] if north_first and len(axis_info) > 1 else axis_info[0]
     name = axis.name.lower()
@@ -1154,48 +893,9 @@ def _build_bbox_param(
     version: str = "1.1.0",
     axis_order: str = "auto",
 ) -> str:
-    """
-    Build the WFS bbox parameter string.
+    """Build the WFS bbox parameter from an x,y-order ``bbox`` in the request CRS.
 
-    ``bbox`` is in the request CRS (``crs``, the srsName gpio asks for), in
-    x,y order, so lon,lat for a geographic CRS. The label and the order the
-    numbers go out in are chosen from the CRS itself (pyproj), so that every
-    server reads them the same way:
-
-    - WFS 1.0.0 has no label and is always read x,y, so x,y is sent as is.
-    - WFS 1.1.0 and 2.0.0 read a URN in the authority's axis order. The short
-      ``EPSG:<code>`` form is ambiguous for a CRS the authority lists
-      northing or latitude first. GeoServer, deegree and QGIS Server read it
-      x,y, MapServer in the authority order (seen live on demo.mapserver.org,
-      PDOK, wfs.nrw.de, USGS mrdata, geo.weather.gc.ca and geo.so.ch). The
-      first axis name decides what is first (see ``_first_axis_is_north``),
-      so a polar stereographic CRS such as EPSG:3031 is east-first. So:
-
-      - an east-first CRS (most projected CRSs) goes x,y with the short label,
-        which both readings agree on. Labelling every bbox EPSG:4326 made
-        servers drop the filter on any other layer (#640).
-      - WGS84 lon/lat (EPSG:4326, CRS84, ``CRS:84``) goes x,y labelled
-        ``urn:ogc:def:crs:OGC:1.3:CRS84``, lon,lat by definition.
-      - any other north-first CRS (EPSG:4258, EPSG:4269, EPSG:3006) has no x,y
-        twin, so it goes in the authority order with the
-        ``urn:ogc:def:crs:EPSG::<code>`` label.
-
-    ``axis_order="latlon"`` sends a north-first CRS in the authority order with
-    the URN even when CRS84 would do. ArcGIS WFS reads every 4326 bbox lat,lon
-    whatever the label says (seen live on sampleserver6). ``axis_order="xy"``
-    sends every bbox x,y, with the CRS84 label for WGS84 lon/lat and the short
-    ``EPSG:<code>`` label for any other CRS, for a server that reads that
-    label x,y but mishandles the URN. "auto" picks the form above. A CRS
-    pyproj cannot read goes x,y with its own label.
-
-    Args:
-        bbox: Bounding box tuple (xmin, ymin, xmax, ymax) in the request CRS
-        crs: Request CRS (the srsName sent with the request)
-        version: WFS version
-        axis_order: "auto", "xy" or "latlon", see above
-
-    Returns:
-        Bbox parameter string
+    Servers disagree on short ``EPSG:<code>`` labels for north-first CRSs, so those get a URN.
     """
     xmin, ymin, xmax, ymax = bbox
     xy = f"{xmin},{ymin},{xmax},{ymax}"
@@ -1203,6 +903,7 @@ def _build_bbox_param(
         return xy
     axes = _bbox_axes(crs)
     code = epsg_code_of_label(crs)
+    # "latlon" is for ArcGIS, which reads every EPSG:4326 bbox as lat,lon whatever its label.
     swap = axis_order == "latlon" or (axis_order == "auto" and not (axes and axes.wgs84_lon_lat))
     if axes and axes.north_first and code and swap:
         return f"{ymin},{xmin},{ymax},{xmax},{_EPSG_URN_PREFIX}{code}"
@@ -1212,11 +913,7 @@ def _build_bbox_param(
 
 
 def _warn_if_axis_order_ignored(version: str, axis_order: str) -> None:
-    """Warn that ``--axis-order latlon`` does nothing on WFS 1.0.0.
-
-    WFS 1.0.0 is always read x,y and its bbox has no label to say otherwise,
-    so gpio sends the bbox x,y there.
-    """
+    """Warn that ``--axis-order latlon`` does nothing on WFS 1.0.0, which is always read x,y."""
     if version == "1.0.0" and axis_order == "latlon":
         warn(
             "--axis-order latlon is ignored on WFS 1.0.0, which always reads the "
@@ -1237,9 +934,7 @@ def _bbox_looks_lon_lat_on_projected(
 ) -> bool:
     """The bbox looks like lon/lat degrees but the request CRS is projected.
 
-    The numbers must fit lon -180..180 and lat -90..90. With a layer extent
-    known, a box that overlaps the extent in the CRS but not the extent in
-    lon/lat is real small coordinates (EPSG:3857 metres near 0,0), not degrees.
+    A box that overlaps the layer extent only in the CRS is real small coordinates, not degrees.
     """
     if is_geographic(crs) or not crs_equal(_estimate_crs_from_bbox(bbox), "EPSG:4326"):
         return False
@@ -1255,11 +950,6 @@ def _warn_if_bbox_looks_lon_lat(
     layer_bbox: tuple[float, float, float, float] | None = None,
 ) -> bool:
     """Warn when a bbox for a projected request CRS looks like lon/lat degrees.
-
-    ``--bbox`` is read in the request CRS. Degrees on a projected layer select
-    a tiny area near the CRS origin, so the result is almost always empty.
-    The warning names the CRS, shows the layer extent and prints the box
-    reprojected into the CRS, ready to copy. gpio does not apply it.
 
     Returns True when it warned, so the caller does not print the hint again.
     """
@@ -1280,8 +970,7 @@ def _warn_no_features_in_bbox(
 ) -> None:
     """Warn that a bbox matched nothing, and say which CRS it was read in.
 
-    ``hint_shown`` is True when the lon/lat warning already gave the extent
-    and the hint in this run, so they are not printed a second time.
+    ``hint_shown`` is True when the lon/lat warning already gave the extent and the hint.
     """
     lines = [
         f"No features found in bbox for layer '{typename}'. Writing empty file.",
@@ -1385,18 +1074,7 @@ def _format_bbox(bbox: tuple[float, float, float, float], outward: bool = False)
 
 
 def _validate_identifier(name: str) -> str:
-    """
-    Validate and sanitize a SQL identifier (column name).
-
-    Args:
-        name: Column name to validate
-
-    Returns:
-        Validated column name
-
-    Raises:
-        WFSError: If the name contains invalid characters
-    """
+    """Return a column name unchanged, or raise WFSError if it has invalid characters."""
     # Only allow alphanumeric, underscore, and standard identifier characters
     if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", name):
         # Check for dangerous patterns
@@ -1412,44 +1090,26 @@ def _build_local_bbox_filter(
     bbox: tuple[float, float, float, float],
     geometry_column: str,
 ) -> str:
-    """
-    Build DuckDB SQL filter for local bbox filtering.
+    """Build the DuckDB ST_Intersects condition for local bbox filtering.
 
-    Args:
-        bbox: Bounding box tuple (xmin, ymin, xmax, ymax)
-        geometry_column: Name of geometry column
-
-    Returns:
-        DuckDB ST_Intersects SQL condition
-
-    Raises:
-        WFSError: If geometry column name is invalid
+    Raises WFSError if the geometry column name is invalid.
     """
     # Validate column name to prevent SQL injection
     safe_column = _validate_identifier(geometry_column)
 
     xmin, ymin, xmax, ymax = bbox
     wkt = f"POLYGON(({xmin} {ymin}, {xmax} {ymin}, {xmax} {ymax}, {xmin} {ymax}, {xmin} {ymin}))"
-    # Fetched features carry geometry as WKB (BLOB), so decode it before the
-    # spatial predicate — ST_Intersects has no BLOB overload.
-    # _validate_identifier already rejects `"`, so quote_identifier is a no-op
-    # for every name that reaches here -- it is used anyway so the quoting rule
-    # is enforced at the interpolation site rather than by a distant allowlist
-    # that a later edit could loosen (#936).
+    # Geometry is WKB (BLOB) here and ST_Intersects has no BLOB overload, so decode it. Quote
+    # even a validated name, so safety does not rest on a distant allowlist.
     return f"ST_Intersects({geom_from_wkb_sql(quote_identifier(safe_column))}, ST_GeomFromText('{wkt}'))"
 
 
 def _reproject_bbox_for_local_filter(
     bbox: tuple[float, float, float, float], source_crs: str, target_crs: str
 ) -> tuple[float, float, float, float]:
-    """Reproject a filter bbox from ``source_crs`` into ``target_crs``.
+    """Reproject a filter bbox into the CRS the geometries are in, or valid rows are dropped.
 
-    The local bbox filter compares fetched geometries against this bbox. The
-    bbox is expressed in the requested CRS, but when the server honors a
-    different CRS the geometries are in *that* CRS — comparing the two as-is
-    drops valid rows (issue #499). Aligning the bbox to the geometries' CRS
-    avoids reprojecting the whole geometry column just to filter. On failure we
-    fall back to the original bbox rather than crash the extraction.
+    On failure it returns the original bbox instead of raising.
     """
     try:
         from pyproj import Transformer
@@ -1473,28 +1133,9 @@ def _get_feature_count(
     axis_order: str = "auto",
     warn_on_failure: bool = True,
 ) -> int | None:
-    """
-    Try to get feature count using resultType=hits.
+    """Get the feature count via resultType=hits, or None if unreported or the probe failed.
 
-    This is a WFS 1.1.0+ feature that returns count without fetching data.
-
-    Args:
-        service_url: WFS service URL
-        typename: Layer typename
-        version: WFS version
-        bbox: Optional bounding box filter (xmin, ymin, xmax, ymax)
-        crs: CRS for bbox parameter
-        axis_order: Bbox axis order ("auto", "xy", "latlon")
-        warn_on_failure: Log a warning when the probe fails. Pass False for
-            speculative probes that have a fallback by construction (see the
-            2.0.0-then-negotiated-version probe in ``wfs_to_table``), where a
-            failure is an expected answer rather than a loss of capability.
-
-    Returns:
-        Feature count, or None if the server does not report one *or* the probe
-        failed. A failed probe is logged as a warning (unless suppressed via
-        ``warn_on_failure``) so the resulting loss of auto-tiling / pagination
-        is visible in the logs.
+    None disables auto-tiling and pagination, so use ``warn_on_failure=False`` only with a fallback.
     """
     if version == "1.0.0":
         return None  # resultType=hits not supported in WFS 1.0.0
@@ -1516,11 +1157,8 @@ def _get_feature_count(
         params["srsName"] = crs
         params["bbox"] = _build_bbox_param(bbox, crs, version, axis_order)
 
-    # Merge the WFS params into the URL instead of passing params= to the
-    # HTTP layer: httpx *replaces* a URL's existing query when params= is
-    # given, which would drop e.g. an apikey the service URL carries — the
-    # probe then 403s, the failure degrades to count=None, and pagination /
-    # auto-tiling silently disengage (issues #828, #678).
+    # Merge into the URL, never pass params=: httpx *replaces* the URL's existing query, which
+    # would drop an apikey and silently disable pagination and auto-tiling.
     url = _merge_query_params(clean_url, params)
 
     try:
@@ -1531,11 +1169,8 @@ def _get_feature_count(
             make_request_with_retry("GET", url, parse_json=False, credentials=WFS_CREDENTIALS_HINT),
         )
     except (WFSError, RemoteAccessError, httpx.HTTPError, OSError) as e:
-        # Expected failure modes: the service is down, unreachable, rejecting us,
-        # or timing out. Degrade to "count unknown" rather than aborting the
-        # extraction, but say so — a silent None disables auto-tiling and
-        # pagination, which is how servers return silently truncated results
-        # (issue #678). Programming errors are not caught: they must surface.
+        # Expected transport failures degrade to "count unknown", but say so: that disables
+        # auto-tiling and pagination, which can truncate results. Programming errors must surface.
         detail = f"{type(e).__name__}: {e}"
         if not warn_on_failure:
             debug(
@@ -1567,18 +1202,9 @@ def _get_feature_count(
 
 
 def _infer_column_types(table: pa.Table) -> pa.Table:
-    """
-    Infer and cast string columns to appropriate types.
+    """Cast string columns to int64, float64 or bool where that is safe.
 
-    WFS servers often serialize all values as quoted strings in JSON,
-    causing DuckDB to infer them as VARCHAR. This function detects
-    columns that can be safely cast to int64, float64, or bool.
-
-    Args:
-        table: PyArrow table with potentially mis-typed string columns
-
-    Returns:
-        Table with string columns cast to inferred types
+    WFS servers often serialize every value as a quoted JSON string.
     """
     if table.num_rows == 0:
         return table
@@ -1680,22 +1306,9 @@ def _infer_column_types(table: pa.Table) -> pa.Table:
 def _probe_properties_type(
     con: duckdb.DuckDBPyConnection, response_path: str, max_object_size: int
 ) -> tuple[str, bool]:
-    """
-    Probe the type of feature.properties to determine if unnest() will work.
+    """Return ``(props_type, can_unnest_props)`` for feature.properties; ``response_path`` is RAW.
 
-    Empty properties ({}) become MAP(VARCHAR, JSON), null properties become JSON,
-    missing properties key raises an error - none can be unnested.
-    Only STRUCT types support unnest().
-
-    Args:
-        con: DuckDB connection with spatial extension loaded
-        response_path: RAW path to the GeoJSON file; escaped here by ``sql_path``
-        max_object_size: Maximum JSON object size for read_json_auto
-
-    Returns:
-        Tuple of (props_type string, can_unnest_props bool)
-
-    See: https://github.com/geoparquet/geoparquet-io/issues/441
+    Only STRUCT can be unnested: ``{}`` reads as MAP, null as JSON, and a missing key raises.
     """
     try:
         # The bound type, from DESCRIBE: no feature is read, so a response with
@@ -1712,9 +1325,8 @@ def _probe_properties_type(
         """,
         )
     except duckdb.BinderException as e:
-        # Missing 'properties' key in feature struct (malformed GeoJSON per RFC 7946)
-        # DuckDB: `Could not find key "properties" in struct` -- the exact phrase,
-        # not any binder error whose SQL excerpt happens to quote `.properties`.
+        # Missing 'properties' key (malformed per RFC 7946). Match DuckDB's exact phrase, not any
+        # binder error whose SQL excerpt happens to quote `.properties`.
         if 'Could not find key "properties" in struct' in str(e):
             props_type = "MISSING"
         else:
@@ -1727,17 +1339,9 @@ def _probe_properties_type(
 def _build_wfs_feature_query(
     response_path: str, extract_fid: bool, can_unnest_props: bool, max_object_size: int
 ) -> str:
-    """
-    Build SQL query to extract WFS features from GeoJSON.
+    """Build the SQL that extracts features from the GeoJSON at ``response_path`` (RAW).
 
-    Args:
-        response_path: RAW path to the GeoJSON file; escaped here by ``sql_path``
-        extract_fid: If True, include feature.id as _wfs_fid column
-        can_unnest_props: If True, unnest properties into columns; otherwise geometry-only
-        max_object_size: Maximum JSON object size for read_json_auto
-
-    Returns:
-        SQL query string
+    Without ``can_unnest_props`` the query returns geometry only.
     """
     fid_col = "feature.id AS _wfs_fid," if extract_fid else ""
     fid_select = "_wfs_fid," if extract_fid else ""
@@ -1776,24 +1380,9 @@ def _build_wfs_feature_query(
 def _read_count_and_server_crs(
     con: duckdb.DuckDBPyConnection, response_path: str
 ) -> tuple[int, str | None]:
-    """Read the feature count and the server-declared CRS in a single pass.
+    """Read the feature count and the server-declared CRS (None if absent) in a single pass.
 
-    A WFS GeoJSON response is one FeatureCollection object, so we read it once
-    as raw text and pull out both things we need before parsing features:
-
-    * the ``features`` array length — DuckDB can't UNNEST an empty array, so we
-      must branch on the count;
-    * the optional top-level ``crs`` member. WFS servers (e.g. GeoServer) echo
-      the CRS they actually honored there, e.g. ``{"crs": {"properties":
-      {"name": "urn:ogc:def:crs:EPSG::22174"}}}``. This is authoritative — when
-      present we never have to guess the CRS from coordinate ranges.
-
-    ``json_extract_string`` returns NULL (rather than raising) when the ``crs``
-    member is absent (RFC 7946 GeoJSON has none) or has an unexpected shape, so
-    we transparently fall back to the coordinate heuristic. Reading once here
-    replaces a separate count query and a separate CRS query with one scan.
-
-    See https://github.com/geoparquet/geoparquet-io/issues/499
+    DuckDB cannot UNNEST an empty array, so callers must branch on the count.
     """
     row = fetch_one(
         con.execute(f"""
@@ -1810,30 +1399,22 @@ def _read_count_and_server_crs(
     return feature_count, server_crs
 
 
-# Content types that carry a GML FeatureCollection. WFS 1.x servers -- and
-# NextGIS at every version -- answer GetFeature with GML under one of these,
-# regardless of the outputFormat that was requested, so the *response* type is
-# what decides how gpio parses. An ows:ExceptionReport arrives under the same
-# types, which is why the GML parse falls back to the error-page message rather
-# than the content type deciding on its own.
+# Content types that may carry GML, whatever outputFormat was requested. An
+# ows:ExceptionReport uses the same types, so the GML parser must tell them apart.
 _GML_CONTENT_TYPE_MARKERS: Final[tuple[str, ...]] = ("gml", "xml")
 
 # Content types that are never a feature response: HTML and plain-text error
 # pages returned with 200 OK.
 _ERROR_PAGE_CONTENT_TYPE_MARKERS: Final[tuple[str, ...]] = ("html", "text/plain")
 
-# GDAL reports a GML layer's CRS in the DuckDB column type, e.g.
-# GEOMETRY('EPSG:4326') (read by duckdb_utils.parse_duckdb_geo_type). That is
-# the server's own statement of the CRS it returned, so it plays the same role
-# the GeoJSON `crs` member does.
+# GDAL reports a GML layer's CRS in the DuckDB column type, e.g. GEOMETRY('EPSG:4326').
+# That is the server's own statement, like the GeoJSON `crs` member.
 
 
 def _classify_wfs_content_type(content_type: str) -> str:
-    """Decide how to parse a WFS response body from its Content-Type.
+    """Classify a WFS response as ``"json"``, ``"gml"`` or ``"error"`` from its Content-Type.
 
-    Returns ``"json"``, ``"gml"``, or ``"error"``. An empty or unrecognized
-    content type is treated as JSON, preserving the previous behavior for
-    servers that send ``application/octet-stream`` for GeoJSON.
+    Unrecognized types count as JSON: some servers send GeoJSON as ``application/octet-stream``.
     """
     if not content_type:
         return "json"
@@ -1849,9 +1430,7 @@ def _classify_wfs_content_type(content_type: str) -> str:
 def _error_page_error(content_type: str, preview: str) -> WFSError:
     """Build the "server returned an error page" failure with a body preview.
 
-    The wording is format-neutral because this is raised from the GML path too,
-    where gpio deliberately requested GML: naming JSON there told the user the
-    server had failed to send a format gpio never asked for (issue #838).
+    Keep the wording format-neutral: the GML path raises it too.
     """
     return WFSError(
         f"Expected a feature collection (GeoJSON or GML) but got {content_type}. "
@@ -1890,9 +1469,7 @@ _DTD_MARKERS: Final = (b"<!doctype", b"<!entity")
 def _declares_a_dtd(body: bytes) -> bool:
     """True when ``body`` declares a doctype or an entity, in any casing.
 
-    The scan is over ASCII bytes, so it only holds for ASCII-compatible
-    encodings -- which is why ``_xml_body_must_be_refused`` rejects UTF-16 and
-    UTF-32 bodies before relying on it.
+    Holds only for ASCII-compatible encodings, so reject UTF-16 and UTF-32 bodies separately.
     """
     lowered = body.lower()
     return any(marker in lowered for marker in _DTD_MARKERS)
@@ -1902,27 +1479,15 @@ def _declares_a_dtd(body: bytes) -> bool:
 # is also caught by the prolog NUL scan; it is listed for completeness).
 _UTF16_UTF32_BOMS: Final = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")
 
-# How far into the body to look for NUL bytes. The XML prolog and root-element
-# open tag of any real response fall well inside this window, and in a UTF-16
-# or UTF-32 body every ASCII character in that window carries NUL padding.
+# How far to look for NUL bytes, which pad every ASCII character of a UTF-16 or UTF-32
+# body. The prolog and root open tag of a real response fit well inside.
 _XML_PROLOG_SNIFF_BYTES: Final = 256
 
 
 def _xml_body_must_be_refused(body: bytes) -> bool:
-    """True when an XML body may not be parsed -- or handed to GDAL -- at all.
+    """True when an XML body may not be parsed, or handed to GDAL, at all.
 
-    Two shapes are refused, neither of which a legitimate WFS GetFeature
-    response can have:
-
-    - **A DTD** (``<!DOCTYPE``/``<!ENTITY`` in any casing). Every
-      entity-expansion attack (billion laughs, quadratic blowup) needs one --
-      a couple of kilobytes of nested ``<!ENTITY>`` definitions expand to
-      gigabytes on an expat built without amplification protection -- and GML
-      uses XML Schema, never a DTD (issue #840).
-    - **A UTF-16/UTF-32 body**: a byte-order mark, or NUL bytes in the prolog
-      region. expat auto-detects those encodings, so a UTF-16 payload carries
-      no ASCII ``<!doctype`` bytes for the marker scan to find yet still gets
-      its entities expanded; real servers send UTF-8/ASCII XML.
+    Refuses a DTD (entity-expansion attacks need one) and UTF-16/32, which hides one from the scan.
     """
     if body.startswith(_UTF16_UTF32_BOMS) or b"\x00" in body[:_XML_PROLOG_SNIFF_BYTES]:
         return True
@@ -1932,26 +1497,13 @@ def _xml_body_must_be_refused(body: bytes) -> bool:
 def _is_empty_gml_collection(body: bytes) -> bool:
     """True when ``body`` is a GML FeatureCollection holding zero features.
 
-    A zero-feature collection is a legitimate WFS answer (an empty bbox), but
-    GDAL cannot open one -- and on Linux builds ``ST_Read`` *segfaults* on it
-    rather than raising -- so the body must be recognized as empty before GDAL
-    ever sees it. Anything that is not XML, not a FeatureCollection, or has any
-    feature-bearing child goes to GDAL, keeping the error-page WFSError for
-    genuinely broken bodies.
-
-    A body ``_xml_body_must_be_refused`` rejects (a DTD, or a UTF-16/UTF-32
-    encoding that would smuggle one past the ASCII scan) never reaches the
-    parse below. ``_parse_gml_response`` refuses such bodies with a WFSError
-    before this sniff is consulted; the check is repeated here so the parse
-    stays safe for any caller.
+    Must run before GDAL sees the body: on Linux builds ``ST_Read`` *segfaults* on an empty one.
     """
     if len(body) > _EMPTY_GML_SNIFF_MAX_BYTES or _xml_body_must_be_refused(body):
         return False
     try:
-        # The body reaching this line declares no DTD and is ASCII-compatible
-        # (both checked above), so no entity expansion is possible; stdlib ET
-        # never resolves external entities regardless; the body is capped at
-        # 1MB; and the parse only gates an empty-collection check.
+        # Safe with stdlib ET: the checks above ruled out a DTD and non-ASCII-compatible encodings,
+        # ET never resolves external entities, and the body is capped at 1MB.
         root = ET.fromstring(body)  # nosec B314
     except ET.ParseError:
         return False
@@ -1970,18 +1522,9 @@ def _is_empty_gml_collection(body: bytes) -> bool:
 def _gml_geometry_column(
     con: duckdb.DuckDBPyConnection, tmp_path: str, content_type: str
 ) -> tuple[str, list[str], str | None] | None:
-    """Describe a GML file and return (geometry column, other columns, CRS).
+    """Return (geometry column, other columns, CRS) of a GML file, or None if it has no layers.
 
-    ``ST_Read`` raises ``IOException`` when GDAL cannot open the body at all,
-    which is exactly what an ``ows:ExceptionReport`` looks like. That case is
-    reported with the same "error page" message (and body preview) the JSON path
-    has always used, so a genuinely broken response still reads the same way.
-
-    A zero-feature FeatureCollection also fails to open -- GDAL finds no layer
-    to build -- but with its own "contains no layers" message, returned as
-    ``None`` for the caller to turn into an empty table. That is only a
-    fallback: ``_is_empty_gml_collection`` recognizes empty bodies before GDAL
-    is invoked at all, because Linux builds segfault here instead of raising.
+    A body GDAL cannot open, such as an ``ows:ExceptionReport``, raises the error-page WFSError.
     """
     try:
         described = describe_query(con, f"SELECT * FROM ST_Read({sql_path(tmp_path)})")
@@ -2012,24 +1555,16 @@ def _parse_gml_response(
 ) -> pa.Table:
     """Parse a GML FeatureCollection into the same shape the GeoJSON path returns.
 
-    Geometry lands in a WKB column named ``geometry`` and every server attribute
-    is kept, so everything downstream (repair, CRS validation, type inference,
-    tile deduplication) works unchanged.
+    Geometry lands in a WKB column named ``geometry``, and every server attribute is kept.
     """
-    # A DTD or a UTF-16/UTF-32 body is refused outright: no legitimate WFS
-    # GetFeature response has either shape (GML uses XML Schema; servers send
-    # UTF-8), and falling through to GDAL is not a safe default -- a DOCTYPE'd
-    # *empty* FeatureCollection is a zero-layer GML dataset, exactly the shape
-    # Linux ST_Read segfaults on instead of raising.
+    # No legitimate response has a DTD or is UTF-16/32. Do not fall through to GDAL: Linux
+    # ST_Read segfaults on an empty FeatureCollection that has a DOCTYPE.
     body = Path(tmp_path).read_bytes()
     if _xml_body_must_be_refused(body):
         raise _error_page_error(content_type, _read_body_preview(tmp_path))
 
-    # Zero-feature collection: same shape the JSON path returns for an empty
-    # ``features`` array (geometry-only, no _wfs_fid), so pagination and tiled
-    # fetches see an empty page, not a failure. Decided from the bytes, before
-    # ST_Read -- Linux GDAL segfaults on a zero-layer GML dataset. The
-    # ``described is None`` branch is the fallback for platforms that raise.
+    # Decide from the bytes, before ST_Read: Linux GDAL segfaults on a zero-layer dataset.
+    # Return geometry only, like the JSON path, so pagination sees an empty page.
     if _is_empty_gml_collection(body):
         debug("Empty GML response, returning empty table")
         return pa.table({BUILT_GEOMETRY_COLUMN: pa.array([], type=pa.binary())})
@@ -2049,10 +1584,8 @@ def _parse_gml_response(
     select_parts = [
         f"{as_wkb_sql(quote_identifier(geometry_column))} AS {quote_identifier(BUILT_GEOMETRY_COLUMN)}"
     ]
-    # gml:id is the GML equivalent of a GeoJSON feature id, used to deduplicate
-    # features that straddle two spatial tiles. GDAL synthesizes gml_id = ''
-    # (not NULL) for features with no gml:id; NULLIF sends those to the
-    # geometry-bytes dedup fallback instead of collapsing them onto one key.
+    # gml:id deduplicates features that straddle two tiles. GDAL writes '' (not NULL) when it is
+    # missing; NULLIF sends those to the geometry-bytes fallback, not onto one key.
     if extract_fid and "gml_id" in other_columns:
         select_parts.append("NULLIF(gml_id, '') AS _wfs_fid")
         excluded.append("gml_id")
@@ -2067,13 +1600,7 @@ def _parse_gml_response(
 def _accept_header_for(output_format: str | None) -> str:
     """Choose the Accept header for a requested outputFormat.
 
-    WFS outputFormat values are not always media types (``GML2``, ``gml32``), so
-    only a value that looks like one is echoed into Accept; anything else asks
-    for whatever the server sends rather than risking a 406.
-
-    ``None`` means the caller decided not to name an ``outputFormat`` at all, so
-    Accept must not name one either — asking for JSON there would contradict the
-    request and could earn a 406 from a server that cannot produce it.
+    Values like ``GML2`` are not media types, and None must not name one: both risk a 406.
     """
     if not output_format:
         return "*/*"
@@ -2094,14 +1621,13 @@ class _WfsDownload:
 def _download_wfs_page(url: str, accept: str, tmp_dir: str) -> _WfsDownload:
     """One attempt at streaming a GetFeature response into ``tmp_dir``.
 
-    Raises ``httpx`` errors for ``run_with_retry`` to classify and ``WFSError``
-    for answers that retrying cannot change.
+    ``httpx`` errors go to ``run_with_retry``; ``WFSError`` means retrying cannot help.
     """
     total_bytes = 0
     client = get_shared_http_client(timeout=_PAGE_TIMEOUT)
 
-    # Per-request timeout: the shared client was usually built by the
-    # 60s feature-count probe, and keeps that timeout (#1184).
+    # Per-request timeout: the shared client was usually built by the 60s feature-count
+    # probe, and keeps that timeout.
     with client.stream(
         "GET",
         url,
@@ -2120,10 +1646,8 @@ def _download_wfs_page(url: str, accept: str, tmp_dir: str) -> _WfsDownload:
             )
         response.raise_for_status()
 
-        # Dispatch on the content-type the server actually sent. HTML and
-        # text/plain are never feature responses (error pages returned
-        # with 200 OK); XML/GML may be either a FeatureCollection or an
-        # ows:ExceptionReport, which the GML parser tells apart.
+        # HTML and text/plain are error pages sent with 200 OK. XML/GML may be a collection or
+        # an ows:ExceptionReport, which the GML parser tells apart.
         content_type = response.headers.get("content-type", "").lower()
         body_kind = _classify_wfs_content_type(content_type)
         if body_kind == "error":
@@ -2147,29 +1671,9 @@ def _fetch_wfs_page(
     retry_delay: float = DEFAULT_RETRY_DELAY,
     output_format: str | None = None,
 ) -> pa.Table:
-    """
-    Fetch a WFS page via httpx and parse with DuckDB locally.
+    """Fetch a WFS page via httpx, with retries, and parse it with DuckDB locally.
 
-    Downloads the response using Python httpx (thread-safe, ~10x faster than
-    DuckDB httpfs for JSON), streams it to a temp file, then parses it with
-    DuckDB's spatial extension. Includes automatic retry for transient network
-    errors.
-
-    The parser is chosen from the *response* Content-Type, not from
-    ``output_format``: servers such as NextGIS ignore an outputFormat they don't
-    support and answer with GML at HTTP 200, so trusting the request would make
-    gpio reject a perfectly good FeatureCollection (issue #818).
-
-    Args:
-        url: Full WFS GetFeature URL with all parameters
-        extract_fid: If True, extract the feature id as _wfs_fid column (for dedup)
-        max_retries: Number of retry attempts for transient errors
-        retry_delay: Base delay between retries (exponential backoff)
-        output_format: The outputFormat requested in ``url``, used only to set
-            the Accept header
-
-    Returns:
-        PyArrow Table with geometry column (WKB) and all properties
+    The *response* Content-Type picks the parser: some servers ignore the requested outputFormat.
     """
     import httpx
 
@@ -2186,9 +1690,8 @@ def _fetch_wfs_page(
                 debug(f"Fetching: {url[:100]}...")
             attempts_made += 1
 
-            # Stream the response into a temp *directory*, not a temp file: GDAL
-            # writes a .gfs schema sidecar next to a schema-less GML body, and only
-            # a directory cleanup is guaranteed to take it with it.
+            # Use a temp *directory*, not a temp file: GDAL writes a .gfs sidecar next to a
+            # schema-less GML body, and only a directory cleanup removes it too.
             with ExitStack() as attempt_stack:
                 tmp_dir = attempt_stack.enter_context(scratch_dir(prefix="gpio-wfs-"))
                 download = _download_wfs_page(url, accept, tmp_dir)
@@ -2224,9 +1727,8 @@ def _fetch_wfs_page(
                 )
                 return table
 
-            # Read the feature count (DuckDB can't UNNEST empty JSON arrays) and the
-            # authoritative CRS the server reported in its GeoJSON response, if any,
-            # in a single scan over the response.
+            # One scan reads both the count (DuckDB can't UNNEST empty JSON arrays) and the
+            # authoritative CRS the server reported, if any.
             feature_count, server_crs = _read_count_and_server_crs(con, tmp_path)
 
             if feature_count == 0:
@@ -2268,12 +1770,7 @@ def _generate_tile_grid(
     bbox: tuple[float, float, float, float],
     num_tiles: int,
 ) -> list[tuple[float, float, float, float]]:
-    """
-    Generate a grid of tile bboxes covering the given bbox.
-
-    Uses aspect-ratio-aware layout so tiles are roughly square in
-    geographic coordinates.
-    """
+    """Generate a grid of roughly square tile bboxes covering the given bbox."""
     import math
 
     if num_tiles <= 1:
@@ -2318,11 +1815,9 @@ def _refine_tiles_adaptive(
     max_per_tile: int,
     max_depth: int = 8,
 ) -> list[tuple[float, float, float, float]]:
-    """
-    Recursively subdivide tiles that exceed the feature count limit.
+    """Recursively split tiles over ``max_per_tile`` features into 4 quadrants.
 
-    For each tile, probes the server with resultType=hits + bbox to check
-    the feature count. Tiles over max_per_tile are split into 4 quadrants.
+    Probes the server's feature count for each tile.
     """
 
     def _subdivide(
@@ -2369,12 +1864,9 @@ def _refine_tiles_adaptive(
 
 
 def _deduplicate_tiles(table: pa.Table) -> pa.Table:
-    """
-    Deduplicate features that appear in multiple tiles.
+    """Deduplicate features that appear in multiple tiles, and drop the _wfs_fid column.
 
-    Uses _wfs_fid column if present (from GeoJSON feature.id).
-    For features with NULL fid, falls back to geometry bytes deduplication.
-    Always drops the _wfs_fid column from output.
+    Uses _wfs_fid where present and geometry bytes where it is NULL.
     """
     if table.num_rows == 0:
         if "_wfs_fid" in table.column_names:
@@ -2437,12 +1929,9 @@ def _fetch_with_spatial_tiles(
     sort_by: str | None = None,
     output_format: str | None = None,
 ) -> pa.Table:
-    """
-    Fetch a large WFS dataset by subdividing into spatial tiles.
+    """Fetch a large WFS dataset by spatial tiles, deduplicating features on tile boundaries.
 
-    Used when the server caps startIndex, making full pagination impossible.
-    Subdivides the layer bbox into tiles, fetches each tile separately,
-    deduplicates features on tile boundaries, and combines results.
+    For servers that cap startIndex, which makes full pagination impossible.
     """
     import math
 
@@ -2524,18 +2013,9 @@ def _probe_startindex_limit(
     axis_order: str = "auto",
     output_format: str | None = None,
 ) -> int | None:
-    """
-    Probe a WFS server to discover any startIndex limit.
+    """Return the server's startIndex limit, or None if none was found *or* the probe failed.
 
-    Some servers (e.g., PDOK) reject requests with startIndex above a
-    threshold (e.g., 50,000). This sends a lightweight probe request
-    to detect that limit before attempting full pagination.
-
-    Returns the limit value if detected, or None if no limit found *or* the
-    probe failed. A failed probe is logged as a warning: a silent None here
-    means pagination proceeds past a cap the server would have rejected, which
-    is the same silently-truncated-results failure mode as a lost feature count
-    (issue #678).
+    A failed probe warns, because paginating past an unknown cap can silently truncate results.
     """
     import httpx
 
@@ -2554,7 +2034,7 @@ def _probe_startindex_limit(
     try:
         client = get_shared_http_client(timeout=_PROBE_TIMEOUT)
         # Per-request timeout, so this probe neither inherits nor pins the
-        # shared client's timeout (#1184).
+        # shared client's timeout.
         response = client.get(
             url, headers={"Accept-Encoding": "gzip, deflate"}, timeout=_PROBE_TIMEOUT
         )
@@ -2573,9 +2053,8 @@ def _probe_startindex_limit(
                 return 50000
         return None
     except (WFSError, httpx.HTTPError, OSError) as e:
-        # Same contract as _get_feature_count: expected transport failures
-        # degrade to "no limit known" but say so, because that answer silently
-        # re-enables unbounded pagination. Programming errors still surface.
+        # Expected transport failures degrade to "no limit known", but say so: that re-enables
+        # unbounded pagination. Programming errors still surface.
         warn(
             f"startIndex limit probe failed for '{typename}' at WFS {version}: "
             f"{type(e).__name__}: {e}. Continuing without a known startIndex "
@@ -2599,10 +2078,7 @@ def _build_wfs_url(
 ) -> str:
     """Build a WFS GetFeature URL with pagination support.
 
-    ``output_format`` is the format negotiated from GetCapabilities. When it is
-    None the ``outputFormat`` parameter is omitted entirely, so the server
-    replies in its own default — the only thing that works on a service which
-    advertises no format gpio recognizes (issue #818).
+    ``output_format`` None omits ``outputFormat``, so the server replies in its own default.
     """
     clean_url = _clean_service_url(service_url)
 
@@ -2626,16 +2102,15 @@ def _build_wfs_url(
     if start_index is not None and start_index > 0 and version != "1.0.0":
         params["startIndex"] = str(start_index)
 
-    # Always include srsName when CRS is specified (Issue #405)
-    # This tells the server what CRS to return data in, independent of bbox
-    # Note: WFS 1.0.0 uses SRS in bbox only, srsName is 1.1.0+ parameter
+    # srsName sets the CRS of the returned data, independent of bbox. WFS 1.0.0 has no
+    # srsName parameter.
     if crs and version != "1.0.0":
         params["srsName"] = crs
 
     if bbox and crs:
         params["bbox"] = _build_bbox_param(bbox, crs, version, axis_order)
 
-    # sortBy is required for stable pagination on PK-less layers (Issue #488)
+    # sortBy is required for stable pagination on PK-less layers
     if sort_by and version != "1.0.0":
         params["sortBy"] = sort_by
 
@@ -2820,38 +2295,9 @@ def fetch_all_features_duckdb(
     total_count: int | None = None,
     output_format: str | None = None,
 ) -> pa.Table:
-    """
-    Fetch WFS features via Python httpx download and DuckDB local parsing.
+    """Fetch WFS features as an Arrow table, paginating and parallelizing by ``max_workers``.
 
-    Downloads GeoJSON with Python httpx (~10x faster than DuckDB httpfs), then
-    parses locally with DuckDB's spatial extension.
-
-    Supports multiple modes:
-    - Single request (max_workers=1, small dataset): One request for all features
-    - Sequential pagination (max_workers=1, large dataset): Paginated requests
-    - Parallel pagination (max_workers>1): Concurrent paginated requests,
-      recommended for large datasets (100k+ features) — typically 5-6x faster
-
-    Args:
-        service_url: WFS service URL
-        typename: Layer typename
-        version: WFS version
-        max_features: Maximum features to fetch (None = all)
-        bbox: Optional bounding box filter
-        crs: CRS for bbox parameter
-        max_workers: Number of parallel requests (1-10). Use 4-8 for large datasets.
-        page_size: Features per page when paginating (default: 100000)
-        axis_order: Bbox axis order ("auto", "xy", "latlon")
-        extract_fid: If True, extract WFS feature IDs for deduplication
-        sort_by: Attribute to sort by for stable pagination (auto-detected if None)
-        total_count: Pre-fetched feature count (avoids re-querying at this version).
-            Pass this when the caller already has a trusted count from WFS 2.0.0.
-        output_format: outputFormat to request, as negotiated from
-            GetCapabilities. None omits the parameter so the server answers in
-            its own default format (issue #818).
-
-    Returns:
-        PyArrow Table with geometry (WKB) and all properties
+    ``total_count`` avoids a second count query; ``output_format`` None takes the server's default.
     """
     # Use provided count or query at this version
     if total_count is None:
@@ -3004,12 +2450,9 @@ def fetch_all_features_duckdb(
 
 
 def _looks_like_server_cap(count: int) -> bool:
-    """Check if a feature count looks like a server-imposed cap.
+    """Check if a feature count looks like a server-imposed cap (a round number).
 
-    Server caps are typically round numbers like 1000000, 500000, 100000, etc.
-    Parallel workers may drift slightly past exact caps due to network retries
-    (e.g., 1,000,002 instead of 1,000,000), so we allow ±0.1% tolerance around
-    common cap values (issue #503).
+    Allows 0.1% tolerance, since parallel workers may drift slightly past the exact cap.
     """
     if count <= 0:
         return False
@@ -3030,18 +2473,9 @@ def _get_tiling_bbox(
     layer_info: WFSLayerInfo,
     crs: str = "EPSG:4326",
 ) -> tuple[float, float, float, float] | None:
-    """Get the bounding box to use for spatial tiling, in the request CRS.
+    """Get the bbox to tile, in the request CRS and x,y order, or None if there is none usable.
 
-    Returns the user's bbox if provided and server-side filtering is enabled
-    (it is already in the request CRS). Otherwise falls back to the layer's
-    advertised WGS84 bbox from capabilities, reprojected into ``crs``, since
-    each tile is sent labelled with ``crs``. Returns None if no bbox is
-    available, the layer bbox crosses the antimeridian (xmin > xmax, which a
-    midpoint split cannot tile), or the layer bbox cannot be reprojected.
-
-    Like every bbox gpio holds, the result is in x,y order (east-first, see
-    ``_first_axis_is_north``). ``_build_bbox_param`` swaps it, once, when the
-    request goes out.
+    A layer bbox that crosses the antimeridian gives None: a midpoint split cannot tile it.
     """
     if user_bbox and use_server_bbox:
         # wfs_to_table has refused a wrapped user bbox already (refuse_wrap).
@@ -3069,12 +2503,9 @@ def _get_tiling_bbox(
 def _lon_lat_bbox_in_crs(
     lon_lat: tuple[float, float, float, float], crs: str
 ) -> tuple[float, float, float, float]:
-    """Reproject a lon/lat bbox into ``crs``, in the x,y order gpio holds it.
+    """Reproject a lon/lat bbox into ``crs``, in x,y order. Raises when pyproj cannot.
 
-    Authority order comes out of pyproj, then x,y by the same rule
-    ``_build_bbox_param`` swaps back with. ``always_xy`` is not that rule.
-    PROJ leaves a Southing, Westing CRS (EPSG:5513, Krovak) as is, so the
-    bbox would be swapped twice. Raises when pyproj cannot do it.
+    Do not use ``always_xy``: PROJ leaves EPSG:5513 (Krovak) as is, so it would be swapped twice.
     """
     from pyproj import Transformer
 
@@ -3091,11 +2522,7 @@ def _clip_to_area_of_use(
 ) -> tuple[float, float, float, float] | None:
     """Clip a lon/lat bbox to the area of use of ``crs``, or None if they miss.
 
-    A capabilities bbox is often the whole world. Reprojected as is into a CRS
-    defined for less (EPSG:3857 stops near 85 degrees), its corners run off
-    toward infinity and the tiles cover mostly empty space. Longitude is left
-    alone when the area of use crosses the antimeridian (EPSG:4269), where a
-    plain min/max clip would be wrong.
+    Longitude is left alone when the area of use crosses the antimeridian (EPSG:4269).
     """
     target = load_crs(crs)
     if target is None:
@@ -3117,10 +2544,7 @@ def _clip_to_area_of_use(
 def _output_crs_projjson(crs: str) -> dict:
     """PROJJSON for the CRS the output is labelled with, or a refusal.
 
-    ``crs_utils.projjson_for_label`` reads any form a server sends (the EPSG
-    code first, then ``ESRI:102100``, a CRS84 URN) and never writes a bare id
-    stub. When it cannot resolve the label, the extraction stops: writing no
-    ``crs`` key would label the coordinates OGC:CRS84 (#1046).
+    Must refuse an unresolved label: omitting ``crs`` would declare the data OGC:CRS84.
     """
     try:
         return projjson_for_label(crs)
@@ -3150,47 +2574,9 @@ def wfs_to_table(
     sort_by: str | None = None,
     repair_geometry: bool = True,
 ) -> pa.Table:
-    """
-    Fetch WFS layer as PyArrow Table.
+    """Fetch a WFS layer as a PyArrow Table; ``bbox`` is in the request CRS.
 
-    Uses DuckDB's native HTTP streaming for 10x+ faster extraction:
-    - HTTP response is streamed directly in C++ (no Python buffering)
-    - JSON parsing happens in DuckDB (faster than Python json)
-    - Geometry conversion happens in-database (no temp files)
-
-    For very large datasets (1M+ features), use max_workers > 1 to enable
-    parallel pagination, which splits the request into smaller chunks.
-
-    Args:
-        service_url: WFS service URL
-        typename: Layer typename
-        version: WFS version (1.0.0, 1.1.0, or 2.0.0)
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in the request CRS,
-            the one ``_negotiate_crs`` picks (output_crs when the layer offers
-            it, else EPSG:4326 when offered, else the layer default). It is
-            sent labelled with that CRS (#640).
-        bbox_mode: Bbox strategy ("auto", "server", "local")
-        output_crs: Guarantee output in this CRS. If the server returns a
-            different CRS than requested, data is reprojected automatically from
-            the server's actual CRS. (e.g., "EPSG:4326")
-        limit: Maximum features to fetch
-        max_workers: Parallel requests for large datasets (default: 1 = single request)
-        page_size: Features per page when using parallel mode (default: 100000)
-        axis_order: Bbox axis order ("auto", "xy", "latlon")
-        strict_crs: If True, fail when the server returns a different CRS than
-            requested. If False and output_crs is set, reproject from the
-            server's actual CRS; otherwise warn and label the output with the
-            server's actual CRS. The CRS the server declares in its GeoJSON
-            response is authoritative — gpio never guesses from coordinates when
-            the server states which CRS it used (issue #499).
-        verbose: Enable debug output
-        sort_by: Attribute to sort by for stable pagination. If None, auto-detected from
-            DescribeFeatureType. Required for layers without a primary key.
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True).
-            When False, invalid geometry is preserved and a warning reports the count.
-
-    Returns:
-        PyArrow Table with GeoParquet-compatible geometry
+    The CRS the server declares wins. On a mismatch, reproject, relabel or, if strict, raise.
     """
     configure_verbose(verbose)
     # The one bbox verdict (bbox_parse), before any request. A WFS BBOX has no
@@ -3217,14 +2603,12 @@ def wfs_to_table(
     # the whole layer is downloaded.
     _output_crs_projjson(crs)
 
-    # Detect the best output format we can actually parse. None means the
-    # server advertises nothing we recognize, so we omit outputFormat and take
-    # whatever it sends -- which is how GML-only services work (issue #818).
+    # None means the server advertises nothing we recognize, so omit outputFormat and take
+    # whatever it sends. GML-only services depend on this.
     output_format = _detect_best_output_format(layer_info.available_formats)
     debug(f"Using output format: {output_format or 'server default (none requested)'}")
 
-    # Auto-detect sortBy attribute for stable pagination (Issue #488)
-    # GeoServer requires sortBy for pagination on layers without a primary key
+    # GeoServer requires sortBy for pagination on layers without a primary key.
     effective_sort_by = sort_by
     if effective_sort_by is None and version != "1.0.0":
         effective_sort_by = layer_info.sortable_attribute
@@ -3242,18 +2626,14 @@ def wfs_to_table(
     # Get expected feature count for cap detection
     # Try WFS 2.0.0 first for count query since it often has higher/no limits
     expected_count = None
-    # A server-side bbox is counted with that bbox. Against the whole layer's
-    # count, a small filtered page looked like a server cap, and gpio paged
-    # the rest one feature at a time (#640, seen live on MapServer).
+    # Count a server-side bbox with that bbox: against the whole layer's count, a small
+    # filtered page looks like a server cap.
     count_filter: dict[str, Any] = (
         {"bbox": bbox, "crs": crs, "axis_order": axis_order} if bbox and use_server_bbox else {}
     )
     if auto_tile and version != "1.0.0":
-        # Try WFS 2.0.0 count first (higher limits), fall back to requested
-        # version. The 2.0.0 attempt is speculative — a 1.1.0-only server
-        # rejecting it is an expected answer, not a degradation, so it stays
-        # quiet; the fallback below is the probe whose failure actually costs
-        # us auto-tiling, and it warns.
+        # Try the WFS 2.0.0 count first (higher limits). A 1.1.0-only server may reject it, so
+        # stay quiet there; only the fallback's failure costs auto-tiling, and it warns.
         expected_count = _get_feature_count(
             service_url, layer_info.typename, "2.0.0", warn_on_failure=False, **count_filter
         )
@@ -3308,8 +2688,8 @@ def wfs_to_table(
             output_format=output_format,
         )
     else:
-        # Normal fetch — pass expected_count so we don't re-query at this version
-        # (some servers return different counts by WFS version; issue #503)
+        # Pass expected_count so we don't re-query at this version: some servers return
+        # different counts by WFS version.
         table = fetch_all_features_duckdb(
             service_url=service_url,
             typename=layer_info.typename,
@@ -3325,9 +2705,8 @@ def wfs_to_table(
             output_format=output_format,
         )
 
-        # Check for maxFeatures cap (reactive tiling)
-        # If we got fewer features than expected and the count looks like a server cap,
-        # retry with spatial tiling to bypass the cap
+        # Fewer features than expected and a count that looks like a server cap: retry with
+        # spatial tiling to bypass the cap.
         if (
             auto_tile
             and version != "1.0.0"
@@ -3372,13 +2751,11 @@ def wfs_to_table(
     # Apply local bbox filter if needed
     if bbox and not use_server_bbox:
         debug("Applying local bbox filter...")
-        # The DuckDB roundtrip below drops Arrow schema metadata, which would
-        # discard the server-declared CRS and silently fall back to the bbox
-        # heuristic (issue #499). Capture it first and re-attach afterwards.
+        # The DuckDB roundtrip below drops Arrow schema metadata, including the server-declared
+        # CRS. Capture it first and re-attach afterwards.
         server_crs = _read_server_crs(table)
-        # The bbox is in the requested CRS, but the geometries are in the CRS the
-        # server actually returned. When those differ, align the bbox to the
-        # geometries' CRS so the filter doesn't drop valid rows (issue #499).
+        # The bbox is in the requested CRS, but the geometries are in the CRS the server returned.
+        # Align them so the filter doesn't drop valid rows.
         filter_bbox: tuple[float, float, float, float] = bbox
         if server_crs and not crs_equal(server_crs, crs):
             filter_bbox = _reproject_bbox_for_local_filter(bbox, crs, server_crs)
@@ -3392,10 +2769,8 @@ def wfs_to_table(
         finally:
             con.close()
 
-    # Repair invalid geometry (issue #506) before CRS resolution, so the rest
-    # of the pipeline — and any downstream consumer like PMTiles — sees valid
-    # geometry. The helper repairs on native GEOMETRY in DuckDB and restores the
-    # table's schema metadata (including the server-CRS marker, issue #499).
+    # Repair before CRS resolution, so the rest of the pipeline sees valid geometry. The
+    # helper restores the table's schema metadata, including the server-CRS marker.
     if table.num_rows > 0:
         table, _ = repair_arrow_table_geometry(table, BUILT_GEOMETRY_COLUMN, repair=repair_geometry)
 
@@ -3408,8 +2783,7 @@ def wfs_to_table(
     existing_meta = dict(table.schema.metadata or {})
     existing_meta.pop(_SERVER_CRS_METADATA_KEY, None)
 
-    # Add CRS metadata to schema. A CRS that does not resolve is refused, never
-    # omitted: an absent crs key means OGC:CRS84 (#1046).
+    # Refuse a CRS that does not resolve, never omit it: an absent crs key means OGC:CRS84.
     geo_meta = compose_geo_block(
         SchemaSource(table.schema),
         GeoBlockOptions(
@@ -3451,41 +2825,9 @@ def convert_wfs_to_geoparquet(
     sort_by: str | None = None,
     repair_geometry: bool = True,
 ) -> None:
-    """
-    Extract WFS layer and save as optimized GeoParquet.
+    """Extract a WFS layer and save it as optimized GeoParquet.
 
-    Args:
-        service_url: WFS service URL
-        typename: Layer typename
-        output_file: Output GeoParquet file path
-        version: WFS version
-        bbox: Bounding box filter
-        bbox_mode: Bbox strategy
-        output_crs: Guarantee output in this CRS (reprojects if server returns different)
-        limit: Maximum features
-        max_workers: Parallel requests for large datasets (default: 1)
-        page_size: Features per page when using parallel mode (default: 100000)
-        axis_order: Bbox axis order ("auto", "xy", "latlon")
-        strict_crs: If True, fail when the server returns a different CRS than
-            requested. If False and output_crs is set, reproject from the
-            server's actual CRS; otherwise warn and label with the server's
-            actual CRS. The server's declared CRS is trusted over any coordinate
-            guess (issue #499).
-        skip_hilbert: Skip Hilbert curve sorting
-        skip_bbox: Skip adding bbox column
-        compression: Compression algorithm
-        compression_level: Compression level
-        row_group_size_mb: Row group size in MB
-        row_group_rows: Row group size in rows
-        geoparquet_version: GeoParquet version
-        overwrite: Overwrite existing file
-        verbose: Enable debug output
-        auto_tile: Automatically subdivide into spatial tiles when the server caps
-            responses (maxFeatures or startIndex limits). Disabling this accepts
-            silently truncated results (default: True)
-        sort_by: Attribute to sort by for stable pagination. If None, auto-detected.
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True).
-            When False, invalid geometry is preserved and a warning reports the count.
+    Disabling ``auto_tile`` accepts silently truncated results when the server caps responses.
     """
     configure_verbose(verbose)
 
@@ -3549,11 +2891,9 @@ def _extract_single_layer(
     total_layers: int,
     **kwargs,
 ) -> tuple[str, Path, int | None, str | None]:
-    """
-    Extract a single WFS layer to a file in output_dir.
+    """Extract one WFS layer to a file in output_dir.
 
-    Returns (typename, output_path, row_count, error_message).
-    error_message is None on success.
+    Returns (typename, output_path, row_count, error_message); error_message is None on success.
     """
     # Sanitize typename for filename (replace : and / with _)
     safe_name = typename.replace(":", "_").replace("/", "_")
@@ -3604,45 +2944,9 @@ def convert_wfs_layers_to_directory(
     sort_by: str | None = None,
     repair_geometry: bool = True,
 ) -> dict[str, Path]:
-    """
-    Extract multiple WFS layers in parallel to a directory.
+    """Extract WFS layers to a directory; returns typename -> path for the successful ones.
 
-    Each layer is saved as a separate GeoParquet file named after the typename.
-
-    Args:
-        service_url: WFS service URL
-        typenames: List of layer typenames to extract
-        output_dir: Directory to write output files
-        parallel_layers: Number of layers to extract concurrently (default: 1)
-        max_workers: Per-layer pagination workers (default: 1)
-        page_size: Features per page (default: 100000)
-        version: WFS version
-        bbox: Optional bounding box filter (applied to all layers)
-        bbox_mode: Bbox strategy
-        output_crs: Output CRS (applied to all layers)
-        limit: Maximum features per layer
-        axis_order: Bbox axis order
-        strict_crs: Fail on CRS mismatch
-        skip_hilbert: Skip Hilbert ordering
-        skip_bbox: Skip bbox column
-        compression: Compression algorithm
-        compression_level: Compression level
-        row_group_size_mb: Row group size in MB
-        row_group_rows: Row group size in rows
-        geoparquet_version: GeoParquet version
-        overwrite: Overwrite existing files
-        verbose: Enable debug output
-        auto_tile: Auto-tile when the server caps responses (maxFeatures or
-            startIndex limits). Disabling this accepts silently truncated
-            results (default: True)
-        sort_by: Sort attribute for stable pagination
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True)
-
-    Returns:
-        Dict mapping typename to output file path (only successful extractions)
-
-    Raises:
-        WFSError: If output_dir exists and is not a directory, or if all extractions fail
+    Raises WFSError if output_dir exists and is not a directory, or if all extractions fail.
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 

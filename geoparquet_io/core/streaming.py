@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""
-Arrow IPC streaming utilities for Unix-style piping between gpio commands.
-
-This module provides low-level streaming primitives for reading/writing
-Arrow IPC format to stdin/stdout, enabling pipelines like:
-
-    gpio add bbox input.parquet | gpio sort hilbert - output.parquet
-
-Arrow IPC is used because:
-- Zero-copy data exchange between processes
-- Preserves schema metadata (including GeoParquet geo metadata)
-- Native support in PyArrow and DuckDB
-- Efficient columnar format for geospatial data
-"""
+"""Arrow IPC streaming utilities for Unix-style piping between gpio commands."""
 
 from __future__ import annotations
 
@@ -31,16 +18,8 @@ STREAM_MARKER = "-"
 # Shared cap for IPC export and its sequential consumers.
 STREAM_BATCH_ROWS = 4096
 
-# Arrow's plain ``binary`` type uses 32-bit offsets, so the cumulative value
-# bytes of a single array must stay below INT32_MAX (2,147,483,647). geoarrow's
-# ``as_wkb`` re-encodes each Arrow chunk into a 32-bit ``binary`` array, so a
-# chunk whose total WKB exceeds this ceiling overflows
-# (``GeoArrowKernel<as_geoarrow>::push_batch() failed (75)``). DuckDB exports
-# Arrow in ~1M-row batches with ``arrow_large_buffer_size=true`` (64-bit
-# ``large_binary``), and 1M detailed polygons can easily blow past 2 GB. We
-# re-chunk oversized batches under this byte budget before conversion so the
-# 32-bit output stays valid while remaining maximally compatible downstream.
-# The margin below 2 GB leaves headroom for per-value offset bookkeeping.
+# geoarrow's ``as_wkb`` re-encodes each chunk with 32-bit offsets, so a chunk's WKB must stay
+# below INT32_MAX bytes, but DuckDB's 64-bit batches can exceed it. Leaves headroom.
 _MAX_WKB_CHUNK_BYTES = 1_500_000_000
 
 
@@ -50,17 +29,7 @@ def is_stdin(path: str | None) -> bool:
 
 
 def should_stream_output(output_path: str | None) -> bool:
-    """
-    Determine if output should go to stdout.
-
-    Returns True if:
-    - output_path is "-" (explicit stdout)
-    - output_path is None and stdout is a pipe (auto-detect)
-
-    Returns False if:
-    - output_path is a file path
-    - output_path is None and stdout is a terminal
-    """
+    """Determine if output should go to stdout: "-", or no path and stdout is a pipe."""
     if output_path == STREAM_MARKER:
         return True
     if output_path is None:
@@ -70,12 +39,7 @@ def should_stream_output(output_path: str | None) -> bool:
 
 
 def validate_stdin() -> None:
-    """
-    Validate stdin is available for streaming.
-
-    Raises:
-        StreamingError: If stdin is a terminal (no data piped)
-    """
+    """Raise StreamingError if stdin is a terminal (no data piped)."""
     if sys.stdin.isatty():
         raise StreamingError(
             "No data on stdin. Pipe from another command or use a file path.\n\n"
@@ -86,14 +50,8 @@ def validate_stdin() -> None:
 
 
 def validate_output(output_path: str | None) -> None:
-    """
-    Validate output configuration and raise/warn appropriately.
-
-    Raises:
-        StreamingError: If no output and stdout is a terminal
-
-    Warns:
-        If explicit "-" and stdout is a terminal (binary to terminal)
+    """Raise StreamingError if there is no output path and stdout is a terminal.
+    Warns if an explicit "-" would write binary to a terminal.
     """
     if output_path is None and sys.stdout.isatty():
         raise StreamingError(
@@ -109,14 +67,8 @@ def validate_output(output_path: str | None) -> None:
 
 
 def read_arrow_stream() -> pa.RecordBatchReader:
-    """
-    Read an Arrow IPC stream from stdin.
-
-    Returns:
-        Single-use PyArrow reader; the caller drains and closes it
-
-    Raises:
-        StreamingError: If stdin is a terminal or stream is invalid
+    """Read an Arrow IPC stream from stdin as a single-use reader the caller drains and closes.
+    Raises StreamingError if stdin is a terminal or the stream is invalid.
     """
     validate_stdin()
     with _arrow_stream_errors():
@@ -152,12 +104,7 @@ def _arrow_stream_errors():
 
 
 def write_arrow_stream(table: pa.Table | pa.RecordBatchReader) -> None:
-    """
-    Write a PyArrow Table as Arrow IPC stream to stdout.
-
-    Args:
-        table: PyArrow Table to write
-    """
+    """Write a PyArrow Table as Arrow IPC stream to stdout."""
     writer = ipc.RecordBatchStreamWriter(sys.stdout.buffer, table.schema)
     try:
         if isinstance(table, pa.Table):
@@ -170,16 +117,7 @@ def write_arrow_stream(table: pa.Table | pa.RecordBatchReader) -> None:
 
 
 def apply_metadata_to_table(table: pa.Table, metadata: dict | None) -> pa.Table:
-    """
-    Apply raw metadata dict to Arrow table schema.
-
-    Args:
-        table: PyArrow Table to update
-        metadata: Metadata dict (with bytes keys) to apply
-
-    Returns:
-        New table with updated schema metadata
-    """
+    """Return the table with a raw metadata dict (bytes keys) applied to its schema."""
     if not metadata:
         return table
     return table.replace_schema_metadata(metadata)
@@ -194,18 +132,8 @@ def _wkb_chunk_data_nbytes(arr: pa.Array) -> int:
 
 
 def byte_limited_spans(arr: pa.Array, max_bytes: int) -> list[tuple[int, int]]:
-    """
-    Return ``(offset, length)`` row spans whose cumulative value bytes stay under a limit.
-
-    Bounds on bytes rather than rows because per-row WKB size varies wildly
-    (a point is ~21 bytes, a detailed field-boundary polygon can be kilobytes).
-    A single value larger than ``max_bytes`` is emitted in its own span; the
-    caller surfaces a clear error if even that one row overflows the 32-bit
-    ceiling on conversion.
-
-    Shared by the two places that must respect Arrow's 32-bit binary ceiling:
-    IPC streaming (:func:`_split_array_under_byte_limit`) and the arrow-streaming
-    Parquet writer, which narrows ``large_binary`` WKB to plain ``binary``.
+    """Return ``(offset, length)`` row spans whose cumulative value bytes stay under a limit.
+    A single value larger than ``max_bytes`` gets its own span.
     """
     lengths = pc.binary_length(arr).to_pylist()
     spans: list[tuple[int, int]] = []
@@ -231,13 +159,8 @@ def _rebatch_wkb_under_byte_limit(
     geom_col: pa.ChunkedArray | pa.Array,
     max_bytes: int | None = None,
 ) -> pa.ChunkedArray | pa.Array:
-    """
-    Re-chunk a (chunked) binary array so no chunk exceeds the 32-bit offset ceiling.
-
-    Returns the input unchanged when every chunk already fits the budget, so the
-    common (small-batch) case is a no-op. Oversized chunks are split on byte
-    boundaries (see :func:`_split_array_under_byte_limit`) before geoarrow
-    re-encodes them into 32-bit ``binary`` WKB (issue #511).
+    """Re-chunk a (chunked) binary array so no chunk exceeds the 32-bit offset ceiling.
+    Returns the input unchanged when every chunk already fits.
     """
     if max_bytes is None:
         max_bytes = _MAX_WKB_CHUNK_BYTES
@@ -261,17 +184,7 @@ def _ensure_at_least_one_chunk(
     geom_col: pa.ChunkedArray | pa.Array,
 ) -> pa.ChunkedArray | pa.Array:
     """Give a zero-chunk ChunkedArray a single empty chunk of its own type.
-
-    A DuckDB result with no rows exports its columns as ChunkedArrays holding
-    *zero* chunks. ``geoarrow.pyarrow.as_wkb`` converts chunk by chunk and then
-    rebuilds a ChunkedArray from the results without passing a type, and Arrow
-    C++ aborts the whole process on ``ChunkedArray([])`` with an omitted type
-    ("cannot construct ChunkedArray from empty vector and omitted type",
-    SIGABRT). That is not a Python exception, so it cannot be caught -- the
-    zero-chunk case has to be avoided rather than handled (issue #804).
-
-    One empty chunk of the same type carries the type through the conversion
-    and leaves the column's length at 0.
+    geoarrow's ``as_wkb`` on zero chunks aborts the process (SIGABRT), which cannot be caught.
     """
     if isinstance(geom_col, pa.ChunkedArray) and geom_col.num_chunks == 0:
         return pa.chunked_array([pa.array([], type=geom_col.type)], type=geom_col.type)
@@ -286,27 +199,8 @@ def apply_geoarrow_extension_type(
     *,
     preserve_wkb: bool = False,
 ) -> pa.Table:
-    """
-    Convert geometry column to geoarrow extension type.
-
-    This enables native geometry performance in downstream operations.
-    Arrow IPC preserves extension types, so geoarrow types survive piping.
-
-    Args:
-        table: PyArrow Table with geometry column
-        geometry_column: Name of the geometry column
-        crs: CRS as PROJJSON dict, string identifier, or None
-        edges: Recognized edge algorithm, or planar, to carry in the field type
-        preserve_wkb: Wrap stored binary without parsing or re-encoding its values
-
-    Returns:
-        Table with geometry column converted to geoarrow extension type
-
-    Raises:
-        StreamingError: If the geometry column is WKB but cannot be encoded
-            (e.g. a single geometry above the 2 GB Arrow offset ceiling, or
-            malformed WKB). Surfacing this loudly avoids the misleading
-            downstream "No data received on stdin" (issue #511).
+    """Convert geometry column to geoarrow extension type, which survives Arrow IPC.
+    Raises StreamingError if WKB cannot be encoded; ``preserve_wkb`` wraps it without parsing.
     """
     import geoarrow.pyarrow as ga
 
@@ -316,16 +210,11 @@ def apply_geoarrow_extension_type(
     try:
         geom_col = table.column(geometry_column)
 
-        # A zero-row result has zero chunks, which aborts the process inside
-        # geoarrow's conversion. Materialize one empty, typed chunk first so an
-        # empty result streams as a valid, correctly-typed empty column (#804).
+        # A zero-row result has zero chunks, which aborts the process inside geoarrow's conversion.
         geom_col = _ensure_at_least_one_chunk(geom_col)
 
-        # Keep each Arrow chunk under the 32-bit binary offset ceiling before
-        # geoarrow re-encodes it. DuckDB exports geometry as 64-bit
-        # large_binary batches that can exceed 2 GB, but ga.as_wkb produces
-        # 32-bit binary — so an oversized batch overflows without this guard
-        # (issue #511).
+        # Keep each chunk under the 32-bit offset ceiling: DuckDB exports 64-bit large_binary
+        # batches that can exceed 2 GB, but ga.as_wkb produces 32-bit binary.
         geom_col = _rebatch_wkb_under_byte_limit(geom_col)
 
         # Convert to geoarrow WKB extension type
@@ -362,12 +251,8 @@ def apply_geoarrow_extension_type(
         # geometry); pass it through unchanged rather than failing the stream.
         return table
     except Exception as e:
-        # Any other failure — notably geoarrow's GeoArrowCException (a
-        # RuntimeError subclass) for malformed WKB or a single value above the
-        # 2 GB offset ceiling — must surface with its true cause. Returning the
-        # table here would silently emit un-converted geometry, and letting the
-        # raw exception escape gets masked downstream as the misleading "No
-        # data received on stdin" (issue #511).
+        # Surface the true cause (malformed WKB, or one value above 2 GB). Returning the table would
+        # silently emit unconverted geometry, and a raw exception is masked downstream.
         raise StreamingError(
             f"Failed to convert geometry column '{geometry_column}' to GeoArrow "
             f"WKB for streaming: {e}\n\n"

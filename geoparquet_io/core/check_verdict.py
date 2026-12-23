@@ -1,30 +1,4 @@
-"""How bad a check result is, and what that does to the exit code (#1241).
-
-Every ``gpio check`` subcommand answers the same two questions through this
-module, so the answer cannot drift per command again:
-
-* **Severity.** A result is a :class:`Verdict`: ``PASS``, ``WARNING`` (advisory
-  -- a better codec, a row-group size, an upgrade that is available) or
-  ``FAILURE`` (a spec violation, a file that is not GeoParquet at all, metadata
-  a reader would mis-read or cannot open). A check states its severity in a
-  ``"severity"`` key of its results dict; one that does not say, and did not
-  pass, is a ``WARNING`` -- the conservative reading, so a check has to opt in
-  to failing a build.
-* **Per issue.** One result can carry findings of different severities (a bbox
-  value check with both advice and defects, #1239): it names the exceptions
-  in :data:`ISSUE_SEVERITY_KEY`, ``{issue text: label}``. An issue it does not
-  name takes the result's own severity, and the result is as bad as its worst
-  issue. :func:`labelled_issues` is how the CLI and ``CheckResult`` read them.
-* **Could not run.** A check that could not run is a failure, stated by the
-  result itself: :func:`could_not_run` builds it, carrying the reason under
-  ``error`` and the line naming it under :data:`COULD_NOT_RUN_KEY`. Nothing
-  downstream re-derives it.
-* **Exit code.** :func:`exit_code`: a failure exits 1, a warning exits 0 unless
-  ``--strict`` asked for warnings to exit 1 as well.
-
-The glyphs are settled here too, so stdout reads the same across subcommands:
-``✓`` passed, ``⚠`` warning, ``✗`` failure.
-"""
+"""How bad a check result is, and what that does to the exit code."""
 
 from __future__ import annotations
 
@@ -69,9 +43,7 @@ _BY_LABEL = {verdict.label: verdict for verdict in Verdict}
 
 def severity(passed: bool, *, failure: bool = False) -> str:
     """The :data:`SEVERITY_KEY` value for a check that did or did not pass.
-
-    ``failure`` says whether *not* passing is a failure; when it is False the
-    miss is a warning.
+    ``failure`` says whether not passing is a failure; otherwise it is a warning.
     """
     if passed:
         return Verdict.PASS.label
@@ -96,12 +68,8 @@ def _stated_verdict(result: Mapping) -> Verdict:
 
 
 def result_verdict(result: object) -> Verdict:
-    """The verdict of one check's results dict.
-
-    An explicit :data:`SEVERITY_KEY` wins. Without one, a result that passed is
-    ``PASS`` and one that did not is ``WARNING``. A result is never better than
-    an issue it labels in :data:`ISSUE_SEVERITY_KEY`. Anything that is not a
-    dict (a check that returned nothing) is ``PASS``.
+    """The verdict of one check's results dict: explicit severity, else ``PASS`` or ``WARNING``.
+    Never better than an issue it labels. A non-dict is ``PASS``.
     """
     if not isinstance(result, Mapping):
         return Verdict.PASS
@@ -111,10 +79,7 @@ def result_verdict(result: object) -> Verdict:
 
 def labelled_issues(result: object) -> list[tuple[Verdict, str]]:
     """Each of ``result``'s issues with its own verdict, in order.
-
-    An issue named in :data:`ISSUE_SEVERITY_KEY` takes that label; the rest
-    take the result's stated severity. A ``PASS`` label is an issue a passing
-    check mentioned anyway -- advice the caller may still show.
+    An issue not named in :data:`ISSUE_SEVERITY_KEY` takes the result's severity.
     """
     if not isinstance(result, Mapping):
         return []
@@ -127,11 +92,8 @@ def labelled_issues(result: object) -> list[tuple[Verdict, str]]:
 
 
 def combine_results(results: Iterable[object]) -> dict:
-    """Several checks' results as one, each issue keeping its own check's verdict.
-
-    The combination is as bad as the worst of them; ``check all`` and
-    ``check bbox`` report through it. A text two checks both report keeps the
-    worse label.
+    """Several checks' results as one, as bad as the worst of them.
+    Each issue keeps its own check's verdict; a duplicated text keeps the worse label.
     """
     verdicts: list[Verdict] = []
     levels: dict[str, Verdict] = {}
@@ -154,9 +116,7 @@ def combine_results(results: Iterable[object]) -> dict:
 
 
 def could_not_run(check: str, reason: str, **fields) -> dict:
-    """The result of a ``check`` that could not run: a failure, never a pass (#624).
-
-    Not fixable either -- ``--fix`` cannot vouch for a check that never ran.
+    """The result of a ``check`` that could not run: a failure, never a pass, and not fixable.
     ``fields`` are the check's own keys (``ratio``, ...) for callers that read them.
     """
     line = f"{check} could not run, {reason}"
@@ -190,12 +150,7 @@ def validation_verdict(*, failed: int, warnings: int) -> Verdict:
 
 
 def spec_result(spec: object) -> dict:
-    """A ``check spec`` run as a results dict, so ``check all`` can combine it.
-
-    ``spec`` is a :class:`~geoparquet_io.core.validate.ValidationResult` (read
-    by its counts), or already a results dict -- a validation that could not
-    run comes back as :func:`could_not_run`'s.
-    """
+    """A ``check spec`` run (a ``ValidationResult`` or a results dict) as a results dict."""
     if isinstance(spec, Mapping):
         return dict(spec)
     failed, warnings = spec.failed_count, spec.warning_count  # type: ignore[attr-defined]
@@ -210,10 +165,7 @@ def spec_result(spec: object) -> dict:
 
 def all_checks_result(structure: Mapping, spatial: object, spec: object) -> dict:
     """One file's ``check all`` outcome: structure, spatial order and spec, the worst wins.
-
-    A withheld spatial verdict keeps its ``judged: False`` on the combined
-    result, so a multi-file summary counts the file as not judged rather than
-    as a pass the spatial check never gave (#774).
+    A withheld spatial verdict keeps ``judged: False``, so it is not counted as a pass.
     """
     combined = combine_results([*structure.values(), spatial, spec_result(spec)])
     if isinstance(spatial, Mapping) and not spatial.get("judged", True):
@@ -223,11 +175,7 @@ def all_checks_result(structure: Mapping, spatial: object, spec: object) -> dict
 
 def not_geoparquet_result(file_path: str) -> dict | None:
     """The failure for a file with neither a ``geo`` key nor a native geo type, else None.
-
-    Every ``check`` subcommand asks this first, so a non-GeoParquet file fails
-    the same way everywhere. A file this cannot read is not judged here (None):
-    the check itself then reports why it could not run, with the reader's own
-    error, which is more use than a guess made here.
+    An unreadable file is also None, so the check itself reports the reader's error.
     """
     from geoparquet_io.core.duckdb_utils import is_interrupt
     from geoparquet_io.core.file_type import detect_geoparquet_file_type

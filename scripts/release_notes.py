@@ -1,28 +1,6 @@
 #!/usr/bin/env python3
-"""Build a CHANGELOG.md release section from the merged pull requests.
-
-GitHub's own release-note generator already knows every pull request in a tag
-range, who wrote it, and who contributed for the first time. This script asks
-for that list, then groups it into Keep a Changelog sections by the
-conventional-commit type each pull request title carries, so a release reads
-the same way every time and nobody hand-writes 130 bullets.
-
-    uv run python scripts/release_notes.py 1.4.0              # print the section
-    uv run python scripts/release_notes.py 1.4.0 --write      # splice into CHANGELOG.md
-    uv run python scripts/release_notes.py 1.4.0 --contributors   # who is new, and why
-    uv run python scripts/release_notes.py 1.4.0 --release-body   # GitHub release body
-
-Not every contributor writes a conventional-commit title, and the pull request
-keeps whatever it merged with. `release_title_overrides.json` rewrites a title
-for the changelog only, which is what gives the entry a section.
-
-`--write` replaces the `## Unreleased` heading and everything under it, so the
-generated section is the only thing describing the release. It refuses to write
-a version the changelog already carries.
-
-The summary paragraphs are not generated. The section is written with a
-placeholder where they belong, and the release skill (`.claude/skills/release/`)
-fills it in and stops for human review before anything is tagged.
+"""Build a CHANGELOG.md release section from the merged pull requests, grouped by title type.
+Usage: release_notes.py VERSION [--previous TAG] [--write | --contributors | --release-body]
 """
 
 from __future__ import annotations
@@ -53,14 +31,12 @@ SECTIONS = (
     "Uncategorized",
 )
 
-# Classified, counted, but not listed. Bot bumps and repo chores are not what a
-# changelog is for, and GitHub's release page and the compare link below still
-# carry every one of them.
+# Classified and counted, but not listed. GitHub's release page and the compare link
+# still carry every one of them.
 OMITTED_SECTIONS = ("Internal", "Dependencies")
 
-# Conventional-commit type -> section. Types absent here land in Internal;
-# a title with no recognizable type lands in Uncategorized, which the review
-# step exists to empty.
+# Conventional-commit type -> section. Types absent here land in Internal; a title with no
+# recognizable type lands in Uncategorized, which the review step must empty.
 TYPE_SECTIONS = {
     "feat": "Added",
     "fix": "Fixed",
@@ -146,17 +122,7 @@ def load_overrides(path: Path) -> dict[str, str]:
 
 def apply_overrides(notes: Notes, overrides: dict[str, str]) -> Notes:
     """Replace entry titles from the overrides map, keyed by pull-request number.
-
-    Contributors do not all write conventional-commit titles, and the pull
-    request keeps whatever it was merged with. The changelog does not have to:
-    a rewrite here gives the entry a type, which is what puts it in a section.
-
-    The file is keyed by pull-request number across the whole project, so most
-    of its entries belong to releases that have already shipped. Those are
-    reported and skipped rather than treated as an error: raising on them made
-    the first release work and every release after it fail, since the file only
-    ever grows. A number here that is *not* in any release is still worth
-    seeing — a typo'd number silently rewrites nothing — so it goes to stderr.
+    The map spans all releases, so a number outside this one is reported to stderr, not raised.
     """
     wanted = {int(k): v for k, v in overrides.items() if not k.startswith("_")}
     present = {entry.number for entry in notes.entries}
@@ -178,9 +144,7 @@ def apply_overrides(notes: Notes, overrides: dict[str, str]) -> Notes:
 
 def contributor_brief(notes: Notes) -> dict[str, list[tuple[int, str]]]:
     """Every pull request each first-time contributor wrote in this range.
-
-    The summary has to thank them for what they actually did, and GitHub's
-    "New Contributors" list names only the first one.
+    GitHub's "New Contributors" list names only the first one.
     """
     brief: dict[str, list[tuple[int, str]]] = {}
     for line in notes.new_contributors:
@@ -212,7 +176,7 @@ def classify(title: str, author: str) -> str:
 
 
 def _linkify_issues(title: str) -> str:
-    """Turn bare #123 references in a title into links, as the changelog does."""
+    """Turn bare issue references in a title into links, as the changelog does."""
     return ISSUE_RE.sub(
         lambda m: f"[#{m.group(1)}](https://github.com/{REPO}/issues/{m.group(1)})",
         title,
@@ -296,17 +260,14 @@ def splice(changelog: str, section: str) -> str:
     return f"{head}{section}\n{rest}" if rest else f"{head}{section}"
 
 
-# "[@user](https://github.com/user)", the changelog's author link. GitHub's
-# release-page Contributors list counts only plain @mentions, so the release
-# body unwraps it. Bots link to /apps/ and never match, which is what we want.
+# The changelog's author link. GitHub's Contributors list counts only plain @mentions, so the
+# release body unwraps it. Bots link to /apps/ and must not match.
 AUTHOR_LINK_RE = re.compile(r"\[@([A-Za-z0-9-]+)\]\(https://github\.com/\1\)")
 
 
 def release_body(changelog: str, version: str) -> str:
     """The GitHub release body for a version, built from its CHANGELOG.md section.
-
-    CHANGELOG.md keeps the author links, since the docs site renders it and a
-    bare @mention links nothing there. The release page needs the reverse.
+    Author links become bare @mentions, which GitHub needs and the docs site does not link.
     """
     match = re.search(rf"^## v{re.escape(version)} .*$", changelog, re.MULTILINE)
     if not match:
@@ -314,9 +275,8 @@ def release_body(changelog: str, version: str) -> str:
     heading = match.group(0)
     end = changelog.find("\n## ", match.end())
     body = changelog[match.end() : end if end != -1 else None].strip()
-    # GitHub's anchor: the heading lowercased, anything but a letter, digit,
-    # space or hyphen dropped, then spaces to hyphens. "## v1.4.0 (2026-08-30)"
-    # gives "v140-2026-08-30", so it is not built from the version string.
+    # GitHub's anchor: lowercase, drop all but letters, digits, spaces and hyphens, then turn
+    # spaces into hyphens. The heading includes the date, so the version alone is not enough.
     anchor = re.sub(r"[^a-z0-9 -]", "", heading[3:].lower()).replace(" ", "-")
     body = AUTHOR_LINK_RE.sub(r"@\1", body)
     return (

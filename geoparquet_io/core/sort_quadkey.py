@@ -26,21 +26,7 @@ def sort_by_quadkey_table(
     use_centroid: bool = False,
     remove_quadkey_column: bool = False,
 ) -> pa.Table:
-    """
-    Sort an Arrow Table by quadkey column.
-
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        quadkey_column_name: Name of the quadkey column to sort by (default: 'quadkey')
-        resolution: Resolution for auto-adding quadkey column (0-23). Default: 13
-        use_centroid: Use geometry centroid when auto-adding quadkey column
-        remove_quadkey_column: Exclude quadkey column from output after sorting
-
-    Returns:
-        New table sorted by quadkey
-    """
+    """Sort an Arrow Table by quadkey column, adding it at ``resolution`` (0-23) if missing."""
     working_table, quadkey_column_name, _ = ensure_index_column(
         get_index_spec("quadkey"),
         table,
@@ -88,37 +74,8 @@ def sort_by_quadkey(
     memory_limit: str | None = None,
     allow_schema_diff: bool = False,
 ) -> None:
-    """
-    Sort a GeoParquet file by quadkey column.
-
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    If the quadkey column doesn't exist and using the default column name, it will
-    be auto-added at the specified resolution. If using a custom --quadkey-name and
-    the column is missing, an error is raised.
-
-    Args:
-        input_parquet: Path to input GeoParquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        quadkey_column_name: Name of the quadkey column to sort by (default: 'quadkey')
-        resolution: Resolution for auto-adding quadkey column (0-23). Default: 13
-        use_centroid: Use geometry centroid when auto-adding quadkey column
-        remove_quadkey_column: Exclude quadkey column from output after sorting
-        verbose: Print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group. When neither this
-            nor ``row_group_size_mb`` is given, the sort default
-            (``DEFAULT_ROW_GROUP_ROWS``) applies.
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
-        allow_schema_diff: For multi-file input, read the union of the files'
-            columns (DuckDB ``union_by_name``) instead of the first file's
-            schema, which silently drops any column the others add
+    """Sort a GeoParquet file by quadkey column; "-" streams Arrow IPC on stdin or stdout.
+    Only the default column is auto-added; a missing custom name raises.
     """
     configure_verbose(verbose)
     row_group_rows = resolve_row_group_rows(row_group_rows, row_group_size_mb)

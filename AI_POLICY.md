@@ -21,7 +21,7 @@ This policy includes, but is not limited to, the following kinds of contribution
 
 ## Details
 
-An agent may draft the diff and the PR description. The contributor must read each draft and understand it. They must approve both before review and explain any line. Tools can help with drafts, but accountability stays human. The description must explain the motivation and the implementation approach. It must also state the expected impact, plus any open questions or uncertainties within the body budget.
+An agent may draft the diff and the PR description. The contributor must read each draft and understand it. They must approve both before review and explain any line. Tools can help with drafts, but accountability stays human. The description must explain the motivation and the implementation approach. It must also state the expected impact, plus any open questions or uncertainties.
 
 An important implication of this policy is that it bans agents that take action in our digital spaces without human approval, such as the GitHub @claude agent. Automated review tools that publish comments without human review are also not allowed. CodeRabbit and Greptile are the exception: the maintainers configured both, and they may post reviews automatically. An opt-in review tool that keeps a human in the loop is acceptable. As another example, using an LLM to generate documentation, which a contributor manually reviews for correctness and relevance, edits, and then posts as a PR, is an approved use of tools under this policy.
 
@@ -48,8 +48,6 @@ AI-generated contributions in AI_POLICY.md.
 ```
 
 The best ways to make a change less extractive and more valuable are to reduce its size or complexity or to increase its usefulness to the community. These factors are impossible to weigh objectively, and our policy leaves this determination to the maintainers.
-
-If it becomes clear that a GitHub issue or PR is off-track and not moving in the right direction, maintainers should apply the `distractive` label to help other reviewers prioritize their review time.
 
 If a contributor fails to make their change meaningfully less extractive, maintainers may lock the conversation and/or close the pull request, issue, or RFC. In case of repeated violations, the project reserves the right to temporarily or indefinitely ban the infringing person or account.
 

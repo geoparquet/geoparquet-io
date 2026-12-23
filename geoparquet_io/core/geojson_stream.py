@@ -1,22 +1,4 @@
-"""
-GeoJSON conversion for GeoParquet files.
-
-Outputs GeoJSON using DuckDB's ST_AsGeoJSON function. Supports:
-1. Streaming to stdout: Newline-delimited GeoJSON (GeoJSONSeq) with RFC 8142
-   record separators for piping to tippecanoe.
-2. File output: Standard GeoJSON FeatureCollection written to a file.
-3. Stdin input: Read Arrow IPC streams from stdin for pipeline use.
-
-Examples:
-    # Stream to tippecanoe for PMTiles
-    gpio convert geojson input.parquet | tippecanoe -P -o out.pmtiles
-
-    # Pipeline with filtering
-    gpio extract in.parquet --bbox ... | gpio convert geojson - | tippecanoe -P -o out.pmtiles
-
-    # Write to file
-    gpio convert geojson input.parquet output.geojson
-"""
+"""GeoJSON conversion for GeoParquet files."""
 
 from __future__ import annotations
 
@@ -81,9 +63,7 @@ RS = "\x1e"
 WGS84_CRS = "EPSG:4326"
 
 
-#: How the export refusal names this format, for RFC 7946 3.1.1's Cartesian
-#: segments. The refusal itself is ``edges.require_planar_export``, which
-#: GeoPackage, FlatGeobuf, Shapefile and CSV share (#1289).
+#: How the export refusal names this format: RFC 7946 3.1.1 segments are Cartesian.
 GEOJSON_EXPORT = "GeoJSON"
 
 
@@ -100,17 +80,8 @@ def _encodes_utf8(stream: TextIO) -> bool:
 
 @contextlib.contextmanager
 def _utf8_stdout() -> Iterator[TextIO]:
-    """Yield a stdout stream that can encode any GeoJSON we produce.
-
-    GeoJSON is UTF-8 by definition (RFC 7946 §11), but Python hands
-    ``sys.stdout`` the console's codec - cp1252 on a default Windows console -
-    and the first place name outside Latin-1 then raises UnicodeEncodeError
-    mid-stream, after some features are already written. The CLI reconfigures
-    its own streams in the group callback, so only Python API callers were
-    exposed; reconfiguring theirs would leave a process-wide side effect behind
-    for code that merely called ``to_geojson()``. So wrap the underlying binary
-    buffer for the duration and detach - never close - it afterwards, leaving
-    ``sys.stdout`` exactly as we found it.
+    """Yield a UTF-8 text stream over stdout's buffer, since the console codec may not be UTF-8.
+    Detach it afterwards, never close it, so ``sys.stdout`` is left as it was.
     """
     stream = sys.stdout
     buffer = getattr(stream, "buffer", None)
@@ -136,15 +107,7 @@ def _utf8_stdout() -> Iterator[TextIO]:
 
 
 def _needs_reprojection(source_crs: str | None) -> bool:
-    """
-    Check if reprojection to WGS84 is needed for RFC 7946 compliance.
-
-    Args:
-        source_crs: Source CRS string or None
-
-    Returns:
-        True if data needs reprojection to WGS84
-    """
+    """Check if reprojection to WGS84 is needed for RFC 7946 compliance."""
     return source_crs is not None and not is_default_crs(source_crs)
 
 
@@ -158,17 +121,7 @@ def _get_property_columns(
     source_ref: str,
     geometry_column: str,
 ) -> list[str]:
-    """
-    Get list of property columns (all columns except geometry and bbox).
-
-    Args:
-        con: DuckDB connection
-        source_ref: Table reference for SQL query
-        geometry_column: Name of geometry column to exclude
-
-    Returns:
-        List of column names to include as properties
-    """
+    """Get list of property columns (all columns except geometry and bbox)."""
     columns = [name for name, _ in describe_query(con, f"SELECT * FROM {source_ref}")]
 
     # Exclude geometry column and bbox
@@ -177,19 +130,7 @@ def _get_property_columns(
 
 def _reprojected_source_ref(source_ref: str, quoted_geom: str, source_crs: str) -> str:
     """Wrap ``source_ref`` so every reader below sees WGS84 geometry.
-
-    Reproject first, in a subquery, so everything downstream sees the geometry
-    in the CRS it will be written in. Reprojection is not topology-preserving: a
-    polygon ST_MakeValid has just made valid in the source CRS can come out of
-    ST_Transform invalid in WGS84, and ST_ReducePrecision - a GEOS topology
-    operation - then raises TopologyException on it. Repairing after the
-    transform is also what the explicit --src-crs route already does, since
-    core/pmtiles.py reprojects in a separate process before piping into this
-    query; only the auto-detected CRS path had the two in the wrong order.
-
-    The transform lives in a subquery rather than inline because
-    repair_geometry_sql repeats its argument, and ST_Transform is far too
-    expensive to evaluate once per repetition per row.
+    Repair must come after the transform, which can make a valid polygon invalid.
     """
     # source_crs comes straight out of a file's own geo metadata, so it can
     # be any free-form string -- escape it like every other SQL literal.
@@ -204,14 +145,8 @@ def _reprojected_source_ref(source_ref: str, quoted_geom: str, source_crs: str) 
 def _output_geometry_exprs(
     quoted_geom: str, precision: int, repair_geometry: bool
 ) -> tuple[str, str]:
-    """The repaired geometry and its precision-reduced form, as SQL expressions.
-
-    Both GeoJSON writers must serialize exactly the same geometry, so the chain
-    lives here: repair (issue #506) happens before precision reduction so
-    downstream consumers (e.g. tippecanoe in the PMTiles pipeline) never see a
-    self-intersection, and ST_ReducePrecision applies the RFC 7946 coordinate
-    grid of 10^-precision (e.g. precision=7 -> grid=0.0000001). Very low
-    precision values may collapse small geometries to empty.
+    """The repaired geometry and its precision-reduced form, as SQL; both writers must share it.
+    Repair comes first, so no self-intersection survives. A low precision may empty small shapes.
     """
     geom_for_output = repair_geometry_sql(quoted_geom) if repair_geometry else quoted_geom
     geom_with_precision = f"ST_ReducePrecision({geom_for_output}, pow(10, -{precision}))"
@@ -228,34 +163,16 @@ def _build_feature_query(
     source_crs: str | None = None,
     repair_geometry: bool = True,
 ) -> str:
-    """
-    Build SQL query that outputs GeoJSON Feature strings.
-
-    Args:
-        source_ref: Table reference for SQL query
-        geometry_column: Name of geometry column
-        property_columns: List of property column names
-        precision: Coordinate decimal precision
-        write_bbox: Whether to include bbox property
-        id_field: Optional field to use as feature id
-        source_crs: If provided, reproject from this CRS to WGS84
-
-    Returns:
-        SQL query string
-    """
-    # Interpolated into SQL below. The CLI declares --precision as an int, but
-    # the Python API takes it from a free-form format_options dict, so coerce
-    # rather than trust it.
+    """Build SQL that outputs GeoJSON Feature strings, reprojecting from ``source_crs`` if given."""
+    # Interpolated into SQL below. The Python API takes it from a free-form
+    # format_options dict, so coerce rather than trust it.
     precision = int(precision)
     quoted_geom = quote_identifier(geometry_column)
 
     if source_crs:
         source_ref = _reprojected_source_ref(source_ref, quoted_geom, source_crs)
 
-    # The repair/precision chain is shared with the native fast path so both
-    # writers serialize exactly the same geometry. The NULL filter in the WHERE
-    # clause stays on the raw column. ST_AsGeoJSON requires native GEOMETRY,
-    # which this already is.
+    # Shared with the native fast path, so both writers serialize the same geometry.
     geom_for_output, geom_with_precision = _output_geometry_exprs(
         quoted_geom, precision, repair_geometry
     )
@@ -270,16 +187,12 @@ def _build_feature_query(
     else:
         props_expr = "'{}'"
 
-    # Optional members are whole expressions, joined into the `||` chain below
-    # rather than carrying their own trailing separator. A fragment that ended
-    # in a bare comma is what split the SELECT into several columns and
-    # truncated every Feature (#726).
+    # Optional members are whole expressions joined by `||`, with no trailing separator:
+    # a bare comma would split the SELECT into several columns.
     fragments = ['\'{"type":"Feature",\'']
 
-    # DuckDB's `||` yields NULL if any operand is NULL, which would null the
-    # whole Feature string and abort the conversion when the writer tried to
-    # parse it. Both optional members can go NULL on perfectly ordinary input,
-    # so each is wrapped to degrade to "member omitted" instead.
+    # DuckDB's `||` yields NULL if any operand is NULL, which would null the whole Feature.
+    # Both optional members can be NULL, so wrap each to omit the member instead.
     if id_field:
         quoted_id = quote_identifier(id_field)
         # to_json() of a NULL id is NULL. Omitting the member is also what
@@ -288,10 +201,8 @@ def _build_feature_query(
 
     # Bbox coordinates honor the precision parameter via ROUND().
     if write_bbox:
-        # ST_XMin of an EMPTY geometry is NULL, and EMPTY passes the
-        # `IS NOT NULL` filter below -- ST_ReducePrecision and ST_MakeValid can
-        # both produce it from valid input, so this is reachable without a
-        # malformed file.
+        # ST_XMin of an EMPTY geometry is NULL, and EMPTY passes the `IS NOT NULL` filter below.
+        # ST_ReducePrecision and ST_MakeValid can produce EMPTY from valid input.
         fragments.append(
             f"""COALESCE('"bbox":[' || """
             f"ROUND(ST_XMin({geom_for_output}), {precision}) || ',' || "
@@ -325,11 +236,8 @@ def _geometry_typed_property_columns(
     source_ref: str,
     property_columns: list[str],
 ) -> list[str]:
-    """Property columns whose type is GEOMETRY, which the two writers disagree on.
-
-    ``to_json`` renders a GEOMETRY property as a WKT string, while the native
-    writer nests it as GeoJSON. Any such column keeps the conversion on the
-    hand-built writer so the output does not change.
+    """Property columns whose type is GEOMETRY, which the two writers render differently.
+    Any such column keeps the conversion on the hand-built writer.
     """
     # Any depth, not only a top-level GEOMETRY: a STRUCT or LIST holding a
     # geometry is rendered differently by the two writers too.
@@ -349,37 +257,8 @@ def _native_feature_collection_to_file(
     *,
     verbose: bool = False,
 ) -> int | None:
-    """Write a FeatureCollection file with DuckDB 2.0's native GeoJSON writer.
-
-    Semantic equivalence with the hand-built writer is the contract
-    (tests/test_geojson_native_writer.py compares both parsed outputs):
-
-    - The geometry chain (reprojection subquery, repair, ST_ReducePrecision)
-      is the same SQL both writers run, and the doubles both serializers emit
-      parse back to equal values. Parsed equality, not byte equality, is the
-      enforced contract: the hand-built output passes through a Python ``json``
-      re-serialization, so the two files need not match byte for byte.
-    - ``ID_COLUMN ''`` disables the writer's default promotion of a column
-      named ``id``, keeping it in ``properties`` like the hand-built writer.
-    - The same ``WHERE geometry IS NOT NULL`` filter drops NULL-geometry rows.
-
-    The caller guarantees eligibility; options the writer cannot reproduce
-    (pretty, description, id_field, write_bbox, geometry-typed properties)
-    never reach this function. ``ST_ReducePrecision`` is a GEOS topology
-    operation, so precision was already coerced to int by the caller.
-
-    The COPY is a DuckDB write, so it runs inside
-    :func:`scoped_write_memory_limit` like the GDAL and CSV export COPY sites
-    (#1174): no ``--write-memory`` reaches this path, so the ceiling-based
-    default applies and threads are capped to keep headroom per thread.
-
-    Returns:
-        Number of features written (the COPY row count after the NULL filter),
-        or ``None`` when the engine refuses ``FORMAT GEOJSON`` as unknown at
-        bind time. The version gate only proves the library is 2.x, not that
-        this build ships the copy format, so that refusal sends the caller to
-        the hand-built writer. A mid-write IO, conversion or interrupt error
-        still propagates.
+    """Write a FeatureCollection file with DuckDB 2.0's native GeoJSON writer, returning the count.
+    Must parse equal to the hand-built output. ``None`` means this build lacks ``FORMAT GEOJSON``.
     """
     import duckdb
 
@@ -425,28 +304,11 @@ def _maybe_native_feature_collection(
     verbose: bool = False,
 ) -> int | None:
     """Take the native fast path when its output would be semantically identical.
-
-    Returns the feature count on success, or ``None`` when the conversion must
-    stay on the hand-built writer:
-
-    - no ``output_path``: the stdout paths stream (RS-delimited GeoJSONSeq for
-      tippecanoe, or a FeatureCollection) and COPY only writes files;
-    - ``pretty``/``description``: the native writer has no such options;
-    - ``id_field``: the writer's ID_COLUMN removes the column from properties
-      and emits ``"id": null`` for NULL values, where gpio keeps the property
-      and omits the member per RFC 7946;
-    - ``write_bbox``: the writer's BBOX option computes the box from the
-      precision-reduced geometry and omits it for EMPTY, where gpio rounds the
-      pre-reduction extent;
-    - a GEOMETRY-typed property column (WKT string vs nested GeoJSON);
-    - DuckDB 1.x, which has no native GeoJSON writer;
-    - a 2.x engine that refuses ``FORMAT GEOJSON`` as unknown at bind time,
-      which :func:`_native_feature_collection_to_file` reports as ``None``.
+    Returns the feature count, or ``None`` to stay on the hand-built writer.
     """
     if not output_path or pretty or description or id_field or write_bbox:
         return None
-    # FORMAT GEOJSON arrived with DuckDB 2.0's spatial extension; on 1.x the
-    # statement is a binder error (#1349).
+    # FORMAT GEOJSON arrived with DuckDB 2.0's spatial extension; on 1.x it is a binder error.
     if not duckdb_capabilities().native_geojson_writer:
         return None
     if _geometry_typed_property_columns(con, source_ref, property_columns):
@@ -484,27 +346,15 @@ def _stream_to_stdout(
     rs: bool = True,
     pretty: bool = False,
 ) -> int:
-    """
-    Stream GeoJSON features to stdout line by line (GeoJSONSeq format).
-
-    Args:
-        con: DuckDB connection
-        query: SQL query that returns feature JSON strings
-        rs: Whether to include RFC 8142 record separators
-        pretty: Whether to pretty-print each feature
-
-    Returns:
-        Number of features written
-    """
+    """Stream GeoJSONSeq features to stdout and return the count; ``rs`` adds record separators."""
     import json
     import os
 
     result = _feature_rows(con, query)
     count = 0
 
-    # The `with` is inside the `try`: switching stdout to UTF-8 flushes whatever
-    # the caller buffered under the old codec, and if the reader is already gone
-    # that flush raises where only this handler should see it.
+    # Keep the `with` inside the `try`: switching stdout to UTF-8 flushes the caller's buffer,
+    # which raises if the reader is already gone, and only this handler should see that.
     try:
         with _utf8_stdout() as output:
             for row in result:
@@ -523,9 +373,8 @@ def _stream_to_stdout(
 
             output.flush()
     except BrokenPipeError:
-        # Downstream consumer closed the pipe early (e.g. `| head`, tippecanoe
-        # finished reading). Redirect stdout to devnull so interpreter-shutdown
-        # flush does not re-raise. Standard Unix pipe-tool behavior.
+        # Downstream consumer closed the pipe early (e.g. `| head`). Redirect stdout to
+        # devnull so the interpreter-shutdown flush does not re-raise.
         try:
             stdout_fd = sys.stdout.fileno()
         except (OSError, ValueError):
@@ -548,19 +397,7 @@ def _stream_feature_collection(
     pretty: bool = False,
     output_path: str | None = None,
 ) -> int:
-    """
-    Output GeoJSON as a complete FeatureCollection to stdout or file.
-
-    Args:
-        con: DuckDB connection
-        query: SQL query that returns feature JSON strings
-        description: Optional description for the FeatureCollection
-        pretty: Whether to pretty-print the output
-        output_path: If provided, write to this file; otherwise write to stdout
-
-    Returns:
-        Number of features written
-    """
+    """Write a complete FeatureCollection to ``output_path`` or stdout if None; return the count."""
     import json
     import shutil
     import tempfile
@@ -635,11 +472,7 @@ def _extent_of(source, geometry_column: str):
 
 def _refuse_extent_outside_lonlat(input_path: str, geometry_column: str, table=None) -> None:
     """Refuse to write RFC 7946 GeoJSON from coordinates that are not lon/lat.
-
-    Reached only when the input is not reprojected: its CRS is absent, lon/lat or
-    unknown. An unknown CRS is the way projected coordinates get here (#1258), and
-    the output would be wrong by definition, so it stops (#1263). ``table`` is
-    the stream read from stdin; a file is read by path.
+    For input that is not reprojected: an unknown CRS may hide projected coordinates.
     """
     extent = (
         _extent_of(table, geometry_column)
@@ -681,38 +514,8 @@ def convert_to_geojson_stream(
     keep_crs: bool = False,
     repair_geometry: bool = True,
 ) -> int:
-    """
-    Convert GeoParquet to GeoJSON.
-
-    By default (no output_path), outputs RFC 8142 GeoJSONSeq format (newline-delimited
-    features) to stdout, suitable for piping to tippecanoe with the -P (parallel) flag.
-
-    When output_path is provided, writes a FeatureCollection to the file.
-
-    Automatically reprojects to WGS84 (EPSG:4326) for RFC 7946 compliance unless
-    keep_crs is True.
-
-    Args:
-        input_path: Path to input file, or "-" to read Arrow IPC from stdin
-        output_path: Output file path (writes FeatureCollection), or None to stream
-        rs: Include RFC 8142 record separators (streaming only, default True)
-        precision: Coordinate decimal precision (default 7 per RFC 7946)
-        write_bbox: Include bbox property for each feature
-        id_field: Field to use as feature 'id' member
-        description: Description for FeatureCollection
-        seq: If True and no output_path, output GeoJSONSeq; if False, FeatureCollection
-        pretty: Pretty-print the JSON output
-        verbose: Enable verbose output (to stderr)
-        profile: AWS profile name for S3 files
-        keep_crs: If True, keep original CRS instead of reprojecting to WGS84
-
-    Returns:
-        Number of features written
-
-    Raises:
-        GeoParquetError: If the exported column declares non-planar edges.
-            GeoJSON cannot preserve geodesic edges. Refused before output,
-            including when geometry repair is disabled or keep_crs is True.
+    """Convert GeoParquet, or Arrow IPC from "-", to GeoJSONSeq on stdout or a GeoJSON file.
+    Reprojects to WGS84 unless keep_crs; non-planar edges raise GeoParquetError before any output.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
@@ -737,11 +540,8 @@ def convert_to_geojson_stream(
     # Get safe URL for input
     input_url = resolve_file_url(input_path, verbose)
 
-    # Check if reprojection is needed
-    # --keep-crs writes the input coordinates, so the CRS is never resolved.
-    # source_crs_string, like every other command, so a native-geo-only input
-    # (#1248) and a CRS with no authority code (#1258) are reprojected too, and
-    # one that cannot be resolved raises rather than being written as lon/lat.
+    # --keep-crs writes the input coordinates, so the CRS is never resolved. Otherwise a CRS
+    # that cannot be resolved raises rather than being written as lon/lat.
     source_crs = None if keep_crs else source_crs_string(input_path)
     needs_reproject = _needs_reprojection(source_crs)
     if needs_reproject:
@@ -754,8 +554,7 @@ def convert_to_geojson_stream(
     try:
         source_ref = f"read_parquet({sql_path(input_url)})"
 
-        # The file's primary, with its `geo` block: a declared `footprint`
-        # is the geometry even beside a `geometry` secondary (#1367).
+        # The file's declared primary wins, even beside a secondary column named `geometry`.
         geometry_column = resolve_geometry_column(input_path, con=con)
         require_planar_export_file(
             input_path, target=GEOJSON_EXPORT, geometry_column=geometry_column
@@ -768,9 +567,8 @@ def convert_to_geojson_stream(
         property_columns = _get_property_columns(con, source_ref, geometry_column)
         debug(f"Property columns: {', '.join(property_columns)}")
 
-        # A WKB column DuckDB does not read as GEOMETRY -- a file with no `geo`
-        # key, such as the one DuckDB writes for zero rows -- is decoded once,
-        # here, so the repair and serialization chain below sees GEOMETRY (#1359).
+        # DuckDB reads WKB as BLOB in a file with no `geo` key. Decode it once here, so
+        # the repair and serialization below see GEOMETRY.
         source_ref = create_geometry_view(con, source_ref, geometry_column, "__gpio_geojson_source")
 
         count = _maybe_native_feature_collection(
@@ -848,28 +646,7 @@ def _convert_from_stream(
     keep_crs: bool = False,
     repair_geometry: bool = True,
 ) -> int:
-    """
-    Convert Arrow IPC stream from stdin to GeoJSON.
-
-    Args:
-        output_path: Output file path, or None to stream to stdout
-        rs: Whether to include RFC 8142 record separators (streaming only)
-        precision: Coordinate decimal precision
-        write_bbox: Include bbox property for each feature
-        id_field: Field to use as feature 'id' member
-        description: Description for FeatureCollection
-        seq: If True and no output_path, output GeoJSONSeq; if False, FeatureCollection
-        pretty: Pretty-print the JSON output
-        verbose: Enable verbose output
-        keep_crs: If True, keep original CRS instead of reprojecting to WGS84
-
-    Returns:
-        Number of features written
-
-    Note:
-        The stream's CRS is read from its ``geo`` block, then from the geometry
-        field's GeoArrow CRS, through the same resolver a file input uses (#1261).
-    """
+    """Convert Arrow IPC stream from stdin to GeoJSON and return the number of features written."""
     from geoparquet_io.core.file_utils import unlink_released_file
     from geoparquet_io.core.write_funnels import read_stdin_to_temp_file
 
@@ -917,36 +694,8 @@ def convert_to_geojson(
     keep_crs: bool = False,
     repair_geometry: bool = True,
 ) -> int:
-    """
-    Convert GeoParquet to GeoJSON.
-
-    When output_path is provided, writes a FeatureCollection to the file.
-    Otherwise, streams to stdout (GeoJSONSeq by default, or FeatureCollection with seq=False).
-
-    Automatically reprojects to WGS84 (EPSG:4326) for RFC 7946 compliance
-    unless keep_crs is True.
-
-    Args:
-        input_path: Path to input file, or "-" to read Arrow IPC from stdin
-        output_path: Output file path, or None to stream to stdout
-        rs: Include RFC 8142 record separators (streaming only, seq mode)
-        precision: Coordinate decimal precision (default 7 per RFC 7946)
-        write_bbox: Include bbox property for features
-        id_field: Field to use as feature 'id' member
-        description: Description for FeatureCollection
-        seq: If True and streaming, output GeoJSONSeq; if False, FeatureCollection
-        pretty: Pretty-print the output
-        verbose: Enable verbose output
-        profile: AWS profile name for S3 files
-        keep_crs: If True, keep original CRS instead of reprojecting to WGS84
-
-    Returns:
-        Number of features written
-
-    Raises:
-        GeoParquetError: If the exported column declares non-planar edges.
-            Densify and cut the geometry into a planar representation with
-            a geodesic-aware tool before exporting, or keep GeoParquet.
+    """Convert GeoParquet, or Arrow IPC from "-", to GeoJSON on stdout or in a file; count returned.
+    Reprojects to WGS84 unless keep_crs; non-planar edges raise GeoParquetError.
     """
     return convert_to_geojson_stream(
         input_path=input_path,

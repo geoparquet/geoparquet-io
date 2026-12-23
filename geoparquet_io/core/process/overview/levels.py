@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Zoom-band and overview-level selection for `gpio process overview`.
-
-Shared with `gpio pmtiles pyramid`: both need to know which aggregate level
-should serve which WebMercator zoom range so that no tile blows past the
-tile-size budget. The selection is driven by a *worst tile* probe -- for each
-candidate level, the number of cells landing in the fullest tile per zoom --
-multiplied by an estimated compressed bytes-per-cell.
-"""
+"""Zoom-band and overview-level selection for `gpio process overview`."""
 
 from __future__ import annotations
 
@@ -16,10 +9,8 @@ from dataclasses import dataclass
 from geoparquet_io.core.duckdb_utils import fetch_one
 from geoparquet_io.core.exceptions import InvalidParameterError
 
-# Estimated compressed bytes a single cell contributes to an MVT tile,
-# by output geometry mode. Deliberately conservative (budget heuristic,
-# not a codec model); calibrated loosely against GlobalBuildingAtlas
-# measurements (a5 res-5 z0 tile ~297 KB, res-6 z0 ~791 KB).
+# Estimated compressed bytes a single cell contributes to an MVT tile, by output geometry
+# mode. Deliberately conservative: a budget heuristic, not a codec model.
 GEOMETRY_BYTES: dict[str, float] = {
     "polygon": 35.0,
     "centroid": 12.0,
@@ -50,20 +41,8 @@ Entry = tuple[int | str, int]
 
 
 def parse_bands(spec: str) -> list[Band]:
-    """Parse an explicit ``level:minzoom`` band plan, e.g. ``"5:0,8:6,10:9"``.
-
-    :func:`select_bands` infers handovers from a tile-size budget, which is the
-    right default but cannot express "put level 8 at z6 whatever it costs".
-    That matters when several archives are browsed as one surface: if their
-    handovers land on different zooms, cells visibly change size as the user
-    switches between them, even though each archive is individually well
-    tiled. Stating the plan is the only way to make two pyramids agree.
-
-    Each entry gives a level and the zoom it starts at. Ends are implied by the
-    next entry, and the last band is open-ended, so the bands are contiguous by
-    construction and cannot leave a zoom unserved. A plan is therefore written
-    coarsest first; one written the other way round is told so, with the
-    spelling that works (gpio#1103).
+    """Parse an explicit ``level:minzoom`` band plan, e.g. ``"5:0,8:6,10:9"``, coarsest first.
+    Each band ends where the next starts and the last is open-ended, so no zoom is unserved.
     """
     entries = _parse_entries(spec)
     if _is_finest_first(entries):
@@ -122,9 +101,8 @@ def _validate_entries(entries: list[Entry]) -> list[Band]:
     levels = [lvl for lvl, _ in entries]
     if len(set(levels)) != len(levels):
         raise InvalidParameterError("bands", f"a level may appear only once, got {levels}")
-    # A grid pyramid gets finer as it zooms in, which is what the probe always
-    # produces. A plan that goes the other way serves coarse cells at the zooms
-    # that need detail and is never what the caller meant -- it is a typo.
+    # A grid pyramid gets finer as it zooms in. A plan that goes the other way serves coarse
+    # cells at the zooms that need detail, so treat it as a typo.
     grid_levels = [lvl for lvl in levels if isinstance(lvl, int)]
     if len(grid_levels) == len(levels):
         for prev, cur in zip(grid_levels, grid_levels[1:], strict=False):
@@ -160,22 +138,14 @@ def _reversed_plan_reason(entries: list[Entry]) -> str:
 
 def estimate_bytes_per_cell(num_attributes: int, out_geometry: str) -> float:
     """Estimate compressed bytes one cell contributes to a tile.
-
-    ``num_attributes`` counts the numeric attribute columns carried per cell
-    (``count`` plus every rollup/breakdown column).
+    ``num_attributes`` counts ``count`` plus every rollup/breakdown column.
     """
     return CELL_ID_BYTES + GEOMETRY_BYTES[out_geometry] + BYTES_PER_ATTRIBUTE * num_attributes
 
 
 def probe_worst_tile_counts(con, cells_sql: str, max_zoom: int = MAX_PROBE_ZOOM) -> dict[int, int]:
-    """Worst (max) cells-per-tile for each zoom 0..max_zoom.
-
-    ``cells_sql`` must select one row per cell with ``lon``/``lat`` columns.
-    The connection must have the ``lat_lon_to_quadkey`` UDF registered (see
-    :func:`geoparquet_io.core.add.quadkey.register_quadkey_udf`, which holds a
-    latitude past the WebMercator domain to its edge row). A quadkey prefix of
-    length ``z`` identifies the WebMercator tile at zoom ``z``, so one quadkey
-    per cell at ``max_zoom`` covers every zoom via ``substr``.
+    """Worst (max) cells-per-tile for each zoom 0..max_zoom; ``cells_sql`` yields ``lon``/``lat``.
+    The connection must have the ``lat_lon_to_quadkey`` UDF registered.
     """
     from geoparquet_io.core.index_ops import get_index_spec
 
@@ -204,13 +174,7 @@ def select_bands(
     max_tile_kb: int = DEFAULT_MAX_TILE_KB,
 ) -> list[Band]:
     """Assign candidate levels to contiguous zoom bands within the tile budget.
-
-    Walks zooms from 0 upward, at each zoom picking the finest candidate whose
-    worst tile fits ``max_tile_kb`` (never coarser than the previous pick), and
-    stops once the base level -- the last candidate -- fits. When nothing fits
-    at a zoom the coarsest candidate is used, so the first band always starts
-    at z0 (a single oversized z0 tile is acceptable). If the base never fits
-    within the probed zooms it still gets the final open-ended band.
+    Takes the finest fit per zoom, else the coarsest; the base always gets the open-ended band.
     """
     if not candidates:
         raise InvalidParameterError("levels", "no candidate levels to select from")

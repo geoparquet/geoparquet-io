@@ -70,17 +70,9 @@ def _detect_stac_directory(dir_path: Path) -> str | None:
 
 
 def detect_stac(input_path: str) -> str | None:
-    """
-    Detect if input is already a STAC Item or Collection.
+    """Return "Item" or "Collection" if the input is already STAC, else None.
 
-    For directories, only returns STAC type if it contains STAC files
-    but NO parquet files (i.e., it's a pure STAC directory, not a mixed directory).
-
-    Args:
-        input_path: Path to file or directory
-
-    Returns:
-        "Item" if STAC Item, "Collection" if STAC Collection, None if not STAC or mixed
+    A directory that also holds parquet files returns None.
     """
     path = Path(input_path)
 
@@ -93,23 +85,9 @@ def detect_stac(input_path: str) -> str | None:
 
 
 def detect_pmtiles(base_path: str, verbose: bool = False) -> str | None:
-    """
-    Detect PMTiles overview file in directory.
+    """Return the one PMTiles overview file in a directory, or None.
 
-    Rules:
-    - Exactly 1 .pmtiles file → return path
-    - 0 files → return None (warn in caller)
-    - >1 files → raise error
-
-    Args:
-        base_path: Directory to search (single file dir or partition root)
-        verbose: Print verbose output
-
-    Returns:
-        Path to PMTiles file or None
-
-    Raises:
-        click.ClickException: If multiple PMTiles files found
+    Raises an error if there are several.
     """
     # For single file, check same directory
     if os.path.isfile(base_path):
@@ -141,18 +119,7 @@ def detect_pmtiles(base_path: str, verbose: bool = False) -> str | None:
 
 
 def generate_stac_geometry(parquet_file: str, verbose: bool = False) -> dict:
-    """
-    Generate GeoJSON geometry for STAC Item from dataset bounds.
-
-    Uses existing dataset_bounds() function.
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print verbose output
-
-    Returns:
-        GeoJSON Polygon dict representing dataset extent
-    """
+    """Generate a GeoJSON Polygon for a STAC Item from dataset bounds."""
     bounds = dataset_bounds(parquet_file, verbose=verbose)
     if not bounds:
         raise GeoParquetError("Could not calculate dataset bounds")
@@ -167,16 +134,7 @@ def generate_stac_geometry(parquet_file: str, verbose: bool = False) -> dict:
 
 
 def generate_item_id(parquet_file: str, partition_key: str | None = None) -> str:
-    """
-    Generate unique STAC Item ID from filename or partition key.
-
-    Args:
-        parquet_file: Path to parquet file
-        partition_key: Optional partition identifier (e.g., "usa", "can")
-
-    Returns:
-        STAC Item ID string
-    """
+    """Generate a STAC Item ID from the partition key, or else the filename."""
     if partition_key:
         # Use partition key directly
         return partition_key
@@ -186,17 +144,7 @@ def generate_item_id(parquet_file: str, partition_key: str | None = None) -> str
 
 
 def construct_asset_href(filename: str, bucket_prefix: str, public_url: str | None = None) -> str:
-    """
-    Construct asset href from bucket prefix and optional public URL.
-
-    Args:
-        filename: Base filename (e.g., "usa.parquet")
-        bucket_prefix: S3 or local path prefix
-        public_url: Optional public HTTPS URL mapping
-
-    Returns:
-        Full asset href (S3 URI or HTTPS URL)
-    """
+    """Construct an asset href from the bucket prefix, or from the public URL when given."""
     # Remove trailing slash from bucket prefix
     bucket_prefix = bucket_prefix.rstrip("/")
 
@@ -212,16 +160,7 @@ def construct_asset_href(filename: str, bucket_prefix: str, public_url: str | No
 def _add_projection_properties(item: pystac.Item, geo_meta: dict | None, parquet_file: str) -> None:
     """Add projection info to STAC Item properties if available.
 
-    A write-path reader despite reading nothing but metadata: the CRS and
-    geometry types it lifts out leave gpio inside a *published* STAC Item, so
-    the block goes through the shared shape check rather than being copied out
-    of somebody else's file as-is (#947). The two callers read it with
-    ``sanitized_carried_geo`` already; sanitizing again here keeps a caller
-    that hands over a raw block safe.
-
-    Before the check, a ``columns: null`` block aborted ``gpio publish stac``
-    with ``argument of type 'NoneType' is not iterable``, and a list- or
-    string-shaped ``columns`` with a ``TypeError`` one line later.
+    Sanitizes ``geo_meta`` first: it comes from someone else's file and gets published.
     """
     geo_meta = sanitize_geo_metadata(geo_meta)
     if not geo_meta:
@@ -308,15 +247,7 @@ def _add_collection_link(item: pystac.Item, bucket_prefix: str, public_url: str 
 
 
 def get_file_datetime(parquet_file: str) -> datetime:
-    """
-    Get datetime for STAC Item from file modification time.
-
-    Args:
-        parquet_file: Path to parquet file
-
-    Returns:
-        UTC datetime object
-    """
+    """Get a file's modification time as a UTC datetime."""
     if os.path.exists(parquet_file):
         mtime = os.path.getmtime(parquet_file)
         return datetime.fromtimestamp(mtime, tz=UTC)
@@ -332,28 +263,9 @@ def generate_stac_item(
     item_id: str | None = None,
     verbose: bool = False,
 ) -> dict:
-    """
-    Generate STAC Item for a single GeoParquet file.
-
-    Uses existing metadata extraction:
-    - dataset_bounds() for bbox
-    - sanitized_carried_geo() for CRS/geometry info
-    - file mtime or current time for datetime
-
-    Args:
-        parquet_file: Path to input parquet file
-        bucket_prefix: S3 bucket prefix (e.g., "s3://bucket/path/")
-        public_url: Optional public URL mapping
-        item_id: Optional custom item ID (auto-generated if None)
-        verbose: Print verbose output
-
-    Returns:
-        STAC Item as dict (pystac.Item.to_dict())
-    """
-    # Design decision: Remote files are intentionally unsupported.
-    # STAC generation requires local files because asset hrefs would reference
-    # files the user may not control, creating confusing catalog semantics.
-    # See: https://github.com/geoparquet/geoparquet-io/issues/TBD for discussion.
+    """Generate a STAC Item dict for a single local GeoParquet file."""
+    # Remote files are intentionally unsupported: asset hrefs would reference files the
+    # user may not control.
     if is_remote_url(parquet_file):
         raise InvalidParameterError(
             "parquet_file",
@@ -431,21 +343,7 @@ def _generate_stac_item_no_warning(
     item_id: str | None = None,
     add_collection_link: bool = False,
 ) -> dict:
-    """
-    Generate STAC Item without PMTiles warning (used for collection items).
-
-    Internal function to avoid duplicate warnings when generating collections.
-
-    Args:
-        parquet_file: Path to parquet file
-        bucket_prefix: S3 bucket prefix
-        public_url: Optional public URL mapping
-        item_id: Optional custom item ID
-        add_collection_link: Whether to add collection/parent link
-
-    Returns:
-        STAC Item as dict
-    """
+    """Generate a STAC Item dict without the PMTiles warning, for collection items."""
     # Get metadata
     metadata, _ = get_parquet_metadata(parquet_file, verbose=False)
     geo_meta = sanitized_carried_geo(metadata, source=parquet_file)
@@ -501,19 +399,7 @@ def generate_stac_collection(
     collection_id: str | None = None,
     verbose: bool = False,
 ) -> tuple[dict, list[dict]]:
-    """
-    Generate STAC Collection and Items for partitioned dataset.
-
-    Args:
-        partition_dir: Directory containing partition files
-        bucket_prefix: S3 bucket prefix
-        public_url: Optional public URL mapping
-        collection_id: Optional custom collection ID
-        verbose: Print verbose output
-
-    Returns:
-        Tuple of (collection_dict, list_of_item_dicts)
-    """
+    """Return ``(collection_dict, list_of_item_dicts)`` for a partitioned dataset."""
     # Collections require local directory structure
     # Remote directories don't make sense for STAC generation
     if is_remote_url(partition_dir):
@@ -652,14 +538,7 @@ def _add_collection_pmtiles(
 
 
 def write_stac_json(stac_dict: dict, output_path: str, verbose: bool = False):
-    """
-    Write STAC dict to JSON file with proper formatting.
-
-    Args:
-        stac_dict: STAC Item or Collection dict
-        output_path: Output JSON file path
-        verbose: Print verbose output
-    """
+    """Write a STAC dict to a JSON file with proper formatting."""
     with open(output_path, "w") as f:
         json.dump(stac_dict, f, indent=2)
 

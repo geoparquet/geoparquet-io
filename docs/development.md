@@ -4,17 +4,14 @@ Use this guide to set up geoparquet-io, run the tests and checks, and cut a rele
 
 **Start from a reproducible example.** A failing test that demonstrates a
 bug is a better bug report than any amount of prose. If you hit a bug, try
-to capture it as a small test case first. From there, an AI coding
-assistant (Claude, Copilot, or similar) can often carry you the rest of the
-way to a working PR — we encourage that. AI-assisted PRs are welcome here;
-they're held to the same bar as any other PR, and the CI is built so we can
-trust them.
+to capture it as a small test case first. From there, an AI
+coding assistant can often help you reach a working PR. You must read, understand,
+and be able to explain everything you submit: see the [AI policy](https://github.com/geoparquet/geoparquet-io/blob/main/AI_POLICY.md)
+and the [contributing guide](contributing.md).
 
 **The CI is strict on purpose.** Every gate described below exists so that
-maintainers don't have to manually re-verify each change. Strict, automated
-checks are what make it safe for us to accept fast, autonomous
-contributions — including ones written largely by AI. The guardrails aren't
-there to slow you down; they're what let us say yes quickly.
+maintainers don't have to manually re-verify each change. AI-assisted PRs are
+held to the same bar as any other PR.
 
 ## What a finished PR looks like
 
@@ -198,7 +195,7 @@ A docstring has at most two non-blank lines, and so does a run of comment-only l
 Neither holds history: no issue numbers, dates, "used to", "no longer", "previously", or
 "formerly". Rationale and history go in the commit message and the pull request body.
 
-`scripts/check_comments.py` enforces this on Python files, `pyproject.toml`,
+`scripts/check_comments.py` enforces this on Python files, TOML files,
 `.pre-commit-config.yaml`, and the workflows. Four exceptions apply:
 
 - A line with a URL can name an issue. Record an upstream bug as one line with its URL.
@@ -380,6 +377,90 @@ mock was called. Unrouted requests fail loudly, so an offline test cannot reach 
 internet by accident. `tests/test_arcgis_transport.py` and `tests/test_wfs_transport.py`
 are the pattern; tests that need a live service carry `@pytest.mark.network` and run in
 the network lane only.
+
+## Design notes
+
+These notes explain designs that are too long for a code comment. Update them when you change the code they describe.
+
+### Composing the geo block
+
+`compose_geo_block` in `core/geo_metadata.py` builds every `geo` block that gpio writes. It never changes its source. The steps run in this order:
+
+1. Sanitize and copy the block the input carries.
+2. Set `version` and `primary_column`, and add entries for the primary and secondary geometry columns.
+3. Set the primary's `encoding`. The writer's own answer comes first.
+4. Set `edges`. A request for spherical edges also sets `orientation`. A request that contradicts the data's edges raises `ValueError`.
+5. Set `crs`. A written block omits the default CRS.
+6. Apply `custom_metadata`. A `covering` merges into the primary's entry by entry, and other keys go to the top level.
+7. Fill in other declared keys, such as `epoch`, where the entry has none.
+8. Apply `bbox` and `geometry_types`: declared values first, then measured ones. A GeoArrow column with no measured types gets its type from the encoding.
+9. Add the bbox covering that the caller asked for or that the schema shows.
+10. Drop coverings if the version is older than 1.1.
+11. Drop covering entries that refer to a column the output lacks.
+12. Drop bbox coverings whose column has a structure the spec forbids.
+13. Drop any covering that has no `bbox` member.
+
+Steps 10 to 13 are gates. They always run, and they run last because carried metadata and earlier steps can add a covering. With `describe=True`, or with no version, the block describes a table: it keeps the carried version and records the CRS and edges as declared.
+
+### The bbox parameter in WFS requests
+
+Users always give a bbox in x,y order. `_build_bbox_param` in `core/wfs.py` decides the order and the CRS label to send. Servers disagree on the axis order of a short `EPSG:<code>` label when the CRS lists north first, so those CRSs get a URN label by default.
+
+- WFS 1.0.0: send x,y with no label. `--axis-order` has no effect.
+- WFS 1.1.0 and 2.0.0 with `auto`:
+  - WGS84 longitude/latitude: send x,y with the `CRS84` URN.
+  - Any other north-first EPSG CRS: send north first with the `urn:ogc:def:crs:EPSG::<code>` label.
+  - Any other CRS, including one that pyproj cannot read: send x,y with its own label.
+- `latlon`: send every north-first EPSG CRS, EPSG:4326 included, north first with the URN. ArcGIS needs this because it reads every EPSG:4326 bbox as latitude, longitude whatever the label.
+- `xy`: always send x,y. Use it for a server that mishandles the URN.
+
+The name of the first axis decides whether a CRS is north-first. Direction alone fails for polar stereographic CRSs, where both axes point north or south.
+
+### The 2.0 fast path
+
+For GeoParquet 2.0, DuckDB can write the file and its `geo` block in one `COPY`. Its own block has no `covering`, `epoch`, or `orientation`, and it omits an unknown CRS. `_fast_path_geo_decision` in `core/write_funnels.py` picks one of three outcomes:
+
+- **Keep DuckDB's block.** This applies to other versions, to output with no geometry column, and when the carried block says nothing that DuckDB would leave out.
+- **Write the carried block verbatim.** This applies when the carried block says more and still has `encoding`, `bbox`, and `geometry_types`.
+- **Take the slower metadata rewrite.** This applies when the carried block says more but its statistics were invalidated. It also applies when there is no usable block and the output has a bbox column or an unknown CRS.
+
+An input of several files counts as having no usable block. Its metadata comes from the first file, so carried statistics would cover too little and make readers skip rows.
+
+The carried block is composed before it is judged. Composing removes a default CRS and declares a bbox column, and both change the answer.
+
+### The geoarrow patches
+
+Some `geoarrow-types` releases misread a Parquet CRS of the form `srid:<n>`, and `pq.read_table` then crashes the process. `install` in `core/geoarrow_compat.py` runs when `geoparquet_io.core` is imported and patches three places:
+
+- `TypeSpec.from_extension_metadata` reads `crs_type: "srid"` as the text `srid:<n>`.
+- `StringCrs.__geoarrow_crs_json_values__` keeps a bare number as text.
+- `crs.create` accepts a number.
+
+A probe runs first, and a patch applies only if the probe finds the bug. The last two share one probe.
+
+### Chunked PMTiles
+
+The scratch space that tippecanoe needs grows with the number of features. `core/pmtiles_chunks.py` splits the input into a grid, tiles each cell, and joins the archives with `tile-join`.
+
+- One partitioned `COPY` splits the input. Do not filter the input once per cell instead: that scans it once per cell, and `gpio extract` holds its selection in memory.
+- A feature belongs to the cell that holds its centroid. Assigning by intersection would duplicate features in the join.
+- `--max-zoom` is required, because tippecanoe would otherwise guess a different zoom for each cell.
+
+Parts live in `<output>.parts`, which is also the resume state. An archive gets its final name only when it is complete, so a new run reuses every archive it finds. `manifest.json` records the input, grid, filters, and tiling options, and whether the split finished. An unfinished split starts again. A run whose options differ from the manifest is refused, because joining parts from two grids duplicates features. The directory is removed after a successful join.
+
+### Iceberg output
+
+`write_iceberg_table` in `core/iceberg.py` checks everything it can before it touches an existing table. It refuses:
+
+- a remote output directory, standard input, a directory as input, or an input inside the output directory
+- an invalid codec or size, a relative `--location`, or a `--location` without `fastavro`
+- an existing output without `--overwrite`, or a non-empty directory that is not an Iceberg table
+- DuckDB older than 2.0, which writes an invalid table without an error, or a DuckDB that cannot load the `iceberg` extension
+- an input with no geometry column or with non-planar edges
+
+The `COPY` then runs while the old table is set aside. If the `COPY` fails, the old table comes back. The same happens if DuckDB declares OGC:CRS84 for data in another CRS, which gpio can check only after the write.
+
+With `--location`, a second phase rewrites the absolute paths in the metadata. It rewrites manifests first, then manifest lists, which record the new manifest sizes, and `metadata.json` last. The root in `metadata.json` marks the rewrite as done, so a run that stops early can be repeated. A new root inside the old one is refused, because a repeat would add the prefix twice.
 
 ## Releasing
 

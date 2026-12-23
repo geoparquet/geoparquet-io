@@ -1,51 +1,5 @@
 #!/usr/bin/env python3
-"""Rewrite a Parquet file's footer key-value metadata without touching the data.
-
-A Parquet footer sits at the end of the file and every offset it carries is
-absolute from byte 0. So a footer key can be added, replaced or removed by
-copying every byte below the footer verbatim and appending a new one: data
-pages, dictionary pages, bloom filters, ``ColumnIndex`` and ``OffsetIndex``
-all keep the positions the footer already names.
-
-That is the difference between this module and a ``COPY`` rewrite, which is
-what ``add bbox-metadata`` used to do to add one key (#1141). A rewrite
-re-encodes every page, and a Parquet file does not record the compression
-*level* it was written at, so the level cannot be carried over: a file written
-at zstd 15 came back at DuckDB's default of 3, 11.6% bigger on the reported
-fixture and 36% bigger on a real one. Nothing here decodes a page, so the
-codec, the level, the encodings, the row-group boundaries, the row order and
-the writer's identity are not gpio's to get wrong, and the work is
-proportional to the footer rather than to the file.
-
-Only the one field is re-encoded. ``FileMetaData`` is read far enough to find
-field 5, ``key_value_metadata``, and its byte span; every other byte of the
-footer is copied as it was. That needs a thrift *skip*, not a parser, which is
-the short table of compact-protocol rules below.
-
-One wrinkle inside that field: pyarrow stores the Arrow schema there a second
-time, base64'd under ``ARROW:schema``, and an Arrow reader reads the key's
-metadata out of *that* rather than out of the plain entries. So the same
-updates are applied inside the blob when a file carries one, or the file would
-come out disagreeing with itself. See :func:`_arrow_schema_in_step`.
-
-The other edit is a column's logical type, from planar ``GEOMETRY`` to
-``GEOGRAPHY`` (#999). DuckDB reads a Parquet GEOGRAPHY as a planar GEOMETRY and
-has no type to write one back, so a 2.0 file gpio writes through it comes out
-planar whatever the input was. GEOGRAPHY data pages are the same WKB bytes as
-GEOMETRY ones, so only the description changes: the column's ``SchemaElement``
-gets the GEOGRAPHY logical type, with the GEOMETRY's CRS and the edge
-algorithm, and each of its chunks either has the bounding box in its
-``GeospatialStatistics`` replaced by one the caller computed over the geodesic
-edges (``geography_bbox``, #1272) or loses it (DuckDB measured vertices on a
-plane, which does not bound a geodesic edge; the type codes stay either way,
-since they do not depend on the edges). See :func:`_geography_splices`.
-
-:func:`patch_or_rewrite` is the module's one entry point and the one place
-that decides what a refusal means (#1367 concept 2): a footer that cannot be
-patched goes to the write funnel's rewrite (``write_funnels.rewrite_footer_kv``,
-passed in because this module sits below the funnel), and a race is never
-answered with one. The patch itself, :func:`_patch_footer_file`, is private.
-"""
+"""Rewrite a Parquet file's footer key-value metadata without touching the data."""
 
 from __future__ import annotations
 
@@ -67,10 +21,8 @@ from geoparquet_io.core.logging_config import debug, warn
 from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.sizing import BYTES_PER_MIB
 
-#: Keys to set or, with a ``None`` value, to remove. A caller spells them as
-#: text; everything below the ``_normalized`` boundary works in the encoded
-#: form the footer itself holds, and the two spellings meet in this union
-#: because ``_normalized`` is idempotent.
+#: Keys to set or, with a ``None`` value, to remove. Callers spell them as text; below
+#: ``_normalized``, which is idempotent, they are bytes.
 _Updates: TypeAlias = Mapping[str, str | bytes | None] | Mapping[bytes, bytes | None]
 
 MAGIC = b"PAR1"
@@ -99,9 +51,8 @@ _ELEMENT_NAME, _ELEMENT_NUM_CHILDREN, _ELEMENT_LOGICAL_TYPE = 4, 5, 10
 # The LogicalType union members, and the one field each of them shares: the CRS.
 _LOGICAL_GEOMETRY, _LOGICAL_GEOGRAPHY = 17, 18
 _GEO_TYPE_CRS, _GEOGRAPHY_ALGORITHM = 1, 2
-# RowGroup { 1: columns }, ColumnChunk { 3: meta_data },
-# ColumnMetaData { 3: path_in_schema; 17: geospatial_statistics },
-# GeospatialStatistics { 1: bbox; 2: geospatial_types }.
+# RowGroup { 1: columns }, ColumnChunk { 3: meta_data }, ColumnMetaData { 3: path_in_schema;
+# 17: geospatial_statistics }, GeospatialStatistics { 1: bbox; 2: geospatial_types }.
 _ROW_GROUP_COLUMNS, _CHUNK_META_DATA = 1, 3
 _META_PATH_IN_SCHEMA, _META_GEO_STATS = 3, 17
 _GEO_STATS_BBOX = 1
@@ -111,34 +62,20 @@ EDGE_ALGORITHMS = {name: code for code, name in enumerate(GEOGRAPHY_EDGE_ALGORIT
 
 # pyarrow's second copy of the schema, base64'd into one of those entries.
 _ARROW_SCHEMA_KEY = b"ARROW:schema"
-# KeyValue { 1: required string key; 2: optional string value }. Both fields
-# are BINARY and each follows the previous id by one, so both headers are the
-# same byte: delta 1 in the high nibble, type 8 in the low one.
+# KeyValue { 1: required string key; 2: optional string value }: both headers are the same
+# byte, delta 1 in the high nibble and type 8 (BINARY) in the low one.
 _BINARY_DELTA_1 = (1 << 4) | _BINARY
 
 
 class FooterPatchUnsupported(GeoParquetError):
-    """This file's footer cannot be patched in place; a caller may fall back.
-
-    Raised for a file that is not Parquet at all, for an encrypted footer, and
-    for a footer whose thrift structure does not read cleanly. It never means
-    the file was modified: the patch is staged beside the destination and only
-    replaces it once it has been read back.
-
-    ``FooterPatchRaced`` below is the one refusal a caller must not answer with
-    a rewrite; it subclasses this so a caller that does not distinguish them
-    keeps its fallback.
+    """This file's footer cannot be patched, and the file was not modified; a caller may fall back.
+    Never answer its subclass ``FooterPatchRaced`` with a rewrite.
     """
 
 
 class FooterPatchRaced(FooterPatchUnsupported):
     """The input changed while it was being copied; nothing was written.
-
-    Not a property of the footer, so a caller must *not* fall back to rewriting
-    the file: the rewrite would read the bytes that have arrived and describe
-    them with metadata derived from the bytes that have gone -- another writer's
-    rows stamped with our stats. The call made no change, so propagating is
-    safe, and the right answer is to look at the file again.
+    Do *not* fall back to a rewrite: it would stamp the new rows with stale metadata.
     """
 
 
@@ -188,9 +125,7 @@ def _skip_value(buf: bytes, pos: int, type_id: int) -> int:
 
 def _skip_element(buf: bytes, pos: int, type_id: int) -> int:
     """As `_skip_value`, for an element of a list, set or map.
-
-    A boolean is the one type encoded differently inside a collection: there is
-    no field header to carry it, so it takes a byte of its own.
+    A boolean takes a byte of its own there, since no field header carries it.
     """
     if type_id in _BOOLEAN_TYPES:
         return pos + 1
@@ -246,9 +181,7 @@ class _Field:
 
 def _struct_fields(buf: bytes, pos: int = 0) -> tuple[list[_Field], int]:
     """Every field of the struct at `pos`, and the offset *of* its STOP byte.
-
-    The STOP byte is not consumed: `_rewrite_kv_field` inserts ahead of it, and
-    `_skip_struct` is the one caller that steps over it.
+    The STOP byte is not consumed.
     """
     fields: list[_Field] = []
     previous_id = 0
@@ -272,9 +205,7 @@ def _struct_fields(buf: bytes, pos: int = 0) -> tuple[list[_Field], int]:
 
 def _field_header(field_id: int, previous_id: int, type_id: int) -> bytes:
     """A field header, short form where the delta fits in its nibble.
-
-    `type_id` is passed through rather than derived, because for a boolean it
-    is the value.
+    `type_id` is passed in rather than derived, because for a boolean it is the value.
     """
     delta = field_id - previous_id
     if 1 <= delta <= 15:
@@ -347,12 +278,7 @@ def _normalized(updates: _Updates) -> dict[bytes, bytes | None]:
 
 def _apply_updates(entries: list[_Entry], updates: _Updates) -> list[_Entry]:
     """`entries` with `updates` applied in place, then anything new appended.
-
-    A key the file carries twice, which the format allows and a writer can
-    produce by accident, is written once and its later copies dropped: leaving
-    two values for a key this call has just set would make the result depend on
-    which one the reader picks. Untouched keys keep their position, their bytes
-    and their duplicates.
+    A key being set is written once, dropping its duplicates; untouched keys keep theirs.
     """
     wanted = _normalized(updates)
     result: list[_Entry] = []
@@ -398,37 +324,8 @@ def _arrow_schema_in_step(
     wanted: dict[bytes, bytes | None],
     geography: Mapping[str, str] | None = None,
 ) -> dict[bytes, bytes | None]:
-    """The extra update that keeps pyarrow's embedded schema from shadowing ours.
-
-    pyarrow writes the Arrow schema into the footer a *second* time, base64'd
-    under `ARROW:schema`, and for an Arrow reader that copy wins: both
-    `pq.read_table(path).schema.metadata` and `ParquetFile.schema_arrow.metadata`
-    are read out of it, not out of the plain key-value entries. Patching only
-    the plain entry leaves such a file disagreeing with itself — DuckDB and
-    anything reading Parquet metadata directly see the new value, while pyarrow,
-    pandas and geopandas go on reporting the old one, or report nothing at all
-    for a key that was just added.
-
-    So when the file carries that blob, the same updates are applied inside it.
-    A file written by anything else — DuckDB's output, most writers' — has no
-    blob and needs nothing: there `schema_arrow` is derived from the plain
-    entries already.
-
-    A caller setting `ARROW:schema` itself is left alone; it has said what it
-    wants the blob to be.
-
-    Args:
-        existing: The file's current key-value metadata, as pyarrow reports it.
-        wanted: The keys this call is setting or removing, already normalized
-            to the encoded form by :func:`_normalized`.
-        geography: Columns this call retyped GEOGRAPHY, with their edges. The
-            blob describes each as a GeoArrow extension type whose metadata
-            names the edges, so a planar one there would shadow the new
-            logical type for an Arrow reader exactly as a stale key would.
-
-    Returns:
-        `{b"ARROW:schema": <new blob>}`, or an empty dict when there is nothing
-        to reconcile.
+    """Apply the updates to pyarrow's embedded `ARROW:schema` too, or return {} if there is none.
+    Arrow readers take metadata from that copy, so a stale one would shadow the plain entries.
     """
     blob = (existing or {}).get(_ARROW_SCHEMA_KEY)
     if blob is None or _ARROW_SCHEMA_KEY in wanted:
@@ -451,10 +348,7 @@ def _arrow_schema_in_step(
 
 def _extension_parts(field: pa.Field) -> tuple[pa.DataType, dict[bytes, bytes]]:
     """A field's storage type and metadata, with any extension type spelled out.
-
-    Whether the blob decodes to an extension type depends on whether
-    ``geoarrow.pyarrow`` was imported in this process; spelled out, the field
-    is the same either way, and IPC serializes it the same either way.
+    Makes the result the same whether or not ``geoarrow.pyarrow`` was imported.
     """
     metadata = dict(field.metadata or {})
     field_type = field.type
@@ -520,9 +414,8 @@ def _rewrite_kv_field(footer: bytes, updates: _Updates) -> bytes:
                 return footer
             return _insert_kv_field(footer, fields, index, _encode_kv_list(entries))
 
-    # The field is absent: add it, unless there would be nothing in it. An
-    # empty list is legal but it is not what the file said, and a call that
-    # removes a key the file never had should leave the footer alone.
+    # The field is absent: add it only if there is something to put in it, so a call that
+    # removes a missing key leaves the footer alone.
     entries = _apply_updates([], updates)
     if not entries:
         return footer
@@ -543,9 +436,8 @@ def _patch_footer(footer: bytes, updates: _Updates) -> bytes:
         ) from exc
 
 
-# A replacement of footer[start:end], at an absolute offset into the footer.
-# Thrift compact structs and lists carry counts, never byte lengths, so a value
-# can change size anywhere in the tree without anything above it being redone.
+# A replacement of footer[start:end], at an absolute offset into the footer. Thrift compact
+# carries counts, never byte lengths, so a value can change size without redoing its parents.
 _Splice = tuple[int, int, bytes]
 
 
@@ -626,10 +518,7 @@ def _element_children(buf: bytes, by_id: dict[int, _Field]) -> int:
 
 def _top_level_leaves(buf: bytes, schema: _Field) -> list[tuple[str, dict[int, _Field]]]:
     """Each top-level leaf `SchemaElement`: its name, and its fields by id.
-
-    The schema is the tree flattened depth first, each group naming how many
-    children follow it, so a stack of remaining-children counts says how deep
-    every element sits. The first element is the root.
+    The schema is a tree flattened depth first, and its first element is the root.
     """
     leaves = []
     remaining: list[int] = []
@@ -681,11 +570,7 @@ def _chunk_path(buf: bytes, meta: dict[int, _Field]) -> tuple[str, ...]:
 
 def _bbox_value(buf: bytes, bbox_field: _Field, box: tuple) -> bytes:
     """A ``BoundingBox`` value: the caller's X/Y bounds, the file's Z/M kept.
-
-    ``box`` is ``(xmin, ymin, xmax, ymax)``, GeoParquet's order; the thrift
-    struct orders the maxima after the minima per axis. Fields past ymax --
-    zmin/zmax, mmin/mmax -- are vertex bounds a geodesic X/Y edge does not
-    disturb, so they are copied as they were.
+    ``box`` is ``(xmin, ymin, xmax, ymax)``; thrift orders each axis as min then max.
     """
     fields, _ = _struct_fields(buf, bbox_field.value_start)
     xmin, ymin, xmax, ymax = box
@@ -718,19 +603,8 @@ def _bbox_splice(
     bboxes: Mapping[str, list] | None = None,
     group: int = 0,
 ) -> _Splice | None:
-    """Replace or drop the bounding box in a converted chunk's geospatial stats.
-
-    The geospatial type codes stay either way. With a box in ``bboxes`` for
-    this column and row group -- one the caller computed over the geodesic
-    edges (#1272) -- the planar box is replaced by it. Without one it is
-    dropped, a stats struct with nothing else in it going as a whole rather
-    than staying behind as an empty claim.
-
-    The drop is #1254's trade-off: DuckDB's box is of the vertices on a plane,
-    which a geodesic edge can leave (an edge bulges poleward), so keeping it
-    would let a reader prune a row group that holds a match. Arrow C++ writes
-    no box for a GEOGRAPHY for the same reason; dropping gives up row-group
-    pruning, which is what the computed replacement exists to win back.
+    """Replace a converted chunk's planar bounding box from ``bboxes``, or drop it if none is given.
+    A planar box does not bound geodesic edges, so readers would prune matching row groups.
     """
     meta_field = _by_id(chunk).get(_CHUNK_META_DATA)
     if meta_field is None or meta_field.type_id != _STRUCT:
@@ -778,10 +652,7 @@ def _geography_splices(
     bboxes: Mapping[str, list] | None = None,
 ) -> tuple[bytes, list[str]]:
     """The footer with each named GEOMETRY column retyped GEOGRAPHY, and their names.
-
-    Only a top-level leaf whose logical type is GEOMETRY changes: a column that
-    is already a GEOGRAPHY, a plain-WKB column with no logical type (a 1.x
-    output) or a nested leaf that happens to share the name is left as it was.
+    Only a top-level leaf whose logical type is GEOMETRY changes.
     """
     fields = _by_id(_struct_fields(footer)[0])
     schema = fields.get(_SCHEMA_FIELD_ID)
@@ -796,11 +667,7 @@ def _geography_splices(
 
 def _apply_splices(footer: bytes, splices: list[_Splice]) -> bytes:
     """`footer` with every splice applied, in one pass over it.
-
-    Splices never overlap and each names an offset into the original footer,
-    so the result is the untouched stretches and the replacements joined in
-    offset order. Applying them one at a time instead copied the whole footer
-    once per row group: 20,000 row groups took 19 seconds rather than 4.
+    Splices never overlap, and each names an offset into the original footer.
     """
     parts: list[bytes] = []
     position = 0
@@ -893,12 +760,7 @@ def _refuse_if_the_pages_changed(
     original: bytes,
 ) -> None:
     """Refuse a copy taken from pages that were rewritten under it.
-
-    Another process rewriting the input in place, between the footer being read
-    and the pages being copied, would leave the staged file pairing one
-    version's footer with another version's data. This re-reads the footer
-    through the handle the copy came from, so it sees that inode as the copy
-    saw it, whatever the path now points at.
+    Re-reads the footer through the copy's own handle, whatever the path now points at.
     """
     source.seek(footer_start)
     if source.read(len(original)) != original:
@@ -906,18 +768,8 @@ def _refuse_if_the_pages_changed(
 
 
 def _refuse_if_the_file_changed(parquet_file: str, stamp: tuple[int, int, int]) -> None:
-    """Refuse to publish over an input that is no longer the one that was read.
-
-    `os.replace` is atomic but it is not a compare-and-swap: it will happily
-    overwrite a version of the file this call never saw, which for an in-place
-    patch means publishing over another writer's work. gpio coordinates writers
-    nowhere and an advisory lock taken here would bind only other calls to this
-    function, not the rewrite paths or whatever else holds the file, so this
-    checks instead of locking.
-
-    It is the last thing done before the replace, which leaves a window one
-    syscall wide. Closing that window needs a lock every writer takes, or a
-    conditional rename the platform does not offer.
+    """Refuse to publish over an input that changed since it was read.
+    Must be the last step before `os.replace`. A check, not a lock, so a tiny window remains.
     """
     if _file_stamp(parquet_file) != stamp:
         raise _changed(parquet_file)
@@ -935,10 +787,7 @@ def _read_metadata_or_refuse(parquet_file: str) -> pq.FileMetaData:
 
 def _verify_data_untouched(before: pq.FileMetaData, patched_file: str) -> None:
     """Read the staged footer back and refuse it if it moved any data.
-
-    The splice cannot move a page, so this is a guard on the thrift surgery
-    itself rather than on the copy: a mis-skipped field would produce a footer
-    that either fails to parse here or no longer describes the same row groups.
+    Guards against a mis-skipped thrift field.
     """
     try:
         after = pq.read_metadata(patched_file)
@@ -964,15 +813,7 @@ def _verify_data_untouched(before: pq.FileMetaData, patched_file: str) -> None:
 
 def read_footer_kv(parquet_file: str) -> list[_Entry]:
     """Every footer key/value entry of a local file, in order, repeats included.
-
-    pyarrow and DuckDB both hand the entries back as a map, so a repeated key
-    is invisible through them, and DuckDB refuses the whole read when a `geo`
-    value is not a block it can parse. This reads the raw list instead, which is
-    what ``gpio check spec`` needs to see a footer with two `geo` entries
-    (#1229).
-
-    Raises:
-        FooterPatchUnsupported: The file is not a readable, unencrypted Parquet file.
+    Raises FooterPatchUnsupported if the file is not a readable, unencrypted Parquet file.
     """
     with open(parquet_file, "rb") as handle:
         size = os.fstat(handle.fileno()).st_size
@@ -993,9 +834,8 @@ def read_footer_kv(parquet_file: str) -> list[_Entry]:
     return []
 
 
-#: The rewrite a caller falls back to: ``(source, destination, updates)``.
-#: ``write_funnels`` supplies it -- this module sits below the funnel in the
-#: import graph, so the fallback is passed in rather than imported.
+#: The rewrite a caller falls back to: ``(source, destination, updates)``. It is passed in
+#: because this module sits below the write funnel in the import graph.
 _Rewrite: TypeAlias = Callable[[str, str, Mapping[str, str | None]], None]
 
 
@@ -1010,40 +850,8 @@ def patch_or_rewrite(
     arrow_edges: Mapping[str, str] | None = None,
     verbose: bool = False,
 ) -> list[str]:
-    """Write footer metadata by patch if the footer allows it, else by ``rewrite``.
-
-    The one patch-else-rewrite decision (#1367 concept 2). Six callers used to
-    hand-write it and answered the same refusal their own ways: one rewrote
-    after a race, one refused where the others re-encoded, and each chose its
-    own fallback codec and its own keys to carry. Here:
-
-    * A local file whose footer can be read is patched: every page is copied
-      verbatim, so codec, level, encodings, row groups and every footer key the
-      call does not name survive by construction.
-    * A footer that cannot be patched (:class:`FooterPatchUnsupported`), or a
-      remote path the patcher cannot read, is handed to ``rewrite`` -- the
-      funnel's one re-encode (``write_funnels.rewrite_footer_kv``), which
-      decides which keys survive -- after a warning (a remote path needs
-      none). ``rewrite`` is skipped when ``updates`` is empty: there is no key
-      to carry.
-    * A race (:class:`FooterPatchRaced`) always propagates. The file changed
-      while it was being copied and nothing was written; a rewrite now would
-      read the bytes that arrived and stamp them with metadata derived from the
-      bytes that left.
-
-    Args:
-        parquet_file: The file to read.
-        updates: Keys to set; a ``None`` value removes a key.
-        rewrite: The fallback, called as ``rewrite(parquet_file, destination,
-            updates)``.
-        output_file: Where to write; defaults to ``parquet_file``.
-        geography, geography_bbox, arrow_edges: The column retypes to patch
-            (#999, #1272). A rewrite cannot retype a column, so they are dropped
-            on the fallback, and the warning says the edge columns stay planar.
-        verbose: Report the footer sizes.
-
-    Returns:
-        The columns retyped GEOGRAPHY; none after a rewrite.
+    """Patch footer metadata, or call ``rewrite`` if it cannot be patched; returns columns retyped.
+    A race always propagates. A rewrite cannot retype a column, so geography options are dropped.
     """
     destination = output_file or parquet_file
     if is_remote_url(parquet_file) or is_remote_url(destination):
@@ -1085,60 +893,8 @@ def _patch_footer_file(
     output_file: str | None = None,
     verbose: bool = False,
 ) -> list[str]:
-    """Patch footer key-value metadata and column geo types, keeping the data bytes.
-
-    The result is the input's bytes up to the footer, unchanged, followed by a
-    footer whose `key_value_metadata` carries `updates` and whose every other
-    field is copied verbatim. Compression codec and level, encodings, bloom
-    filters, the page index, row-group boundaries and row order are all part of
-    the bytes that are copied, so none of them can change.
-
-    The copy is staged beside the destination and moved into place, so the
-    input is never edited where it lies and a failure leaves it alone. That
-    needs room for a second copy of the file while the call runs. An in-place
-    call that would change nothing writes nothing at all.
-
-    An input that changes while it is being copied, or between the copy and the
-    replace, is refused rather than published: see `_refuse_if_the_pages_changed`
-    and `_refuse_if_the_file_changed`. Both are checks, not locks.
-
-    Args:
-        parquet_file: Path to a local Parquet file. Only read.
-        updates: Keys to set, as `str` or `bytes`; a `None` value removes a key.
-            Keys the file already carries and `updates` does not name are kept.
-            A pyarrow-written file's embedded `ARROW:schema` is kept in step
-            with them, so an Arrow reader sees what a Parquet-level one does
-            (`_arrow_schema_in_step`). Naming `ARROW:schema` in `updates`
-            takes that over.
-        geography: ``{column: edges}`` for columns to retype from a planar
-            GEOMETRY logical type to a GEOGRAPHY with that edge algorithm
-            (a key of :data:`EDGE_ALGORITHMS`), keeping the CRS. Each chunk of
-            such a column keeps its geospatial type codes, and its bounding
-            box is replaced from ``geography_bbox`` or dropped. A column that
-            is not a top-level GEOMETRY is left alone.
-        geography_bbox: ``{column: [box per row group]}`` for retyped columns,
-            each box ``(xmin, ymin, xmax, ymax)`` with ``xmin > xmax`` wrapping
-            the antimeridian, computed over the geodesic edges (#1272). A
-            ``None`` box, a missing row group or a missing column drops that
-            planar bounding box instead, #1254's behavior; Z/M bounds the
-            chunk already carries are kept either way.
-        arrow_edges: ``{column: edges}`` to set in the embedded ``ARROW:schema``
-            for GeoArrow fields that are not retyped, such as a 1.x output's
-            GeoArrow column, which has no GEOGRAPHY type to carry them. A
-            retyped column always gets its ``geography`` edges there.
-        output_file: Where to write the result. Defaults to the input, replaced
-            atomically once the new footer has been read back.
-        verbose: Report the footer sizes.
-
-    Returns:
-        The columns retyped GEOGRAPHY, in schema order.
-
-    Raises:
-        FooterPatchUnsupported: If the file is not Parquet, has an encrypted
-            footer, or has a footer this cannot read. The destination is left
-            as it was.
-        ValueError: If `geography` names an edge algorithm Parquet does not have.
-        OSError: If the file cannot be read or the destination written.
+    """Patch footer keys (None removes) and column geo types, copying every data page verbatim.
+    Raises FooterPatchUnsupported or ValueError. Without ``geography_bbox`` a planar box is dropped.
     """
     destination = output_file or parquet_file
     size = os.path.getsize(parquet_file)
@@ -1151,9 +907,8 @@ def _patch_footer_file(
         original = source.read(footer_length)
     stamp = _file_stamp(parquet_file)
 
-    # Read before the patch rather than after it: a pyarrow-written file needs
-    # its embedded `ARROW:schema` updated alongside the plain entries, or the
-    # stale blob shadows them for every Arrow reader.
+    # Read before the patch: an embedded `ARROW:schema` must be updated alongside the plain
+    # entries, or the stale blob shadows them for every Arrow reader.
     before = _read_metadata_or_refuse(parquet_file)
     footer, retyped = _patch_geography(original, geography or {}, geography_bbox)
     wanted = _normalized(updates or {})

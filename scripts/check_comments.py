@@ -20,6 +20,8 @@ HISTORY = re.compile(
     rf"(?<![\w&/])#\d+\b|(?i:\b(used to|no longer|previously|formerly)\b)"
     rf"|\b20\d\d-\d\d-\d\d\b|(?i:\b({MONTHS})\s+20\d\d\b)"
 )
+# scripts/coverage_floor.py rewrites this dated figure in pyproject.toml.
+MEASURED = re.compile(r"\(\d+\.\d+% on \d{4}-\d{2}-\d{2},")
 PRAGMA = re.compile(
     r"#!|#\s*(noqa|type:|pragma|fmt:|pyright:|mypy:|nosec|zizmor:|codespell:|pylint:|ruff:)"
 )
@@ -27,7 +29,7 @@ PRAGMA = re.compile(
 QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|(?<!\w)'[^']*'")
 TRAILING = re.compile(r"(?:^|\s)(#.*)$")
 COVERED = re.compile(
-    r"(^|/)(pyproject\.toml|\.pre-commit-config\.yaml|\.github/workflows/[^/]+\.yml|[^/]+\.py)$"
+    r"(^|/)([^/]+\.toml|\.pre-commit-config\.yaml|\.github/workflows/[^/]+\.yml|[^/]+\.py)$"
 )
 FIXTURES = re.compile(r"^tests/(data|fixtures)/")
 API = "geoparquet_io/api/"
@@ -38,7 +40,7 @@ Node = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 
 def _hist(text: str) -> bool:
-    return "://" not in text and bool(HISTORY.search(text))
+    return "://" not in text and bool(HISTORY.search(MEASURED.sub("", text)))
 
 
 def _comments(lines: list[tuple[int, str, bool]]) -> list[tuple[int, str]]:
@@ -106,7 +108,7 @@ def _too_long(doc: str, sections: bool) -> bool:
     if sum(1 for line in lines[: cut if sections else None] if line.strip()) > CAP:
         return True
     body = [len(s) - len(s.lstrip()) for s in lines[cut:] if s.strip() and not SECTION.match(s)]
-    return sections and any(indent > body[0] for indent in body)
+    return sections and any(indent != body[0] or not indent for indent in body)
 
 
 def _definitions(tree: ast.Module) -> list[tuple[Node, bool]]:

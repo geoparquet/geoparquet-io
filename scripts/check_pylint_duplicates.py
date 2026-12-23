@@ -1,17 +1,6 @@
 #!/usr/bin/env python3
-"""Run pylint's duplicate-code check (R0801) and hold it to the pinned pairs (guard G3).
-
-pylint is configured in pyproject.toml to run R0801 alone. The blocks it
-reports today are pinned in scripts/owner_exemptions.toml under
-``[[G3.pylint]]`` (``block = "modA:funcA|modB:funcB"``, optional ``count``,
-``reason``). Each side is the module and the function (or class, or
-``<module>``) the similar lines start in, so swapping one copy for another
-between the same two modules is a different block and fails.
-pylint exits non-zero while any remain, so this wrapper decides instead: it
-fails when a pair is reported that is not pinned, or when a pinned pair's
-report count differs from the tree (a removed copy needs its entry lowered or
-deleted, so the list only falls). Editing ``# pylint: disable`` into
-geoparquet_io/ is not how a pair goes away.
+"""Run pylint's duplicate-code check (R0801) and hold it to the pinned pairs.
+Pins are ``[[G3.pylint]]`` in scripts/owner_exemptions.toml; an unpinned or stale pair fails.
 """
 
 from __future__ import annotations

@@ -1,18 +1,4 @@
-"""Deriving a ``geo`` block from a Parquet file that was written without one.
-
-DuckDB can write native ``GEOMETRY``/``GEOGRAPHY`` logical types and per-row-group
-statistics while writing no ``geo`` key at all. This module reads those two back
-off the finished file -- the logical type string, and the column statistics
-pyarrow exposes -- reconstructs the ``geo`` block they imply (geometry types from
-the type codes, bbox from the stats, CRS and ``edges`` from the logical type).
-Writing it into the file is the funnel's (``parquet_footer.patch_or_rewrite``).
-
-Reading a *written file* is the whole job, which is what separates it from
-``core/arrow_geo_metadata.py``, whose subject is an in-memory table that has not
-been written yet. Split out of ``common.py`` unchanged; every name a caller
-imports is still importable from there. The type-code tables it reads are the
-single copies in ``geo_metadata``.
-"""
+"""Deriving a ``geo`` block from a Parquet file that was written without one."""
 
 from dataclasses import replace
 
@@ -58,12 +44,9 @@ from geoparquet_io.core.parquet_schema import root_schema_columns
 
 
 def _geography_edges_from_logical(logical: str) -> str | None:
-    """Edges value implied by a native Geography logical type string.
+    """Edges value implied by a native Geography logical type string, None for any other type.
 
-    Returns the declared algorithm (e.g. "spherical", "vincenty"), defaulting
-    to "spherical" (the Parquet spec default) when none is spelled out
-    (:func:`~geoparquet_io.core.edges.logical_type_edges`). Returns None for
-    non-Geography logical types.
+    Defaults to "spherical", the Parquet spec default, when no algorithm is named.
     """
     if native_geo_type(logical) != "GEOGRAPHY":
         return None
@@ -71,14 +54,9 @@ def _geography_edges_from_logical(logical: str) -> str | None:
 
 
 def _crs_from_geo_logical(logical: str, parquet_file: str) -> tuple[bool, dict | None]:
-    """The CRS a native Geometry/Geography logical type declares.
+    """Return ``(present, crs)`` for the CRS a native Geometry/Geography logical type declares.
 
-    Returns ``(present, crs)``. ``present`` is False when the type names no CRS
-    or names the OGC:CRS84 / EPSG:4326 default, both of which GeoParquet spells
-    by *omitting* the key. Otherwise ``crs`` is the resolved PROJJSON dict, or
-    ``None`` for a reference this build cannot resolve -- an explicit
-    ``"crs": null`` (CRS unknown), which is the honest reading and never the
-    silent CRS84 claim that omitting it would make (#785).
+    Not present means the default CRS. A present ``None`` is unresolvable: write ``"crs": null``.
     """
     parsed = parse_geometry_logical_type(logical) or {}
     raw = parsed.get("crs")
@@ -117,14 +95,8 @@ def _geo_col_meta_from_stats(pf, col_index: int, logical: str, parquet_file: str
                 "geometry_types": list(stats.geospatial_types or []),
             }
         )
-    # The one fold (geo_metadata): X merged on the circle, Z over the row
-    # groups that carry an extent, the spec's interleaved bbox (M is never part
-    # of a bbox), spec type names only.
-    # The rebuilt block is the file's only geo metadata, so a CRS left behind
-    # here is not merely missing: an absent `crs` *means* OGC:CRS84, which
-    # relabels projected coordinates as lon/lat while the Parquet logical type
-    # still names the real CRS (#785). Mirror the logical type, which is the
-    # authority at 2.0; it also decides how the extents fold.
+    # Mirror the logical type's CRS: an absent `crs` *means* OGC:CRS84, which would
+    # relabel projected coordinates as lon/lat. It also decides how the extents fold.
     crs_present, crs = _crs_from_geo_logical(logical, parquet_file)
     folded = row_group_geometry_stats(chunks, geographic=is_geographic(crs))
     col_meta: dict = {"encoding": "WKB", "geometry_types": folded.geometry_types}
@@ -132,8 +104,7 @@ def _geo_col_meta_from_stats(pf, col_index: int, logical: str, parquet_file: str
         col_meta["bbox"] = folded.bbox
     if crs_present:
         col_meta["crs"] = crs
-    # A Geography logical type carries edge semantics the geo metadata must
-    # not drop: synthesize the matching edges declaration (#588).
+    # A Geography logical type carries edge semantics the geo metadata must not drop.
     edges = _geography_edges_from_logical(logical)
     if edges:
         set_edges(col_meta, edges)
@@ -143,19 +114,7 @@ def _geo_col_meta_from_stats(pf, col_index: int, logical: str, parquet_file: str
 def _secondary_geometry_names(input_file: str) -> tuple[dict[str, str], dict[str, dict]]:
     """(top-level native columns by logical type string, declared geo-block entries) of an input.
 
-    Read through ``get_schema_info`` and ``sanitized_carried_geo_of_file`` -- the pair
-    ``write_funnels.collect_nonplanar_edges`` already asks this same question of,
-    and the pair that resolves a remote URL, a ``dir/*.parquet`` glob and a hive
-    directory (taking the first file's footer for a multi-file input, as every
-    other metadata reader here does). Reading the input with ``pq.ParquetFile``
-    instead meant ``https://``, ``s3://``, globs and directories derived nothing
-    at all (#1175).
-
-    Only top-level columns count: a GEOMETRY leaf nested in a struct is not a
-    column of the table, and keying it by its leaf name would mistake it for a
-    top-level column that happens to share the name -- which ``root_schema_columns``
-    (and the top-level-only lookup inside ``get_schema_info``) is what keeps apart.
-    A ``geo`` key that does not parse leaves the native half standing.
+    Nested GEOMETRY leaves do not count. A glob or directory reads its first file's footer.
     """
     native: dict[str, str] = {}
     for column in root_schema_columns(get_schema_info(input_file)):
@@ -175,16 +134,9 @@ def _secondary_geometry_names(input_file: str) -> tuple[dict[str, str], dict[str
 
 
 def _native_secondary_meta(logical: str, declared: dict | None, input_file: str) -> dict:
-    """What a native secondary's own logical type says that its geo entry does not.
+    """A native secondary's OWN ``crs`` and ``edges``, where its geo entry does not state them.
 
-    Its OWN ``crs`` and ``edges`` -- never the primary's or the per-file
-    witness's (#993/#1000) -- resolved only when the input's ``geo`` block
-    does not already state them (a declared value wins the merge anyway, and
-    resolving an unresolvable type would warn about a null that is never
-    written). A column the block does not describe at all gets the spec's
-    "not known" ``geometry_types: []``: every strategy writes a 1.x entry
-    without that key into a file DuckDB refuses to open, and duckdb-kv
-    recomputes the real list from the rows it writes.
+    An undescribed column gets ``geometry_types: []``: DuckDB refuses a 1.x file without that key.
     """
     col_meta: dict = {}
     if declared is None:
@@ -212,32 +164,9 @@ def derive_secondary_geometry_info(
     verbose: bool = False,
     native_types: dict[str, str] | None = None,
 ) -> dict | None:
-    """``geometry_info`` for a rewrite whose caller supplied none, read off the input.
+    """``geometry_info`` for every geometry column beyond ``primary_column``, read off the input.
 
-    Every geometry column the input carries beyond ``primary_column`` — native
-    Parquet ``GEOMETRY``/``GEOGRAPHY`` logical types, plus anything the input's
-    own ``geo`` block declares — becomes a secondary, so
-    the composer's secondary steps finally learn it exists (#1000). What
-    a native column's type adds is described in :func:`_native_secondary_meta`.
-    Derived stats are otherwise absent: for a declared column they flow through
-    ``original_metadata``, where the caller's invalidation (#934) has already
-    had its say, and re-reading them here would resurrect exactly the stale
-    values that invalidation stripped.
-
-    ``output_columns`` limits the answer to columns the write actually emits, so
-    a projection cannot come out declaring a column it dropped. Best-effort: an
-    unreadable input derives nothing rather than failing the write. The input is
-    read through ``get_schema_info``/``sanitized_carried_geo_of_file``, so a remote URL, a
-    glob and a hive directory all answer (#1175).
-
-    ``native_types`` is the same ``{column: logical type string}`` map read from
-    somewhere other than the input's footer -- in practice the output query's own
-    ``DESCRIBE`` (:func:`geoparquet_io.core.geometry_detection.native_geometry_types_from_query`),
-    which is what lets a caller with **no** input witness at all (an Arrow
-    stream read from stdin) derive its secondaries. The input's own types win where both speak:
-    a logical type carries inline PROJJSON, while ``DESCRIBE`` renders the CRS as
-    a bare ``EPSG:3857`` reference. ``input_file`` may be None when only
-    ``native_types`` is available.
+    An unreadable input derives nothing. ``native_types`` is a fallback; the input's types win.
     """
     native: dict[str, str] = {}
     declared: dict[str, dict] = {}
@@ -278,11 +207,7 @@ def _with_primary_column(
 ) -> dict | None:
     """``raw_geo`` composed to name ``primary_column``, or None if it already does.
 
-    None too when the block cannot be read or does not describe
-    ``primary_column``: naming a column the block has no entry for would make it
-    invalid, and a block this cannot parse is not this repair's to rewrite.
-    DuckDB's stats are kept as written; the composer only takes the caller's
-    primary (step 2) and runs its gates.
+    None too when the block is unreadable or has no entry for ``primary_column``.
     """
     geo = read_raw_geo({b"geo": raw_geo}).block
     if geo is None or not isinstance(geo.get("columns"), dict):
@@ -346,34 +271,9 @@ def derive_v2_geo_metadata(
     *,
     refresh_stats: bool = False,
 ) -> dict | None:
-    """The GeoParquet 2.0 ``geo`` block a written file needs, when its own is wrong.
+    """The 2.0 ``geo`` block a written file needs, or None if its own is right or none applies.
 
-    DuckDB 1.5.4's V2 writer skips the geo KV metadata for M/ZM geometries, so
-    the block has to be rebuilt from the file's native geospatial statistics and
-    logical types, mirroring the shape DuckDB writes for XY/XYZ data (#589).
-    ``primary_column`` names the real geometry column for multi-geometry files;
-    without it ``geometry_detection.primary_geometry_column`` picks among the
-    native columns (a standard geometry name, then the alphabetically first).
-
-    ``refresh_stats`` rebuilds a carried block's measured fields from the
-    written file, keeping declarations. Complete native footer statistics avoid
-    a data scan; missing statistics fall back through ``geometry_stats_of``.
-
-    Otherwise, when the file does carry a ``geo`` key, the one thing checked is its
-    ``primary_column``. DuckDB's generated block names the FIRST geometry column
-    in the schema, so a secondary written before the primary (``centroid``
-    before ``geometry``) became the primary. A block that describes
-    ``primary_column`` but names another column comes back with only that field
-    changed; DuckDB's stats are kept as written.
-
-    Returns ``None`` when there is nothing to attach: the file's ``geo`` key
-    already names ``primary_column`` (or does not describe it, or is not a block
-    this can read), or it has no native geometry column to describe.
-
-    Read-only by design. *Attaching* the block is the caller's job, because the
-    cheap way to do it is a footer patch and ``core/parquet_footer`` sits above
-    this module in the import layering -- see ``write_funnels``, which owns the
-    only caller (#1177).
+    DuckDB's V2 writer omits it for M/ZM data, and names the FIRST geometry column as primary.
     """
     pf = pq.ParquetFile(output_path)
     try:
@@ -405,18 +305,14 @@ def derive_v2_geo_metadata(
         }
         geo_cols_logical = dict(geo_cols.values())
 
-        # Every described column is native, so the resolver's last step (the
-        # first native-typed column) always answers; the columns go in sorted so
-        # that step stays the alphabetical tie-break it has always been.
+        # Every described column is native, so the resolver's last step always answers. Sorting
+        # the columns makes that step an alphabetical tie-break.
         primary = primary_geometry_column(
             [(name, geo_cols_logical[name]) for name in sorted(columns)],
             geo={"primary_column": primary_column} if primary_column else None,
         )
-        # Each column's entry is what its logical type and statistics say: the
-        # primary's goes in as the composer's crs and stats and as the data's
-        # edges (``column_edges``: a fact, not a request, so no orientation);
-        # the secondaries' as their declared metadata. No covering: none is
-        # derivable from a logical type.
+        # Each entry is what its logical type and statistics say. No covering: none can be
+        # derived from a logical type.
         if primary is None:
             return None
         declared = columns[primary]

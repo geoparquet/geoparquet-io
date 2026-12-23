@@ -40,15 +40,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
-      # .pre-commit-config.yaml is the single source of truth for lint/quality
-      # rules. CI runs the exact same hooks contributors run locally, so a rule
-      # can never exist in only one place and drift (that gap previously let
-      # unhooked clones merge house-rule violations).
+      # .pre-commit-config.yaml is the single source of truth for lint rules;
+      # CI runs the same hooks contributors run locally.
       - name: Run pre-commit hooks (commit stage)
         env:
-          # doc-sync mutates files (the --check step below covers it);
-          # sync-dependencies runs `uv sync` against the staged diff, which is
-          # meaningless in CI.
+          # doc-sync mutates files (the --check step below covers it); sync-dependencies
+          # runs `uv sync` against the staged diff, which is meaningless in CI.
           SKIP: doc-sync,sync-dependencies
         run: uv run pre-commit run --all-files --show-diff-on-failure
 
@@ -95,11 +92,7 @@ jobs:
           uv run pip-audit $IGNORE_ARGS
 
   embeddable-import:
-    # The embeddable core surface (#1307, docs/guide/embedding.md) must import
-    # in a host application that ships neither DuckDB nor click — a QGIS plugin
-    # vendoring these modules as source files. A fresh venv with only pyarrow
-    # proves it. import-linter cannot enforce this: it counts function-body
-    # imports as edges, so "top-level only" is not expressible as a contract.
+    # The embeddable core surface (docs/guide/embedding.md) must import without DuckDB or click.
     # tests/test_embeddable_imports.py keeps this module list in sync.
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -151,25 +144,12 @@ jobs:
     timeout-minutes: 70
     permissions:
       contents: read
-      # Codecov uploads authenticate via OIDC (use_oidc on the upload step);
-      # without a token every upload is silently dropped and the badge goes
-      # stale. Not available to fork PRs, where the upload step fails softly
-      # (fail_ci_if_error: false).
+      # Codecov uploads authenticate via OIDC; without a token every upload is silently
+      # dropped. Fork PRs get no token, so the upload step fails softly there.
       id-token: write
     env:
-      # THE single place that decides which matrix leg reports coverage.
-      # Four things key off it (fetch-depth, COV_ARGS, the Codecov upload, the
-      # diff-cover gate); when each re-derived `os == ... && python-version ==
-      # ...` for itself, moving the baseline (drop 3.11, add 3.14) would have
-      # turned all four false at once — no coverage measured, nothing uploaded,
-      # and BOTH the coverage floor and the 90% diff-cover gate silently gone with
-      # every check green. Change the baseline HERE and everything follows.
-      # (Deliberately not a `matrix.coverage` flag added via `include:`: an
-      # include-contributed key is appended to the generated job name, so the
-      # leg would be reported as `test (ubuntu-latest, 3.11, true)` and the
-      # required status check would never arrive.)
-      # tests/test_coverage_job.py asserts this names a combination that
-      # actually survives the excludes below, and that nobody re-derives it.
+      # The only place that picks the coverage leg; every coverage step and gate keys off it.
+      # Not a `matrix.coverage` flag: that would rename the job and break the required check.
       COVERAGE_JOB: >-
         ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' }}
       # uv follows a .python-version file over `uv python install`; this keeps
@@ -177,13 +157,8 @@ jobs:
       UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
-      # A pull request runs three cells: the 3.11 floor with coverage, 3.13,
-      # and Windows, whose failures differ from Linux. macOS 3.13 joins after
-      # merge and nightly. In the 30 days to 2026-12-14 no macOS cell failed
-      # unless every cell failed, and macOS runners queue longest. 3.12 runs on
-      # every pull request in test-duckdb-2. A job-level `if:` cannot read
-      # `matrix`, so the list is picked by event here; tests/_ci_matrix.py
-      # expands this form for tests/test_ci_wiring.py.
+      # Pull requests run three cells; macOS 3.13 joins after merge and nightly. A job-level `if:`
+      # cannot read `matrix`, so pick by event here. tests/_ci_matrix.py expands this form.
       matrix:
         include: >-
           ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.13"}]' || '[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.13"}]') }}
@@ -191,11 +166,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Full history ONLY for the coverage leg, which runs diff-cover; the
-          # other cells cloned the entire history for nothing.
-          # Written inverted on purpose: `cond && 0 || 1` always yields 1
-          # because 0 is falsy in GitHub expressions, so the depth-1 branch
-          # has to be the truthy one.
+          # Full history only for the coverage leg, which runs diff-cover. Inverted on
+          # purpose: `cond && 0 || 1` always yields 1, because 0 is falsy here.
           fetch-depth: ${{ env.COVERAGE_JOB != 'true' && 1 || 0 }}
           # geoparquet-testing corpus for the corpus conformance tests
           submodules: true
@@ -221,9 +193,8 @@ jobs:
       - name: Pre-install DuckDB extensions
         shell: bash
         run: |
-          # DuckDB extension downloads (extensions.duckdb.org) occasionally fail
-          # with a transient network error, which broke otherwise-green builds.
-          # Retry with backoff before giving up.
+          # DuckDB extension downloads occasionally fail with a transient network
+          # error, so retry with backoff.
           install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
@@ -249,26 +220,8 @@ jobs:
       - name: Run fast tests with pytest (parallel)
         shell: bash
         env:
-          # Only the COVERAGE_JOB leg consumes coverage (Codecov upload and the
-          # diff-cover gate below). The other matrix jobs instrumented
-          # every line and every spawned subprocess, then threw the result away.
-          #
-          # On the speed claim, precisely: the 39-49% figure quoted in
-          # CHANGELOG/pyproject is a LOCAL single-file run, where interpreter
-          # start-up and collection dominate. It does not describe these jobs.
-          # Total CI matrix wall time did NOT measurably improve — 5926s before
-          # vs 5980s after, n=1, well inside run-to-run noise. The reason to do
-          # this is that instrumenting cells that discard the result is waste
-          # and obscures where the gate lives, not a matrix speedup.
-          #
-          # The reporting job passes the coverage flags explicitly because
-          # `addopts` no longer carries them. The floor itself is NOT a flag:
-          # pytest-cov reads [tool.coverage.report] fail_under from pyproject.toml
-          # when no --cov-fail-under is given, so the number lives in one place
-          # and this leg enforces it. tests/test_coverage_job.py asserts that no
-          # --cov-fail-under= creeps back in here to override it. Likewise branch
-          # coverage comes from [tool.coverage.run] branch = true, so the floor is
-          # the combined line+branch figure.
+          # Only the COVERAGE_JOB leg consumes coverage. Never add --cov-fail-under here:
+          # pytest-cov reads the floor from [tool.coverage.report] fail_under in pyproject.toml.
           COV_ARGS: >-
             ${{ env.COVERAGE_JOB == 'true'
             && '--cov=geoparquet_io --cov-report=term-missing --cov-report=xml'
@@ -301,23 +254,17 @@ jobs:
           github.event_name == 'pull_request' && env.COVERAGE_JOB == 'true'
         env:
           BASE_REF: ${{ github.base_ref }}
-        # Coverage comes from the fast suite, so changed lines must be covered
-        # by fast tests specifically — intended pressure: new code ships with
-        # tests that run on every PR, not only in the post-merge slow suite.
+        # Coverage comes from the fast suite, so changed lines must be covered by
+        # fast tests, not only by the post-merge slow suite.
         run: |
           git fetch origin "$BASE_REF"
-          # --branch-coverage: diff-cover ignores the condition-coverage data
-          # coverage.xml carries unless asked, so without it a new `if` whose
-          # else-arm never ran still reads as 100% covered on its changed lines.
+          # Without --branch-coverage, diff-cover ignores partial branches, and an
+          # `if` whose else-arm never ran reads as 100% covered.
           uv run diff-cover coverage.xml \
             --compare-branch "origin/$BASE_REF" --fail-under=90 --branch-coverage
 
-  # The fast suite on DuckDB 2.0, which the lock does not allow yet: pyproject
-  # caps duckdb <1.6 until the 'geography' community extension (S2) is published
-  # for 2.0. Installing 2.0 over the synced lock and running with --no-sync keeps
-  # the code working on both. S2 tests skip here: 'geography' is not built for
-  # 2.0. a5 runs for real: gpio installs it from the Query.Farm repository on
-  # 2.0+ at first use (#1347). DuckDB 2.0 wheels need Python 3.11+.
+  # DuckDB 2.0 is installed over the synced lock, so run with --no-sync. S2 tests skip here:
+  # the 'geography' extension is not built for 2.0. DuckDB 2.0 wheels need Python 3.11+.
   test-duckdb-2:
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -346,14 +293,8 @@ jobs:
       - name: Pre-install DuckDB extensions
         shell: bash
         run: |
-          # a5 on 2.0+ installs from the Query.Farm repository through gpio's
-          # own path (#1347); prewarming through require_community_extension
-          # exercises that flow under the same retry, and the CI canary test
-          # (tests/test_extension_probe_offline.py) then asserts a5 is usable.
-          # iceberg (Iceberg output, Task 3) needs no such routing: plain
-          # 'INSTALL iceberg' resolves from the default repository on 1.5 and
-          # 2.0 alike -- only gpio's own format-version-3 COPY write is
-          # duckdb-2.0-only, which tests/test_iceberg.py's version gate covers.
+          # On 2.0+ a5 installs from the Query.Farm repository through
+          # require_community_extension; tests/test_extension_probe_offline.py checks it.
           install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); from geoparquet_io.core.duckdb_utils import require_community_extension; require_community_extension('a5')"
           for attempt in 1 2 3 4 5; do
             if uv run --no-sync python -c "$install"; then
@@ -397,22 +338,8 @@ jobs:
           uv run pytest --nbmake examples/*.ipynb -v --nbmake-timeout=120 --no-cov
 
   docs-examples:
-    # Every fenced example in docs/guide/ that does not need the internet, run on
-    # every pull request. `testpaths` already collects docs/guide, so these blocks
-    # were reaching CI sorted only by marker: 57 landed in the fast matrix, ~398 in
-    # slow-tests -- which does NOT run on pull requests. The large majority of the
-    # documented commands were therefore verified only after merge (#896).
-    #
-    # One runner, not every cell of the fast matrix: these assert that a documented
-    # command still works, which is not per-interpreter behaviour. All docs
-    # examples carry slow now; this PR job provides Linux coverage, and the
-    # slow matrix provides Windows coverage after merge and macOS nightly.
-    #
-    # A gate through `all-checks` (#1367). #894 was this lane reading as flaky;
-    # its network blocks are excluded here, but the ~234 that execute all spawn
-    # CLI subprocesses, the same shape as the known xdist flakes in
-    # test_pipe_integration / test_geojson_stream / e2e/test_journeys. A flake
-    # here is fixed, not ignored.
+    # Runs every docs/guide example that needs no network, on one runner: whether a documented
+    # command works is not per-interpreter. The slow matrix covers Windows and macOS.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -431,9 +358,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
-      # ogr2ogr backs 8 convert.md fences and tippecanoe 11 in geojson.md; without
-      # them those blocks skip via needs-ogr / needs-tippecanoe rather than fail, so
-      # installing both is what makes this job cover the pages it claims to.
+      # Without ogr2ogr and tippecanoe, the examples that need them skip
+      # rather than fail.
       - name: Install GDAL
         run: sudo apt-get update && sudo apt-get install -y gdal-bin
 
@@ -458,27 +384,14 @@ jobs:
 
       - name: Run guide examples
         run: |
-          # network-marked fences need multi-hundred-MB downloads and live in the
-          # non-blocking network-tests job; --no-cov because this lane exists to
-          # check the guide, not to move the coverage number.
-          #
-          # -n 4, not -n auto, and the difference is not cosmetic. Every block
-          # shells out to `gpio`, which itself opens a multi-threaded DuckDB, so
-          # one pytest worker is already several busy cores. Measured locally:
-          # -n auto (12 workers) produced 35 failures in 857s, all of them
-          # BLOCK_TIMEOUT_SECONDS expiring under contention rather than a broken
-          # example -- add.md:L62 alone passes in 14.5s. The same selection run
-          # serially was 235 passed / 0 failed in 271s. -n 4 matches what the
-          # harness README and every other job here already use.
+          # -n 4, not -n auto: every block shells out to `gpio`, which opens a multi-threaded
+          # DuckDB, and more workers make examples hit BLOCK_TIMEOUT_SECONDS.
           uv run pytest -n 4 -m "docs_example and not network" --timeout=600 \
             --no-cov --tb=short --durations=15 --durations-min=1.0
 
   slow-tests:
-    # Slow tests run on merge to main, schedule, and manual dispatch. They do NOT
-    # run on every PR (too slow), but can be opted in per-PR by adding the
-    # "run-slow-tests" label, so risky changes can be verified before merge.
-    # Network-marked tests are deliberately excluded: they hit live third-party
-    # servers and live in the non-blocking network-tests job below.
+    # Runs on merge to main, on schedule, and on manual dispatch. Add the "run-slow-tests" label
+    # to run it on a PR. Network tests live in the non-blocking network-tests job.
     if: >-
       github.event_name == 'push' ||
       github.event_name == 'schedule' ||
@@ -540,9 +453,8 @@ jobs:
       - name: Pre-install DuckDB extensions
         shell: bash
         run: |
-          # DuckDB extension downloads (extensions.duckdb.org) occasionally fail
-          # with a transient network error, which broke otherwise-green builds.
-          # Retry with backoff before giving up.
+          # DuckDB extension downloads occasionally fail with a transient network
+          # error, so retry with backoff.
           install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
@@ -568,37 +480,17 @@ jobs:
       - name: Run slow tests (parallel)
         shell: bash
         env:
-          # Only ubuntu uploads slow-suite coverage to Codecov (step below);
-          # macOS and Windows discarded theirs. --cov-fail-under=0 stays on the
-          # reporting job because the slow suite alone never reaches the floor
-          # that [tool.coverage.report] would otherwise apply.
+          # Only ubuntu uploads slow-suite coverage. --cov-fail-under=0 stays because
+          # the slow suite alone never reaches the [tool.coverage.report] floor.
           COV_ARGS: >-
             ${{ matrix.os == 'ubuntu-latest'
             && '--cov=geoparquet_io --cov-report=xml --cov-report=term-missing --cov-fail-under=0'
             || '--no-cov' }}
         run: |
-          # The selection is "(slow or meta) and not network". `meta` is the
-          # repo-tooling lane (codespell, commitizen, doc-sync, mypy,
-          # validate-claude-md, the security-tool availability checks). Those
-          # are excluded from the fast suite -- they spawn subprocesses and
-          # caused its only flakes -- so this job is where they still run.
-          #
-          # tests/test_security.py is NOT excluded here: the marker selection
-          # already skips everything in it except the two `meta`-marked tool
-          # availability checks, and excluding the file outright would leave
-          # those running in no CI job at all. The live pip-audit that used to
-          # justify a file-level ignore no longer lives there -- see the NOTE
-          # in tests/test_security.py, which records why it must stay owned by
-          # the dedicated `security` job and never come back as a pytest test.
+          # `meta` is the repo-tooling lane, and this is the only job that runs it.
+          # Do not exclude tests/test_security.py: its `meta` checks run nowhere else.
 
-          # --timeout=600 is this lane's per-test cap. The 60 s default in
-          # pyproject.toml is the fast lane's; a slow test is whole-pipeline by
-          # definition, so the cap is set here for the lane, not per module.
-          #
-          # word-splitting intended: COV_ARGS is a flag list (or --no-cov).
-          # The directive binds to the NEXT command, so it has to sit here and
-          # not at the top of the block (where it would bind to the assignment
-          # above and leave all three invocations unsuppressed).
+          # Word-splitting intended. The directive binds to the next command, so keep it here.
           # shellcheck disable=SC2086
           if [ "$RUNNER_OS" == "Windows" ]; then
             # A crashed test must fail this lane instead of replaying for
@@ -621,13 +513,8 @@ jobs:
           fail_ci_if_error: false
 
   network-tests:
-    # Live third-party services (ArcGIS, WFS, Carto, BigQuery, ...). A remote
-    # server's flakiness is not something a PR author can fix, so this job is
-    # non-blocking: the failing STEP is continue-on-error (workflow stays
-    # green) and failures open/update a single tracking issue instead —
-    # mirroring the security-audit.yml pattern. `all-checks` needs it, but a
-    # live-service failure leaves this job green; only a broken job (setup,
-    # cancellation) fails the gate.
+    # Live third-party services, so non-blocking: the failing step is continue-on-error and
+    # updates a tracking issue. Only a broken job (setup, cancellation) fails `all-checks`.
     if: >-
       github.event_name == 'push' ||
       github.event_name == 'schedule' ||
@@ -659,9 +546,8 @@ jobs:
       - name: Pre-install DuckDB extensions
         shell: bash
         run: |
-          # DuckDB extension downloads (extensions.duckdb.org) occasionally fail
-          # with a transient network error, which broke otherwise-green builds.
-          # Retry with backoff before giving up.
+          # DuckDB extension downloads occasionally fail with a transient network
+          # error, so retry with backoff.
           install="import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs'); con.execute('INSTALL aws'); con.execute('INSTALL iceberg'); con.execute('INSTALL h3 FROM community'); con.execute('INSTALL geography FROM community'); con.execute('INSTALL a5 FROM community')"
           for attempt in 1 2 3 4 5; do
             if uv run python -c "$install"; then
@@ -681,16 +567,8 @@ jobs:
         id: nettests
         continue-on-error: true
         run: |
-          # Serial (no xdist): a live-fetch segfault (see the Vermont ArcGIS
-          # test for #334) kills an xdist worker and poisons every sibling
-          # test's verdict. --forked confines a crash to the one test that
-          # crashed; --timeout caps a hung remote; --reruns absorbs transient
-          # network errors.
-          # -rfE prints a short "FAILED/ERROR" summary at the tail; tee keeps
-          # a copy so the run-summary + tracking-issue steps below can name the
-          # tests that failed. pipefail (on by default for GitHub's bash steps,
-          # set explicitly here as insurance) makes the pipeline exit with
-          # pytest's status, so a failure still marks this step failed.
+          # Serial, because a segfault kills an xdist worker and its sibling tests; --forked
+          # confines it to one test. pipefail keeps pytest's exit status through tee.
           set -o pipefail
           uv run pytest -p no:xdist --forked -m network \
             --ignore=tests/test_security.py \
@@ -700,11 +578,8 @@ jobs:
             2>&1 | tee network-test-output.txt
 
       - name: Surface network-test failure in run summary
-        # continue-on-error above keeps the job badge green even though the
-        # step's real outcome was 'failure' — which has misled triage. Make the
-        # failure legible in the run summary and capture the failing test names
-        # for the tracking issue. Pass/fail semantics are untouched: this only
-        # runs on the failure path and only adds information.
+        # continue-on-error keeps the job green when the tests failed, so report the
+        # failure in the run summary and capture the test names for the tracking issue.
         if: steps.nettests.outcome == 'failure'
         run: |
           {
@@ -820,17 +695,8 @@ jobs:
             }
 
   all-checks:
-    # The one context the branch ruleset requires from this workflow (with
-    # pr-title from its own). It needs every other job here, so a job added to
-    # this file is a merge gate the moment it lands, without anyone editing the
-    # ruleset; tests/test_ci_wiring.py fails if a job is left out of `needs`.
-    # Before this, the ruleset named 13 contexts one by one and every job added
-    # since (embeddable-import, test-duckdb-2, docs-examples) was advisory.
-    #
-    # `if: always()` is load-bearing: without it a failed dependency SKIPS this
-    # job, and GitHub counts a skipped required check as passed. The step then
-    # fails on any failure or cancellation, and on a skip from every job except
-    # the two that are conditional by design (slow-tests, network-tests).
+    # The one check the branch ruleset requires from this workflow; `needs` must list every job.
+    # Keep `if: always()`: a failed dependency would skip this job, and a skipped check passes.
     if: always()
     needs:
       - lint

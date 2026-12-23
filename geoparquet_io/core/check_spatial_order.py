@@ -41,18 +41,10 @@ from geoparquet_io.core.logging_config import debug, progress, warn
 from geoparquet_io.core.optional_deps import load_module
 from geoparquet_io.core.remote import needs_httpfs
 
-# The Portolan spec's thresholds (portolan-sdi/portolan-spec#188). Both are
-# named constants and nothing on the CLI or API overrides them: the spec fixes
-# them, so two validators cannot disagree.
-# 0.65 comes from the 2026-11 registry survey and its Hilbert-sort control:
-# the 32 sorted copies eligible for a footer pass scored 0.696 to 0.944, so a
-# 0.70 bar rejected an already-sorted file while 0.65 accepts every tested
-# sorted copy and still fails the shuffled band (spatial-order.md, Footer check).
+# The Portolan spec fixes both thresholds, so the CLI and API must not override them.
 SPATIAL_ORDER_MIN_EFFICIENCY = 0.65
-#: The spec's footer check needs at least this many row groups
-#: (spatial-order.md, Footer check). Below it the spec applies its row check, which a
-#: conformance validator such as rashid runs. gpio only runs the footer check,
-#: so it withholds its verdict there and reports the statistics.
+#: The spec's footer check needs at least this many row groups. Below it the spec applies its
+#: row check, which gpio does not run, so gpio withholds its verdict.
 SPATIAL_ORDER_MIN_ROW_GROUPS = 8
 
 _SKIP_RATE_THRESHOLD = 0.5
@@ -68,21 +60,7 @@ SPATIAL_ORDER_CHECK = "Spatial order check"
 
 
 def _bboxes_overlap(bbox1: dict, bbox2: dict) -> bool:
-    """Check if two bounding boxes overlap.
-
-    Two bounding boxes overlap if they share any interior area.
-    Boxes that only touch at edges or corners are not considered overlapping.
-
-    Args:
-        bbox1: First bbox dict with xmin, ymin, xmax, ymax
-        bbox2: Second bbox dict with xmin, ymin, xmax, ymax
-
-    Returns:
-        True if bboxes overlap, False otherwise
-    """
-    # Boxes overlap if they overlap in BOTH X and Y dimensions
-    # X overlap: bbox1.xmax > bbox2.xmin AND bbox2.xmax > bbox1.xmin
-    # Y overlap: bbox1.ymax > bbox2.ymin AND bbox2.ymax > bbox1.ymin
+    """Check if two bounding boxes share interior area; touching edges or corners do not count."""
     x_overlap = bbox1["xmax"] > bbox2["xmin"] and bbox2["xmax"] > bbox1["xmin"]
     y_overlap = bbox1["ymax"] > bbox2["ymin"] and bbox2["ymax"] > bbox1["ymin"]
     return x_overlap and y_overlap
@@ -90,9 +68,7 @@ def _bboxes_overlap(bbox1: dict, bbox2: dict) -> bool:
 
 def _calculate_consecutive_avg(con, raw_url, read, row_limit, verbose):
     """Calculate average distance between consecutive features.
-
-    Rows holding no geometry (NULL or zero-length) are left out before the
-    pairing, so they neither pair up nor fail the decode (#1082).
+    Rows holding no geometry (NULL or zero-length) are left out before the pairing.
     """
     query = f"""
     WITH numbered AS (
@@ -139,10 +115,7 @@ def _calculate_random_avg(con, raw_url, read, row_limit, random_sample_size, ver
 
 def _errored_results(reason: str) -> dict:
     """The verdict for a sampling check that could not read the geometry.
-
-    A failure (:func:`~geoparquet_io.core.check_verdict.could_not_run`), not a
-    fixable ordering problem. ``error`` carries the reason so a caller can tell
-    "could not check" from "badly ordered".
+    A failure, not a fixable ordering problem; ``error`` carries the reason.
     """
     return could_not_run(
         SPATIAL_ORDER_CHECK,
@@ -155,13 +128,8 @@ def _errored_results(reason: str) -> dict:
 
 
 def _build_results_dict(ratio, consecutive_avg, random_avg):
-    """Build structured results dictionary for sampling method.
-
-    The distances are statistics, not a verdict: the spec judges a file
-    without row-group statistics by its rows (its row check), which gpio does
-    not run. ``passed`` means no failure was found and ``judged`` is False.
-    ``fix_available`` stays True, as for any withheld verdict, so an explicit
-    ``check spatial --fix`` still sorts.
+    """Build the sampling method's results: statistics, never a verdict (``judged`` is False).
+    ``fix_available`` stays True so an explicit ``check spatial --fix`` still sorts.
     """
     return {
         "passed": True,
@@ -219,12 +187,7 @@ def _print_bbox_stats_results(ratio, overlap_count, total_pairs, passed, judged,
 
 
 def _locality_summary(metrics: dict) -> str:
-    """One line with every number the verdict rests on, the absolute cost first.
-
-    The spec's reporting rules (spatial-order.md, Reporting): lead with the share of the
-    bytes a typical query reads, then the achievable rate, the efficiency, the
-    1% and 25% window profile, and the area sum.
-    """
+    """One line with every number the verdict rests on, the absolute cost first."""
     efficiency = metrics["skip_rate_efficiency"]
     efficiency_text = "undefined" if efficiency is None else f"{efficiency:.2f}"
     area_sum = metrics["bbox_area_sum"]
@@ -242,10 +205,7 @@ def _locality_summary(metrics: dict) -> str:
 
 def spatial_verdict_withheld(result: dict) -> bool:
     """Whether a spatial-order result reached no verdict at all.
-
-    The one predicate every layer asks. ``passed`` in a result means "no
-    failure found", so a consumer that only cares about failure needs nothing
-    else; one that prints a check mark or counts outcomes asks this first.
+    ``passed`` only means "no failure found", so ask this before printing a check mark.
     """
     return not result.get("judged", True)
 
@@ -281,12 +241,7 @@ def _spatial_order_verdict(
     num_row_groups: int, efficiency: float | None, total_rows: float | None = None
 ) -> tuple[bool, bool, list[str]]:
     """The spec's footer check: ``(passed, judged, warnings)``.
-
-    At eight or more row groups with a defined efficiency the 0.65 bar decides
-    (spatial-order.md, Footer check). Fewer row groups must not be judged by their boxes
-    (spatial-order.md, Footer check), and the spec sends them, a file without row-group
-    statistics, and an undefined efficiency to its row check. gpio has no row
-    check, so it withholds the verdict there and ``warnings`` says why.
+    Withheld below eight row groups, without statistics, or when the efficiency is undefined.
     """
     if num_row_groups == 0:
         return True, False, [_NO_STATISTICS_WARNING]
@@ -322,20 +277,7 @@ def _check_spatial_order_from_row_group_bboxes(
     method: str = "native_geo_bbox",
 ) -> float | dict:
     """Check spatial ordering from row group bboxes.
-
-    Shared logic for checking spatial order from pre-fetched row group bboxes.
-    Used by both bbox column method and native geo_bbox stats method.
-
-    Args:
-        row_group_bboxes: List of dicts with row_group_id, xmin, ymin, xmax, ymax
-        parquet_file: Path to parquet file (for logging)
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output
-        method: Method label for results dict ("bbox_stats" or "native_geo_bbox")
-
-    Returns:
-        ratio (float) if return_results=False, or dict if return_results=True
+    Returns the ratio, or a results dict if return_results is True.
     """
     if len(row_group_bboxes) <= 1:
         if verbose:
@@ -359,13 +301,8 @@ def _check_spatial_order_from_row_group_bboxes(
         if verbose:
             debug(f"Overlapping pairs: {overlap_count}/{total_pairs}")
 
-    # The verdict is the expected byte skip rate relative to what this
-    # row-group count allows -- not the consecutive-pair overlap above, which
-    # is ~1.0 for a perfectly ordered file and so cannot decide anything
-    # (#755). Row and byte weights come from the footer; a bbox whose stats
-    # are not finite cannot be trusted, and statistics that miss row groups
-    # would judge only the boxes they can see, so either case withholds the
-    # verdict rather than silently passing or failing a subset.
+    # The verdict is the byte skip rate relative to what this row-group count allows, not the
+    # overlap ratio above. Missing or non-finite statistics withhold the verdict.
     finite_bboxes = _finite_bboxes(row_group_bboxes)
     weights = _row_group_weights(parquet_file, finite_bboxes)
     total_groups = weights["total_groups"]
@@ -443,10 +380,7 @@ def _check_spatial_order_from_row_group_bboxes(
 
 def _finite_bboxes(row_group_bboxes: list[dict]) -> list[dict]:
     """The bboxes whose four corners are finite numbers.
-
-    A NaN or infinite statistic would propagate through every min/max and
-    silently score an efficiency of 1.00; dropping to the no-statistics path
-    is honest instead.
+    A NaN or infinite statistic would propagate through every min/max and score 1.00.
     """
     return [
         b
@@ -456,10 +390,8 @@ def _finite_bboxes(row_group_bboxes: list[dict]) -> list[dict]:
 
 
 def _row_group_weights(parquet_file: str, bboxes: list[dict]) -> dict:
-    """Rows and compressed bytes aligned with ``bboxes``, plus the file total.
-
-    ``file_bytes`` and ``total_rows`` sum every row group, not only the boxed
-    ones. A footer that cannot be read leaves uniform weights and no totals.
+    """Rows and compressed bytes aligned with ``bboxes``, plus totals over every row group.
+    A footer that cannot be read leaves uniform weights and no totals.
     """
     try:
         groups = get_row_group_sizes(parquet_file)
@@ -499,21 +431,8 @@ def check_spatial_order(
     return_results: bool = False,
     quiet: bool = False,
 ) -> float | dict | None:
-    """Check if a GeoParquet file is spatially ordered.
-
-    Automatically detects if the file has a bbox column (GeoParquet 2.0+) and uses
-    the faster bbox-stats method. Falls back to sampling method for older files.
-
-    Args:
-        parquet_file: Path to parquet file
-        random_sample_size: Number of rows in each random sample (sampling method only)
-        limit_rows: Max number of rows to analyze (sampling method only)
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output (for multi-file batch mode)
-
-    Returns:
-        ratio (float) if return_results=False, or dict if return_results=True
+    """Check if a file is spatially ordered, by bbox stats or else by sampling rows.
+    Returns the ratio, or a results dict if return_results is True.
     """
 
     raw_url = resolve_file_url(parquet_file, verbose)
@@ -622,16 +541,7 @@ def _sample_distances(con, raw_url, geometry_column, limit_rows, random_sample_s
 
 def _compute_data_extent(row_group_bboxes: list[dict], *, geographic: bool = False) -> dict:
     """Compute the total spatial extent across all row group bboxes.
-
-    Args:
-        row_group_bboxes: List of dicts with xmin, ymin, xmax, ymax keys.
-        geographic: Whether the file's CRS is geographic (how X folds).
-
-    Returns:
-        Dict with xmin, ymin, xmax, ymax for the full extent.
-
-    Raises:
-        ValueError: If row_group_bboxes is empty.
+    ``geographic`` decides how X folds; raises ValueError if row_group_bboxes is empty.
     """
     from geoparquet_io.core.geo_metadata import bbox_xy, row_group_geometry_stats
 
@@ -642,12 +552,8 @@ def _compute_data_extent(row_group_bboxes: list[dict], *, geographic: bool = Fal
 
 
 def _axis_overlap_share(a0: float, a1: float, g0: float, g1: float, half: float) -> float:
-    """Chance a centre coordinate drawn uniformly on ``[a0, a1]`` lands in the
-    target ``[g0, g1]`` grown by ``half`` on each side.
-
-    A span with no width puts all its probability on ``a0`` (the spec's
-    single-coordinate rule), which is also what makes a zero-size axis judge
-    on the other axis alone.
+    """Chance a centre drawn uniformly on ``[a0, a1]`` lands in ``[g0, g1]`` grown by ``half``.
+    A zero-width span puts all its probability on ``a0``.
     """
     g0, g1 = g0 - half, g1 + half
     if a1 <= a0:
@@ -661,16 +567,8 @@ def _weighted_skip_rate(
     sizes: list[float] | None = None,
     query_fraction: float = _DEFAULT_QUERY_FRACTION,
 ) -> float:
-    """Expected share of the file's bytes a query window skips.
-
-    The window's centre falls in box ``i`` with probability ``rows_i / N``,
-    uniform within the box, and the window spans ``query_fraction`` of each
-    dimension of that box, so the query works where the data is and at its
-    scale: one far outlier can neither hide a shuffled file behind a stretched
-    extent nor fail a sorted one. Each box then counts by its share of the
-    bytes, because what a reader saves is bytes, not a count of row groups.
-    A closed form over the boxes: footer only, no seed, the same number from
-    every implementation (the footer check of spatial-order.md).
+    """Expected share of the file's bytes a query window skips, from the footer only.
+    The window is centred where the rows are and sized as a fraction of the box it lands in.
     """
     return _weighted_skip_rates(boxes, rows, sizes, (query_fraction,))[0]
 
@@ -682,16 +580,7 @@ def _weighted_skip_rates(
     fractions: tuple[float, ...] = (_DEFAULT_QUERY_FRACTION,),
 ) -> list[float]:
     """:func:`_weighted_skip_rate` at several window fractions in one pass.
-
-    The n-by-n axis-overlap sum is vectorized with numpy and walked in source
-    blocks, so a footer with thousands of row groups scores in well under a
-    second instead of minutes (review of #774), and the block arrays stay a
-    few megabytes however many groups the footer holds. Only the window
-    half-sizes change between fractions, so every fraction reuses the same
-    block slices. Per source block and fraction, the axis share is the
-    scalar form's algebra: the target grown by half a window, clipped against
-    the source span, with a zero-width source span counting 1 when its point
-    lies inside the grown target.
+    Vectorized in source blocks, so memory stays bounded for any number of row groups.
     """
     if not boxes:
         return [0.0] * len(fractions)
@@ -733,13 +622,7 @@ def _weighted_skip_rates(
 
 
 def _full_tiling_bboxes(extent: dict, num_row_groups: int) -> list[dict]:
-    """The reference layout: the near-square grid the spec pins (spatial-order.md, reference grid).
-
-    ``ceil(sqrt(n))`` columns, ``ceil(n / cols)`` rows, laid row by row, with
-    the last row's cells stretched so it too spans the full width -- the grid
-    covers the whole extent, every cell filled. Scored with uniform rows and
-    bytes.
-    """
+    """The spec's near-square reference grid: every cell filled, last row stretched to fit."""
     if num_row_groups <= 0:
         return []
     cols = ceil(sqrt(num_row_groups))
@@ -770,28 +653,17 @@ def _spatial_locality_metrics(
     geographic: bool = False,
 ) -> dict:
     """The pruning-efficiency numbers for a row-group layout, from the footer only.
-
-    Shared by the spatial-order check and ``check_spatial_pushdown_readiness``.
-    ``skip_rate_efficiency`` is None when the reference itself skips nothing
-    (one row group, or an extent that is a single point) and ``bbox_area_sum``
-    when the extent has no area: undefined, not zero. ``read_profile`` carries
-    the expected read share at the 1%, 10% and 25% windows, and
-    ``largest_row_groups`` the ids of the up-to-three boxes largest against
-    the extent, so a failure can say whether one outlier or the whole file is
-    at fault (spatial-order.md, Reporting).
+    ``skip_rate_efficiency`` and ``bbox_area_sum`` are None when undefined, never zero.
     """
     extent = _compute_data_extent(row_group_bboxes, geographic=geographic)
-    # One blocked pass scores the estimate and the whole read profile: only
-    # the window half-sizes differ between fractions (review of #774).
     rates = _weighted_skip_rates(
         row_group_bboxes, rows, sizes, (query_fraction, *_REPORT_FRACTIONS)
     )
     estimated = rates[0]
     ideal_boxes = _full_tiling_bboxes(extent, len(row_group_bboxes))
     ideal = _weighted_skip_rate(ideal_boxes, query_fraction=query_fraction)
-    # A reference that skips nothing leaves nothing to fall short of:
-    # undefined, not zero. The tolerance absorbs the ulp a box-equals-extent
-    # hit probability can carry.
+    # A reference that skips nothing leaves nothing to fall short of: undefined, not zero.
+    # The tolerance absorbs floating-point error when a box equals the extent.
     efficiency = min(estimated / ideal, 1.0) if ideal > _ZERO_SKIP_TOLERANCE else None
     avg_area_ratio = _compute_avg_bbox_area_ratio(row_group_bboxes, extent)
     extent_area = (extent["xmax"] - extent["xmin"]) * (extent["ymax"] - extent["ymin"])
@@ -813,16 +685,8 @@ def _spatial_locality_metrics(
 
 
 def _compute_avg_bbox_area_ratio(row_group_bboxes: list[dict], extent: dict) -> float:
-    """Compute average ratio of row group bbox area to total extent area.
-
-    Lower values mean tighter row group bboxes (better spatial locality).
-
-    Args:
-        row_group_bboxes: List of row group bbox dicts.
-        extent: The total data extent dict.
-
-    Returns:
-        Average area ratio (0.0 to 1.0). Returns 0.0 if extent area is zero.
+    """Compute the average ratio of row group bbox area to extent area; lower is tighter.
+    Returns 0.0 if the extent area is zero.
     """
     extent_area = (extent["xmax"] - extent["xmin"]) * (extent["ymax"] - extent["ymin"])
     if extent_area <= 0 or not row_group_bboxes:
@@ -839,27 +703,8 @@ def check_spatial_pushdown_readiness(
     verbose: bool = False,
     query_fraction: float = _DEFAULT_QUERY_FRACTION,
 ) -> dict:
-    """Check how well a file supports spatial filter pushdown.
-
-    Evaluates whether the file has per-row-group bbox statistics (a covering
-    bbox column or native GeoParquet 2.0 statistics), measures spatial
-    locality, and estimates what share of the file a typical regional query
-    skips. Deterministic: the same closed form the ordering check uses.
-
-    Args:
-        parquet_file: Path to the GeoParquet file.
-        verbose: If True, log detailed progress.
-        query_fraction: Fraction of each dimension the query window spans.
-
-    Returns:
-        Dict with keys:
-            has_geo_bbox (bool): Whether file has per-RG bbox stats.
-            num_row_groups (int): Number of row groups carrying statistics.
-            estimated_skip_rate (float): Expected fraction skippable.
-            avg_bbox_area_ratio (float): Average RG bbox area / extent area.
-            passed (bool): True if skip rate >= 0.5 (good pushdown readiness).
-            issues (list[str]): Problems found.
-            recommendations (list[str]): Suggestions for improvement.
+    """Estimate how much of the file a regional query skips from per-row-group bbox statistics.
+    ``query_fraction`` is per dimension; ``passed`` means an estimated skip rate of at least 0.5.
     """
 
     bbox_col_name = check_bbox_structure(parquet_file, verbose).get("bbox_column_name")
@@ -909,12 +754,8 @@ def check_spatial_pushdown_readiness(
             geographic=column_is_geographic(parquet_file),
         )
         if num_rgs > len(row_group_bboxes):
-            # Missing statistics cannot prove a row group is skippable, and a
-            # query placed by an uncovered group's rows lands where this model
-            # cannot see, so it counts as skipping nothing: the rate scales by
-            # the covered groups' row share (the queries the model can place)
-            # and their byte share (the bytes those queries can prove skipped).
-            # When the footer gives no sizes the group count stands in.
+            # A row group without statistics counts as skipping nothing, so the rate scales by the
+            # covered groups' row and byte shares, or by group count when the footer has no sizes.
             file_bytes = weights["file_bytes"]
             total_rows = weights["total_rows"]
             if file_bytes and total_rows:
@@ -927,10 +768,7 @@ def check_spatial_pushdown_readiness(
 
 def pushdown_readiness_from_locality(num_row_groups: int, metrics: dict) -> dict:
     """The pushdown-readiness verdict from locality numbers already computed.
-
-    ``metrics`` is a ``_spatial_locality_metrics`` result, or any dict carrying
-    its keys -- the spatial-order payload does, so ``check spatial`` reaches
-    this verdict from the same numbers without a second footer read.
+    ``metrics`` is a ``_spatial_locality_metrics`` result, or any dict carrying its keys.
     """
     if num_row_groups <= 1:
         return {
@@ -986,14 +824,7 @@ _NATIVE_GEO_FILE_TYPES = ("geoparquet_v2", "parquet_geo_only")
 
 def pushdown_verdict(pushdown: dict, *, native_geo: bool) -> Verdict:
     """How much :func:`check_spatial_pushdown_readiness`'s finding matters.
-
-    Advice where it is advice: a multi-row-group file whose row groups a
-    regional query cannot skip, or a 1.x file with no bbox column to skip on,
-    is a ``WARNING``. Not where it is not: a file with native geo types carries
-    per-row-group statistics without a bbox column (``check bbox`` tells such
-    a file to *drop* one), and a single row group has nothing to skip -- its
-    size is ``check row-group``'s question. Both are ``PASS``, shown as
-    information.
+    Native geo types or a single row group ``PASS``; any other miss is a ``WARNING``.
     """
     if not pushdown.get("has_geo_bbox"):
         return Verdict.PASS if native_geo else Verdict.WARNING
@@ -1016,14 +847,8 @@ def judged_pushdown(parquet_file: str, verbose: bool = False) -> dict:
 
 
 def with_pushdown(parquet_file: str, spatial: dict, verbose: bool = False) -> dict:
-    """``spatial`` (a :func:`check_spatial_order` result) with pushdown readiness folded in.
-
-    ``gpio check spatial`` judges both: the pushdown result is kept under
-    ``"pushdown"`` with its own severity, and when it is a warning its issues
-    join the result's, labelled as warnings, so ``--strict`` sees what stdout
-    marks ``⚠``. A spatial check that could not run is returned unchanged; a
-    pushdown measurement that cannot be taken is left out (``None``) rather
-    than guessed.
+    """Return ``spatial`` with pushdown readiness under ``"pushdown"``, and its warnings joined in.
+    A failed spatial check comes back unchanged; an unmeasurable pushdown is ``None``.
     """
     if is_could_not_run(spatial):
         return spatial

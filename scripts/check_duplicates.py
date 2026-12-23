@@ -1,28 +1,6 @@
 #!/usr/bin/env python3
-"""Fail on a new near-duplicate function pair under geoparquet_io/ (guard G3 of #1367).
-
-Every function with at least 8 statements (counted recursively, the docstring
-left out) is normalised: every ``Name`` and ``arg`` in its body is renamed
-``v0``, ``v1``, ... in order of first occurrence *in the body*, so two
-functions that differ only in their identifiers read the same. The signature
-(parameter names, annotations, defaults) and the decorators are not part of
-the body and do not shift the numbering: a copy with an annotation or an extra
-leading parameter still reads the same. Attributes and constants are kept. The
-bodies are compared as token sequences with ``difflib.SequenceMatcher``
-(``autojunk=False``), and a pair at or above 0.90 is a near-duplicate. Two
-upper bounds of the ratio prune first, so most pairs never reach the matcher:
-the body lengths (``real_quick_ratio``: only bodies within a length window of
-each other are paired at all) and token counts per class (a coarse
-``quick_ratio``); a pair either bound puts below the floor cannot reach it.
-
-The pairs that exist today are listed in ``scripts/duplicate_pairs_baseline.txt``
-as ``fileA:qualnameA|fileB:qualnameB`` (``#`` starts a comment). A pair that is
-not in the baseline fails the check: call the existing function instead of
-copying it. A baseline pair that has gone only warns; ``--update`` drops it, so
-the baseline can only fall. ``--update`` never adds a pair.
-
-Standard library only, so the pre-commit hook needs nothing installed. Method
-from the #1367 diagnosis scan (Codex Sol, ``dup_scan.py``).
+"""Fail on a new near-duplicate function pair under geoparquet_io/; ``--update`` drops gone pairs.
+Known pairs are in ``scripts/duplicate_pairs_baseline.txt`` as ``fileA:nameA|fileB:nameB``.
 """
 
 from __future__ import annotations
@@ -58,9 +36,9 @@ def _without_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
 
 
 def _rename(body: list[ast.stmt]) -> list[tuple[ast.AST, str, str]]:
-    """Rename every ``Name`` and ``arg`` in *body* in place, ``v0``, ``v1``, ...
-    by first occurrence in AST field order (a pre-order walk, as
-    ``ast.NodeVisitor`` would visit them). Returns what to put back."""
+    """Rename every ``Name`` and ``arg`` in *body* in place to ``v0``, ``v1``, ...
+    Numbered by first occurrence in AST field order. Returns what to put back.
+    """
     names: dict[str, str] = {}
     renamed: list[tuple[ast.AST, str, str]] = []
     stack: list[ast.AST] = list(reversed(body))
@@ -77,11 +55,9 @@ def _rename(body: list[ast.stmt]) -> list[tuple[ast.AST, str, str]]:
 
 
 def normalized_tokens(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
-    """The body's tokens with identifiers renamed by first occurrence in the
-    body. Nothing from the signature seeds the numbering: numbering parameter
-    annotations and defaults first let one annotation shift every later name
-    and hid byte-identical twins (T0c audit). The names are renamed in place
-    and put back (a deep copy of every function cost more than the scan)."""
+    """The body's tokens with identifiers renamed by first occurrence in the body.
+    The signature must not seed the numbering, or one annotation would hide identical twins.
+    """
     body = _without_docstring(func.body)
     renamed = _rename(body)
     try:
@@ -165,18 +141,16 @@ def collect(repo: Path, minimum: int = MIN_STATEMENTS) -> list[Function]:
     return found
 
 
-#: How many of the most frequent tokens get a class of their own in each count
-#: profile (the rest share one): a coarse one that is cheap to compare, then a
-#: fine one for the pairs the coarse one lets through.
+#: How many of the most frequent tokens get a class of their own in each count profile:
+#: a coarse one that is cheap to compare, then a fine one for the pairs it lets through.
 _COARSE_CLASSES = 7
 _FINE_CLASSES = 63
 
 
 def _profiles(token_lists: list[list[str]], classes: int) -> list[tuple[int, ...]]:
-    """Each body's token counts per class: the most frequent tokens one class
-    each, every other token one more. Matching tokens share a class, so the sum
-    of per-class minimums of two bodies bounds the multiset intersection
-    ``quick_ratio`` counts."""
+    """Each body's token counts per class; the rarer tokens share one class.
+    The sum of per-class minimums of two bodies is an upper bound on ``quick_ratio``'s count.
+    """
     totals = Counter(t for tokens in token_lists for t in tokens)
     ranked = sorted(totals, key=lambda t: (-totals[t], t))[:classes]
     index = {t: i for i, t in enumerate(ranked)}
@@ -202,10 +176,7 @@ def _length_window(length: int, floor: float) -> tuple[float, float]:
 
 def scan(functions: list[Function], floor: float = FLOOR) -> list[Pair]:
     """Every pair at or above *floor*, highest ratio first.
-
-    Same pairs and ratios as comparing every pair with ``SequenceMatcher``
-    (earlier function as the first sequence); a pair is skipped only when an
-    upper bound of its ratio is below *floor*.
+    A pair is skipped only when an upper bound of its ratio is below *floor*.
     """
     tokens = [list(f.tokens) for f in functions]
     lengths = [len(t) for t in tokens]

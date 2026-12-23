@@ -1,13 +1,4 @@
-"""Reconciling Arrow types across tables that should share one schema.
-
-A paginated source (WFS, ArcGIS) infers each page's types independently, so the
-same field arrives as ``int64`` on one page and ``decimal128`` on the next.
-``_compute_unified_schema`` picks a type both can reach and
-``_cast_table_to_schema`` moves each page onto it, handling the conversions
-``pyarrow.concat_tables(promote=True)`` refuses.
-
-Pure pyarrow: nothing here knows about geometry, GeoParquet or files.
-"""
+"""Reconciling Arrow types across tables that should share one schema."""
 
 from geoparquet_io.core.logging_config import warn
 
@@ -16,18 +7,9 @@ def _rebuild_array_with_type(
     chunked_array,
     new_type,
 ):
-    """
-    Rebuild a chunked array with a new extension type.
+    """Rebuild a chunked array with a new extension type.
 
-    This preserves CRS and other type metadata, unlike cast() which may reset them.
-    Used when applying CRS to geoarrow geometry arrays.
-
-    Args:
-        chunked_array: PyArrow ChunkedArray to rebuild
-        new_type: New PyArrow ExtensionType to apply
-
-    Returns:
-        pa.ChunkedArray: New chunked array with the new type
+    Keeps the CRS and other type metadata, which cast() may reset.
     """
     import pyarrow as pa
 
@@ -42,9 +24,7 @@ def _rebuild_array_with_type(
 def _type_category(arrow_type) -> str:
     """Classify a PyArrow type into a single promotion category.
 
-    Categories are mutually exclusive, so two types in the same category are
-    treated alike by the promotion rules. Returns "other" for types that have
-    no special promotion handling (caller falls back to the first type).
+    Returns "other" for a type with no promotion rule; the caller falls back to the first type.
     """
     import pyarrow as pa
 
@@ -70,8 +50,7 @@ def _type_category(arrow_type) -> str:
 def _promote_special(type_a, type_b, cat_a: str, cat_b: str):
     """Promote null / binary / string categories. Returns None if neither applies.
 
-    Order matters: binary is handled before string so that binary geometry
-    data is never coerced to string.
+    Binary must be handled before string, so binary geometry is never coerced to string.
     """
     import pyarrow as pa
 
@@ -146,28 +125,9 @@ def _promote_timestamp_pair(type_a, type_b, cat_a: str, cat_b: str):
 
 
 def _promote_numeric_type(type_a, type_b):
-    """
-    Compute a common type that both input types can safely cast to.
+    """Return a common type both inputs can cast to: mixed numerics become float64.
 
-    Type promotion rules (ordered by preference):
-    - Same types → return as-is
-    - null + any → any
-    - bool + int* → int64
-    - int8/16/32 + int64 → int64
-    - float32 + float64 → float64
-    - int* + float* → float64
-    - int* + decimal128 → float64
-    - decimal128 + float* → float64
-    - timestamp[*] + timestamp[*] → timestamp with finest unit
-    - any numeric + string → string (but not binary + string)
-    - incompatible types → first type (caller handles cast errors)
-
-    Args:
-        type_a: First PyArrow type
-        type_b: Second PyArrow type
-
-    Returns:
-        PyArrow type that both can safely cast to
+    Incompatible types return ``type_a``, and the caller handles the cast error.
     """
     if type_a == type_b:
         return type_a
@@ -185,18 +145,7 @@ def _promote_numeric_type(type_a, type_b):
 
 
 def _compute_unified_schema(schemas: list):
-    """
-    Compute unified schema from multiple schemas with safe type promotion.
-
-    Used when merging paginated results where different pages may have
-    different inferred types for the same field (e.g., int64 vs decimal128).
-
-    Args:
-        schemas: List of PyArrow schemas to unify
-
-    Returns:
-        Unified PyArrow schema that all input schemas can safely cast to
-    """
+    """Compute one schema, with type promotion, that all input schemas can cast to."""
     import pyarrow as pa
 
     if not schemas:
@@ -231,13 +180,7 @@ def _compute_unified_schema(schemas: list):
 def _parse_time_strings(col, target_type):
     """Parse HH:MM:SS[.fff] strings into a time32/time64 array.
 
-    PyArrow has no string → time cast, but GDAL delivers ArcGIS TimeOnly
-    values as strings (ESRIJSON attributes, and all-null GeoJSON pages are
-    inferred as string), so the conversion must be explicit. Whole-second
-    values take the vectorized strptime path; fractional seconds fall back
-    to Python's ISO parser, which strptime cannot express.
-
-    Raises ValueError on a value that is not a time of day.
+    PyArrow has no string → time cast. Raises ValueError on a value that is not a time of day.
     """
     import datetime
 
@@ -261,22 +204,9 @@ def _parse_time_strings(col, target_type):
 
 
 def _cast_table_to_schema(table, target_schema, *, page_info: str | None = None):
-    """
-    Cast a table's columns to match target schema types.
+    """Cast a table's columns to match target schema types.
 
-    Handles type conversions that PyArrow's concat_tables(promote=True) cannot,
-    such as int64 → float64 when another table has decimal128.
-
-    Args:
-        table: PyArrow table to cast
-        target_schema: Target schema with desired types
-        page_info: Optional context string for error messages (e.g., "page 3")
-
-    Returns:
-        Table with columns cast to target schema types
-
-    Raises:
-        ValueError: If a column cannot be cast to the target type
+    Raises ValueError, naming ``page_info``, if a column cannot be cast.
     """
     import pyarrow as pa
 
@@ -294,22 +224,16 @@ def _cast_table_to_schema(table, target_schema, *, page_info: str | None = None)
                         f"Column '{field.name}' cast from {col.type} to {field.type} "
                         f"may lose precision for large values"
                     )
-                # PyArrow cannot cast int32 → timestamp directly (it needs int64 as
-                # an intermediate) and raises ArrowNotImplementedError. This happens
-                # when a source (e.g. DuckDB) infers an epoch-zero/null date column as
-                # int32 while the target schema declares timestamp. Upcast to int64
-                # first so the timestamp cast below succeeds (issue #516).
+                # PyArrow cannot cast int32 → timestamp directly, so upcast to int64 first. DuckDB
+                # infers an epoch-zero or null date column as int32.
                 if (
                     pa.types.is_timestamp(field.type)
                     and pa.types.is_integer(col.type)
                     and col.type.bit_width < 64
                 ):
                     col = col.cast(pa.int64())
-                # Cast to target type with error context. pa.cast() raises siblings
-                # ArrowInvalid (bad value) and ArrowNotImplementedError (unsupported
-                # conversion); catch both so neither escapes uncontextualized.
-                # ValueError also covers the explicit time-string parse, which
-                # PyArrow cannot do as a cast.
+                # ArrowInvalid is a bad value, ArrowNotImplementedError an unsupported conversion;
+                # they are siblings, so catch both. ValueError covers the time-string parse.
                 try:
                     if pa.types.is_time(field.type) and (
                         pa.types.is_string(col.type) or pa.types.is_large_string(col.type)

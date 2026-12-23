@@ -1,26 +1,6 @@
 #!/usr/bin/env python3
-"""Sync generated documentation sections from code introspection.
-
-This script auto-generates documentation sections in CLAUDE.md and skill (geoparquet.md)
-to prevent drift between code and documentation.
-
-CLAUDE.md sections:
-- CLI command table from Click introspection
-- Test markers from pyproject.toml
-- Core modules from source files
-
-skill (geoparquet.md) sections:
-- Command reference table
-- Inspection commands
-- Check commands
-- Compression options
-
-Usage:
-    python scripts/doc_sync.py              # Show what would change
-    python scripts/doc_sync.py --update     # Update all docs
-    python scripts/doc_sync.py --check      # Exit 1 if outdated (CI mode)
-    python scripts/doc_sync.py --claude     # Only CLAUDE.md
-    python scripts/doc_sync.py --skill      # Only skill (geoparquet.md)
+"""Sync the generated sections of CLAUDE.md, the skill and development.md from the code.
+Usage: python scripts/doc_sync.py [--update | --check] [--claude | --skill]
 """
 
 from __future__ import annotations
@@ -36,21 +16,10 @@ import click
 
 from geoparquet_io.core.parquet_writer import DEFAULT_ROW_GROUP_ROWS
 
-# ---------------------------------------------------------------------------
-# Shared utilities
-# ---------------------------------------------------------------------------
-
 
 def update_section(content: str, section_name: str, new_content: str) -> str:
-    """Replace a generated section in the content.
-
-    Args:
-        content: Full file content.
-        section_name: Name used in BEGIN/END GENERATED markers.
-        new_content: New section content including markers.
-
-    Returns:
-        Updated content with section replaced, or unchanged if section not found.
+    """Replace the section between the BEGIN/END GENERATED markers for ``section_name``.
+    ``new_content`` includes the markers. Content without the section is returned unchanged.
     """
     pattern = (
         rf"<!-- BEGIN GENERATED: {re.escape(section_name)} -->"
@@ -82,11 +51,6 @@ def get_cli_commands() -> dict[str, dict]:
                 "help": cmd.help or "",
             }
     return result
-
-
-# ---------------------------------------------------------------------------
-# CLAUDE.md generators
-# ---------------------------------------------------------------------------
 
 
 def generate_cli_section() -> str:
@@ -169,11 +133,6 @@ def generate_markers_section(pyproject_path: Path) -> str:
 
     lines.append("<!-- END GENERATED: test-markers -->")
     return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# skill (geoparquet.md) generators
-# ---------------------------------------------------------------------------
 
 
 def truncate_text(text: str, max_len: int = 60) -> str:
@@ -310,17 +269,8 @@ def generate_check_commands() -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# Main entry point
-# ---------------------------------------------------------------------------
-
-
 def sync_claude_md(project_root: Path, update: bool, check: bool) -> tuple[bool, list[str]]:
-    """Sync CLAUDE.md generated sections.
-
-    Returns:
-        Tuple of (changed, messages).
-    """
+    """Sync CLAUDE.md generated sections; returns ``(changed, messages)``."""
     claude_md = project_root / "CLAUDE.md"
     pyproject = project_root / "pyproject.toml"
 
@@ -368,11 +318,7 @@ def sync_claude_md(project_root: Path, update: bool, check: bool) -> tuple[bool,
 
 
 def sync_skill_md(project_root: Path, update: bool, check: bool) -> tuple[bool, list[str]]:
-    """Sync skill generated sections.
-
-    Returns:
-        Tuple of (changed, messages).
-    """
+    """Sync skill generated sections; returns ``(changed, messages)``."""
     skill_md = project_root / "geoparquet_io" / "skills" / "geoparquet.md"
 
     if not skill_md.exists():
@@ -417,11 +363,7 @@ def sync_skill_md(project_root: Path, update: bool, check: bool) -> tuple[bool, 
 
 
 def sync_development_md(project_root: Path, update: bool, check: bool) -> tuple[bool, list[str]]:
-    """Sync development.md generated sections.
-
-    Returns:
-        Tuple of (changed, messages).
-    """
+    """Sync development.md generated sections; returns ``(changed, messages)``."""
     development_md = project_root / "docs" / "development.md"
     pyproject = project_root / "pyproject.toml"
 

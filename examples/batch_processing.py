@@ -18,14 +18,8 @@ def process_directory(
     operation: str = "add-bbox",
     verbose: bool = True,
 ) -> None:
-    """
-    Process all GeoParquet files in a directory.
-
-    Args:
-        input_dir: Directory containing input .parquet files
-        output_dir: Directory for output files
-        operation: Operation to perform ('add-bbox', 'sort', or 'both')
-        verbose: Print progress information
+    """Process all GeoParquet files in a directory.
+    ``operation`` is 'add-bbox', 'sort', or 'both'.
     """
     # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)

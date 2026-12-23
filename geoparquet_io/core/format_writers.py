@@ -1,14 +1,4 @@
-"""
-Writers for converting GeoParquet to various output formats.
-
-Provides a unified interface for writing GeoParquet to multiple formats:
-- GeoPackage, FlatGeobuf, Shapefile (via GDAL drivers)
-- CSV with WKT (via DuckDB SQL)
-- GeoJSON (via existing geojson_stream module)
-
-All writers use DuckDB's spatial extension for maximum compatibility.
-Writers handle local file output only; remote uploads are handled by the upload module.
-"""
+"""Writers for converting GeoParquet to other formats, as local files only."""
 
 import json
 from collections.abc import Sequence
@@ -72,14 +62,8 @@ ERROR_NATIVE_GEOMETRY = (
     "Geometry column '{column}' uses a GeoArrow-native (nested) encoding, which the "
     "GDAL writers cannot read. Re-encode it as WKB first."
 )
-# `-` reaches these writers as an ordinary path and dies inside GDAL/DuckDB as
-# "File not found: -", which describes neither what happened nor what to do.
-# Among the converters only `convert geojson` consumes an Arrow IPC stream
-# (#723, #746); the GDAL and CSV writers hand a URL to GDAL/DuckDB and have no
-# stdin-consuming path (#749). The workaround materializes with `gpio extract -`
-# because that command does read the stream -- `convert geoparquet` takes `-` as
-# an output only, so suggesting it would hand back the very "File not found: -"
-# this message exists to replace.
+# Only `convert geojson` reads an Arrow IPC stream on stdin; the GDAL and CSV writers cannot.
+# Suggest `gpio extract -`, which can: `convert geoparquet` takes `-` as an output only.
 ERROR_STDIN_UNSUPPORTED = (
     "reading stdin ('-') is not supported for {format} output.\n"
     "Materialize the stream first:\n"
@@ -102,9 +86,7 @@ SHAPEFILE_SIDECARS = (".shx", ".dbf", ".prj", ".cpg", ".sbn", ".sbx", ".qix", ".
 
 def shapefile_members(shapefile_path: str | Path) -> list[Path]:
     """The files on disk that belong to the Shapefile at ``shapefile_path``.
-
-    The ``.shp`` and every sidecar in :data:`SHAPEFILE_SIDECARS` that shares its
-    stem. Matched on the end of the name, because ``.shp.xml`` has suffix ``.xml``.
+    Matched on the end of the name, because ``.shp.xml`` has suffix ``.xml``.
     """
     shp = Path(shapefile_path)
     names = {f"{shp.stem}{ext}".lower() for ext in (".shp", *SHAPEFILE_SIDECARS)}
@@ -140,9 +122,7 @@ GDAL_FORMATS: dict[str, dict[str, object]] = {
     },
 }
 
-#: Output format by file extension: the GDAL formats' own extensions plus the
-#: formats gpio writes itself. ``gpio convert``'s auto-detection and
-#: ``Table.write`` both read it, so the two cannot disagree on a suffix.
+#: Output format by file extension, read by both ``gpio convert`` and ``Table.write``.
 EXTENSION_TO_FORMAT: dict[str, str] = {
     ".parquet": "geoparquet",
     **{str(config["extension"]): name for name, config in GDAL_FORMATS.items()},
@@ -153,41 +133,19 @@ EXTENSION_TO_FORMAT: dict[str, str] = {
 
 
 def default_output_name(input_path: str, format_name: str) -> str:
-    """``<input stem><format extension>`` in the working directory.
-
-    The extension is the format's first in :data:`EXTENSION_TO_FORMAT`, so a
-    GDAL format gets its ``GDAL_FORMATS`` extension and ``csv`` gets ``.csv``.
-    """
+    """``<input stem><format extension>`` in the working directory."""
     extension = next(ext for ext, name in EXTENSION_TO_FORMAT.items() if name == format_name)
     return Path(input_path).stem + extension
 
 
 def _get_srs_parameter(input_path: str, verbose: bool = False) -> str | None:
-    """
-    Extract CRS from GeoParquet and format for DuckDB GDAL SRS parameter.
-
-    IMPORTANT: Always returns an explicit CRS string for GDAL formats.
-    GDAL-based formats (Shapefile, FlatGeobuf, GeoPackage) don't have implicit
-    CRS defaults - they require explicit CRS metadata to be written.
-
-    Priority:
-    1. For default CRS (None, EPSG:4326, OGC:CRS84), return "EPSG:4326"
-    2. Extract EPSG code if available (e.g., "EPSG:5070")
-    3. Fall back to serialized PROJJSON string
-
-    Args:
-        input_path: Path to GeoParquet file
-        verbose: Whether to log debug info
-
-    Returns:
-        SRS string for GDAL (always returns a value for valid input)
+    """Return the EPSG code, or else PROJJSON, for DuckDB's GDAL SRS parameter.
+    The default CRS returns "EPSG:4326", because GDAL formats have no implicit CRS.
     """
 
     crs = crs_of(input_path, verbose)
 
-    # For default CRS (None, EPSG:4326, OGC:CRS84), explicitly return EPSG:4326
-    # GDAL formats don't have implicit defaults - CRS must be explicit
-    # This fixes #189 (FlatGeobuf) and #190 (Shapefile) where .prj was missing
+    # GDAL formats have no implicit default, so name the CRS or no .prj is written.
     if is_default_crs(crs):
         return "EPSG:4326"
 
@@ -218,14 +176,8 @@ def _build_convert_filter(
     where: str | None,
     use_first_geometry: bool = False,
 ) -> str | None:
-    """Compose the SQL filter for a filtered conversion (#1308).
-
-    Reuses extract's covering-aware builder (:func:`core.extract.build_spatial_filter`):
-    a bbox prunes on the file's bbox covering column when it has one (four-sided
-    overlap on quoted identifiers) and falls back to ``ST_Intersects`` otherwise;
-    ``geometry`` becomes an intersection test against the parsed WKT; ``where``
-    is validated as a single filter expression. Returns the composed clause, or
-    ``None`` when no filter was asked for.
+    """Compose the SQL filter for a filtered conversion, or ``None`` when no filter was asked for.
+    A bbox prunes on the file's bbox covering column when it has one, else ``ST_Intersects``.
     """
     if bbox is None and geometry is None and where is None:
         return None
@@ -258,12 +210,8 @@ def _build_convert_filter(
 
 
 def _should_promote_to_multi(input_path: str, geometry_col: str) -> bool:
-    """True when the geo metadata declares mixed single+multi types of one family.
-
-    A GDAL layer holds one geometry type, so ``Polygon`` next to ``MultiPolygon``
-    promotes to the multi type with ``ST_Multi`` (adapted from
-    portolan-registry-qgis core/geoparquet.py, Apache-2.0). Mixed families, one
-    declared type, or no metadata leave the geometry alone.
+    """True when the geo metadata declares mixed single and multi types of one family.
+    A GDAL layer holds one geometry type, so these are promoted with ``ST_Multi``.
     """
     from geoparquet_io.core.geo_metadata import sanitized_carried_geo_of_file, split_zm_suffix
 
@@ -277,9 +225,7 @@ def _should_promote_to_multi(input_path: str, geometry_col: str) -> bool:
 
 def _attribute_expr(field: pa.Field) -> str:
     """A column's select expression: nested STRUCT, LIST and MAP values as JSON text.
-
-    GDAL layers and CSV cells cannot hold nested types, so both writers
-    JSON-encode them instead of dropping them (#1333).
+    GDAL layers and CSV cells cannot hold nested types.
     """
     ident = quote_identifier(field.name)
     if (
@@ -297,14 +243,8 @@ def _gdal_select_exprs(
     input_path: str,
     read: GeometryRead | None = None,
 ) -> list[str]:
-    """Column expressions for a GDAL layer.
-
-    Nested attributes are JSON-encoded (:func:`_attribute_expr`). The geometry
-    column is read through its :class:`GeometryRead`, which decodes WKB that
-    DuckDB left as BLOB (a file with no ``geo`` key): left as BLOB, GDAL sees a
-    layer with no geometry and FlatGeobuf dies on a "NULL geometry" (#1161). A
-    GeoArrow-native or unreadable geometry is refused with a clear error. Mixed
-    single/multi geometry is promoted to its multi type.
+    """Column expressions for a GDAL layer, with nested attributes as JSON.
+    Geometry must be decoded: GDAL sees a WKB BLOB as a layer with no geometry.
     """
     promote = geometry_col is not None and _should_promote_to_multi(input_path, geometry_col)
     exprs = []
@@ -323,14 +263,8 @@ def _gdal_select_exprs(
 
 
 def _gpkg_collision_options(column_names: list[str], geometry_col: str | None) -> list[str]:
-    """``FID=``/``GEOMETRY_NAME=`` creation options that step around a source column.
-
-    GDAL keeps the GeoPackage feature id in ``fid`` and names the written
-    geometry column ``geom``; a source attribute with either name makes GDAL
-    refuse the write or silently drop the attribute (donor regression,
-    portolan-registry-qgis core/geoparquet.py, Apache-2.0). Only emitted on a
-    collision, so the common case keeps GDAL's defaults. The generated names are
-    ``fid``/``geom`` plus a numeric suffix, never raw user input.
+    """``FID=``/``GEOMETRY_NAME=`` options, emitted only when a source column is named fid or geom.
+    On a collision GDAL refuses the write or silently drops the attribute.
     """
     attributes = [name for name in column_names if name != geometry_col]
     options = []
@@ -345,11 +279,7 @@ def _gpkg_collision_options(column_names: list[str], geometry_col: str | None) -
 
 def _drop_gpkg_geometry_column(path: str) -> None:
     """Turn the one layer of a geometry-less GeoPackage into an attribute table.
-
-    DuckDB's GDAL writer always adds a geometry column; for a source with no
-    geometry it stays NULL. Deregistering and dropping it lets GDAL and QGIS
-    open the layer as a plain attribute table (adapted from
-    portolan-registry-qgis core/parquet_query.py, Apache-2.0).
+    DuckDB's GDAL writer always adds a geometry column, even when the source has none.
     """
     import sqlite3
     from contextlib import closing
@@ -364,7 +294,7 @@ def _drop_gpkg_geometry_column(path: str) -> None:
             gpkg.execute(
                 "UPDATE gpkg_contents SET data_type = 'attributes' WHERE table_name = ?", [table]
             )
-            # DROP COLUMN needs SQLite 3.35 (March 2021).
+            # DROP COLUMN needs SQLite 3.35.
             gpkg.execute(
                 f"ALTER TABLE {quote_identifier(table)} DROP COLUMN {quote_identifier(column)}"
             )
@@ -385,33 +315,8 @@ def write_gdal_format(
     where: str | None = None,
     use_first_geometry: bool = False,
 ) -> str:
-    """
-    Write GeoParquet to a GDAL-supported format via DuckDB.
-
-    Unified implementation for GeoPackage, FlatGeobuf, and Shapefile formats.
-
-    Args:
-        input_path: Path to input GeoParquet file
-        output_path: Path to output file (must be local)
-        format_name: Format key: 'geopackage', 'flatgeobuf', or 'shapefile'
-        overwrite: Overwrite existing file if True
-        layer_name: GeoPackage layer name; None keeps GDAL's default, the output file stem
-        encoding: Character encoding (for Shapefile)
-        verbose: Print verbose output
-        profile: AWS profile for S3 input files
-        bbox: Bounding box filter, "xmin,ymin,xmax,ymax" or four numbers.
-            Prunes on the bbox covering column when the file has one.
-        geometry: Geometry filter: GeoJSON, WKT, @filepath, or "-" for stdin
-            (same forms as ``gpio extract --geometry``)
-        where: DuckDB WHERE clause for filtering rows
-        use_first_geometry: Use the first geometry when ``geometry`` is a
-            FeatureCollection with several
-
-    Returns:
-        Path to output file
-
-    Raises:
-        GeoParquetError: If validation or conversion fails
+    """Write a local GeoPackage, FlatGeobuf or Shapefile via DuckDB's GDAL driver.
+    Raises GeoParquetError on failure. ``layer_name`` None names a GeoPackage layer after the file.
     """
     configure_verbose(verbose)
 
@@ -440,11 +345,8 @@ def write_gdal_format(
 
     validate_profile_for_urls(profile, input_path)
 
-    # GeoPackage, FlatGeobuf and Shapefile geometry is planar (OGC SFS): there
-    # is nowhere in any of them to say that a segment is a geodesic, so the
-    # declaration would be dropped and the same coordinates would mean a
-    # different shape. Refused before anything is written, as GeoJSON is
-    # (#1289).
+    # These formats cannot say that a segment is a geodesic, so the same coordinates would mean
+    # a different shape. Refuse non-planar edges before anything is written.
     require_planar_export_file(input_path, target=str(config["description"]), profile=profile)
 
     handle_output_overwrite(output_path, overwrite)
@@ -511,10 +413,8 @@ def write_gdal_format(
         # pair, so space-separating several options silently corrupts them all.
         lco_options = ", ".join(sql_literal(part) for part in lco_parts)
         lco_clause = f", LAYER_CREATION_OPTIONS ({lco_options})" if lco_parts else ""
-        # The layer name is a COPY option of DuckDB's GDAL writer; as a layer
-        # creation option GDAL ignores it and names the layer after the file
-        # (#1320). The write is staged under a temp name, so the name the layer
-        # would have had (the output's stem) is passed explicitly.
+        # The layer name must be a COPY option of DuckDB's GDAL writer: GDAL ignores it as a layer
+        # creation option. Pass it always, because the staged temp name would otherwise be used.
         if config.get("layer_option"):
             layer = layer_name if layer_name is not None else Path(output_path).stem
             lco_clause = f", {config['layer_option']} {sql_literal(layer)}{lco_clause}"
@@ -543,9 +443,7 @@ def write_gdal_format(
             WITH (FORMAT GDAL, DRIVER '{config["driver"]}'{lco_clause}{srs_clause})
         """
 
-        # No `--write-memory` on the export commands, so this is the
-        # ceiling-based default; the export used to run at DuckDB's own
-        # 80%-of-host default, blind to a container or job cgroup (#1174).
+        # The export commands have no `--write-memory`, so this is the ceiling-based default.
         debug(f"Export query: {copy_query(output_path)}")
         with scoped_write_memory_limit(con, None, verbose):
             with atomic_write(
@@ -592,31 +490,8 @@ def write_csv(
     where: str | None = None,
     use_first_geometry: bool = False,
 ) -> str:
-    """
-    Convert GeoParquet to CSV format with optional WKT geometry.
-
-    Converts geometry column to WKT text representation.
-    Complex types (STRUCT, LIST, MAP) are JSON-encoded.
-
-    Args:
-        input_path: Path to input GeoParquet file
-        output_path: Path to output CSV file (must be local)
-        include_wkt: Include geometry as WKT column (default: True)
-        include_bbox: Include bbox column if present (default: True)
-        overwrite: Overwrite existing file if True (default: False)
-        verbose: Print verbose output
-        profile: AWS profile for S3 input files
-        bbox: Bounding box filter, "xmin,ymin,xmax,ymax" or four numbers
-        geometry: Geometry filter: GeoJSON, WKT, @filepath, or "-" for stdin
-        where: DuckDB WHERE clause for filtering rows
-        use_first_geometry: Use the first geometry when ``geometry`` is a
-            FeatureCollection with several
-
-    Returns:
-        Path to output file
-
-    Raises:
-        GeoParquetError: If conversion fails
+    """Convert GeoParquet to a local CSV, with geometry as WKT and nested types as JSON.
+    Raises GeoParquetError if conversion fails.
     """
 
     configure_verbose(verbose)
@@ -628,10 +503,8 @@ def write_csv(
 
     validate_profile_for_urls(profile, input_path)
 
-    # The geometry leaves as WKT, which says no more about edge interpolation
-    # than GeoJSON does, so a non-planar column is refused here too (#1289).
-    # `--no-wkt` leaves the geometry column out of the SELECT entirely, so that
-    # export carries no coordinates and no edge interpretation to lose.
+    # WKT cannot express edge interpolation, so a non-planar column is refused here.
+    # `--no-wkt` exports no coordinates, so it has nothing to lose.
     if include_wkt:
         require_planar_export_file(input_path, target="CSV", profile=profile)
 
@@ -720,32 +593,8 @@ def write_geojson(
     profile: str | None = None,
     repair_geometry: bool = True,
 ) -> str:
-    """
-    Convert GeoParquet to GeoJSON format.
-
-    Uses existing geojson_stream module for conversion.
-    Automatically reprojects to WGS84 unless keep_crs is True.
-
-    Args:
-        input_path: Path to input GeoParquet file, or "-" to read an Arrow
-            IPC stream from stdin (the FeatureCollection is still written
-            to output_path)
-        output_path: Path to output GeoJSON file (must be local)
-        precision: Coordinate decimal precision (default: 7)
-        write_bbox: Include bbox property for features (default: False)
-        id_field: Field to use as feature 'id' member
-        description: FeatureCollection description (default: None)
-        pretty: Pretty-print JSON output (default: False)
-        keep_crs: Keep original CRS instead of reprojecting to WGS84 (default: False)
-        overwrite: Overwrite existing file if True (default: False)
-        verbose: Print verbose output
-        profile: AWS profile for S3 input files
-
-    Returns:
-        Path to output file
-
-    Raises:
-        GeoParquetError: If conversion fails
+    """Convert GeoParquet, or an Arrow IPC stream when input is "-", to a local GeoJSON file.
+    Reprojects to WGS84 unless keep_crs is True; raises GeoParquetError on failure.
     """
 
     from geoparquet_io.core.geojson_stream import convert_to_geojson
@@ -761,13 +610,8 @@ def write_geojson(
 
     validate_profile_for_urls(profile, input_path)
 
-    # "-" is an Arrow IPC stream on stdin, not a path: there is nothing to
-    # resolve or probe, and the stream can only be consumed once. Skip the
-    # input inspection and let the streaming converter read it -- it writes a
-    # FeatureCollection to a named output just as well, and raises its own
-    # geometry-column error if the stream has none. Probing here instead
-    # reported "File not found: -" about the input the user had just piped in
-    # (#723).
+    # "-" is an Arrow IPC stream on stdin, which can only be consumed once. Do not probe it: the
+    # streaming converter reads it and raises its own geometry-column error.
     if not is_stdin(input_path):
         # Check if input has geometry column using GeoParquet metadata first
         input_url = resolve_file_url(input_path, verbose)
@@ -818,21 +662,8 @@ def write_shapefile(input_path: str, output_path: str, **kwargs) -> str:
 
 
 def create_shapefile_zip(shapefile_path: str | Path, verbose: bool = False) -> Path:
-    """
-    Create a zip archive containing a shapefile and all its sidecar files.
-
-    Shapefiles consist of multiple files with different extensions (.shp, .shx, .dbf, .prj, .cpg).
-    This function creates a single .shp.zip archive containing all related files.
-
-    Args:
-        shapefile_path: Path to the main .shp file
-        verbose: Print verbose output
-
-    Returns:
-        Path to the created .shp.zip file
-
-    Raises:
-        click.ClickException: If shapefile or required sidecars are missing
+    """Create a .shp.zip archive with a shapefile and all its sidecar files.
+    Raises if the shapefile or a required sidecar is missing.
     """
     import zipfile
 
