@@ -16,6 +16,9 @@
   // The workflow runs daily so that security fixes open promptly. Routine
   // updates open on Mondays.
   schedule: ["* * * * 1"],
+  // Only one run a week can open them, so the default of two an hour would hold
+  // the rest back a week. prConcurrentLimit still caps the open total at 10.
+  prHourlyLimit: 0,
   // Compromised releases are usually yanked within days of publication.
   minimumReleaseAge: "7 days",
   // Move uv.lock and leave the floors in pyproject.toml alone: the floors are
