@@ -1,9 +1,5 @@
-"""Tests for single-pass partitioning (issue #478).
-
-Partitioning must read the input ONCE via DuckDB ``COPY ... PARTITION_BY``
-instead of re-scanning the whole input per partition value. These tests pin the
-behaviour that matters: row totals reconcile, only one partitioned scan is
-issued, naming is unchanged, and per-partition geo metadata stays correct.
+"""Partitioning reads the input ONCE via DuckDB ``COPY ... PARTITION_BY``.
+Row totals reconcile and per-partition geo metadata is correct.
 """
 
 from __future__ import annotations
@@ -39,11 +35,8 @@ def _write_points(path, rows):
 
 @pytest.fixture
 def multi_value_file(temp_output_dir):
-    """A small GeoParquet with a low-cardinality ``cat`` column, geometry, and a
-    passthrough KV key (``collection``) to verify metadata preservation.
-
-    Three categories with differing geographic extents so per-partition bbox
-    must differ from the global bbox.
+    """A small GeoParquet with a low-cardinality ``cat`` column and a passthrough KV key.
+    The three categories differ in extent, so per-partition bbox must differ from the global one.
     """
     from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
@@ -371,9 +364,7 @@ def _write_two_column(path, rows):
 
 
 class TestRepartitionNoLeak:
-    """Regression for #490: the internal ``__gpio_part`` alias must never leak
-    into output files, and re-partitioning a partition must not compound it
-    (``__gpio_part``, then ``__gpio_part_1``, …)."""
+    """The internal ``__gpio_part`` alias must never leak into output files or compound."""
 
     def test_repartition_of_partition_has_no_alias_column(self, temp_output_dir):
         src = _write_two_column(

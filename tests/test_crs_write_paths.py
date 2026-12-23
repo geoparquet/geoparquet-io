@@ -1,12 +1,5 @@
-"""
-Tests to verify CRS appears in the correct locations for each GeoParquet version.
-
-This test suite specifically validates:
-- v1.0/v1.1: CRS ONLY in GeoParquet 'geo' metadata
-- v2.0: CRS in BOTH Parquet schema AND GeoParquet 'geo' metadata
-- parquet-geo-only: CRS ONLY in Parquet schema (no 'geo' metadata)
-
-These tests establish a baseline before consolidating the dual-write path for v2.0.
+"""CRS lands in the 'geo' metadata for 1.x, in the Parquet schema for parquet-geo-only.
+GeoParquet 2.0 has it in both places.
 """
 
 import json
@@ -23,12 +16,7 @@ from tests.geo_schema_helpers import parse_geometry_type_from_schema
 
 
 def get_parquet_schema_crs(parquet_file, geometry_column="geometry"):
-    """
-    Extract CRS from Parquet native geometry type in schema.
-
-    Returns:
-        dict: PROJJSON CRS dict or None
-    """
+    """Return the PROJJSON CRS dict of the Parquet native geometry type, or None."""
     pf = pq.ParquetFile(parquet_file)
     parquet_schema_str = str(pf.metadata.schema)
 
@@ -39,12 +27,7 @@ def get_parquet_schema_crs(parquet_file, geometry_column="geometry"):
 
 
 def get_metadata_crs(parquet_file, geometry_column="geometry"):
-    """
-    Extract CRS from GeoParquet 'geo' metadata.
-
-    Returns:
-        dict: PROJJSON CRS dict or None
-    """
+    """Return the PROJJSON CRS dict from the GeoParquet 'geo' metadata, or None."""
     pf = pq.ParquetFile(parquet_file)
     metadata = pf.schema_arrow.metadata
 
@@ -78,12 +61,7 @@ def extract_epsg_code(crs_dict):
 
 
 def crs_dicts_are_equivalent(crs1, crs2):
-    """
-    Compare two CRS dicts for equivalence.
-
-    For these tests, we compare EPSG codes. More sophisticated comparison
-    could check full PROJJSON equality.
-    """
+    """Compare two CRS dicts by EPSG code only."""
     if crs1 is None and crs2 is None:
         return True
 
@@ -104,13 +82,7 @@ class TestV1CRSLocation:
 
     @pytest.mark.parametrize("version", ["1.0", "1.1"])
     def test_v1_crs_only_in_metadata(self, fields_5070_file, temp_output_file, version):
-        """
-        Test v1.x has CRS ONLY in GeoParquet metadata.
-
-        Expected:
-        - GeoParquet 'geo' metadata: Has CRS
-        - Parquet schema: NO CRS (uses WKB binary, not native types)
-        """
+        """v1.x has the CRS ONLY in GeoParquet metadata: its geometry is WKB, not a native type."""
         convert_to_geoparquet(
             fields_5070_file,
             temp_output_file,
@@ -163,16 +135,7 @@ class TestV2CRSLocation:
     """Test that v2.0 writes CRS to BOTH Parquet schema AND metadata."""
 
     def test_v2_crs_in_both_locations(self, fields_5070_file, temp_output_file):
-        """
-        Test v2.0 has CRS in BOTH Parquet schema AND GeoParquet metadata.
-
-        DuckDB 1.5+ writes CRS natively via ST_SetCRS() during COPY TO.
-
-        Expected:
-        - GeoParquet 'geo' metadata: Has CRS
-        - Parquet schema: Has CRS
-        - Both CRS should be identical
-        """
+        """v2.0 has the identical CRS in BOTH the Parquet schema AND the GeoParquet metadata."""
         convert_to_geoparquet(
             fields_5070_file,
             temp_output_file,
@@ -202,15 +165,7 @@ class TestV2CRSLocation:
         )
 
     def test_v2_default_crs_not_written(self, fields_geom_type_only_file, temp_output_file):
-        """
-        Test v2.0 with default CRS does not write explicit CRS.
-
-        This is an optimization - default CRS (EPSG:4326) is implied.
-
-        Expected:
-        - GeoParquet 'geo' metadata: No CRS or default CRS
-        - Parquet schema: No CRS or default CRS
-        """
+        """v2.0 does not write the default CRS explicitly in either place, because it is implied."""
         from geoparquet_io.core.crs_utils import is_default_crs
 
         convert_to_geoparquet(
@@ -256,13 +211,7 @@ class TestParquetGeoOnlyCRSLocation:
     """Test that parquet-geo-only writes CRS ONLY to Parquet schema, not metadata."""
 
     def test_parquet_geo_only_crs_only_in_schema(self, fields_5070_file, temp_output_file):
-        """
-        Test parquet-geo-only has CRS ONLY in Parquet schema.
-
-        Expected:
-        - GeoParquet 'geo' metadata: NONE (parquet-geo-only has no metadata)
-        - Parquet schema: Has CRS
-        """
+        """parquet-geo-only has the CRS ONLY in the Parquet schema and no 'geo' metadata."""
         convert_to_geoparquet(
             fields_5070_file,
             temp_output_file,
@@ -427,12 +376,7 @@ class TestCRSPROJJSONFormat:
 
 
 class TestTableAPICRSPreservation:
-    """The fluent Table API must not drop the source CRS (issue #625).
-
-    gpio.convert() detected the CRS but discarded it, so written GeoParquet
-    silently claimed OGC:CRS84 for projected data — while the function API
-    (convert_to_geoparquet) preserved it.
-    """
+    """The fluent Table API must not drop the source CRS, or projected data claims OGC:CRS84."""
 
     def test_convert_write_preserves_crs(self, buildings_gpkg_6933, temp_output_file):
         if not os.path.exists(buildings_gpkg_6933):
@@ -506,9 +450,9 @@ class TestTableAPICRSPreservation:
             assert extract_epsg_code(metadata_crs) == 4326
 
     def test_geometry_preserving_ops_carry_the_crs_hint(self, buildings_gpkg_6933, monkeypatch):
-        """Operations retaining source geometry must propagate its CRS hint (review
-        follow-up on #625): heavy delegates are stubbed so each Table method's
-        return path runs without optional deps or network."""
+        """Operations retaining source geometry must propagate its CRS hint.
+        Heavy delegates are stubbed, so no optional deps or network are needed.
+        """
         if not os.path.exists(buildings_gpkg_6933):
             pytest.skip("buildings_test_6933.gpkg not available")
         import geoparquet_io as gpio

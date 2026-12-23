@@ -1,8 +1,6 @@
 """bbox checks for 6-element (XYZ) and 8-element (XYZM) bboxes and antimeridian extents.
 
-Covers the validate checks (#603) and the same two bug classes where they survived
-outside them: the partition summary's bbox merge and the native geospatial
-statistics aggregate (#886).
+They cover validate, the partition summary's bbox merge and the native statistics aggregate.
 """
 
 import json
@@ -48,11 +46,7 @@ def _declared_bbox(path):
 def _rewrite_geo(path, out_path, *, version=None, **column_updates):
     """Copy a GeoParquet file with its geo metadata version/column fields edited.
 
-    The geometry column keeps its Parquet Geometry logical type whatever else the
-    process has imported: pyarrow only reads it back as the ``geoarrow.wkb``
-    extension (and so only writes it out again) once that extension is
-    registered, which ``geoarrow.pyarrow`` does on import. Without this the file
-    came out as plain BLOB or as GEOMETRY depending on test order (HANDOFFS 52).
+    pyarrow keeps the Geometry logical type only once ``geoarrow.pyarrow`` has been imported.
     """
     import geoarrow.pyarrow  # noqa: F401  -- registers geoarrow.wkb
 
@@ -290,7 +284,7 @@ def _chunk(xmin, ymin, xmax, ymax, **extra):
 
 
 class TestMergeLongitudeRanges:
-    """The union is taken on the circle, so a wrapping range is not inverted (#886)."""
+    """The union is taken on the circle, so a wrapping range is not inverted."""
 
     def test_plain_ranges_are_min_max(self):
         assert merge_longitude_ranges([(0.0, 10.0), (-5.0, 4.0)]) == (-5.0, 10.0)
@@ -320,7 +314,7 @@ class TestMergeLongitudeRanges:
 
 
 class TestNativeGeoStatsWrap:
-    """Parquet's own geospatial statistics may wrap the antimeridian (#886)."""
+    """Parquet's own geospatial statistics may wrap the antimeridian."""
 
     def test_aggregate_keeps_a_wrapping_extent(self):
         stats = aggregate_native_geo_stats(
@@ -351,7 +345,7 @@ class TestNativeGeoStatsWrap:
 
 
 class TestPartitionSummaryBbox:
-    """extract_partition_summary read indices 2/3 as xmax/ymax (#886)."""
+    """extract_partition_summary reads xmax/ymax at the right indices for every bbox length."""
 
     def test_six_element_bboxes_merge_on_x_and_y(self, tmp_path, xyz_file):
         other = _write_v2(
@@ -373,9 +367,7 @@ class TestPartitionSummaryBbox:
     def test_short_bbox_is_ignored(self, tmp_path, xyz_file):
         """The malformed declared bbox is dropped; the native statistics answer.
 
-        With the Geometry logical type kept, the file's geospatial statistics
-        carry the true extent. Their 6-element form puts Z after XY, so reading
-        it as GeoParquet's interleaved bbox gave ``[0, 0, 12, 5]`` (zmin as ymax).
+        Their 6-element form puts Z after XY, unlike GeoParquet's interleaved bbox.
         """
         broken = _rewrite_geo(xyz_file, tmp_path / "broken.parquet", bbox=[0.0, 0.0, 1.0])
         summary = extract_partition_summary([str(broken)])
@@ -391,7 +383,7 @@ def _stats(monkeypatch, bbox):
 
 
 class TestNativeGeoStatsWrapNeedsGeographicCrs:
-    """xmin > xmax is a wrap only for a geographic CRS (GeoParquet 1.1.0, #876)."""
+    """xmin > xmax is a wrap only for a geographic CRS (GeoParquet 1.1.0)."""
 
     def test_projected_crs_rejects_wrapping_statistics(self, antimeridian_file, con, monkeypatch):
         _stats(monkeypatch, WRAPPING_BBOX)
@@ -436,9 +428,8 @@ class TestNativeGeoStatsWrapNeedsGeographicCrs:
     def test_an_inverted_row_group_is_named_though_the_fold_hides_it(
         self, antimeridian_file, con, monkeypatch
     ):
-        # Projected coordinates fold plainly, so one inverted chunk beside a wider
-        # sane one no longer shows as xmin > xmax in the file's extent. Each
-        # chunk's well-formedness is validate's question, asked per row group.
+        # Projected coordinates fold plainly, so one inverted chunk beside a wider sane one does not
+        # show in the file's extent. validate checks each row group.
         chunks = [
             dict(_chunk(-180.0, -10.0, 180.0, 10.0), row_group_id=0),
             dict(_chunk(170.0, -5.0, -170.0, 5.0), row_group_id=1),
@@ -461,9 +452,8 @@ class TestNativeGeoStatsWrapNeedsGeographicCrs:
     def test_projected_crs_reaches_the_check_end_to_end(
         self, tmp_path, antimeridian_file, monkeypatch
     ):
-        # The column's crs has to travel from the metadata to the check; without
-        # the wiring the file validates clean on statistics it contradicts. Same
-        # data and same statistics as the test below -- only the CRS differs.
+        # The column's crs has to travel from the metadata to the check; without it the file
+        # validates clean on statistics it contradicts.
         path = _rewrite_geo(antimeridian_file, tmp_path / "proj.parquet", crs=UTM_33N)
         _stats(monkeypatch, WRAPPING_BBOX)
         check = self._stats_check(path)
@@ -481,7 +471,7 @@ class TestNativeGeoStatsWrapNeedsGeographicCrs:
 
 
 class TestPartitionSummaryWrapNeedsGeographicCrs:
-    """merge_longitude_ranges splits at +/-180, which is meaningless in metres (#886)."""
+    """merge_longitude_ranges splits at +/-180, which is meaningless in metres."""
 
     def _projected_pair(self, tmp_path, xyz_file):
         a = _rewrite_geo(
@@ -545,7 +535,7 @@ def _summary(bbox):
 
 
 class TestWrapIsVisibleWhereTheValuesArePrinted:
-    """A wrapped range printed bare is indistinguishable from corrupt metadata (#886)."""
+    """A wrapped range is labelled where it is printed; bare, it looks like corrupt metadata."""
 
     def test_terminal_output_notes_a_wrapping_combined_bbox(self, capsys):
         format_partition_terminal_output(_summary(WRAPPING_BBOX), {}, [])

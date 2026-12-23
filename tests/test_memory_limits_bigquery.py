@@ -1,10 +1,6 @@
 """``extract bigquery`` applies ``--write-memory`` only through the memory-limits API.
 
-It used to run its own ``SET memory_limit``, which skipped the thread cap the
-limit affords: a 1GB limit spread over every core leaves each thread too little
-to spill with, and DuckDB raises instead (#1367 concept 9). The BigQuery
-service is the only thing replaced here -- by a local DuckDB connection -- and
-the extraction stops at its first schema read, after the limit is in place.
+A bare ``SET memory_limit`` would skip the thread cap that lets DuckDB spill.
 """
 
 from __future__ import annotations

@@ -390,11 +390,11 @@ class TestGetGeometryTypeName:
     """Tests for _get_geometry_type_name function."""
 
     def test_there_is_one_copy_and_it_lives_in_geo_metadata(self):
-        """arrow_geo_metadata carried a byte-identical duplicate until #1066."""
+        """The type-name helper has one copy, in geo_metadata."""
         from geoparquet_io.core import arrow_geo_metadata, derive_geo_from_file, geo_metadata
 
         assert _get_geometry_type_name is geo_metadata._get_geometry_type_name
-        # The Arrow-side type fold that needed it is gone too (#1367 concept 5).
+        # The Arrow side has no copy.
         assert not hasattr(arrow_geo_metadata, "_get_geometry_type_name")
         assert not hasattr(arrow_geo_metadata, "_GEOMETRY_TYPE_CODES")
         # derive_geo_from_file folds row-group stats through duckdb_metadata now.
@@ -524,9 +524,7 @@ class TestGetBboxAdvice:
     def test_spatial_filtering_geoarrow_native(self, places_test_file, tmp_path):
         """1.1-geoarrow files are native geometry despite version 1.1.
 
-        Regression for #461: detection switched to file_type membership, which
-        labels 1.1-geoarrow as geoparquet_v1 (non-native) even though it carries
-        native geometry columns. Native detection must read has_native_geo_types.
+        Native detection must read has_native_geo_types: file_type labels them geoparquet_v1.
         """
         from geoparquet_io.core.convert import convert_to_geoparquet
 
@@ -618,12 +616,7 @@ class TestResolveFileUrl:
     """Tests for resolve_file_url function."""
 
     def test_http_url_is_taken_as_already_encoded(self):
-        """An http(s) URL is passed through verbatim, encoded or not (#825).
-
-        gpio used to percent-encode the path, which double-encoded a URL the
-        user had copied from a browser. It now encodes nothing -- including
-        the raw space below, which is the caller's to encode.
-        """
+        """An http(s) URL is passed through verbatim; encoding is the caller's job."""
 
         already_encoded = "https://example.com/path%20with%20spaces/file.parquet"
         assert resolve_file_url(already_encoded) == already_encoded

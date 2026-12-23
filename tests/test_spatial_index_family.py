@@ -1,67 +1,5 @@
-"""Consolidated per-index spatial test family (issue #666, item 1).
-
-One parametrized module replacing the near-verbatim per-index files
-(``test_add_{a5,h3,s2,quadkey}.py``, ``test_partition_{a5,s2,quadkey}.py``,
-``test_partition_{a5,h3,quadkey}_auto.py`` and the per-index calc classes of
-``test_partition_auto_resolution.py``). Behavior common to every index is
-asserted once, parametrized over an ``IndexSpec`` table; behavior unique to a
-single index (S2's dry-run and token-type checks, quadkey's #680 quoting
-regression suite, quadkey's structural partition differences) is kept as
-non-parametrized tests at the bottom.
-
-The ``IndexSpec`` table is deliberately shaped to become the adapter for the
-planned index registry: per index it carries the table/file/partition entry
-points, the column name, the resolution parameter names and valid/invalid
-ranges, the CLI command, and the pytest marks.
-
-Marks are attached per spec entry and per family section, mirroring what the
-per-index files declared:
-
-- ``test_add_a5.py``, ``test_partition_a5.py`` and ``test_partition_s2.py``
-  carried a module-level ``pytest.mark.network`` (the a5/geography DuckDB
-  community extensions are installed over the network), so every a5 add/
-  partition param and every s2 partition param is network-marked here. Do not
-  loosen these: the fast suite must not silently start requiring extensions.
-- ``test_add_s2.py`` carried no module mark; its core-level tests rely on
-  conftest's unpublished-extension hook to skip when 'geography' 404s (#737),
-  and its CLI tests call ``skip_if_geography_unavailable()`` explicitly
-  because Click converts the ExtensionUnavailableError into a non-zero exit
-  before the hook can see it. That contract is preserved via
-  ``cli_needs_geography``.
-- ``test_partition_{a5,h3,quadkey}_auto.py`` and the calc classes of
-  ``test_partition_auto_resolution.py`` carried *no* marks, a5 included, so
-  ``auto_marks`` is empty for every spec. That is deliberate: the a5 auto
-  tests run in the fast suite today and this module must not change which
-  tests that suite selects.
-
-Old -> new mapping (every replaced test has a home here):
-
-===============================================  ==========================
-old                                              new
-===============================================  ==========================
-Test{AddA5,AddH3,AddS2}Table                     ``test_add_table_*``
-Test{AddA5,AddH3,AddS2}File                      ``test_add_file_*``
-Test{AddA5,AddH3,AddS2}Streaming                 ``test_add_streaming_*``
-Test{AddA5,AddH3,AddS2}CLI                       ``test_add_cli_*``
-TestAddQuadkeyCommand::...help                   ``test_add_cli_help[quadkey]``
-TestAddQuadkeyCommand::...invalid_resolution     ``TestQuadkeyCLIValidation``
-TestAddS2Table::...values_are_strings            ``TestAddS2Specific``
-TestAddS2File::...dry_run                        ``TestAddS2Specific``
-TestPartitionBy{A5,S2}                           ``test_partition_*``
-TestPartition{A5,S2}CLI                          ``test_partition_cli_*``
-TestPartitionQuadkeyCommand                      ``test_partition_cli_help``
-                                                 + ``TestQuadkeyCLIValidation``
-Test{A5,H3,Quadkey}AutoResolutionIntegration     ``test_partition_auto_*``
-Test{H3,Quadkey,A5,S2}ResolutionCalculation      ``test_calc_*``
-TestLatLonToQuadkey                              kept verbatim
-TestGetCrsDisplayName                            kept verbatim
-TestQuadkeyColumnNameQuoting                     kept verbatim (#680)
-TestValidateResolutions                          kept verbatim
-TestCalculatePartitionStats                      kept verbatim
-TestPartitionByQuadkeyFunction                   kept verbatim (#490)
-TestPartitionByQuadkeyStreaming                  ``TestPartitionByQuadkey
-                                                 Function::test_stdin_*``
-===============================================  ==========================
+"""Behavior common to every spatial index, parametrized over an ``IndexSpec`` table.
+a5 and s2 partition params are network-marked, because their extensions are downloaded.
 """
 
 import io
@@ -113,22 +51,14 @@ PLACES_ROWS = 766
 
 
 def _no_extra_manual_kwargs(resolution: int) -> dict[str, Any]:
-    """Default for ``IndexSpec.auto_manual_extra``: the manual leg needs nothing.
-
-    A module-level function rather than an inline lambda so the dataclass
-    default reads as a normal callable; the frozen dataclass's ``__init__``
-    always writes it into the instance dict, so it is never bound as a method.
-    """
+    """Default for ``IndexSpec.auto_manual_extra``: the manual leg needs nothing."""
     return {}
 
 
 @dataclass(frozen=True)
 class CalcExpect:
     """Expected ranges for the pure-math auto-resolution calculators.
-
-    Tolerance bands are inherited verbatim from the per-index calc classes:
-    the algorithm rounds, spatial data is rarely uniform, and neighbouring
-    resolutions are equally valid partitionings — so ranges, not exact values.
+    Ranges, because the algorithm rounds and neighbouring resolutions are equally valid.
     """
 
     small: tuple  # (lo, hi) for 10K rows / 1K target
@@ -165,9 +95,8 @@ class IndexSpec:
     partition_res_kw: str = "resolution"
     partition_col_kw: str = ""
     partition_resolution: int = 10
-    # No usable defaults: ranges differ per index (a5/s2 0-30, h3 0-15,
-    # quadkey 0-23), so a spec that joins PARTITION_FAMILY without setting
-    # these fails the spec-sanity test instead of silently testing nothing.
+    # No usable defaults, because ranges differ per index: a spec that joins PARTITION_FAMILY
+    # without setting these fails the spec-sanity test.
     partition_invalid_resolution: int | None = None
     partition_invalid_match: str = ""
     hive_prefix: str = ""
@@ -290,10 +219,8 @@ S2 = IndexSpec(
     invalid_resolutions=(-1, 31),
     invalid_resolution_match="level must be between",
     cli_res_flag="--level",
-    # S2 needs the 'geography' community extension, unpublished for gpio's
-    # DuckDB floor today (#737). Core-level tests run for real and are turned
-    # into skips by conftest's unpublished-extension hook; CLI tests must ask
-    # first because Click swallows the exception into a non-zero exit.
+    # S2 needs the 'geography' community extension. conftest skips core tests when it is
+    # unavailable; CLI tests must ask first, because Click turns the exception into an exit code.
     cli_needs_geography=True,
     partition=partition_by_s2,
     partition_res_kw="level",
@@ -354,8 +281,7 @@ def _params(specs, marks_attr):
     return [pytest.param(s, id=s.name, marks=list(getattr(s, marks_attr))) for s in specs]
 
 
-# quadkey's add path is pinned by its own golden-value quoting suite below,
-# and its partition path differs structurally (resolution + partition
+# quadkey is absent: its partition path differs structurally (resolution + partition
 # resolution), so the parametrized families cover the parallel indexes only.
 ADD_FAMILY = _params((A5, H3, S2), "add_marks")
 ADD_CLI = _params((A5, H3, S2, QUADKEY), "add_marks")
@@ -369,12 +295,8 @@ ADD_INVALID_RESOLUTION = [
 PARTITION_FAMILY = _params((A5, S2), "partition_marks")
 PARTITION_CLI = _params((A5, S2, QUADKEY), "partition_marks")
 AUTO_FAMILY = _params((A5, H3, QUADKEY), "auto_marks")
-# Every index's ``--auto`` runs the one driver, ``index_ops.partition_index``;
-# the per-index facts in it are the resolution calculator (``CALC_FAMILY``,
-# every index), the hive prefix and the conflict message (both run on every
-# index below). The driver properties themselves are run once each, spread
-# over the indexes, with quadkey's structurally different partition-resolution
-# leg in the auto-versus-manual comparison (#1402).
+# Every index's ``--auto`` runs one driver, ``index_ops.partition_index``, so its properties
+# are run once each, spread over the indexes. ``CALC_FAMILY`` covers every calculator.
 AUTO_ONE = {name: _params((spec,), "auto_marks") for name, spec in (("a5", A5), ("h3", H3))}
 AUTO_STRUCTURAL = _params((H3, QUADKEY), "auto_marks")
 AUTO_QUADKEY = _params((QUADKEY,), "auto_marks")
@@ -407,11 +329,6 @@ def _table_to_stdin(table, monkeypatch):
     monkeypatch.setattr(sys, "stdin", mock_stdin)
 
 
-# ---------------------------------------------------------------------------
-# add <index>: table-level
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("spec", ADD_FAMILY)
 def test_add_table_basic(spec, sample_table):
     """Basic cell-column addition on an in-memory table."""
@@ -438,10 +355,7 @@ def _specs(params):
 
 def _check_add_family_specs(params, family="ADD_FAMILY"):
     """Every add-family member must carry non-empty resolution knobs.
-
-    ``invalid_resolution_match`` included: ``pytest.raises(..., match="")``
-    matches any message, so a blank one silently downgrades
-    ``test_add_table_invalid_resolution`` to a bare "some ValueError" check.
+    ``pytest.raises(..., match="")`` matches any message, so a blank match proves nothing.
     """
     for spec in _specs(params):
         assert spec.valid_resolutions, f"{spec.name}: empty valid_resolutions in {family}"
@@ -453,9 +367,7 @@ def _check_add_family_specs(params, family="ADD_FAMILY"):
 
 def _check_partition_family_specs(params, family="PARTITION_FAMILY"):
     """Every partition-family member must carry its invalid pair and Hive prefix.
-
-    ``hive_prefix`` included: ``test_partition_hive_style`` asserts
-    ``spec.hive_prefix in d.name``, and ``"" in name`` is always True.
+    A blank prefix passes ``in d.name`` always.
     """
     for spec in _specs(params):
         assert spec.partition_invalid_resolution is not None, (
@@ -469,22 +381,15 @@ def _check_partition_family_specs(params, family="PARTITION_FAMILY"):
 
 def _check_auto_family_specs(params, family="AUTO_FAMILY"):
     """Every auto-family member must carry its Hive directory prefix.
-
-    ``test_partition_auto_with_hive`` asserts ``name.startswith(prefix)``,
-    which is always True for the ``""`` default.
+    ``startswith("")`` is always True.
     """
     for spec in _specs(params):
         assert spec.auto_hive_prefix, f"{spec.name}: empty auto_hive_prefix in {family}"
 
 
 def test_family_specs_are_not_vacuous():
-    """A spec that joins a family with empty knobs must fail loudly, not pass.
-
-    Every other spec-table mistake surfaces as a failing parametrized case;
-    an empty resolutions tuple (quadkey's spec carries them today, outside
-    the families), an unset partition-invalid pair, a blank ``match`` pattern
-    or a blank Hive prefix would instead collect zero cases, or collect cases
-    whose assertion is a tautology, and silently green.
+    """A spec that joins a family with empty knobs must fail loudly.
+    It would otherwise collect zero cases, or cases whose assertion is a tautology.
     """
     _check_add_family_specs(ADD_FAMILY)
     _check_partition_family_specs(PARTITION_FAMILY)
@@ -505,22 +410,14 @@ def test_family_specs_are_not_vacuous():
     ids=lambda value: getattr(value, "__name__", None) if callable(value) else None,
 )
 def test_vacuity_checks_reject_a_blank_field(check, blank_field, blank_value):
-    """Each guarded field, blanked on an otherwise-complete spec, is rejected.
-
-    Without this the guard itself could regress to a no-op unnoticed: it only
-    ever runs against the four real specs, all of which already pass.
-    """
+    """Each guarded field, blanked on an otherwise-complete spec, is rejected."""
     vacuous = replace(A5, name="future", **{blank_field: blank_value})
     with pytest.raises(AssertionError, match=blank_field):
         check([pytest.param(vacuous, id=vacuous.name)])
 
 
 def test_family_membership_is_pinned():
-    """Dropping a spec from a family list must fail, not quietly shrink coverage.
-
-    Removing a member is otherwise invisible: the remaining params still pass,
-    so the suite stays green while covering one index less.
-    """
+    """Dropping a spec from a family list must fail, not quietly shrink coverage."""
     assert {spec.name for spec in _specs(ADD_FAMILY)} == {"a5", "h3", "s2"}
     assert {spec.name for spec in _specs(ADD_CLI)} == {"a5", "h3", "s2", "quadkey"}
     assert {spec.name for spec in _specs(PARTITION_FAMILY)} == {"a5", "s2"}
@@ -563,11 +460,6 @@ def test_add_table_metadata_preserved(spec, sample_table):
         assert b"geo" in result.schema.metadata
 
 
-# ---------------------------------------------------------------------------
-# add <index>: file-level
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("spec", ADD_FAMILY)
 def test_add_file_basic(spec, places_test_file, tmp_path):
     """Basic file-to-file cell-column addition."""
@@ -592,11 +484,6 @@ def test_add_file_custom_name(spec, places_test_file, tmp_path):
     assert Path(output_file).exists()
     result = pq.read_table(output_file)
     assert column in result.column_names
-
-
-# ---------------------------------------------------------------------------
-# add <index>: streaming
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("spec", ADD_FAMILY)
@@ -634,11 +521,6 @@ def test_add_streaming_file_to_stdout(spec, places_test_file, monkeypatch):
     assert spec.default_column in result.column_names
 
 
-# ---------------------------------------------------------------------------
-# add <index>: CLI
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("spec", ADD_CLI)
 def test_add_cli_help(spec):
     """Every add subcommand has help naming the index."""
@@ -672,11 +554,6 @@ def test_add_cli_basic(spec, places_test_file, tmp_path):
     assert Path(output_file).exists()
     loaded = pq.read_table(output_file)
     assert spec.default_column in loaded.column_names
-
-
-# ---------------------------------------------------------------------------
-# partition <index>: manual resolution (a5/s2 parallel family)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("spec", PARTITION_FAMILY)
@@ -765,11 +642,6 @@ def test_partition_invalid_resolution(spec, places_test_file, tmp_path):
         )
 
 
-# ---------------------------------------------------------------------------
-# partition <index>: CLI
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("spec", PARTITION_CLI)
 def test_partition_cli_help(spec):
     """Every partition subcommand has help naming the index."""
@@ -829,11 +701,6 @@ def test_partition_cli_preview(spec, places_test_file, tmp_path):
     )
     assert result.exit_code == 0
     assert not Path(output_folder).exists()
-
-
-# ---------------------------------------------------------------------------
-# partition <index> --auto: integration (a5/h3/quadkey parallel family)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("spec", AUTO_ONE["a5"])
@@ -974,11 +841,6 @@ def test_partition_auto_preview(spec, fields_5070_file):
     # If we get here without error, preview worked
 
 
-# ---------------------------------------------------------------------------
-# auto-resolution: pure-math calculators (a5/h3/quadkey/s2)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("spec", CALC_FAMILY)
 def test_calc_small_dataset(spec):
     """Small dataset (10K rows / 1K target) uses a low resolution."""
@@ -1068,11 +930,6 @@ def test_calc_zero_rows(spec):
         total_rows=0, target_rows_per_partition=100, verbose=False, **spec.calc_kwargs
     )
     assert resolution == 0
-
-
-# ===========================================================================
-# Index-specific tests (unique behavior kept unparametrized)
-# ===========================================================================
 
 
 class TestAddS2Specific:
@@ -1170,13 +1027,8 @@ class TestQuadkeyCLIValidation:
         assert result.exit_code != 0
 
 
-#: A column name that is legal in Parquet but not a bare SQL identifier.
-#: 'weird name' broke the file-based path with a parser error and 'has"quote'
-#: with an unterminated-quoted-identifier error (issue #680).
-#: Both #680 shapes in one name (a space and an embedded ``"``): each path is a
-#: routing test for ``quote_identifier``, whose own contract runs every hostile
-#: name (``tests/test_geometry_identifier_quoting.py::TestQuoteIdentifierContract``),
-#: so one name that trips both failures is run per path (#1402).
+#: Legal in Parquet but not a bare SQL identifier: it holds both a space and an embedded
+#: ``"``, so one name per path trips either quoting failure.
 HOSTILE_QUADKEY_NAME = 'weird "name'
 
 
@@ -1193,7 +1045,7 @@ def _expected_bbox_quadkeys(table, resolution):
 
 
 class TestQuadkeyColumnNameQuoting:
-    """Regression tests for issue #680: non-identifier --quadkey-name values."""
+    """Non-identifier --quadkey-name values work on every path."""
 
     def test_bbox_path_golden_values_with_default_name(self, places_test_file, tmp_path):
         """Pin the golden quadkey values the bbox fast path must produce."""
@@ -1269,13 +1121,7 @@ class TestQuadkeyColumnNameQuoting:
     def test_geo_metadata_primary_column_survives_hostile_name(
         self, places_test_file, tmp_path, name
     ):
-        """Writing a hostile-named quadkey column must not corrupt geo metadata.
-
-        The quadkey `covering` entry must reach the file under a hostile name too,
-        alongside the bbox covering derived from the input's bbox column (#694).
-        `tests/test_spatial_index_covering.py` pins that coexistence for all four
-        index commands; here it guards the quoting path specifically.
-        """
+        """A hostile-named quadkey column keeps ``primary_column`` and both coverings."""
         out = tmp_path / "meta.parquet"
         add_quadkey_column(places_test_file, str(out), quadkey_column_name=name, resolution=13)
 
@@ -1376,8 +1222,7 @@ class TestPartitionByQuadkeyFunction:
         assert output_path.exists()
         parquet_files = list(output_path.glob("*.parquet"))
         assert len(parquet_files) > 0
-        # Regression #490: the shared finalize must not leak the internal
-        # __gpio_part alias into cell-id partition outputs.
+        # The shared finalize must not leak the internal __gpio_part alias into the outputs.
         for f in parquet_files:
             names = pq.ParquetFile(f).schema_arrow.names
             assert not any(n.startswith("__gpio_part") for n in names), names

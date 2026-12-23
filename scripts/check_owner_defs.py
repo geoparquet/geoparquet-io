@@ -1,41 +1,6 @@
 #!/usr/bin/env python3
-"""Owner-only definitions (guard G2 of #1367).
-
-A function whose name says which concept it answers -- ``is_geographic*``,
-``resolve_*version*``, ``parse_size*``, ``atomic_write`` ... -- may be defined
-only in the module that owns that concept. A second definition elsewhere is how
-gpio grew four is-geographic tests, six version resolvers, three covering
-builders and three ``parse_bbox`` copies that each answered the same question
-slightly differently (#1367, "Copies that exist on main today").
-
-The name-to-owner table is ``[G2.owners]`` in ``scripts/owner_exemptions.toml``:
-each key is a ``fnmatch`` glob over the bare ``def`` name, each value the list
-of modules (paths from the repo root) allowed to define a matching name. Every
-``def`` in ``geoparquet_io/`` -- module level, nested, or a method -- is
-checked; a definition is allowed when its module owns *any* glob it matches.
-
-A leading underscore does not take a name out of its family
-(``_is_geographic_crs`` is an ``is_geographic*``), and ``[G2.known_copies]``
-lists, per glob, the renamed copies no glob can see.
-
-The copies that exist today are listed under ``[[G2.exemptions]]`` (``path``,
-``name``, optional ``count`` of definitions, ``reason``). An entry whose count
-differs from the tree fails the check: a stale one (0) so the list shrinks as
-copies are deleted, and an extra one so a second copy under an exempted name
-is still caught.
-
-This grew out of the ``forbid-bespoke-schema-reconciliation`` hook (now
-``owner-only-defs``, which runs this script), which was a
-``grep`` for ``def _(align|unify|reconcile)*schema`` in ``core/``. That rule is
-the three ``_align*schema`` / ``_unify*schema`` / ``_reconcile*schema`` rows of
-the table. It is an AST walk rather than a grep so that a comment, a string or
-a docstring naming a function is never mistaken for a definition of one.
-
-Usage::
-
-    uv run python scripts/check_owner_defs.py                   # check this tree
-    uv run python scripts/check_owner_defs.py --repo ../base \\
-        --exemptions scripts/owner_exemptions.toml --no-exemptions   # count a tree
+"""Fail when a def named for an owned concept sits outside its owner module.
+The name-to-owner globs and exemptions are ``[G2]`` in ``scripts/owner_exemptions.toml``.
 """
 
 from __future__ import annotations
@@ -73,17 +38,16 @@ def _owners(table: dict) -> dict[str, tuple[str, ...]]:
 
 
 def _known_copies(table: dict) -> dict[str, frozenset[str]]:
-    """``[G2.known_copies]``: glob -> exact names that answer the same question
-    under a name the glob cannot see (``_detect_version_from_table`` for
-    ``resolve_*version*``)."""
+    """``[G2.known_copies]``: glob -> exact names that answer the same question.
+    The glob cannot match them (``_detect_version_from_table`` for ``resolve_*version*``).
+    """
     return {glob: frozenset(names) for glob, names in table.get("known_copies", {}).items()}
 
 
 def matches(name: str, glob: str, known: frozenset[str] = frozenset()) -> bool:
-    """*name* is in *glob*'s family: by the glob, by the glob with a leading
-    underscore either side ignored (``_is_geographic_crs`` is an
-    ``is_geographic*``, ``get_query_columns`` a ``_get_query_columns``), or by
-    being listed as a known copy."""
+    """Whether *name* is in *glob*'s family, ignoring a leading underscore on either side.
+    A name listed in *known* also counts.
+    """
     return (
         name in known or fnmatchcase(name, glob) or fnmatchcase(name.lstrip("_"), glob.lstrip("_"))
     )
@@ -125,9 +89,9 @@ def violations(
 def apply_exemptions(
     found: list[Definition], exemptions: list[dict]
 ) -> tuple[list[Definition], list[dict]]:
-    """Split *found* into the unexempted, and return the exemptions whose
-    ``count`` (default 1) is not the number of definitions they cover: a stale
-    entry covers none, and a second copy under an exempted name is one too many."""
+    """Return the unexempted definitions, and the exemptions whose count does not match.
+    ``count`` defaults to 1; a stale entry covers none, and a second copy is one too many.
+    """
     keys = {(e["path"], e["name"]) for e in exemptions}
     unexempted = [d for d in found if (d.path, d.name) not in keys]
     miscounted = [

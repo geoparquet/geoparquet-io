@@ -1,23 +1,5 @@
-"""#814: the Parquet geo type's bare ``<authority>:<code>`` CRS must be recognized.
-
-The Parquet geospatial spec lets the ``GEOMETRY``/``GEOGRAPHY`` logical type name
-its CRS in four shapes: nothing at all (which the spec defines as OGC:CRS84),
-``srid:<id>``, ``projjson:<key>``, and inline PROJJSON — plus the compact
-``<authority>:<code>`` form, e.g. ``EPSG:32633``. gpio's parser recognized only
-the first four, so a file using the compact form parsed to *no* ``crs`` key,
-which reads downstream as the positive claim "this type declares OGC:CRS84".
-
-That made ``_check_v2_crs_consistency`` wrong in both directions: a real mismatch
-(geo metadata OGC:CRS84 vs a Parquet type naming EPSG:32633) passed, and a real
-match (both naming EPSG:3857) failed. The two prefix forms have the same
-``a:b`` shape as the compact one, so the assertions below also pin that
-``srid:``/``projjson:`` keep winning over the new branch.
-
-#866 is the same bug one step out: the Parquet spec's ``crs`` field is *free
-form*, so ``crs=4326``, ``crs=WGS 84`` or a raw WKT string are all legal values
-gpio cannot resolve. Those still fell off the end of the parser as "no crs key",
-i.e. as a positive OGC:CRS84 claim. They now come through as unresolved strings
-and fail closed, exactly like the unknown authority ``FOO:BAR`` already did.
+"""The Parquet geo type's bare ``<authority>:<code>`` CRS must be recognized.
+A free-form crs gpio cannot resolve fails closed: only a missing crs means OGC:CRS84.
 """
 
 import json
@@ -58,11 +40,6 @@ def _schema(logical_type: str) -> list[dict]:
 
 def _column_meta(col_meta: dict) -> ColumnMeta:
     return parse_column_meta("geometry", col_meta)
-
-
-# =============================================================================
-# The parser: the compact form has to survive parse_geometry_logical_type
-# =============================================================================
 
 
 class TestParserRecognizesTheCompactForm:
@@ -120,11 +97,6 @@ class TestParserRecognizesTheCompactForm:
         assert result["crs"]["id"]["code"] == 5070
 
 
-# =============================================================================
-# The resolver: the compact form resolves through pyproj, like srid:
-# =============================================================================
-
-
 class TestResolveCompactForm:
     def test_epsg_authority_code_resolves_to_projjson(self):
         result = resolve_crs_reference("any_file.parquet", "EPSG:32633")
@@ -151,11 +123,6 @@ class TestResolveCompactForm:
     @pytest.mark.parametrize("value", ["unknown:format", "EPSG:99999999", "not-a-crs"])
     def test_an_unresolvable_value_is_returned_unchanged(self, value):
         assert resolve_crs_reference("any_file.parquet", value) == value
-
-
-# =============================================================================
-# The verdicts #814 reports as wrong, in both directions
-# =============================================================================
 
 
 class TestV2CrsConsistencyVerdicts:
@@ -202,10 +169,7 @@ class TestV2CrsConsistencyVerdicts:
 
 class TestSridReferenceInConsistency:
     """Per the Parquet spec, ``srid:<id>`` in the geo context is EPSG:<id>.
-
-    It must resolve like the compact form does, so a file whose metadata carries
-    the identical CRS as PROJJSON does not false-fail; ``projjson:<key>`` names
-    file metadata this check cannot read, so it stays a conservative mismatch.
+    ``projjson:<key>`` names metadata this check cannot read, so it stays a mismatch.
     """
 
     def test_matching_srid_reference_passes(self):
@@ -262,13 +226,8 @@ class TestSridReferenceInConsistency:
         assert check.status is CheckStatus.FAILED
 
 
-# =============================================================================
-# The parquet-geo-only checks, which now see a CRS where they saw none
-# =============================================================================
-
-
 class TestParquetGeoOnlyChecksSeeTheCompactCrs:
-    """A CRS-less type and a compactly-named CRS must no longer report the same."""
+    """A CRS-less type and a compactly-named CRS must not report the same."""
 
     def test_native_crs_format_warns_like_the_other_reference_forms(self):
         """Was PASSED "no CRS (defaults to OGC:CRS84)" — a CRS the file never named."""
@@ -289,17 +248,9 @@ class TestParquetGeoOnlyChecksSeeTheCompactCrs:
         assert "defaults to OGC:CRS84" in check.message
 
 
-# =============================================================================
-# End to end on a real file that carries the compact form
-# =============================================================================
-
-
 def _write_compact_crs_file(tmp_path, name: str, parquet_crs: str, metadata_crs) -> str:
     """Write a real file whose Parquet geo type names its CRS as ``authority:code``.
-
-    DuckDB expands an authority code into full PROJJSON when it writes, so the
-    compact form has to come from geoarrow-pyarrow, which writes the CRS string
-    onto the logical type verbatim.
+    geoarrow-pyarrow writes the string verbatim; DuckDB would expand it to PROJJSON.
     """
     import geoarrow.pyarrow as ga
     import shapely
@@ -356,15 +307,8 @@ class TestCompactCrsFileValidatesEndToEnd:
         assert crs["id"] == {"authority": "EPSG", "code": 32633}
 
 
-# =============================================================================
-# #866: a free-form crs the parser cannot resolve must never read as CRS84
-# =============================================================================
-
-#: Legal Parquet ``crs`` values gpio cannot resolve to a CRS.
-#:
-#: The Parquet geospatial spec leaves the field free form, so each of these is a
-#: value a writer may legitimately emit; none of them is "this type declares no
-#: CRS", which is the *only* thing the OGC:CRS84 default may be read from.
+#: Legal Parquet ``crs`` values gpio cannot resolve to a CRS. None of them means "this type
+#: declares no CRS", which is all the OGC:CRS84 default may be read from.
 FREEFORM_CRS_VALUES = [
     "4326",  # a bare EPSG code, no authority
     "WGS 84",  # a CRS name
@@ -455,7 +399,7 @@ class TestFreeformCrsIsReportedAsAnUnrecognizedForm:
 
 
 class TestRecognizedFormsAreUnchangedByTheFreeformBranch:
-    """The four resolvable shapes and the no-CRS shape keep their #851 behavior."""
+    """The four resolvable shapes and the no-CRS shape are untouched by the free-form branch."""
 
     @pytest.mark.parametrize(
         "logical_type",
@@ -509,7 +453,7 @@ class TestFreeformCrsFileValidatesEndToEnd:
         assert "Schema: WGS 84 (unrecognized" in (check.details or "")
 
     def test_a_freeform_crs_against_an_absent_metadata_crs_fails(self, tmp_path):
-        """The #866 headline: this reported PASSED "both are OGC:CRS84"."""
+        """A free-form crs beside an absent metadata crs must not pass as "both are OGC:CRS84"."""
         path = _write_compact_crs_file(tmp_path, "freeform_absent.parquet", "WGS 84", "ABSENT")
         result = validate_geoparquet(path, validate_data=False)
         check = next(c for c in result.checks if c.name == "v2_crs_consistency_geometry")

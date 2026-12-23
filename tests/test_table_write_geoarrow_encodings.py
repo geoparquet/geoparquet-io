@@ -1,19 +1,5 @@
-"""Every write path reads GeoArrow-native geometry as what it is.
-
-The duckdb-kv table path wrapped the primary column in ``ST_GeomFromWKB``
-whatever it held, so every native encoding (a coordinate struct, or a list of
-them) died with a DuckDB binder error, while the CLI wrote the same file.
-
-#1438: four more sites hand-rolled the same WKB assumption -- the Hilbert sort
-and its sibling the STR sort (``ST_IsEmpty`` on the raw column), the
-disk-rewrite strategy (``ST_AsWKB`` on it), the in-memory and streaming
-strategies (which labelled a coordinate struct ``encoding: WKB``), and an
-explicit WKB-carrier version, which declared one over data it cannot hold.
-``geometry_types`` came out ``[]`` on every path.
-
-Each case runs over both carrier shapes a GeoArrow column arrives in (see
-``CARRIERS``): the bare coordinate struct, and the same struct resolved into its
-extension type, which is what gpio's own GeoArrow output reads back as.
+"""Every write path reads GeoArrow-native geometry as what it is, not as WKB.
+Each case runs over both shapes a GeoArrow column arrives in (see ``CARRIERS``).
 """
 
 from pathlib import Path
@@ -47,20 +33,12 @@ SPEC_TYPE = {
 #: Every ``Table.write`` strategy, by its public name.
 STRATEGIES = ["duckdb-kv", "in-memory", "streaming", "disk-rewrite"]
 
-#: The two shapes a GeoArrow column reaches a write in. ``bare-struct`` is the
-#: coordinate struct alone, as the checked-in fixtures hold it.
-#: ``extension-type`` is the same column carrying ``ARROW:extension:name``,
-#: which pyarrow resolves into a ``pa.ExtensionType`` once ``geoarrow.pyarrow``
-#: is imported -- and gpio imports it, so this is the shape its own
-#: ``--geoparquet-version 1.1-geoarrow`` output reads back as. The witness
-#: judged the extension type, never its ``storage_type``, so every native
-#: encoding read as "not GeoArrow" and the block said ``WKB`` over a struct.
+#: ``bare-struct`` is the coordinate struct alone, as the fixtures hold it. ``extension-type``
+#: is what pyarrow reads gpio's own 1.1-geoarrow output as, once ``geoarrow.pyarrow`` is loaded.
 CARRIERS = ["bare-struct", "extension-type"]
 
-#: The versions whose primary carrier is WKB bytes (or a native Parquet GEOMETRY
-#: type built from them) and whose spec permits nothing else: none of them can
-#: hold a GeoArrow coordinate struct. 1.1 is absent on purpose -- it permits the
-#: six GeoArrow encodings beside WKB, so it is satisfied, not refused.
+#: Versions whose spec permits only WKB bytes (or a native type built from them). 1.1 is absent
+#: on purpose: it permits the six GeoArrow encodings beside WKB.
 WKB_CARRIER_VERSIONS = ["1.0", "2.0", "parquet-geo-only"]
 
 
@@ -75,13 +53,7 @@ def carrier(request) -> str:
 
 
 def _native(encoding: str, carrier: str, tmp_path: Path) -> Path:
-    """The ``encoding`` fixture, in the requested carrier shape.
-
-    ``extension-type`` is built by wrapping the fixture's own coordinate struct
-    in its GeoArrow extension type, which is what writing it tags the field
-    with -- the same file ``gpio convert geoparquet ... --geoparquet-version
-    1.1-geoarrow`` produces (#1438).
-    """
+    """The ``encoding`` fixture, in the requested carrier shape."""
     source = _fixture(encoding)
     if carrier == "bare-struct":
         return source
@@ -97,9 +69,7 @@ def _native(encoding: str, carrier: str, tmp_path: Path) -> Path:
 
 def _wkb(path: Path) -> list:
     """The primary geometry as WKB, whatever encoding the file stores it in.
-
-    Sorted: ``convert`` Hilbert-orders its output and ``Table.write`` keeps the
-    table's order, so the two agree on the rows, not on their order.
+    Sorted, because ``convert`` Hilbert-orders its output and ``Table.write`` does not.
     """
     table = pq.read_table(path)
     column = table.column("geometry").combine_chunks()
@@ -144,12 +114,7 @@ def _geo_column(path: Path) -> dict:
 
 
 def _measured_bbox(encoding: str) -> list:
-    """The fixture's own extent, measured off its WKB rather than its block.
-
-    The fixtures declare no ``bbox``, so the expectation comes from the data:
-    whatever the write path reads the coordinate struct with, the answer is the
-    extent of the WKB those coordinates stand for.
-    """
+    """The fixture's own extent, measured off its WKB, because the fixtures declare no ``bbox``."""
     wkb = pa.array([value for value in _wkb(_fixture(encoding)) if value], pa.binary())
     box = ga.box(ga.as_wkb(wkb)).storage
     return [
@@ -161,18 +126,14 @@ def _measured_bbox(encoding: str) -> list:
 
 
 def _assert_native_output(out: Path, encoding: str) -> None:
-    """The output is the same native encoding, named and measured (#1438)."""
+    """The output is the same native encoding, named and measured."""
     assert not pa.types.is_binary(pq.read_schema(out).field("geometry").type)
     column = _geo_column(out)
     assert column["encoding"].lower() == encoding
     assert column.get("geometry_types") == [SPEC_TYPE[encoding]]
-    # Every path measures the extent: the Arrow-side scans used to refuse a
-    # coordinate struct and declare no bbox at all.
+    # Every path measures the extent, including the Arrow-side scans of a coordinate struct.
     assert column.get("bbox") == _measured_bbox(encoding)
     assert gpio.validate(str(out)).verdict() != "failure"
-
-
-# -- the write strategies (#1438 item 4) --------------------------------------
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -196,9 +157,6 @@ def test_every_strategy_keeps_every_native_encoding(strategy, encoding, carrier,
     assert _wkb(out) == _wkb(source)
 
 
-# -- geometry_types (#1438 item 3) --------------------------------------------
-
-
 @pytest.mark.parametrize("encoding", ENCODINGS)
 def test_measured_geometry_types_survive_a_native_write(encoding, carrier, tmp_path):
     """The encoding names the one type the column holds; ``[]`` lost it."""
@@ -210,9 +168,6 @@ def test_measured_geometry_types_survive_a_native_write(encoding, carrier, tmp_p
     assert result.exit_code == 0, result.output
     assert _geo_column(api_out)["geometry_types"] == [SPEC_TYPE[encoding]]
     assert _geo_column(cli_out)["geometry_types"] == [SPEC_TYPE[encoding]]
-
-
-# -- an explicit WKB-carrier version (#1438 item 2) ---------------------------
 
 
 @pytest.mark.parametrize("version", WKB_CARRIER_VERSIONS)
@@ -245,11 +200,7 @@ def test_an_explicit_wkb_version_is_refused_by_the_cli(version, tmp_path):
 
 @pytest.mark.parametrize("version", ["1.1", "1.1-geoarrow"])
 def test_a_1_1_request_keeps_the_native_encoding(version, carrier, tmp_path):
-    """1.1 permits the six GeoArrow encodings, so the request is satisfiable.
-
-    It used to be honoured in the block and nowhere else: the struct passed
-    through under ``encoding: WKB`` (#1438).
-    """
+    """1.1 permits the six GeoArrow encodings, so the request is satisfiable."""
     source = _native("polygon", carrier, tmp_path)
     api_out = tmp_path / "api.parquet"
     cli_out = tmp_path / "cli.parquet"
@@ -271,9 +222,6 @@ def test_a_1_1_request_keeps_the_native_encoding(version, carrier, tmp_path):
     for out in (api_out, cli_out):
         geo = sanitized_carried_geo(pq.read_schema(out).metadata)
         assert geo["version"] == "1.1.0"
-
-
-# -- the spatial sorts and check --fix (#1438 item 1) -------------------------
 
 
 def test_sort_hilbert_reads_a_native_point_column(tmp_path):
@@ -389,10 +337,8 @@ def test_check_all_fix_repairs_every_native_encoding(encoding, tmp_path):
             ),
             ["MultiPolygon ZM"],
         ),
-        # The same coordinate struct resolved into its GeoArrow extension type,
-        # which is what pyarrow hands back once geoarrow.pyarrow is imported --
-        # and gpio imports it. Judged without unwrapping `storage_type` it read
-        # as "not a struct", so the block declared WKB over it (#1438).
+        # The same struct resolved into its GeoArrow extension type, as pyarrow returns it once
+        # geoarrow.pyarrow is imported. It must be judged by its `storage_type`.
         ("polygon", ga.polygon(), ["Polygon"]),
         ("point", ga.point().with_dimensions(gt.Dimensions.XYZM), ["Point ZM"]),
         # The dimension is why the Arrow type is read at all: "LineString" and
@@ -412,10 +358,7 @@ def test_geoarrow_geometry_types_reads_the_encoding_and_the_coordinates(
 
 def test_a_native_encoding_over_wkb_bytes_keeps_the_measured_types():
     """A block that claims an encoding its column does not hold names no type.
-
-    The encoding is only a type witness while the column really is a coordinate
-    struct; over WKB bytes (what a transform leaves a stale block on) the
-    measured answer stands.
+    Over WKB bytes, which a transform can leave a stale block on, the measured answer stands.
     """
     from geoparquet_io.core.geo_metadata import (
         GeoBlockOptions,
@@ -433,7 +376,7 @@ def test_a_native_encoding_over_wkb_bytes_keeps_the_measured_types():
 
 @pytest.mark.parametrize("primary", ["geometry", "absent"])
 def test_an_unreadable_output_schema_leaves_the_measured_types(primary):
-    """A query the composer cannot probe, and a primary the schema lacks (#1438)."""
+    """A query the composer cannot probe, and a primary the schema lacks."""
     from geoparquet_io.core.geo_metadata import _name_geoarrow_geometry_types
 
     class _Unprobeable:
@@ -451,7 +394,7 @@ def test_an_unreadable_output_schema_leaves_the_measured_types(primary):
 
 
 def test_a_write_with_no_geometry_column_exports_nothing_as_wkb():
-    """``wkb_export_query`` leaves a geometry-less query alone (#1438)."""
+    """``wkb_export_query`` leaves a geometry-less query alone."""
     from geoparquet_io.core.write_strategies.base import wkb_export_query
 
     assert wkb_export_query(None, "SELECT 1 AS id", None) == "SELECT 1 AS id"
@@ -461,7 +404,7 @@ def test_a_write_with_no_geometry_column_exports_nothing_as_wkb():
 
 
 def test_the_streaming_query_path_passes_a_native_column_through(tmp_path):
-    """Asked for explicitly, streaming writes a native input as itself (#1438)."""
+    """Asked for explicitly, streaming writes a native input as itself."""
     out = tmp_path / "out.parquet"
     result = CliRunner().invoke(
         cli,

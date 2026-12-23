@@ -1,9 +1,5 @@
-"""End-to-end geometry-repair behavior across the pipeline (issue #506).
-
-The shared helpers are unit-tested in ``test_geometry_repair.py``. These tests
-exercise the wiring: that ``convert``, ``convert geojson`` and ``pmtiles create``
-repair invalid geometry by default, honour ``--no-repair-geometry``, and that the
-reported regression (invalid polygons crashing tippecanoe) no longer occurs.
+"""``convert``, ``convert geojson`` and ``pmtiles create`` repair invalid geometry by default.
+``--no-repair-geometry`` is honoured.
 """
 
 import json
@@ -21,12 +17,8 @@ from geoparquet_io.core.convert import convert_to_geoparquet
 from geoparquet_io.core.duckdb_utils import fetch_one
 
 _DATA_DIR = Path(__file__).parent / "data"
-# Real WFS extraction (IDECOR "Carlos_Paz_Peligrosidad", 64 features, 3 invalid
-# MultiPolygons) captured as a WKB-encoded parquet. This exact 64-row mix
-# segfaulted DuckDB 1.5.1's spatial extension under the original OR-form repair
-# predicate (`col IS NULL OR parsed IS NULL OR ST_IsValid(parsed)` with
-# ST_MakeValid in the ELSE branch). The crash is data-layout dependent — no
-# subset of the rows reproduces it — so the genuine fixture is required.
+# Real WFS extraction (IDECOR "Carlos_Paz_Peligrosidad", 64 features, 3 invalid). An OR-form
+# repair predicate segfaults DuckDB 1.5.1 on it, and no subset of the rows reproduces that.
 _IDECOR_WKB_FIXTURE = _DATA_DIR / "idecor_carlospaz_invalid_wkb.parquet"
 
 # Two self-intersecting "bowtie" polygons (invalid) and one valid square.
@@ -108,11 +100,8 @@ def test_convert_repair_preserves_row_count(tmp_path):
 
 
 def test_repair_arrow_table_does_not_segfault_on_real_wkb(tmp_path):
-    """Regression: the OR-form repair predicate segfaulted DuckDB on real WKB.
-
-    ``repair_arrow_table_geometry`` is run in a subprocess so that a regression
-    to the crashing OR-form fails this test cleanly (non-zero return code)
-    instead of taking down the whole pytest worker with SIGSEGV.
+    """``repair_arrow_table_geometry`` does not segfault DuckDB on real WKB.
+    It runs in a subprocess, so a SIGSEGV fails this test and not the pytest worker.
     """
     out = tmp_path / "n_invalid.txt"
     script = textwrap.dedent(
@@ -154,7 +143,7 @@ def test_repair_arrow_table_does_not_segfault_on_real_wkb(tmp_path):
 @pytest.mark.integration
 @pytest.mark.skipif(shutil.which("tippecanoe") is None, reason="tippecanoe not installed")
 def test_pmtiles_from_invalid_geometry_does_not_crash(tmp_path):
-    """Regression: invalid polygons used to crash tippecanoe (exit 110)."""
+    """Invalid polygons must not crash tippecanoe."""
     from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
     src = _write_invalid_geojson(tmp_path)
@@ -165,10 +154,8 @@ def test_pmtiles_from_invalid_geometry_does_not_crash(tmp_path):
     assert _invalid_count(raw) == 2
 
     out = str(tmp_path / "out.pmtiles")
-    # A fixed low max zoom: the property is that tippecanoe copes with the
-    # geometry, which z0-z4 exercises. Left to -zg, tippecanoe 2.79 (macOS
-    # runners) guesses a deep zoom for three tiny overlapping polygons and
-    # spent 277 s tiling them; 2.53 (ubuntu) took 1.6 s.
+    # A fixed low max zoom: with -zg, tippecanoe 2.79 guesses a deep zoom for three tiny polygons
+    # and takes minutes to tile them.
     create_pmtiles_from_geoparquet(
         raw, out, force=True, min_zoom=0, max_zoom=4, backend="tippecanoe"
     )

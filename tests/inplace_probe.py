@@ -1,4 +1,4 @@
-"""Shared in-place rewrite handle and COPY probe (#1040)."""
+"""Shared in-place rewrite handle and COPY probe."""
 
 from __future__ import annotations
 
@@ -19,9 +19,7 @@ _COPY_TO = re.compile(r"\bCOPY\b.*?\bTO\b\s+'((?:[^']|'')*)'", re.IGNORECASE | r
 @dataclass
 class _Rename:
     """One ``os.replace()``, and what still held either of its paths open.
-
-    Windows refuses ``MoveFileEx`` when *either* the source or the destination
-    has an open handle, so both are recorded.
+    Windows refuses ``MoveFileEx`` when either the source or the destination has an open handle.
     """
 
     source: str
@@ -49,17 +47,7 @@ class _Probe:
 @pytest.fixture
 def fix_probe(monkeypatch):
     """Watch every DuckDB ``COPY``, every ``os.replace()``, and every open handle.
-
-    Handles are tracked at the Python level rather than through the OS, and by
-    *discipline* rather than by liveness: a ``ParquetFile`` counts as a holder
-    from construction until its ``close()`` (which ``with`` calls), and a DuckDB
-    connection is remembered against every path its SQL names until it is
-    closed. Liveness would not do -- on CPython a reader bound to a local is
-    collected at function return whether or not anyone closed it, so a probe
-    keyed on liveness read the un-``with``ed reads in ``get_parquet_metadata``
-    and the pyarrow fast paths as already gone, and passed with them reverted.
-    That is what "open on Windows" means here, and unlike an ``/proc``-style
-    descriptor scan it reads the same on macOS, Linux and Windows.
+    A handle counts as open until it is explicitly closed: CPython's refcounting would hide leaks.
     """
     from geoparquet_io.core.file_utils import is_same_file_path
 

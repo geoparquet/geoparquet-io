@@ -1,19 +1,5 @@
-"""
-Tests for the layer parameter in convert operations.
-
-These tests verify that multi-layer formats (GeoPackage, FileGDB) can be read
-with a specific layer selected via the `layer` parameter.
-
-Test fixtures:
-- Multi-layer GeoPackage: multilayer_test.gpkg with 'buildings' and 'roads' layers
-  Created from buildings_test.gpkg and buildings_test.geojson using ogr2ogr
-- FileGDB: From GDAL test suite (testopenfilegdb.gdb) with 37 layers
-  Source: https://github.com/OSGeo/gdal/tree/master/autotest/ogr/data/filegdb
-  License: MIT/X (GDAL project)
-
-Integration tests:
-- Estonia Topographic Database: Large GeoPackage with many layers used to test
-  sequential multi-layer conversion stability (issue #401)
+"""The `layer` parameter selects a layer of a multi-layer GeoPackage or FileGDB.
+FileGDB fixture (MIT/X): https://github.com/OSGeo/gdal/tree/master/autotest/ogr/data/filegdb
 """
 
 import io
@@ -36,24 +22,16 @@ from geoparquet_io.core.layers import list_layers
 
 @pytest.fixture
 def multilayer_gpkg(test_data_dir):
-    """Return path to multi-layer GeoPackage with buildings and roads layers.
-
-    This fixture contains two layers with different column schemas:
-    - buildings: id, geometry (42 rows)
-    - roads: id, geom (42 rows)
-
-    The different geometry column names ('geometry' vs 'geom') help verify
-    layer selection is working correctly.
+    """Return path to a GeoPackage with 'buildings' and 'roads' layers (42 rows each).
+    Their geometry columns differ ('geometry' vs 'geom'), which shows which layer was read.
     """
     return str(test_data_dir / "multilayer_test.gpkg")
 
 
 @pytest.fixture
 def filegdb_path(test_data_dir):
-    """Return path to the GDAL test FileGDB with multiple layers.
-
+    """Return path to the GDAL test FileGDB with 37 layers.
     Source: https://github.com/OSGeo/gdal/tree/master/autotest/ogr/data/filegdb
-    Contains 37 layers including: point, polygon, linestring, multipoint, etc.
     """
     return str(test_data_dir / "testopenfilegdb.gdb")
 
@@ -95,9 +73,7 @@ class TestConvertLayerAPI:
     @pytest.mark.skip(reason="DuckDB segfaults on invalid layer names - upstream bug")
     def test_convert_geopackage_invalid_layer_raises(self, multilayer_gpkg):
         """Converting with non-existent layer should raise an error.
-
-        Note: Currently skipped because DuckDB's ST_Read segfaults when given
-        an invalid layer name instead of raising a proper exception.
+        Skipped because DuckDB's ST_Read segfaults on an invalid layer name.
         """
         with pytest.raises(Exception) as exc_info:
             convert(multilayer_gpkg, layer="nonexistent_layer")
@@ -120,12 +96,7 @@ class TestConvertLayerAPI:
 
     def test_convert_sequential_layers_no_sigabrt(self, multilayer_gpkg, tmp_path):
         """Sequential layer reads should not cause SIGABRT on macOS ARM64.
-
-        Regression test for issue #322: SIGABRT in read_spatial_to_arrow when
-        converting multiple GeoPackage layers sequentially on macOS ARM64.
-
-        The fix adds gc.collect() after closing DuckDB connections to ensure
-        GDAL's internal handles are fully released before the next read.
+        gc.collect() after closing a DuckDB connection releases GDAL's handles before the next read.
         """
         layers = ["buildings", "roads"]
 
@@ -163,11 +134,7 @@ class TestReadSpatialToArrowLayer:
 
 @pytest.mark.slow
 class TestFileGDBLayer:
-    """Tests for FileGDB format with layer parameter.
-
-    These tests use the GDAL testopenfilegdb.gdb fixture.
-    Marked slow because FileGDB reading can be slower than GeoPackage.
-    """
+    """FileGDB format with layer parameter; slow because FileGDB reads slower than GeoPackage."""
 
     def test_filegdb_point_layer(self, filegdb_path):
         """Should be able to read the 'point' layer from FileGDB."""
@@ -191,9 +158,7 @@ class TestFileGDBLayer:
         point_result = convert(filegdb_path, layer="point")
         polygon_result = convert(filegdb_path, layer="polygon")
 
-        # Different geometry types = different data
-        # (We can't easily compare geometry types in Arrow, but row counts may differ)
-        # At minimum, both should succeed
+        # Both reads must succeed; row counts may differ between geometry types.
         assert point_result.table.num_rows > 0
         assert polygon_result.table.num_rows > 0
 
@@ -326,18 +291,8 @@ class TestConvertLayerCLI:
 @pytest.mark.network
 @pytest.mark.slow
 class TestEstoniaGeoPackageIntegration:
-    """Integration tests using Estonia Topographic Database GeoPackage.
-
-    Regression test for issue #401: segfaults and memory corruption when
-    converting multiple GeoPackage layers sequentially on WSL2/Linux.
-
-    The Estonia ETAK database is a large GeoPackage with dozens of layers,
-    making it an excellent stress test for the gc.collect() fix that prevents
-    DuckDB/GDAL handle cleanup races.
-
-    Data source: Estonian Land Board (Maa-amet)
-    License: Open data (CC0)
-    URL: https://geoportaal.maaamet.ee/
+    """Sequential conversion of many layers of the Estonia ETAK GeoPackage does not crash.
+    Data: Estonian Land Board, CC0, https://geoportaal.maaamet.ee/
     """
 
     # URL may change; if tests fail, check Estonian Land Board geoportal for current link
@@ -352,12 +307,8 @@ class TestEstoniaGeoPackageIntegration:
 
     @classmethod
     def _download_estonia_zip(cls) -> bytes:
-        """Download the Estonia GeoPackage zip, tolerating geoportal flakiness.
-
-        The data lives on an external government geoportal that periodically
-        times out or returns 5xx. Retry a few times with backoff, and if it is
-        still unreachable, ``pytest.skip`` rather than ERROR - an outage of a
-        third-party server is not a regression in this project.
+        """Download the Estonia GeoPackage zip, with retries.
+        ``pytest.skip`` if the external geoportal stays unreachable.
         """
         last_exc = None
         for attempt in range(1, cls._DOWNLOAD_ATTEMPTS + 1):
@@ -402,12 +353,8 @@ class TestEstoniaGeoPackageIntegration:
         # Cleanup
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # Worker script run in a fresh subprocess (see test below for rationale).
-    # Converts the first N layers of a GeoPackage sequentially, tolerating
-    # per-layer read errors. The outcome is communicated via the *exit code*
-    # (0 = at least one layer converted, 3 = zero converted) rather than parsed
-    # from stdout - captured stdout can come back as None on some CI runners
-    # (observed on Windows), so the exit code is the reliable signal.
+    # The worker converts the first N layers in a fresh subprocess and reports by *exit code*
+    # (0 = at least one converted, 3 = none), because captured stdout can be None on Windows.
     _CONVERT_EXIT_NONE_CONVERTED = 3
     _SEQUENTIAL_CONVERT_WORKER = textwrap.dedent(
         """
@@ -448,19 +395,7 @@ class TestEstoniaGeoPackageIntegration:
     )
     def test_sequential_layer_conversion_no_crash(self, estonia_gpkg, tmp_path):
         """Converting multiple layers sequentially should not crash the process.
-
-        Core regression test for issue #401. Sequential GeoPackage layer
-        conversion historically caused native failures on Linux:
-        - Segmentation fault (core dumped)
-        - munmap_chunk(): invalid pointer
-        - Invalid Input Error: Unsupported geometry type in WKB
-
-        The conversion runs in a *fresh subprocess* for two reasons:
-        1. A native crash (SIGSEGV) becomes a clean, diagnosable test failure
-           (non-zero return code) instead of killing the pytest-xdist worker -
-           which surfaces in CI as an opaque "worker gw0 crashed" with no stack.
-        2. A fresh process gives GDAL/DuckDB clean global state, avoiding handle
-           races with sibling tests that share an xdist worker.
+        A fresh subprocess turns a native crash into a test failure, not a dead xdist worker.
         """
         result = subprocess.run(
             [
@@ -480,9 +415,8 @@ class TestEstoniaGeoPackageIntegration:
         out = result.stdout or ""
         err = result.stderr or ""
 
-        # Our worker exits 3 when no layer converted (a real failure, but not a
-        # crash). Any other non-zero code is a native crash (e.g. SIGSEGV shows
-        # up as a negative return code) - exactly the #401 regression we guard.
+        # Exit 3 means no layer converted. Any other non-zero code is a native crash (SIGSEGV shows
+        # up as a negative return code).
         assert result.returncode != self._CONVERT_EXIT_NONE_CONVERTED, (
             f"At least one layer should convert successfully.\nstdout:\n{out}\nstderr:\n{err}"
         )

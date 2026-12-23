@@ -1,10 +1,4 @@
-"""
-Tests for the CRS-detection paths in core/crs_utils.py.
-
-These cover detection from spatial files (GPKG, Shapefile), the FileGDB
-workaround's guard branches, and the GeoArrow field-metadata carrier —
-all against committed fixtures or hand-built Arrow tables, fully offline.
-"""
+"""CRS detection from spatial files, the FileGDB workaround and GeoArrow field metadata, offline."""
 
 import json
 
@@ -59,10 +53,8 @@ class TestDetectCrsFromFilegdb:
         gdb.mkdir()
         assert _detect_crs_from_filegdb(str(gdb), spatial_con) is None
 
-    # NOTE: the "ST_Read_Meta fails on a .gdbtable" branch is deliberately not
-    # exercised — feeding ST_Read_Meta junk .gdbtable bytes segfaults the
-    # DuckDB spatial extension (GDAL crash), so there is no safe offline way
-    # to reach that except/continue.
+    # The "ST_Read_Meta fails on a .gdbtable" branch is not exercised: junk .gdbtable bytes
+    # segfault the DuckDB spatial extension.
 
     def test_spatial_file_dispatches_gdb_fallback(self, tmp_path, spatial_con):
         """detect_crs_from_spatial_file falls through to the .gdb workaround."""

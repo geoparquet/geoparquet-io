@@ -1,11 +1,4 @@
-"""One query-schema probe, one native-geo-type probe (#1367 concepts 10 and 17).
-
-``duckdb_utils.query_schema`` (Arrow) and its DuckDB-type view
-``duckdb_utils.describe_query`` are the only ways gpio asks what a query or
-relation outputs; ``duckdb_utils.parse_duckdb_geo_type`` (and its two predicates) the only
-way it reads DuckDB's own GEOMETRY type name; ``duckdb_metadata.native_geo_type`` / ``is_native_geo_column``
-the only way it asks whether a column is natively GEOMETRY or GEOGRAPHY.
-"""
+"""One query-schema probe and one native-geo-type probe, in ``duckdb_utils``/``duckdb_metadata``."""
 
 from __future__ import annotations
 
@@ -72,7 +65,7 @@ def test_trailing_comment_and_semicolon(con):
 
 
 def test_variant_column(con):
-    """#1362/#1352: a VARIANT column has a schema on 1.5 (a sentinel) and on 2.0 (real)."""
+    """A VARIANT column has a schema on DuckDB 1.5 (a sentinel) and on 2.0 (real)."""
     sql = "SELECT 1 AS id, {'a': 1}::VARIANT AS v"
     schema = query_schema(con, sql)
     assert schema.names == ["id", "v"]

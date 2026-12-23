@@ -1,14 +1,6 @@
-"""Guard-branch tests for the ``gpio check`` group.
+"""Early exits and validation errors in front of the ``gpio check`` implementations.
 
-These branches are the early exits and validation errors that sit in front of
-the real check implementations: the "no files" guard every subcommand repeats,
-the ``--pmtiles`` preconditions, the multi-file ``--fix-output`` rule, the
-non-GeoParquet skip, and the multi-file verbose banner. They were carried over
-byte-for-byte when the group moved out of ``cli/main.py`` into
-``cli/commands/check.py`` (#920) and had never been exercised offline, so each
-one is pinned here on message text *and* on whether any per-file work started.
-
-Every test is offline and unmarked, so it runs in the fast lane.
+Each is pinned on message text and on whether any per-file work started.
 """
 
 from __future__ import annotations
@@ -24,11 +16,8 @@ import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
 
-# NOTE: import the *module object* and patch attributes on it. A dotted target
-# such as mock.patch("geoparquet_io.cli.commands.check.X") is hazardous here:
-# `geoparquet_io/__init__.py` rebinds `geoparquet_io.cli` to the Click Group,
-# so ``geoparquet_io.cli.commands`` getattr-walks to ``Group.commands`` (a
-# dict). See tests/test_write_memory_forwarding.py for the full explanation.
+# Patch attributes on the module object. A dotted mock.patch target fails, because
+# `geoparquet_io.cli` is the Click Group and ``.commands`` resolves to its dict.
 from geoparquet_io.cli.commands import check as cli_check
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core import pmtiles as core_pmtiles
@@ -62,9 +51,7 @@ def empty_partition_dir(tmp_path):
 def poorly_ordered_file(tmp_path, places_test_file):
     """A writable copy of places, shuffled and split into 16 tiny row groups.
 
-    Both ``check spatial --fix`` and ``check row-group --fix`` report a fix is
-    available for this file, which the pristine fixtures do not: places is
-    already Hilbert-sorted and lands in a single row group.
+    Both ``check spatial --fix`` and ``check row-group --fix`` have work to do on it.
     """
     table = pq.read_table(places_test_file)
     shuffled = table.take(pa.array(np.random.RandomState(0).permutation(table.num_rows)))
@@ -82,12 +69,7 @@ def non_geo_parquet(tmp_path):
 
 
 class TestEmptyInputGuard:
-    """Every check subcommand fails an empty input before touching a runner.
-
-    This used to exit 0 with a red line on stdout. An input that matched nothing
-    is an error now, with or without ``--fix`` (#1091): a script checking or
-    fixing a mistyped path must not be told it succeeded.
-    """
+    """Every check subcommand fails an input that matches nothing, with or without ``--fix``."""
 
     @pytest.mark.parametrize("subcommand,extra", EMPTY_INPUT_SUBCOMMANDS)
     def test_no_parquet_files_found(self, subcommand, extra, empty_partition_dir):
@@ -159,11 +141,8 @@ class TestMultiFileFixOutputValidation:
                 ],
             )
 
-        # A usage error (exit 2), like ``--pmtiles`` without ``--fix`` above:
-        # the invocation cannot be carried out as written. It used to be a
-        # ClickException (exit 1), which is the code for a run that started and
-        # failed -- and the four single-check commands did not refuse it at all,
-        # they wrote all N files to the one path in turn (#1041).
+        # A usage error (exit 2), because the invocation cannot be carried out as written; exit 1 is
+        # for a run that started and failed.
         assert result.exit_code == 2, result.output
         assert "--fix-output must be an existing directory, not a file path" in result.output
         assert "When fixing multiple files (4 files)" in result.output
@@ -216,7 +195,7 @@ class TestNonGeoParquetSkip:
         ):
             result = runner.invoke(cli, ["check", "all", non_geo_parquet, "--pmtiles", "--fix"])
 
-        # Not GeoParquet is a failure (#1241), not a skip that exits 0.
+        # Not GeoParquet is a failure, not a skip that exits 0.
         assert result.exit_code == 1, result.output
         assert "Not a GeoParquet file" in result.output
         # It is judged before the structure check, so neither the checks nor
@@ -381,13 +360,7 @@ class TestMultiFileFixSummary:
         return partition
 
     def test_summary_names_the_rewritten_files(self, poorly_ordered_partition):
-        """``--all-files --fix`` rewrites every file in place; say so at the end.
-
-        In multi-file mode the per-file "Optimized file:" lines are suppressed,
-        so the run used to finish on ``Summary: 3 warnings (3 files checked)``
-        -- which reads as if nothing had been written, when in fact every file
-        in the directory had just been rewritten in place.
-        """
+        """``--all-files --fix`` rewrites every file in place, and the summary names them."""
         runner = CliRunner()
         result = runner.invoke(
             cli,
@@ -419,11 +392,9 @@ class TestMultiFileFixSummary:
         assert "1 PMTiles failed (3 files checked)" in result.output
 
     def test_a_long_fix_list_is_not_truncated(self, capsys):
-        """Unlike the issue list, the fix list names every file (#1041).
+        """Unlike the issue list, the fix list names every file.
 
-        The issue list is a sample of a diagnosis the user can re-run at any
-        time; this list is the only record of which of their files were
-        overwritten, so capping it at ``max_issues_shown`` hid the rest.
+        It is the only record of which files were overwritten.
         """
         runner = cli_check.MultiFileCheckRunner([f"f{i}.parquet" for i in range(5)])
         for index in range(5):
@@ -486,14 +457,7 @@ class TestSpatialFixReporting:
         assert_places_output_is_sound(fixed, version="1.1", covering=True)
 
     def test_in_place_fix_reports_output_and_backup(self, poorly_ordered_file):
-        """#941: ``--fix`` with no ``--fix-output`` rewrites the input in place.
-
-        ``fix_spatial_ordering`` used to hand the input path straight to
-        ``hilbert_order`` as its output, and ``handle_output_overwrite`` refused
-        it with "Cannot overwrite input file" -- *after* the backup had already
-        been written. Every other fix function routes an in-place rewrite
-        through a temp file; this one now does too.
-        """
+        """``--fix`` with no ``--fix-output`` rewrites the input in place and leaves a backup."""
         before = pq.read_table(poorly_ordered_file).column("fsq_place_id").to_pylist()
 
         runner = CliRunner()
@@ -523,11 +487,7 @@ class TestSpatialFixReporting:
     def test_an_aliased_fix_output_is_treated_as_an_in_place_fix(self, poorly_ordered_file):
         """``--fix-output ./same.parquet`` is in place, backup and all.
 
-        ``handle_fix_common`` decided "am I writing over my own input?" by
-        comparing the raw strings, so an aliased spelling took the *not*
-        in-place branch: no ``.bak``, no confirmation under ``--no-backup`` --
-        and then ``handle_output_overwrite``, which compares ``resolve()``,
-        refused the write outright. Both halves have to agree.
+        ``handle_fix_common`` and ``handle_output_overwrite`` must agree on aliased paths.
         """
         target = Path(poorly_ordered_file)
         # Built as a string: pathlib normalises a "." component straight back out.

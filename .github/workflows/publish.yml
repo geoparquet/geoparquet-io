@@ -1,18 +1,5 @@
-# Tag-based release workflow using commitizen
-#
-# This workflow:
-# 1. Detects if the merged commit is a version bump (from `cz bump` in PR)
-# 2. If yes: extracts version, creates git tag, builds, publishes to PyPI
-# 3. If no: exits successfully (normal PR merge)
-#
-# Developer workflow:
-# 1. Accumulate changes via normal PR merges
-# 2. When ready to release, create a PR running: uv run cz bump --yes
-# 3. Merge bump PR -> this workflow creates tag and publishes
-#
-# Recovery workflow (when release fails after bump merge):
-# 1. Do not delete the tag. The upload is the last step, so nothing is half-published.
-# 2. Fix the cause on main, then trigger manually: gh workflow run publish.yml --ref main
+# Merging a `cz bump` commit tags the version and publishes to PyPI; other merges exit early.
+# Recovery: keep the tag, fix main, then run `gh workflow run publish.yml --ref main`.
 name: Release
 on:
   push:
@@ -55,9 +42,7 @@ jobs:
       - name: Extract version from pyproject.toml
         id: version
         run: |
-          # Use head -1 because pyproject.toml has two version lines:
-          # 1. [project].version (the package version - what we want)
-          # 2. [tool.commitizen].version (kept in sync by cz bump)
+          # head -1 picks [project].version; the second match is [tool.commitizen].version.
           VERSION=$(grep '^version = ' pyproject.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
@@ -104,11 +89,8 @@ jobs:
 
       - name: Publish to PyPI
         if: steps.release_check.outputs.release_exists == 'false'
-        # v1.14.2 or newer is required: hatchling now writes
-        # Metadata-Version: 2.5, and the Twine bundled in v1.14.0 rejects it
-        # with "InvalidDistribution: '2.5' is not a valid metadata version",
-        # which failed the v1.4.0 publish after the tag was already pushed.
-        # v1.14.2 ships Twine 7, which accepts 2.5.
+        # v1.14.2 or newer is required: hatchling writes Metadata-Version 2.5,
+        # which the Twine bundled in v1.14.0 rejects.
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           print-hash: true

@@ -43,7 +43,7 @@ jobs:
         run: zensical build --clean --strict
 
       # Zensical cuts a heading's TOC entry at any "id=" text and can leave a
-      # tag open, which breaks the layout of the whole page (#1329).
+      # tag open, which breaks the layout of the whole page.
       - name: Check TOC entries are well-formed
         run: python scripts/check_toc_html.py site
 

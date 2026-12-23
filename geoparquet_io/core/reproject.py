@@ -108,17 +108,9 @@ def _warn_edges_dropped(col_name: str, edges: str, target_crs: str) -> None:
 def _edges_columns_to_drop(
     input_file: str | None, target_crs: str, geom_col: str, con=None
 ) -> set[str]:
-    """Columns whose non-planar ``edges`` declaration this reprojection voids (#601).
+    """Columns whose non-planar ``edges`` declaration this reprojection voids.
 
-    Reprojection transforms vertices, not edges: gpio does not densify along
-    great circles, so in a projected destination the output's edges *are*
-    straight lines and planar (the spec default) is the truthful description.
-    A geographic destination is only a datum shift, so the declaration stands.
-
-    Only ``geom_col`` — the one column reproject actually transforms — is ever
-    dropped: an untransformed secondary geometry column keeps its geographic
-    CRS, so its great-circle declaration still holds. Warns when ``geom_col``
-    loses a declaration the input actually made.
+    Only ``geom_col``, and only for a projected target: vertices are transformed, not edges.
     """
     if not is_projected(target_crs):
         return set()
@@ -132,13 +124,7 @@ def _edges_columns_to_drop(
 def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str, con) -> dict:
     """``metadata`` with its ``geo`` block composed for ``target_crs``.
 
-    The single place the Arrow and streaming paths update the carried block:
-    the composer, at the version the block declares, with ``target_crs`` as the
-    requested CRS (``apply_output_crs``: the default by omission) and, when the
-    target is projected, the column's geodesic edges said planar (#601). Other
-    columns are untransformed and keep their declaration. ``source`` supplies
-    the output schema the covering gates read. ``metadata`` comes back as it
-    was when its block cannot be read (#887).
+    Other columns keep their declaration. An unreadable block comes back as it was.
     """
     geo_meta = sanitized_carried_geo(metadata)
     if not geo_meta:
@@ -180,35 +166,15 @@ def reproject_table(
     geometry_column: str | None = None,
     assume_crs84: bool = False,
 ) -> pa.Table:
-    """
-    Reproject an Arrow Table to a different CRS.
+    """Reproject an Arrow Table to a different CRS.
 
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table with geometry column
-        target_crs: Target CRS (default: EPSG:4326)
-        source_crs: Source CRS. If None, detected from table metadata.
-        geometry_column: Geometry column name. If None, detected from metadata.
-        assume_crs84: If True, treat an unknown/null input CRS as OGC:CRS84
-            instead of raising. Useful for fixing files that carry ``crs: null``.
-
-    Returns:
-        New table with reprojected geometry
-
-    Raises:
-        ValueError: If the input's CRS is unknown (``crs: null``, an empty
-            value, or a ``srid:0`` field) and neither ``source_crs`` nor
-            ``assume_crs84`` is set. This mirrors the CLI contract so the Python
-            API never silently treats unknown data as the default.
+    Raises ValueError on an unknown input CRS without ``source_crs`` or ``assume_crs84``.
     """
     # Detect geometry column
     geom_col = resolve_geometry_column(table, geometry_column, where="the table")
 
-    # Resolve source CRS. An unknown CRS is not the default, so mirror the CLI
-    # contract: require source_crs or assume_crs84, else raise, rather than
-    # silently transforming unknown coordinates as if lon/lat WGS84. One rule
-    # with the file path, so a srid:0 field counts too (#1277 review).
+    # An unknown CRS is not the default: raise unless source_crs or assume_crs84 is set.
+    # The file path follows the same rule, so a srid:0 field counts too.
     if source_crs:
         effective_source_crs = source_crs
     elif table_crs_is_unknown(table, geom_col):
@@ -226,10 +192,8 @@ def reproject_table(
 
         source_table = create_geometry_view(con, "__input_table", geom_col, "__input_view")
 
-        # Build reprojection query
-        # Use ST_AsWKB to convert back to WKB format for GeoParquet compatibility
-        # The CRS values come from file metadata (or the caller) and may be
-        # free-form strings, so they are escaped like any other SQL literal.
+        # CRS values may be free-form strings from file metadata, so escape them like any
+        # other SQL literal.
         source_crs_literal = sql_literal(effective_source_crs)
         target_crs_literal = sql_literal(target_crs)
         transformed = f"ST_Transform({quote_identifier(geom_col)}, {source_crs_literal}, {target_crs_literal})"
@@ -257,16 +221,7 @@ def reproject_table(
 
 
 def _get_bbox_column_name(input_path: str, verbose: bool) -> str | None:
-    """Get bbox column name if it exists.
-
-    Args:
-        input_path: RAW (unescaped) path/URL to the input file —
-            ``check_bbox_structure`` escapes its own argument (#718)
-        verbose: Whether to print verbose output
-
-    Returns:
-        Bbox column name or None
-    """
+    """Get the bbox column name, or None. ``input_path`` is RAW (unescaped)."""
     bbox_info = check_bbox_structure(input_path, verbose=verbose)
     if bbox_info.get("has_bbox_column"):
         return bbox_info.get("bbox_column_name")
@@ -274,22 +229,9 @@ def _get_bbox_column_name(input_path: str, verbose: bool) -> str | None:
 
 
 def _warn_carried_bbox_structs(input_path: str, bbox_col: str | None) -> None:
-    """Say which bbox-shaped structs this reprojection will carry through as-is.
+    """Warn about bbox-shaped structs that keep source-CRS values beside reprojected geometry.
 
-    Only the primary geometry's bbox column -- ``bbox_col``, the one
-    :func:`_get_bbox_column_name` found -- is recomputed from the reprojected
-    coordinates. Any OTHER bbox-shaped struct is copied verbatim, so its
-    xmin/ymin/xmax/ymax stay in the source CRS beside geometry in the target
-    one. Recomputing it would be a guess that those values bound the geometry,
-    which is exactly the inference #738/#1171 removed; the fix is to say so.
-
-    A struct a NON-primary geometry column declares as *its* covering is left
-    out: those values describe the secondary geometry, which this reprojection
-    does not touch either, so they are not stale.
-
-    Not gated on ``verbose``: a user who does not pass it is the one most likely
-    to ship the file. ``input_path`` is RAW -- the metadata readers escape their
-    own argument (#718).
+    Only ``bbox_col`` is recomputed. A non-primary geometry's own covering is not stale.
     """
     schema_info = get_schema_info(input_path)
     candidates = [name for name in bbox_shaped_struct_columns(schema_info) if name != bbox_col]
@@ -308,28 +250,15 @@ def _warn_carried_bbox_structs(input_path: str, bbox_col: str | None) -> None:
 
 
 def _sanitize_null_crs_file(raw_path: str, scratch: ExitStack, verbose: bool = False) -> str:
-    """Strip an explicit ``crs: null`` so the file presents as default OGC:CRS84.
+    """Return ``raw_path``, or a scratch copy with ``crs: null`` stripped so it reads as OGC:CRS84.
 
-    DuckDB's GeoParquet reader rejects ``crs: null`` outright, so for the
-    ``assume_crs84`` path the ``geo`` key is rewritten (no coordinate change)
-    into a temp copy that is read instead. The copy is a footer patch, every
-    page copied verbatim; a footer that cannot be patched falls back to the
-    funnel's streaming rewrite (``patch_or_rewrite``), so memory stays bounded
-    either way -- the rest of reproject is built for larger-than-RAM files.
-
-    ``raw_path`` must be the *unescaped* path/URL (it is handed to PyArrow, not
-    SQL).
-
-    Returns:
-        The path to read: *raw_path*, or the copy, a ``file_utils.scratch_file``
-        entered on *scratch*, so it is removed when the caller's stack closes.
+    DuckDB's reader rejects ``crs: null``. ``raw_path`` is unescaped; *scratch* owns the copy.
     """
     if not geoparquet_crs_is_null(raw_path):
         return raw_path
 
-    # The footer wins over the Arrow schema's view of it: a `geo` key appended
-    # after the writer opened is in the footer only, and the guard above read
-    # the footer to decide this file needs the rewrite (#913).
+    # Read the footer, not the Arrow schema's view of it: a `geo` key appended after the
+    # writer opened is in the footer only.
     metadata = get_kv_metadata(raw_path)
     geo_meta = sanitized_carried_geo(metadata, source=str(raw_path))
     # Every unknown CRS said as the default, by omission: the composer's CRS
@@ -354,9 +283,8 @@ def _sanitize_null_crs_file(raw_path: str, scratch: ExitStack, verbose: bool = F
             ),
         )
 
-    # Only the `geo` key changes, so the copy is a footer patch: every page is
-    # the input's. The copy holds a full copy of the user's data, so it lives
-    # in a private scratch directory, removed with the caller's stack.
+    # The copy holds the user's data, so it lives in a private scratch directory, removed
+    # with the caller's stack.
     temp_path = scratch.enter_context(scratch_file(prefix="gpio_assume_crs84_"))
     patch_or_rewrite(
         raw_path,
@@ -378,22 +306,9 @@ def _resolve_null_crs_input(
     *,
     scratch: ExitStack,
 ) -> tuple[str, str | None]:
-    """Resolve an unknown input CRS before DuckDB reads the file.
+    """Return ``(path_to_read, forced_source_or_None)`` for an input whose CRS may be unknown.
 
-    Unknown is ``crs: null``, an empty ``crs`` or a ``srid:0`` type, decided by
-    :func:`unknown_crs_reason`. Reprojecting needs a source CRS, so without
-    ``source_crs`` or ``assume_crs84`` it raises, naming both flags. With either,
-    a null or empty ``geo`` crs is stripped into a temp copy (DuckDB's reader
-    rejects ``crs: null``), and the caller transforms from ``source_crs``, or
-    from OGC:CRS84 under ``assume_crs84`` (#1277 review).
-
-    ``raw_path`` must be the *unescaped* path/URL.
-
-    Returns:
-        ``(path_to_read, forced_source_or_None)``. The path is raw (unescaped);
-        a sanitized copy is entered on *scratch*. The second is ``"OGC:CRS84"``
-        when ``assume_crs84`` decides the source of an unknown input, else
-        ``None``.
+    An unknown CRS raises without ``source_crs`` or ``assume_crs84``. Paths are RAW (unescaped).
     """
     reason = unknown_crs_reason(raw_path)
     if reason is None:
@@ -416,29 +331,9 @@ def reproject_impl(
     assume_crs84: bool = False,
     write: WriteOptions | None = None,
 ) -> ReprojectResult:
-    """
-    Reproject a GeoParquet file to a different CRS using DuckDB.
+    """Reproject a GeoParquet file; without ``output_parquet``, name the output from the input.
 
-    Args:
-        input_parquet: Path to input GeoParquet file (local or remote URL)
-        output_parquet: Path to output file. If None, generates name from input.
-        target_crs: Target CRS (default: EPSG:4326)
-        source_crs: Override source CRS. If None, detected from metadata.
-        assume_crs84: Treat an unknown/null input CRS as OGC:CRS84 (rewrites the
-            metadata so DuckDB can read the file; no coordinate change).
-        overwrite: If True and output_parquet is None, overwrite input file
-        verbose: Whether to print verbose output
-        on_progress: Optional callback for progress messages
-        write: The write options (codec, level, row groups, profile, version,
-            memory limit); ``None`` takes every default
-
-    Returns:
-        ReprojectResult with information about the operation
-
-    Raises:
-        ValueError: If CRS parsing fails or invalid parameters provided
-        FileNotFoundError: If input file doesn't exist
-        RuntimeError: If reprojection operation fails
+    Raises ValueError, FileNotFoundError or RuntimeError. ``overwrite`` alone replaces the input.
     """
 
     def log(msg: str) -> None:
@@ -451,11 +346,8 @@ def reproject_impl(
     # Validate profile usage
     validate_profile_for_urls(write.remote.profile, input_parquet, output_parquet)
 
-    # Resolve an unknown CRS before DuckDB reads the file: raise a friendly
-    # error without --src-crs or --assume-crs84, or sanitize to a temp copy with
-    # one. Pass the raw path (not the SQL-escaped URL) to the metadata helpers.
-    # Every scratch copy (the sanitized input) is removed when this stack
-    # closes, whatever the outcome (file_utils.scratch_file).
+    # Resolve an unknown CRS before DuckDB reads the file, and pass the raw path, not the
+    # SQL-escaped URL. Every scratch copy is removed when this stack closes.
     with ExitStack() as scratch:
         read_source, forced_source = _resolve_null_crs_input(
             input_parquet, assume_crs84, verbose=verbose, source_crs=source_crs, scratch=scratch
@@ -478,8 +370,8 @@ def reproject_impl(
             warn_planar_math_for_file("reproject", read_source, geom_col)
             log(f"Geometry column: {geom_col}")
 
-            # An explicit --src-crs wins without reading the file's CRS, so it also
-            # works around one that cannot be resolved (#1258).
+            # An explicit --src-crs wins without reading the file's CRS, so it also works around
+            # one that cannot be resolved.
             if source_crs is not None:
                 info(f"Using source CRS: {source_crs}")
                 effective_source_crs = source_crs
@@ -510,9 +402,8 @@ def reproject_impl(
             # geometry_always_xy is set at connection level (DuckDB 1.5+)
             log("Reprojecting...")
 
-            # The detected source CRS may be a free-form string a file carried in
-            # its metadata or Parquet geo type (#866), so both CRS values are
-            # escaped like any other SQL literal.
+            # CRS values may be free-form strings from file metadata, so escape them like any
+            # other SQL literal.
             source_crs_literal = sql_literal(effective_source_crs)
             target_crs_literal = sql_literal(target_crs)
 
@@ -574,12 +465,11 @@ def reproject_impl(
             # Read original metadata to preserve non-geo KV metadata (e.g., vecorel)
             original_metadata, _ = get_parquet_metadata(input_parquet, verbose)
 
-            # A projected destination invalidates the transformed column's
-            # non-planar `edges` declaration: the reprojected edges are straight
-            # lines there (#601). Untransformed columns keep theirs.
+            # A projected destination makes the transformed column's edges straight lines, voiding
+            # its non-planar `edges` declaration. Untransformed columns keep theirs.
             drop_edges_columns = _edges_columns_to_drop(read_source, target_crs, geom_col, con)
 
-            # Auto version mode (todo 040): the funnel below decides it from
+            # Auto version mode: the funnel below decides it from
             # `input_file=read_source`, through the facade, like every other write.
 
             # Staged beside the output and moved over it (file_utils.atomic_write),
@@ -648,9 +538,8 @@ def _reproject_streaming(
     # Every scratch copy (stdin's spool, the sanitized input) is removed when
     # this stack closes, whatever the outcome.
     with ExitStack() as scratch:
-        # If reading from stdin, write to temp file first. The shared bridge
-        # reconciles the stream's geo metadata with its schema on the way, so
-        # the temp file is one DuckDB will actually open (#722).
+        # The shared bridge reconciles the stream's geo metadata with its schema, so DuckDB
+        # can open the temp file.
         if is_stdin(input_path):
             working_file = read_stdin_to_temp_file(verbose)
             scratch.callback(unlink_released_file, working_file)
@@ -692,9 +581,8 @@ def _reproject_streaming(
             # Quote column names to handle special characters (colons, spaces, etc.)
             exclude_clause = ", ".join(quote_identifier(c) for c in exclude_cols)
 
-            # The detected source CRS may be a free-form string a file carried
-            # in its metadata or Parquet geo type (#866), so both CRS values
-            # are escaped like any other SQL literal.
+            # CRS values may be free-form strings from file metadata, so escape them like any
+            # other SQL literal.
             source_crs_literal = sql_literal(effective_source_crs)
             target_crs_literal = sql_literal(target_crs)
 
@@ -734,7 +622,7 @@ def _reproject_streaming(
 
             metadata, _ = get_parquet_metadata(working_file, verbose=False)
 
-            # Auto version mode: same contract as the file-based path (todo 040).
+            # Auto version mode: same contract as the file-based path.
             # The stream funnel only sees the metadata, so the file is asked here.
             write = replace(
                 write,
@@ -749,11 +637,8 @@ def _reproject_streaming(
                     QuerySource(con, query, metadata), metadata, geom_col, target_crs, con
                 )
 
-            # Reprojection moves coordinates, so the carried bbox (and, for a
-            # geometry-repairing transform, geometry_types) no longer describes
-            # the output; drop them so they are recomputed from the written data.
-            # Only the transformed column, though: a secondary geometry column
-            # is passed through untouched, and its stats must survive (#890).
+            # Reprojection makes the carried stats stale, so drop them for the transformed column
+            # only: a secondary geometry column is untouched and its stats must survive.
             metadata = strip_derived_stats(metadata, columns={geom_col})
 
             # Write output using stream_io
@@ -793,31 +678,9 @@ def reproject(
     memory_limit: str | None = None,
     assume_crs84: bool = False,
 ) -> ReprojectResult | None:
-    """
-    Reproject a GeoParquet file to a different CRS.
+    """Reproject a GeoParquet file or Arrow IPC stream (``"-"``); None for streaming output.
 
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Args:
-        input_parquet: Path to input file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        target_crs: Target CRS (default: EPSG:4326)
-        source_crs: Override source CRS. If None, detected from metadata.
-        overwrite: If True and output_parquet is None, overwrite input file
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        verbose: Whether to print verbose output
-        profile: AWS profile name for S3 operations
-        geoparquet_version: GeoParquet version to write
-        on_progress: Optional callback for progress messages
-        row_group_size_mb: Row group size in MB (mutually exclusive with row_group_rows)
-        row_group_rows: Row group size in number of rows (mutually exclusive with row_group_size_mb)
-        memory_limit: DuckDB memory limit for write operations (e.g., "2GB")
-
-    Returns:
-        ReprojectResult with information, or None for streaming output
+    ``overwrite`` without ``output_parquet`` replaces the input file.
     """
     # Check for streaming mode
     is_streaming = is_stdin(input_parquet) or should_stream_output(output_parquet)

@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""
-Unified I/O abstraction for file and stream modes.
-
-This module provides high-level abstractions that work seamlessly with both
-file-based and streaming I/O, allowing commands to handle both modes with
-minimal code changes.
-
-Key abstractions:
-- open_input(): Context manager that handles file or stdin input
-- write_output(): Writes to file or stdout based on configuration
-- execute_transform(): Full input→transform→output pipeline helper
-"""
+"""Unified I/O abstraction for file and stream modes."""
 
 from __future__ import annotations
 
@@ -90,30 +79,8 @@ def open_input(
     preserve_wkb: bool = False,
     allow_schema_diff: bool = False,
 ) -> Iterator[tuple[str, dict | None, bool, duckdb.DuckDBPyConnection]]:
-    """
-    Open input source (file or stream) and prepare for DuckDB processing.
-
-    For files: Returns the file path for direct DuckDB query
-    For streams: Spools IPC batches to scratch Parquet for replayable DuckDB reads
-
-    Args:
-        path: Input path (file path or "-" for stdin)
-        con: Optional existing DuckDB connection (one will be created if None)
-        verbose: Whether to print verbose output
-        stream_output: Carry native field descriptions for an IPC producer
-        preserve_wkb: Keep stream WKB as stored bytes for operations such as sorting
-        allow_schema_diff: Merge dataset columns by name
-
-    Yields:
-        Tuple of (source_reference, original_metadata, is_streaming, connection)
-        - source_reference: String to use in SQL queries (table name or read_parquet())
-        - original_metadata: Schema metadata dict from input
-        - is_streaming: True if reading from stream
-        - connection: DuckDB connection (created or passed in)
-
-    Example:
-        with open_input("input.parquet") as (source, metadata, is_stream, con):
-            result = con.execute(f"SELECT * FROM {source}")
+    """Open a file or stdin ("-"), yielding (source_reference, metadata, is_streaming, connection).
+    A stream is spooled to scratch Parquet so DuckDB can read it more than once.
     """
     if is_stdin(path):
         yield from _open_stdin_input(con, verbose, preserve_wkb=preserve_wkb)
@@ -201,9 +168,8 @@ def _file_stream_metadata(con, source, path, schema, metadata) -> dict:
     if isinstance(schema, pa.Schema):
         described = pa.Table.from_batches([], schema=schema)
     else:
-        # The remote schema adapter has no Arrow field types. This zero-row
-        # result carries each CRS, and the file reader supplies the edges
-        # DuckDB does not understand. No source geometry rows are materialized.
+        # This zero-row result carries each CRS; the file reader supplies the edges, which DuckDB
+        # does not understand. No source geometry rows are materialized.
         described = pa.Table.from_batches([], schema=query_schema(con, f"SELECT * FROM {source}"))
         for name, edges in collect_nonplanar_edges(path).items():
             described = apply_geoarrow_extension_type(described, name, edges=edges)
@@ -231,36 +197,8 @@ def write_output(
     input_file: str | None = None,
     invalidate_derived_stats: bool = False,
 ) -> pa.Table | None:
-    """
-    Execute query and write result to file or stream.
-
-    Uses auto-detect for output:
-    - If output_path is None and stdout is piped -> streams to stdout
-    - If output_path is "-" -> streams to stdout (explicit)
-    - If output_path is a file path -> writes Parquet with full optimization
-
-    Args:
-        con: DuckDB connection
-        query: SQL query to execute
-        output_path: Output path (None for auto-detect, "-" for stdout, or file path)
-        original_metadata: Metadata to preserve in output
-        geometry_column: Geometry column name for WKB conversion (auto-detect if None)
-        compression: Compression for file output
-        compression_level: Compression level for file output
-        row_group_size_mb: Row group size for file output
-        row_group_rows: Row group rows for file output
-        verbose: Whether to print verbose output
-        profile: AWS profile for S3 output
-        custom_metadata: Optional dict with custom metadata
-        geoparquet_version: GeoParquet version to write
-        memory_limit: DuckDB memory limit for file writes (e.g., '2GB', '512MB');
-            ignored for stream output
-
-    Returns:
-        Zero-row output-schema table after streaming, None if file output
-
-    Raises:
-        StreamingError: If no output and stdout is a terminal
+    """Write query results to a file, or to stdout for "-" or a pipe with no output_path.
+    Returns a zero-row table after streaming, else None. ``memory_limit`` is for files only.
     """
     validate_output(output_path)
 
@@ -325,13 +263,7 @@ def _write_stream_output(
     *,
     preserve_wkb: bool = False,
 ) -> pa.Table:
-    """Write output as Arrow IPC stream to stdout.
-
-    Uses geoarrow extension types for streaming, which enables:
-    - Native geometry performance in downstream commands
-    - CRS preservation through the pipeline
-    - Automatic native Parquet geometry when written to file
-    """
+    """Write output as an Arrow IPC stream to stdout, with geoarrow extension types."""
     carried = sanitized_carried_geo(original_metadata)
 
     # Convert geometry to WKB (DuckDB's Arrow export uses native format)
@@ -381,18 +313,8 @@ def _write_stream_output(
                 table, name, crs, edges=edges, preserve_wkb=preserve_wkb
             )
 
-        # Apply metadata to output table, the way the file path does (#722):
-        # first drop entries for columns a projection removed -- a dropped secondary
-        # geometry column would otherwise leave an orphan `geo.columns` entry -- then
-        # recompute the derived stats a filtering caller stripped, from the rows
-        # actually being written. Without the backfill the stream omits
-        # `geometry_types`, which GeoParquet 1.1 requires and which DuckDB refuses to
-        # read a file without; without the prune the orphan entry has none either.
-        # ... and then compose the block as every file write does. A stream is
-        # read and persisted exactly like a file gpio wrote, so a covering the
-        # pruning has just emptied of its bbox member -- or one declared over a
-        # struct the spec forbids -- is no more writable here than there (#1172),
-        # and a 1.0 input upgrades and declares its bbox column as a file does.
+        # As on the file path: prune entries for projected-away columns, recompute stats, compose
+        # the block. DuckDB refuses to read a file whose `geo` lacks `geometry_types`.
         if original_metadata:
             original_metadata = backfill_derived_stats(
                 original_metadata,
@@ -463,9 +385,7 @@ def _write_file_output(
     invalidate_derived_stats: bool = False,
 ) -> None:
     """Write output to Parquet file.
-
-    An auto-mode ``geoparquet_version`` (None) is decided by the funnel, from
-    ``original_metadata``, through ``parquet_writer.resolve_output_geoparquet_version``.
+    With ``geoparquet_version`` None, the funnel decides it from ``original_metadata``.
     """
     write_parquet_with_metadata(
         con,
@@ -491,15 +411,8 @@ def _write_file_output(
 def _build_transform_query(
     transform_query_fn, source, con, input_path, metadata, is_stream, *, input_aware=False
 ):
-    """Call the query builder under one of its two contracts.
-
-    ``(source, con)`` for a builder that needs only the source (sort, ...).
-    With ``input_aware`` the one input-aware contract,
-    ``(source, con, source_crs, edges, metadata)``: the input's CRS as an
-    ``ST_Transform`` source (``None`` for lon/lat or CRS-less input), its
-    ``{column: edges}`` (:func:`input_nonplanar_edges`, so a cell key on stdin
-    keys the way the file path does, #1293) and its schema metadata. The CRS is
-    resolved only for an input-aware builder, since an unresolvable one raises.
+    """Call the query builder with ``(source, con)``, plus CRS, edges, metadata if ``input_aware``.
+    The CRS is resolved only for an input-aware builder, since an unresolvable one raises.
     """
     if not input_aware:
         return transform_query_fn(source, con)
@@ -515,13 +428,7 @@ def _build_transform_query(
 
 def input_nonplanar_edges(input_path: str, metadata: dict | None, is_stream: bool) -> dict:
     """``{column: edges}`` for an ``open_input`` input's non-planar columns.
-
-    The one place a streamed cell-key builder learns its edges (#1293): the
-    file when there is one, otherwise the stream's own block
-    (``write_funnels.declared_nonplanar_edges``). ``_build_transform_query``
-    hands it to every input-aware builder as its ``edges`` argument
-    (``index_ops.add_index_streaming``, the one driver for h3, s2, a5 and
-    quadkey, is the one that keys from it).
+    Read from the file when there is one, otherwise from the stream's own block.
     """
     return declared_nonplanar_edges(None if is_stream else input_path, metadata)
 
@@ -543,40 +450,8 @@ def execute_transform(
     memory_limit: str | None = None,
     input_aware: bool = False,
 ) -> pa.Table | None:
-    """
-    Execute a transformation with unified streaming/file I/O.
-
-    This is a high-level helper that handles the full input->transform->output
-    pipeline for both file and streaming modes.
-
-    Args:
-        input_path: Input path (file or "-" for stdin)
-        output_path: Output path (file, "-" for stdout, or None for auto-detect)
-        transform_query_fn: Callable(source_ref, con) -> SQL query string, or
-            with ``input_aware`` Callable(source_ref, con, source_crs, edges,
-            metadata) (see ``_build_transform_query``)
-        verbose: Whether to print verbose output
-        dry_run: If True, print query without executing
-        compression: Compression for file output
-        compression_level: Compression level for file output
-        row_group_size_mb: Row group size for file output
-        row_group_rows: Row group rows for file output
-        profile: AWS profile for remote I/O
-        custom_metadata: Optional dict with custom metadata
-        geoparquet_version: GeoParquet version to write
-        memory_limit: DuckDB memory limit for file writes (e.g., '2GB', '512MB');
-            ignored for stream output
-        input_aware: Call ``transform_query_fn`` with the input's CRS, edges
-            and metadata as well
-
-    Returns:
-        Zero-row output-schema table after streaming, None if file output or dry_run
-
-    Example:
-        def make_query(source, con):
-            return f"SELECT *, bbox_col FROM {source}"
-
-        execute_transform("input.parquet", None, make_query, verbose=True)
+    """Run an input->transform->output pipeline over files or streams.
+    Returns a zero-row table after streaming, else None. ``memory_limit`` is for files only.
     """
 
     # Suppress verbose when streaming to stdout (would corrupt the stream)
@@ -587,9 +462,8 @@ def execute_transform(
     with open_input(
         input_path, verbose=verbose, stream_output=should_stream_output(output_path)
     ) as (source, metadata, is_stream, con):
-        # Detect the input's CRS once so a transform-aware query fn can reproject
-        # non-CRS84 input (e.g. lon/lat grid keying, #525). Streamed input is an
-        # Arrow IPC stream, so its CRS comes from the schema metadata, not a file.
+        # Detect the input's CRS once so the query fn can reproject non-CRS84 input. A stream's CRS
+        # comes from its schema metadata, not from a file.
         query = _build_transform_query(
             transform_query_fn,
             source,

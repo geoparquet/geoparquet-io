@@ -43,7 +43,7 @@ class TestExtractGeoparquetOverwrite:
         )
 
         assert result.exit_code == 0
-        # Verify file was overwritten (no longer text content)
+        # Verify file was overwritten (not the text content)
         assert output_file.exists()
         assert output_file.stat().st_size > 100  # Parquet file should be larger
 
@@ -113,10 +113,8 @@ class TestExtractArcGISOverwrite:
             ],
         )
 
-        # This test validates that --overwrite flag is accepted by the CLI.
-        # The command will fail due to invalid URL, but we verify that:
-        # 1. The error is NOT about the file already existing (overwrite worked)
-        # 2. The error is about network/URL issues instead
+        # The command fails on the invalid URL, not on the existing file, so --overwrite was
+        # accepted.
         assert "already exists" not in result.output
         # Network/URL errors are expected with fake URL - that's fine
 

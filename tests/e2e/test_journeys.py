@@ -1,16 +1,6 @@
 """Ten end-to-end user journeys, run through the installed ``gpio`` binary.
 
-Issue #667, deliverable 4. Each journey chains several real commands the way a
-user (or the guides) would, then finishes with ``gpio check all`` plus concrete
-assertions -- row conservation, expected columns, CRS, spatial-order metrics --
-rather than a bare exit-code check. See ``journey_support`` for why the exit
-code alone would be a vacuous oracle.
-
-Lane policy (#1402): all journeys are slow whole-pipeline checks; journey 9
-also requires the network. Journey 6
-skips without tippecanoe, which also covers the Windows CI leg. The module is
-``integration``-marked; see ``test_integration_lane.py`` for how that marker is
-kept meaningful in CI.
+Each ends with ``gpio check all`` plus assertions on rows, columns, CRS and spatial order.
 """
 
 from __future__ import annotations
@@ -56,9 +46,6 @@ def geo_metadata(path) -> dict | None:
     return json.loads(raw) if raw else None
 
 
-# ---------------------------------------------------------------------------
-# Journey 1 -- GeoJSON in, GeoParquet 2.0 out, GeoJSON back (budget 5s, fast)
-# ---------------------------------------------------------------------------
 def test_journey_01_geojson_to_geoparquet_and_back(tmp_path):
     """geojson -> convert -> sort hilbert (2.0) -> add bbox -> check all -> geojson."""
     imported = tmp_path / "buildings.parquet"
@@ -68,9 +55,8 @@ def test_journey_01_geojson_to_geoparquet_and_back(tmp_path):
 
     run_gpio(["convert", "geoparquet", BUILDINGS_GEOJSON, imported], 1)
     run_gpio(["sort", "hilbert", "--geoparquet-version", "2.0", imported, sorted_v2], 1)
-    # convert already wrote a bbox column, so re-adding needs --force. That is
-    # documented behaviour ("will inform you and exit successfully"), and it is
-    # exactly why the oracle cannot trust exit codes alone.
+    # convert already wrote a bbox column, so re-adding needs --force; without it gpio exits 0
+    # and writes nothing.
     run_gpio(["add", "bbox", "--force", sorted_v2, with_bbox], 1)
 
     report = assert_check_all(with_bbox, 1)
@@ -89,18 +75,13 @@ def test_journey_01_geojson_to_geoparquet_and_back(tmp_path):
     assert {f["geometry"]["type"] for f in features} == {"Polygon"}
 
 
-# ---------------------------------------------------------------------------
-# Journey 2 -- H3 index then H3 partition (budget 8s, fast)
-# ---------------------------------------------------------------------------
 def test_journey_02_h3_index_then_partition(tmp_path):
     """parquet -> add h3 -> partition h3 -> check all on every leaf; rows conserved."""
     indexed = tmp_path / "places_h3.parquet"
     partitions = tmp_path / "h3_partitions"
 
-    # Resolution 2 keeps the 766 West-African points in a handful of cells;
-    # finer resolutions trip the command's tiny-partition guard. `partition h3`
-    # reuses an existing h3_cell column, so index and partition resolutions
-    # have to agree.
+    # Finer resolutions trip the tiny-partition guard. `partition h3` reuses the h3_cell column,
+    # so the index and partition resolutions must agree.
     run_gpio(["add", "h3", "--resolution", "2", PLACES, indexed], 2)
     assert "h3_cell" in columns(indexed)
     assert rows(indexed) == PLACES_ROWS
@@ -117,24 +98,13 @@ def test_journey_02_h3_index_then_partition(tmp_path):
     safe_rmtree(partitions)
 
 
-# ---------------------------------------------------------------------------
-# Journey 3 -- documented piping chains (budget 6s, fast)
-# ---------------------------------------------------------------------------
 def test_journey_03_documented_piping_chains(tmp_path):
-    """Two piping chains from docs/guide/piping.md, run through a real shell.
-
-    The second chain is the documented one, near-verbatim; the first is derived
-    rather than quoted -- see the comments on each.
-    """
+    """Two piping chains, run through a real shell; the second is near-verbatim from piping.md."""
     partitions = tmp_path / "quadkey_partitions"
     multi_index = tmp_path / "multi_index.parquet"
 
-    # DERIVED, not quoted: piping.md has no such example. It documents that
-    # `partition string` can read from stdin but only writes to a directory (the
-    # "Supported Commands" table, and the "Partition commands" bullet under
-    # "Limitations"). This is the smallest chain that exercises that claim, and
-    # it is the piped half of the broken chain pinned below, which makes the
-    # break attributable to `extract` rather than to `partition string`.
+    # `partition string` can read from stdin but only writes to a directory; this is the smallest
+    # chain that exercises it.
     run_pipeline(
         [
             f"gpio add quadkey {q(PLACES)} -",
@@ -147,10 +117,8 @@ def test_journey_03_documented_piping_chains(tmp_path):
     assert total_rows(partitions) == PLACES_ROWS
     assert_check_all(partitions, 3, all_files=True)
 
-    # piping.md "Add Multiple Spatial Indices" (lines 105-109), reproduced with
-    # one change: `--force` on the first stage, because places_test.parquet
-    # already carries a bbox column and `add bbox` otherwise exits 0 without
-    # emitting anything. Four stages, three of them reading Arrow IPC from stdin.
+    # piping.md "Add Multiple Spatial Indices", plus `--force` on the first stage: the input
+    # already carries a bbox column, and `add bbox` otherwise emits nothing.
     run_pipeline(
         [
             f"gpio add bbox --force {q(PLACES)}",
@@ -168,13 +136,9 @@ def test_journey_03_documented_piping_chains(tmp_path):
 
 
 def test_journey_03b_extract_into_partition_chain(tmp_path):
-    """piping.md 'Spatial Filter and Partition' -- filter, index, partition.
+    """piping.md 'Spatial Filter and Partition': filter, index, partition.
 
-    Was a strict xfail pinning #722: a filtered `extract` invalidates the
-    input's `geometry_types`, and only the file-writing path recomputed them, so
-    the Arrow IPC stream reached `partition` without the key GeoParquet requires
-    and DuckDB refuses to read a file without. The chain died on an unhandled
-    `_duckdb.InvalidInputException`. The stream now carries the recomputed stats.
+    The filtered Arrow IPC stream must carry the `geometry_types` key, or DuckDB refuses the file.
     """
     partitions = tmp_path / "bbox_partitions"
     result = run_pipeline(
@@ -191,21 +155,13 @@ def test_journey_03b_extract_into_partition_chain(tmp_path):
     assert_check_all(partitions, 3, all_files=True)
 
 
-# ---------------------------------------------------------------------------
-# Journey 4 -- stdout format bridge (budget 4s, fast)
-# ---------------------------------------------------------------------------
 def test_journey_04_stdout_format_bridge(tmp_path):
     """Arrow IPC -> `convert geojson` on stdout -> back to GeoParquet; parity."""
     bridge = tmp_path / "bridge.geojson"
     round_tripped = tmp_path / "round_tripped.parquet"
 
-    # Shape taken from piping.md's "Supported Commands" table, which records
-    # `convert geojson` as stdin-capable but stdout-only ("No (outputs GeoJSON
-    # to stdout)"); the redirect is this test's own, not a quoted example.
-    # The redirect is what makes this a *streaming* bridge: it is the GeoJSONSeq
-    # record-separator stream that the assertions below check. `convert geojson
-    # - out.geojson` also works now (#723) but writes a FeatureCollection, which
-    # would not exercise this path; tests/test_pipe_integration.py covers it.
+    # The redirect makes this a streaming bridge: stdout carries the GeoJSONSeq record-separator
+    # stream asserted below, while a file output would be a FeatureCollection.
     run_pipeline(
         [
             f"gpio add bbox --force {q(PLACES)} -",
@@ -225,9 +181,6 @@ def test_journey_04_stdout_format_bridge(tmp_path):
     assert_check_all(round_tripped, 4)
 
 
-# ---------------------------------------------------------------------------
-# Journey 5 -- reprojection and CRS metadata (budget 4s, fast)
-# ---------------------------------------------------------------------------
 def test_journey_05_reproject_crs_metadata(tmp_path):
     """reproject -> add bbox -> check all, with CRS metadata and round-trip parity."""
     wgs84 = tmp_path / "fields_4326.parquet"
@@ -243,10 +196,8 @@ def test_journey_05_reproject_crs_metadata(tmp_path):
     assert_check_all(wgs84_bbox, 5)
     assert rows(wgs84_bbox) == FIELDS_ROWS
 
-    # An absent/null `crs` in GeoParquet 1.1 means the OGC:CRS84 default -- that
-    # is the CRS assertion, not a bbox check: this fixture is LABELLED EPSG:5070 but
-    # its data actually lies in Europe (~18E, 47N), so a CONUS bbox assertion
-    # would be wrong. Assert the real, degree-valued extent instead.
+    # An absent `crs` means OGC:CRS84. The fixture is labelled EPSG:5070 but its data lies in
+    # Europe (~18E, 47N), so assert that extent and not CONUS.
     assert geo_metadata(wgs84_bbox)["columns"]["geometry"].get("crs") is None
     xmin, ymin, xmax, ymax = bbox_extent(wgs84_bbox)
     assert (18.0 < xmin < 18.1) and (18.0 < xmax < 18.1)
@@ -262,9 +213,6 @@ def test_journey_05_reproject_crs_metadata(tmp_path):
     assert projected[3] == pytest.approx(7306052.75, abs=1.0)
 
 
-# ---------------------------------------------------------------------------
-# Journey 6 -- aggregate, overview, PMTiles pyramid (budget 20s, fast)
-# ---------------------------------------------------------------------------
 @requires_tippecanoe
 def test_journey_06_aggregate_overview_pyramid(tmp_path):
     """process aggregate h3 -> process overview -> pmtiles pyramid; header sanity."""
@@ -295,9 +243,6 @@ def test_journey_06_aggregate_overview_pyramid(tmp_path):
     assert header[7] == 3, "expected a PMTiles v3 archive"
 
 
-# ---------------------------------------------------------------------------
-# Journey 7 -- CSV round trip (budget 4s, fast)
-# ---------------------------------------------------------------------------
 def test_journey_07_csv_roundtrip(tmp_path):
     """CSV -> convert geoparquet -> add bbox -> sort hilbert -> check all."""
     exported_csv = tmp_path / "places.csv"
@@ -324,30 +269,15 @@ def test_journey_07_csv_roundtrip(tmp_path):
     assert "may not be optimally spatially ordered" not in report
 
 
-# ---------------------------------------------------------------------------
-# Journey 8 -- admin divisions then admin partition (budget 60s, slow)
-# ---------------------------------------------------------------------------
-# Substrings that mean "the boundaries dataset could not be obtained", as
-# opposed to "gpio is broken". Matched case-insensitively against the failed
-# command's output.
+# Substrings that mean "the boundaries dataset could not be obtained", as opposed to "gpio is
+# broken". Matched case-insensitively against the failed command's output.
 _BOUNDARIES_UNAVAILABLE = (
-    # A concurrent gpio process (another checkout, another agent, the
-    # developer's own shell) downloading the same release holds a DuckDB lock on
-    # its temp file. Observed verbatim:
-    #   IO Error: Could not set lock on file
-    #   "~/.geoparquet-io/cache/admin/tmp_overture-2026-07-22.0-country-land.parquet":
-    #   Conflicting lock is held in ... (PID 63436)
+    # A concurrent gpio process that downloads the same release holds a DuckDB lock on its temp
+    # file.
     "could not set lock",
     "conflicting lock",
-    # ... and anything meaning the download itself did not happen. Observed:
-    #   IO Error: Timeout was reached error for HTTP GET to
-    #   'https://overturemaps-us-west-2.s3.../release/2026-07-22.0/...'
-    #
-    # Deliberately NOT in this list, because each would swallow a real bug and
-    # report it as a skip: bare "io error"; the cache path itself (the SUCCESS
-    # path prints it, so a later genuine failure in the same run would match);
-    # and bare "connection", which is a live DuckDB error prefix
-    # ("Connection Error: ...").
+    # The download itself did not happen. Do not add bare "io error", the cache path, or bare
+    # "connection": each would also match a real bug and report it as a skip.
     "could not resolve",
     # Not bare "network": any real bug whose message merely mentions the word
     # would be reported as an environmental skip.
@@ -378,10 +308,7 @@ def _skip_if_boundaries_unavailable(result) -> None:
 def _run_boundary_command(args: list, description: str):
     """Run a cache-dependent journey-8 step, turning unavailability into a skip.
 
-    A cold cache downloads the dataset, and a fresh Overture release can make
-    that take longer than the journey's timeout -- measured: ~1.6s warm, minutes
-    cold. A timeout here therefore means "the boundaries were not available in
-    reasonable time", which is a skip; only a real, prompt failure fails.
+    A timeout is a skip too: a cold cache can take minutes to download the dataset.
     """
     try:
         result = run_gpio(args, 8, expect_success=False)
@@ -402,24 +329,7 @@ def _run_boundary_command(args: list, description: str):
 def test_journey_08_admin_divisions_then_partition(tmp_path):
     """add admin-divisions -> partition admin -> check every leaf.
 
-    Lane: ``slow`` ONLY, deliberately not ``network``. The boundaries do need
-    fetching on a cold machine, but marking this ``network`` too would move it
-    out of the blocking slow job and into the network job, which never runs on
-    PRs and is ``continue-on-error`` -- demoting a gate to an advisory signal.
-    Instead the fetch is attempted and the test SKIPS with a clear reason when
-    the download or the cache is unavailable. In practice that means warm
-    developer machines gate on it, while CI's ephemeral runners start cold and
-    will usually skip (the cold download exceeds the timeout) until the slow
-    job caches ``~/.geoparquet-io/cache/admin`` -- a follow-up, keyed on the
-    pinned Overture release.
-
-    Not hermetic, and cannot be: ``gpio add admin-divisions`` caches datasets in
-    the machine-global ``~/.geoparquet-io/cache/admin`` (~34MB for Overture
-    country level; GAUL would be ~724MB, which is why this uses Overture). That
-    directory is shared with the developer's own runs and with any concurrent
-    gpio process, so a first run costs a download and a concurrent run can hit a
-    cache-lock conflict -- both are skips, not failures, via
-    :func:`_skip_if_boundaries_unavailable`.
+    Marked ``slow`` and not ``network``, whose job never gates a PR; skips without the boundaries.
     """
     enriched = tmp_path / "places_admin.parquet"
     partitions = tmp_path / "admin_partitions"
@@ -461,9 +371,6 @@ def test_journey_08_admin_divisions_then_partition(tmp_path):
     safe_rmtree(partitions)
 
 
-# ---------------------------------------------------------------------------
-# Journey 9 -- remote extract (budget 30s, network)
-# ---------------------------------------------------------------------------
 @pytest.mark.network
 def test_journey_09_remote_extract_then_sort(tmp_path):
     """extract --limit from a public URL -> sort hilbert -> check all; meta over HTTP."""
@@ -481,9 +388,6 @@ def test_journey_09_remote_extract_then_sort(tmp_path):
     assert "GeoParquet" in remote_meta or "Geo" in remote_meta
 
 
-# ---------------------------------------------------------------------------
-# Journey 10 -- 200k synthetic points, sort, partition (budget 120s, slow)
-# ---------------------------------------------------------------------------
 @pytest.mark.slow
 def test_journey_10_sorting_improves_spatial_pushdown(tmp_path):
     """200k random points -> sort hilbert -> partition quadkey; skip rate improves."""
@@ -538,18 +442,8 @@ def test_journey_10_sorting_improves_spatial_pushdown(tmp_path):
     safe_rmtree(partitions)
 
 
-# ---------------------------------------------------------------------------
-# Oracle non-vacuity guard
-# ---------------------------------------------------------------------------
 def test_oracle_rejects_a_damaged_journey_output(tmp_path):
-    """The oracle must FAIL on a damaged intermediate, not just on a non-zero exit.
-
-    `gpio check all` used to exit 0 on the file below (it reported "✗ 3 failed,
-    25 passed" and still returned 0). It exits 1 now (#1241), but the exit code
-    is not what :func:`assert_check_all` relies on, so this still guards the
-    assertion that does the work. Without it every journey could pass against
-    corrupt output.
-    """
+    """The oracle must fail on a damaged intermediate, not just on a non-zero exit."""
     good = tmp_path / "good.parquet"
     damaged = tmp_path / "damaged.parquet"
     run_gpio(["convert", "geoparquet", BUILDINGS_GEOJSON, good], 1)

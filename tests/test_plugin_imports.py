@@ -1,7 +1,6 @@
-"""The in-tree plugins import against the current core surface (#1367).
+"""The in-tree plugins import against the current core surface.
 
-A plugin lives outside ``geoparquet_io/``, so a name deleted from the package
-(``handle_geoparquet_errors`` was one) is not caught by the package's own tests.
+They live outside ``geoparquet_io/``, so its own tests miss a name deleted from under them.
 """
 
 from __future__ import annotations

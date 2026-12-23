@@ -1,10 +1,5 @@
-"""``core/sizing`` is the one size parser and formatter (#1367 concept 9, approved change 5).
-
-``KB``/``MB``/``GB``/``TB`` are powers of 1000 and ``KiB``/``MiB``/``GiB``/``TiB``
-powers of 1024 everywhere -- the contract DuckDB's own ``memory_limit`` uses --
-and a bare number means MB. Before this, ``--row-group-size-mb 1GB`` and
-``--min-size 1GB`` meant 1,073,741,824 bytes while ``--write-memory 1GB`` meant
-1,000,000,000, and a bare ``--write-memory 512`` was refused.
+"""``core/sizing`` is the one size parser and formatter; a bare number means MB.
+``KB``/``MB``/``GB`` are powers of 1000 and ``KiB``/``MiB``/``GiB`` powers of 1024.
 """
 
 from __future__ import annotations
@@ -129,7 +124,7 @@ def test_format_memory_limit_round_trips(n):
 
 
 def test_format_memory_limit_never_mixes_units():
-    """5 GiB used to render "5.0GB", which DuckDB reads as 5e9: 7% under."""
+    """5 GiB must not render as "5.0GB", which DuckDB reads as 5e9."""
     assert format_memory_limit(5 * 1024**3) == "5.0GiB"
     assert format_memory_limit(10**6) == "128MiB"  # floor
 
@@ -148,11 +143,7 @@ class _OneBytePerRow:
 
 def _writer_target_bytes(row_group_size_mb: float) -> set[int]:
     """The writer vector the facade turns ``row_group_size_mb`` into.
-
-    The one MB -> rows step (``parquet_writer``) divides the target by the
-    table's bytes per row and snaps to a whole writer vector; at one byte per
-    row the row count it returns is the target in bytes, snapped. The second
-    resolver ``write_strategies/row_group_sizing`` carried is gone (#1030).
+    At one byte per row, the row count is the target in bytes, snapped to a whole vector.
     """
     table = _OneBytePerRow()
     return {resolve_row_group_rows_for_table(table, None, row_group_size_mb)}
@@ -205,7 +196,7 @@ def test_min_size_run_reports_decimal_mb(one_and_a_half_mb_dir):
 
 
 def test_min_size_no_match_reports_the_threshold_given(one_and_a_half_mb_dir):
-    """``--min-size 100MB`` used to say "exceeding 95.4MB"."""
+    """``--min-size 100MB`` is reported back as given."""
     result = _partition_h3(one_and_a_half_mb_dir, "--min-size", "100MB", "--in-place")
     assert result.exit_code == 0, result.output
     assert "No files found exceeding 100.0MB" in result.output, result.output

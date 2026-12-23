@@ -1,9 +1,4 @@
-"""One listing rule: dotfiles and dot-directories are not data (HANDOFFS row 74).
-
-``file_utils.get_all_parquet_files`` skipped a macOS ``._x.parquet`` sidecar
-and an orphaned ``.gpio-stage-*`` directory; the sub-partition size scan and
-the partition size report globbed ``**/*.parquet`` themselves and counted both.
-"""
+"""One listing rule: dotfiles and dot-directories (``.gpio-stage-*``) are not data."""
 
 from __future__ import annotations
 

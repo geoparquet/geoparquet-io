@@ -1,16 +1,6 @@
-"""Guards for the end state of the common.py split (#1083).
+"""Nothing reaches an owned name through ``core/common.py``, which carries no re-export.
 
-import-linter's ``core-common-split-layers`` contract sees modules. These see
-names: after stage D nothing reaches an owned name *through*
-``core/common.py``, and common.py carries no compatibility re-export that
-would let it start again.
-
-One of them reads the source as text rather than as a tree, because two of the
-importers stage D had to repoint were not in any tree: the subprocess programs
-``tests/test_spill_strategy.py`` and ``tests/test_secondary_geometry_carriers.py``
-carry as string literals. An AST walk of the test file cannot see them, and
-they were fixed by hand -- which is exactly the kind of fix that is not made
-the next time.
+One guard reads source as text, because an AST walk cannot see programs held in string literals.
 """
 
 from __future__ import annotations
@@ -30,9 +20,7 @@ def _common_tree(common: Path = COMMON) -> ast.Module:
 
 
 def _module_level(body: list[ast.stmt]) -> list[ast.stmt]:
-    """The module's own statements, looking through ``try``/``if``/``with``/
-    loops at module level (a ``def`` under ``try: ... except ImportError`` is
-    still the module's) but not into a function or class."""
+    """The module's own statements, including nested blocks but no function or class body."""
     found: list[ast.stmt] = []
     for node in body:
         found.append(node)
@@ -47,9 +35,7 @@ def _module_level(body: list[ast.stmt]) -> list[ast.stmt]:
 
 
 def _names_common_defines(common: Path = COMMON) -> set[str]:
-    """Names common.py binds itself: functions, classes and module constants,
-    plain or annotated, including those bound under a module-level ``try`` or
-    ``if``."""
+    """Names common.py binds itself, including those under a module-level ``try`` or ``if``."""
     defined: set[str] = set()
     for node in _module_level(_common_tree(common).body):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -80,7 +66,7 @@ def _imports_from_common() -> list[tuple[Path, int, str]]:
 
 
 def test_common_has_no_re_export_shims():
-    """``import X as X`` was the shim form (#1010); stage D deleted the last one."""
+    """common.py has no ``import X as X`` re-export shim."""
     shims = [
         alias.name
         for node in _common_tree().body
@@ -117,12 +103,9 @@ def _textual_imports_from_common() -> list[tuple[Path, int, str]]:
 
 
 def test_nothing_imports_an_owned_name_through_common_in_an_embedded_program():
-    """The half the AST cannot reach: a program that lives in a string.
+    """No embedded program (a script held in a string) imports an owned name through common.py.
 
-    ``_DETERMINISM_SCRIPT`` and ``_READ_ONLY_CWD_SCRIPT`` are run in a fresh
-    interpreter, so an import through ``common.py`` inside them is a real
-    import that a shim deletion breaks -- and nothing else in this file, or in
-    import-linter, would say so.
+    The AST and import-linter cannot see such an import.
     """
     defined = _names_common_defines()
     routed_through = [
@@ -138,12 +121,7 @@ def test_nothing_imports_an_owned_name_through_common_in_an_embedded_program():
 
 
 def test_nothing_imports_an_owned_name_through_common():
-    """A name common.py only *imports* has an owner; go to the owner.
-
-    This is what kept the split from finishing: common.py imported
-    ``get_duckdb_connection`` for its own use and 28 test files picked it up
-    from there, so the module could never be emptied.
-    """
+    """A name common.py only imports has an owner; import it from the owner."""
     defined = _names_common_defines()
     assert defined, "common.py defines nothing? the walk is broken"
     routed_through = [
@@ -158,11 +136,9 @@ def test_nothing_imports_an_owned_name_through_common():
 
 
 def test_the_residue_is_the_named_stage_c_list():
-    """What is left in common.py is #1010's stage-C table and nothing else.
+    """common.py holds only the named residue.
 
-    A new public helper landing here is the grab-bag starting again. Move it
-    to a module named for the question it answers, or add it to a resident's
-    future home, and only then extend this list.
+    Put a new public helper in a module named for the question it answers, not here.
     """
     public = {n for n in _names_common_defines() if not n.startswith("_")}
     assert public == {
@@ -173,19 +149,13 @@ def test_the_residue_is_the_named_stage_c_list():
     }
 
 
-#: The private names common.py binds today (#1367, G5). The public pin above
-#: let #1211 add ``_declares_geoarrow_encoding`` here unseen. This is a ceiling,
-#: not an exact pin: a name may leave (T2b is emptying the file) but none may
-#: arrive. When one leaves, drop it here too so it cannot come back.
+#: The private names common.py binds. A ceiling, not an exact pin: a name may leave but none may
+#: arrive. When one leaves, drop it here too.
 PRIVATE_NAMES_CEILING: frozenset[str] = frozenset()
 
-#: Sizes measured on the tree G5 landed on: 789 lines (778 after T2a, 772 after
-#: T2e, 704 after T2b moved version resolution to parquet_writer, 396 after T3b moved
-#: the stats, bounds and dimension helpers to geo_metadata), 15 module-level
-#: functions and classes (11 after T2b, 4 after T3b). These are pins, not ceilings: growth fails, and so
-#: does shrinking until the number here is lowered to match, so slack left by a
-#: deletion never becomes a budget for the next helper (T0b audit).
-LINE_PIN = 349
+#: Pins, not ceilings: growth fails, and so does shrinking until the number here is lowered to
+#: match.
+LINE_PIN = 278
 DEF_PIN = 4
 
 
@@ -198,7 +168,7 @@ def new_private_names(common: Path = COMMON) -> set[str]:
 
 
 def gone_private_names(common: Path = COMMON) -> set[str]:
-    """Pinned private names common.py no longer binds: drop them from the pin."""
+    """Pinned private names that common.py does not bind: drop them from the pin."""
     return PRIVATE_NAMES_CEILING - _private_names(common)
 
 
@@ -222,9 +192,7 @@ def size_overruns(common: Path = COMMON) -> list[str]:
 
 
 def test_no_new_private_helper_lands_in_common():
-    """#1211's ``_declares_geoarrow_encoding`` is the regrowth this catches: a
-    private helper is still the grab-bag starting again. Put it in the module
-    that owns its question."""
+    """No new private helper lands in common.py; put it in the module that owns its question."""
     assert new_private_names() == set()
 
 

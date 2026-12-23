@@ -6,8 +6,7 @@ from geoparquet_io.core.check_spatial_order import _build_results_dict
 class TestBuildResultsDict:
     """The sampling fallback reports statistics and withholds its verdict.
 
-    The spec judges a file without row-group statistics by its rows (its row
-    check), which gpio does not run (portolan-spec#188).
+    The spec judges a file without row-group statistics by its rows, a check gpio does not run.
     """
 
     def test_the_distances_are_kept_as_statistics(self):

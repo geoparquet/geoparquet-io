@@ -1,8 +1,4 @@
-"""The post-conversion success message must not claim validation that never ran (todo 044).
-
-`_report_conversion_results` now runs a metadata-level validation of the final
-output and only claims a pass when it actually passed.
-"""
+"""The post-conversion message claims a validation pass only when validation ran and passed."""
 
 import json
 import time

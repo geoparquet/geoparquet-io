@@ -1,9 +1,4 @@
-"""
-Tests for schema unification utilities in core/common.py.
-
-These utilities handle type mismatches when merging paginated results,
-specifically the int64 vs decimal128 issue (GitHub #475).
-"""
+"""Schema unification handles type mismatches when merging paginated results."""
 
 import pyarrow as pa
 
@@ -41,7 +36,7 @@ class TestPromoteNumericType:
         assert _promote_numeric_type(pa.float32(), pa.int32()) == pa.float64()
 
     def test_int_decimal_promotes_to_float64(self):
-        """This is the key case from issue #475."""
+        """int64 and decimal128 promote to float64."""
         assert _promote_numeric_type(pa.int64(), pa.decimal128(38, 0)) == pa.float64()
         assert _promote_numeric_type(pa.decimal128(38, 0), pa.int64()) == pa.float64()
 
@@ -79,7 +74,7 @@ class TestComputeUnifiedSchema:
         assert result == schema
 
     def test_int_decimal_unified_to_float64(self):
-        """Core test case for issue #475."""
+        """An int64 field and a decimal128 field unify to float64."""
         schema1 = pa.schema([("fun", pa.int64()), ("name", pa.string())])
         schema2 = pa.schema([("fun", pa.decimal128(38, 0)), ("name", pa.string())])
 
@@ -164,7 +159,7 @@ class TestSchemaUnificationIntegration:
     """Integration tests for the full unification workflow."""
 
     def test_concat_after_unification_succeeds(self):
-        """Simulates the WFS pagination scenario from issue #475."""
+        """Simulates WFS pages whose types differ."""
         # Page 1: column 'fun' inferred as int64
         table1 = pa.table(
             {
@@ -183,9 +178,8 @@ class TestSchemaUnificationIntegration:
             }
         )
 
-        # Without unification, this would fail:
-        # pa.concat_tables([table1, table2], promote=True)
-        # -> "Unable to merge: Field fun has incompatible types"
+        # Without unification, pa.concat_tables fails with "Unable to merge: Field fun has
+        # incompatible types".
 
         # With unification:
         schemas = [table1.schema, table2.schema]

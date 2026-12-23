@@ -1,10 +1,5 @@
-"""A WKB geometry column is never dictionary-encoded on the Arrow write path (#1122).
-
-A WKB blob is unique per row, so a dictionary is a full copy of the column plus
-an index. The overviews spec (4.5) says a writer must not dictionary-encode the
-geometry. Every other column keeps pyarrow's dictionary default.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1122
+"""A WKB geometry column is never dictionary-encoded on the Arrow write path.
+A blob is unique per row, so a dictionary would copy the column and add an index.
 """
 
 from __future__ import annotations
@@ -404,12 +399,7 @@ def _pyarrow_writes() -> set[tuple[str, str]]:
 
 
 class TestEveryWriterAsksTheFacade:
-    """A new pyarrow write must take its ``use_dictionary`` from the facade (#1122).
-
-    Every site that forgot it re-encoded the geometry, one at a time (the
-    streaming strategy, disk-rewrite, the vecorel fix). This names the sites
-    instead of finding them by review.
-    """
+    """Every pyarrow write must take its ``use_dictionary`` from the facade."""
 
     def test_no_new_bare_pyarrow_write(self):
         bare = _pyarrow_writes() - set(_EXEMPT)

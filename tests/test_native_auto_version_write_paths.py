@@ -1,16 +1,6 @@
-"""Auto mode's "1.1-geoarrow" must survive paths that pass no ``geometry_info`` (#1176).
+"""Auto mode's "1.1-geoarrow" survives write paths that pass no ``geometry_info``.
 
-Auto mode (``parquet_writer.resolve_output_geoparquet_version``) resolves a
-GeoArrow-native 1.1 input to ``1.1-geoarrow``, but the write funnel's already-native guard read that fact out
-of ``geometry_info`` -- and only ``convert`` builds one. On sort, extract,
-partition and the ``add`` family the guard therefore saw nothing, rerouted a
-native input through arrow-streaming as if it were WKB, dropped
-``--write-memory`` with a warning, and wrote a ``geo`` block declaring
-``encoding: WKB`` over a still-nested GeoArrow column.
-
-The guard now asks the query itself: a geometry column whose DuckDB type is not
-``GEOMETRY``/``GEOGRAPHY``/``BLOB``/``VARCHAR`` is already native, whoever the
-caller is.
+The guard asks the query: a geometry column that is not GEOMETRY/GEOGRAPHY/BLOB/VARCHAR is native.
 """
 
 import json
@@ -90,8 +80,7 @@ class TestNativeEncodingSurvivesEveryWritePath:
 
 
 class TestWriteMemoryIsHonouredForANativeInput:
-    """The limit was only dropped because the guard mistook native for WKB: a
-    native input keeps the duckdb-kv strategy, so the limit stands (#663/#1176)."""
+    """A native input keeps the duckdb-kv strategy, so the memory limit stands."""
 
     def test_sort_column_keeps_the_limit(self, native_input, tmp_path):
         output = tmp_path / "sorted.parquet"

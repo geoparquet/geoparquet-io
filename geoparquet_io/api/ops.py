@@ -1,18 +1,5 @@
-"""
-Pure table-centric operations for GeoParquet transformations.
-
-These functions accept and return PyArrow Tables, making them easy to
-compose and integrate with other Arrow-based workflows.
-
-Example:
-    import pyarrow.parquet as pq
-    from geoparquet_io.api import ops
-
-    table = pq.read_table('input.parquet')
-    table = ops.add_bbox(table)
-    table = ops.add_quadkey(table, resolution=12)
-    table = ops.sort_hilbert(table)
-    pq.write_table(table, 'output.parquet')
+"""Pure functions for GeoParquet transformations.
+Most accept and return PyArrow Tables, so they compose with other Arrow-based workflows.
 """
 
 from __future__ import annotations
@@ -55,13 +42,7 @@ if TYPE_CHECKING:
 
 
 def _path_str(value: str | Path) -> str:
-    """Normalize a path argument to the ``str`` the core modules are typed for.
-
-    The published surface takes ``str | Path`` wherever it takes a path; the
-    core functions behind it are annotated ``str``. Normalizing once, at the
-    top of the entry point, keeps that promise without widening every core
-    signature -- and leaves the forwarding call below untouched.
-    """
+    """Normalize a path argument to the ``str`` the core modules are typed for."""
     return str(value)
 
 
@@ -98,19 +79,12 @@ def add_bbox_metadata(
     bbox_column: str | None = None,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add bbox covering metadata for an existing bbox column.
-
-    Mirrors `gpio add bbox-metadata`: it writes the GeoParquet `covering` key and
-    nothing else, so the table must already carry `geo` metadata describing the
-    geometry column. A table read from plain Parquet is refused rather than given
-    an invented `geo` block (#713).
+    """Add bbox covering metadata for an existing bbox column, as `gpio add bbox-metadata`.
+    It writes the `covering` key only, so a table read from plain Parquet is refused.
 
     Args:
         table: Input PyArrow Table, carrying GeoParquet `geo` metadata
-        bbox_column: Name of the existing bbox column (None: detect it as
-            `gpio add bbox-metadata` does -- the covering's column, else 'bbox'.
-            A non-primary ``geometry_column`` takes only its own covering)
+        bbox_column: Existing bbox column (None: the covering's column, else 'bbox' for the primary)
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
@@ -118,8 +92,7 @@ def add_bbox_metadata(
 
     Raises:
         GeoParquetError: If the table carries no GeoParquet metadata
-        ValueError: If the geometry or bbox column is missing, or the declared
-            version predates GeoParquet 1.1
+        ValueError: If the geometry or bbox column is missing, or the declared version predates 1.1
     """
     return add_bbox_metadata_table(
         table,
@@ -136,39 +109,18 @@ def add_stac_metadata(
     output_file: str | Path | None = None,
     overwrite: bool = False,
 ) -> None:
-    """
-    Write the `stac-geoparquet` key into a Parquet file's footer.
-
-    Mirrors `gpio add stac-metadata`. The value is
-    `{"version": ..., "collections": {<id>: <collection>}}`: `collections` is a
-    map keyed by collection id, and the singular `collection` key of the 1.0.0 release
-    is deprecated in 1.1.0, so it is written only under version 1.0.0 (beside the map,
-    and a 1.0.0 value can hold just one Collection).
-
-    A file that already carries a `stac-geoparquet` key keeps every collection
-    it already named: this call's Collection is added to the existing
-    `collections` map (replacing its own id if that id was already there), not
-    written over the whole key. The declared version always becomes the one
-    this call asks for.
-
-    Only the footer is rewritten; every page below it is copied verbatim, so
-    the compression codec and level, the encodings, the bloom filters, the page
-    index, the row-group boundaries and the row order are all preserved. A
-    footer that cannot be patched falls back, with a warning, to gpio's one
-    metadata-only rewrite, at the facade's codec and row groups.
+    """Write a Collection to a file's `stac-geoparquet` footer key, as `gpio add stac-metadata`.
+    Other collections there are kept, and the data pages are copied verbatim if the footer allows.
 
     Args:
-        parquet_file: Path to a local Parquet file. Modified in place unless
-            `output_file` is given.
+        parquet_file: Path to a local Parquet file, modified in place unless `output_file` is given.
         collection: A STAC Collection dict, or a path to a JSON file with one.
-        version: stac-geoparquet spec version, "1.0.0" or "1.1.0"
+        version: stac-geoparquet spec version, "1.0.0" (holds just one Collection) or "1.1.0"
         output_file: Where to write the result instead of over the input
         overwrite: Replace `output_file` if it already exists
 
     Raises:
-        GeoParquetError: If a path is remote, the output exists and `overwrite`
-            was not given, the version is not one the spec defines, the
-            Collection cannot be read, or it has no `id`
+        GeoParquetError: On a remote path, an existing output, or a bad version or Collection
     """
     _add_stac_metadata_file(
         str(parquet_file),
@@ -185,14 +137,8 @@ def add_stac_metadata_table(
     *,
     version: str = DEFAULT_STAC_GEOPARQUET_VERSION,
 ) -> pa.Table:
-    """
-    Set the `stac-geoparquet` key on an in-memory table's schema metadata.
-
-    The in-memory counterpart of `add_stac_metadata()`, for a table that has
-    not been written yet. Every other schema metadata key — `geo` first among
-    them — is kept. A `stac-geoparquet` key the table already carries is
-    merged with, not replaced by, this call's Collection, the same way the
-    file path is.
+    """Set the `stac-geoparquet` key on an in-memory table's schema metadata.
+    Every other metadata key is kept, and so are other collections already under this one.
 
     Args:
         table: Input PyArrow Table
@@ -241,11 +187,8 @@ def add_geometry_metrics(
     table: pa.Table,
     vecorel: bool = True,
 ) -> pa.Table:
-    """
-    Add geodesic area (m²) and perimeter (m) columns.
-
-    Uses WGS84 spheroid-based calculations. Adds metrics:area
-    and metrics:perimeter columns.
+    """Add geodesic area (m²) and perimeter (m) columns, computed on the WGS84 spheroid.
+    The columns are named metrics:area and metrics:perimeter.
 
     Args:
         table: Input PyArrow Table
@@ -253,11 +196,6 @@ def add_geometry_metrics(
 
     Returns:
         New table with geometry metrics added
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = pq.read_table('input.parquet')
-        >>> table = ops.add_geometry_metrics(table)
     """
     from geoparquet_io.core.add.geometry_metrics import (
         add_geometry_metrics as _add_geometry_metrics,
@@ -274,29 +212,17 @@ def add_admin_divisions(
     vecorel: bool = False,
     prefix: str | None = None,
 ) -> pa.Table:
-    """
-    Add administrative division columns via spatial join.
+    """Add administrative division columns via spatial join.
 
     Args:
         table: Input PyArrow Table
-        dataset: Boundaries dataset ("gaul", "overture"). Default matches the
-            CLI (`gpio add admin-divisions --dataset`).
-        levels: Admin levels to add (e.g., ["country", "region"]). None adds
-            every level the dataset provides, matching the CLI with no
-            ``--levels``: ``["continent", "country", "department"]`` for GAUL,
-            ``["country", "region"]`` for Overture.
+        dataset: Boundaries dataset ("gaul", "overture"); the default matches the CLI.
+        levels: Admin levels to add (e.g., ["country", "region"]). None adds every level it has.
         vecorel: Output Vecorel-compliant columns (default: False)
-        prefix: Column name prefix, as with the CLI's ``--prefix``. None uses
-            the dataset's own name (``gaul_country``, ``overture_country``);
-            "admin" produces ``admin:country``.
+        prefix: Column name prefix. None uses the dataset's name; "admin" gives ``admin:country``.
 
     Returns:
         New table with admin division columns added
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = pq.read_table('input.parquet')
-        >>> table = ops.add_admin_divisions(table, vecorel=True)
     """
     from geoparquet_io.core.add.admin_divisions import add_admin_divisions_multi
     from geoparquet_io.core.admin_datasets import default_admin_levels
@@ -346,12 +272,7 @@ def sort_str(
     Args:
         table: Input PyArrow Table
         geometry_column: Geometry column name (auto-detected if None)
-        tile_size: Roughly the rows you intend to put in a row group. STR uses
-            it only to choose the number of X strips, as
-            ``ceil(sqrt(num_rows / tile_size))``, so it is a coarse control
-            rather than an exact tile capacity. Defaults to
-            ``core.str_order.DEFAULT_STR_TILE_SIZE``, which tracks the sort
-            commands' own row-group default.
+        tile_size: Roughly the rows per row group you intend; it only sets the number of X strips.
 
     Returns:
         New table with rows reordered into spatially compact tiles
@@ -373,12 +294,7 @@ def extract(
     geometry_column: str | None = None,
     repair_geometry: bool = True,
 ) -> pa.Table:
-    """
-    Extract columns and rows with optional filtering.
-
-    Column names are validated against the schema: an unknown name raises rather
-    than being silently ignored, and a name may not appear in both ``columns``
-    and ``exclude_columns`` (geometry and bbox excepted).
+    """Extract columns and rows with optional filtering.
 
     Args:
         table: Input PyArrow Table
@@ -391,14 +307,10 @@ def extract(
         repair_geometry: Repair invalid geometry with ST_MakeValid (default: True)
 
     Returns:
-        Filtered table. Excluding every geometry column yields an attribute
-        table whose ``geo`` metadata is dropped, since it is no longer
-        GeoParquet.
+        Filtered table. Excluding every geometry column also drops its ``geo`` metadata.
 
     Raises:
-        InvalidParameterError: If a requested column does not exist, if a column
-            is in both lists, or if ``bbox`` is used on a table with no geometry
-            column.
+        InvalidParameterError: On an unknown column, one in both lists, or ``bbox`` without geometry
     """
     return extract_table(
         table,
@@ -479,31 +391,22 @@ def aggregate_a5(
     breakdown_metric: str | None = None,
     memory_limit: str | None = None,
 ) -> pa.Table:
-    """
-    Aggregate an Arrow table into A5 grid cells with per-cell statistics.
+    """Aggregate an Arrow table into A5 grid cells with per-cell statistics.
 
     Args:
         table: Input PyArrow Table with geometry column
         resolution: A5 resolution level 0-30
-        metric: Aggregation metric, e.g. "sum:area" or "avg:value". Also
-            ``pct_cell:<column>`` (grids only) -> ``pct_<column>``, the percent
-            of the cell covered by a per-feature area in m2.
+        metric: "func:column" such as "sum:area", or "pct_cell:<column>" for percent of cell covered
         breakdown: Column name to pivot into per-category count columns
         breakdown_limit: Max number of breakdown categories (default: 20)
         out_geometry: Output geometry type: "polygon", "centroid", "both", or "none"
         geometry_column: Geometry column name (auto-detected if None)
         where: DuckDB WHERE clause filtering input rows before aggregation
-        metric_nodata: NoData sentinel value(s) mapped to NULL in metric columns,
-            e.g. "-999" or "-999,-9999"
-        bucket_point: Keying point source: "geometry" (centroid, default),
-            "bbox" (center of a bbox covering column), or a point column name
-        bbox_column: Bbox covering column for bucket_point="bbox" (auto-detected
-            when omitted)
-        breakdown_metric: What each breakdown column holds: None/'count'
-            (default), or 'sum:col' / 'min:col' / 'max:col' for a weighted
-            pivot named <func>_<col>_<value>
-        memory_limit: DuckDB memory limit for the aggregation (e.g. "8GB").
-            Default: half the process's memory ceiling
+        metric_nodata: NoData value(s) read as NULL in metric columns, e.g. "-999" or "-999,-9999"
+        bucket_point: Keying point: "geometry" (centroid, default), "bbox" (center), or a column
+        bbox_column: Bbox covering column for bucket_point="bbox" (auto-detected when omitted)
+        breakdown_metric: What a breakdown column holds: 'count' (default) or 'sum|min|max:col'
+        memory_limit: DuckDB memory limit, e.g. "8GB" (default: half the process's memory ceiling)
 
     Returns:
         New PyArrow Table with one row per A5 cell
@@ -534,31 +437,22 @@ def aggregate_h3(
     breakdown_metric: str | None = None,
     memory_limit: str | None = None,
 ) -> pa.Table:
-    """
-    Aggregate an Arrow table into H3 grid cells with per-cell statistics.
+    """Aggregate an Arrow table into H3 grid cells with per-cell statistics.
 
     Args:
         table: Input PyArrow Table with geometry column
         resolution: H3 resolution level 0-15
-        metric: Aggregation metric, e.g. "sum:area" or "avg:value". Also
-            ``pct_cell:<column>`` (grids only) -> ``pct_<column>``, the percent
-            of the cell covered by a per-feature area in m2.
+        metric: "func:column" such as "sum:area", or "pct_cell:<column>" for percent of cell covered
         breakdown: Column name to pivot into per-category count columns
         breakdown_limit: Max number of breakdown categories (default: 20)
         out_geometry: Output geometry type: "polygon", "centroid", "both", or "none"
         geometry_column: Geometry column name (auto-detected if None)
         where: DuckDB WHERE clause filtering input rows before aggregation
-        metric_nodata: NoData sentinel value(s) mapped to NULL in metric columns,
-            e.g. "-999" or "-999,-9999"
-        bucket_point: Keying point source: "geometry" (centroid, default),
-            "bbox" (center of a bbox covering column), or a point column name
-        bbox_column: Bbox covering column for bucket_point="bbox" (auto-detected
-            when omitted)
-        breakdown_metric: What each breakdown column holds: None/'count'
-            (default), or 'sum:col' / 'min:col' / 'max:col' for a weighted
-            pivot named <func>_<col>_<value>
-        memory_limit: DuckDB memory limit for the aggregation (e.g. "8GB").
-            Default: half the process's memory ceiling
+        metric_nodata: NoData value(s) read as NULL in metric columns, e.g. "-999" or "-999,-9999"
+        bucket_point: Keying point: "geometry" (centroid, default), "bbox" (center), or a column
+        bbox_column: Bbox covering column for bucket_point="bbox" (auto-detected when omitted)
+        breakdown_metric: What a breakdown column holds: 'count' (default) or 'sum|min|max:col'
+        memory_limit: DuckDB memory limit, e.g. "8GB" (default: half the process's memory ceiling)
 
     Returns:
         New PyArrow Table with one row per H3 cell
@@ -588,38 +482,24 @@ def aggregate_admin(
     breakdown_metric: str | None = None,
     memory_limit: str | None = None,
 ) -> pa.Table:
-    """
-    Aggregate an Arrow table into administrative regions with per-region statistics.
+    """Aggregate an Arrow table into administrative regions with per-region statistics.
 
     Args:
         table: Input PyArrow Table with geometry column
         level: Admin level to aggregate by ("country", "region", "subregion")
-        metric: Aggregation metric, e.g. "sum:area" or "avg:value". Also
-            ``pct_cell:<column>`` (grids only) -> ``pct_<column>``, the percent
-            of the cell covered by a per-feature area in m2.
+        metric: Aggregation metric, e.g. "sum:area" or "avg:value" (``pct_cell`` is grids only)
         breakdown: Column name to pivot into per-category count columns
         breakdown_limit: Max number of breakdown categories (default: 20)
         out_geometry: Output geometry type: "polygon", "centroid", "both", or "none"
         where: DuckDB WHERE clause filtering input rows before aggregation
-        metric_nodata: NoData sentinel value(s) mapped to NULL in metric columns,
-            e.g. "-999" or "-999,-9999"
-        bucket_point: Join-point source: "geometry" (centroid, default),
-            "bbox" (center of a bbox covering column), or a point column name
-        bbox_column: Bbox covering column for bucket_point="bbox" (auto-detected
-            when omitted)
-        breakdown_metric: What each breakdown column holds: None/'count'
-            (default), or 'sum:col' / 'min:col' / 'max:col' for a weighted
-            pivot named <func>_<col>_<value>
-        memory_limit: DuckDB memory limit for the aggregation (e.g. "8GB").
-            Default: half the process's memory ceiling
+        metric_nodata: NoData value(s) read as NULL in metric columns, e.g. "-999" or "-999,-9999"
+        bucket_point: Join point: "geometry" (centroid, default), "bbox" (center), or a point column
+        bbox_column: Bbox covering column for bucket_point="bbox" (auto-detected when omitted)
+        breakdown_metric: What a breakdown column holds: 'count' (default) or 'sum|min|max:col'
+        memory_limit: DuckDB memory limit, e.g. "8GB" (default: half the process's memory ceiling)
 
     Returns:
         New PyArrow Table with one row per admin region
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = pq.read_table('input.parquet')
-        >>> table = ops.aggregate_admin(table, level="country")
     """
     from geoparquet_io.core.process.aggregate.by_admin import aggregate_by_admin
 
@@ -660,55 +540,30 @@ def create_overview_file(
     show_sql: bool = False,
     memory_limit: str | None = None,
 ) -> str:
-    """
-    Assemble an aggregate's level ladder into ONE levelled overview GeoParquet.
-
-    `create_overviews` writes a sibling file per level, which a tiler then has
-    to pick zoom bands for. This writes the same ladder as a single file whose
-    levels are additional *rows* tagged by a ``level`` column, which
-    ``tylertoo export-pmtiles`` tiles in one pass, reading the levels as
-    written (#1117). No per-level tippecanoe run, no hand-pinned zoom bands.
-
-    Each level's ground sample distance is measured from the data -- the median
-    width of that level's own cells, in metres -- divided by ``cell_detail``,
-    so it is scheme-agnostic and shrinks as levels refine. The per-level
-    sibling files are written as well (see ``output_dir``) and left in place.
+    """Assemble an aggregate's levels into one overview GeoParquet, tagged by a ``level`` column.
+    ``tylertoo export-pmtiles`` tiles it in one pass; the per-level sibling files are written too.
 
     Args:
         input_parquet: Path to a `gpio process aggregate` output.
         overview_out: Path for the assembled overview GeoParquet.
-        levels: Coarser levels to build (comma string or list). Default:
-            auto-select against ``max_tile_kb``.
-        cell_detail: Cell width in GSD units at the level serving it (default
-            4): a level's GSD is its measured cell width divided by this.
-            Larger serves every level at a finer zoom.
-        explicit_gsd: Explicit GSDs in metres, coarse to fine, strictly
-            decreasing, one per built level plus the base (a comma string or a
-            list). Overrides ``cell_detail``.
+        levels: Coarser levels to build (comma string or list). Default: fit ``max_tile_kb``.
+        cell_detail: Cell width in GSD units (default 4). Larger serves each level at a finer zoom.
+        explicit_gsd: Decreasing GSDs in metres, one per level plus base. Overrides ``cell_detail``.
         max_tile_kb: Tile-size budget (KB) driving auto level selection.
         bytes_per_cell: Override the estimated compressed bytes per cell.
         cell_column: Cell id column when auto-detection fails.
         scheme: Bucketing scheme (a5/h3/admin) when inference is ambiguous.
-        output_dir: Directory for the per-level sibling files (default:
-            beside the input).
+        output_dir: Directory for the per-level sibling files (default: beside the input).
         compression: Parquet compression codec (default ZSTD).
-        compression_level: Optional compression level. Unset ZSTD resolves
-            to the process group's default of 9, not the funnel's 15.
+        compression_level: Optional compression level. Unset ZSTD uses 9.
         geoparquet_version: GeoParquet spec version to write.
         force: Overwrite an existing ``overview_out`` or sibling file.
-        memory_limit: DuckDB memory limit for the rollups (e.g. "8GB").
-            Default: half the process's memory ceiling.
+        memory_limit: DuckDB memory limit, e.g. "8GB" (default: half the process's memory ceiling).
         verbose: Enable verbose debug logging.
         show_sql: Log the rollup SQL.
 
     Returns:
         The path written.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.create_overview_file('cells.parquet', 'pyramid.parquet',
-        ...                          levels='8,7,6,5')
-        'pyramid.parquet'
     """
     input_parquet = _path_str(input_parquet)
     overview_out = _path_str(overview_out)
@@ -756,43 +611,27 @@ def create_overviews(
     show_sql: bool = False,
     memory_limit: str | None = None,
 ) -> list[tuple[int | str, str]]:
-    """
-    Build coarser overview levels from an aggregate GeoParquet file.
-
-    Detects the aggregate's scheme (a5/h3/admin) and base level, rolls up by
-    true cell hierarchy, and writes one GeoParquet sibling per coarser level
-    (``cells.parquet`` -> ``cells_r4.parquet``; admin ->
-    ``by_region_country.parquet``). Counts, sums, mins, maxes, and breakdown
-    counts roll up exactly; averages are count-weighted (exact when the
-    metric had no NULLs).
+    """Build coarser overview levels from an aggregate GeoParquet file, one sibling file per level.
+    Counts, sums, mins and maxes roll up exactly; averages do only if the metric had no NULLs.
 
     Args:
         input_parquet: Path to a `gpio process aggregate` output
-        levels: Explicit levels (comma string or list; admin: "country").
-            Default: auto-select against max_tile_kb
+        levels: Explicit levels (comma string or list; admin: "country"). Default: fit max_tile_kb
         max_tile_kb: Tile-size budget in KB for auto level selection (default: 500)
         bytes_per_cell: Override the estimated compressed bytes per cell
         cell_column: Cell id column when auto-detection fails
-        scheme: Bucketing scheme (a5/h3/admin) when inference is ambiguous,
-            e.g. H3 ids stored as integers
+        scheme: Bucketing scheme (a5/h3/admin) when ambiguous, e.g. H3 ids stored as integers
         output_dir: Directory for overview files (default: beside the input)
         compression: Parquet compression codec (default: ZSTD)
-        compression_level: Optional compression level. Unset ZSTD resolves
-            to the process group's default of 9, not the funnel's 15
+        compression_level: Optional compression level. Unset ZSTD uses 9
         geoparquet_version: GeoParquet version to write
         force: Overwrite existing overview output files
         verbose: Enable verbose output
         show_sql: Log the rollup SQL
-        memory_limit: DuckDB memory limit for the rollups (e.g. "8GB").
-            Default: half the process's memory ceiling
+        memory_limit: DuckDB memory limit, e.g. "8GB" (default: half the process's memory ceiling)
 
     Returns:
         List of (level, output_path) tuples, coarse to fine
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.create_overviews('cells.parquet', levels=[4, 7])
-        [(4, 'cells_r4.parquet'), (7, 'cells_r7.parquet')]
     """
     input_parquet = _path_str(input_parquet)
     output_dir = _opt_path_str(output_dir)
@@ -827,35 +666,23 @@ def add_kdtree(
     auto: bool = False,
     target_rows: int = DEFAULT_KDTREE_TARGET_ROWS,
 ) -> pa.Table:
-    """
-    Add a KD-tree cell column based on geometry location.
-
-    Function form of `Table.add_kdtree`, mirroring `gpio add kdtree`. Like both
-    of them it refuses to guess: pass ``iterations``, or pass ``auto=True`` to
-    size the tree from the row count.
+    """Add a KD-tree cell column based on geometry location, as `gpio add kdtree`.
+    Pass ``iterations``, or ``auto=True`` to size the tree from the row count.
 
     Args:
         table: Input PyArrow Table
         column_name: Name for the KD-tree column (default: 'kdtree_cell')
-        iterations: Number of recursive splits 1-20, giving ``2 ** iterations``
-            cells. Required unless ``auto=True``
+        iterations: Recursive splits 1-20, giving ``2 ** iterations`` cells
         sample_size: Number of points to sample for boundaries (default: 100000)
         geometry_column: Geometry column name (auto-detected if None)
-        auto: Size the tree from the row count (default: False); mutually
-            exclusive with ``iterations``
+        auto: Size the tree from the row count (default: False); excludes ``iterations``
         target_rows: Target rows per cell when ``auto=True`` (default: 120000)
 
     Returns:
         New table with KD-tree column added
 
     Raises:
-        InvalidParameterError: If both ``iterations`` and ``auto`` were given, or
-            neither was
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> sized = ops.add_kdtree(table, iterations=6)
-        >>> auto = ops.add_kdtree(table, auto=True)
+        InvalidParameterError: If both ``iterations`` and ``auto`` were given, or neither was
     """
     return add_kdtree_table(
         table,
@@ -873,11 +700,8 @@ def add_s2(
     level: int = index_ops.get_index_spec("s2").default_resolution,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add an S2 cell column based on geometry location.
-
-    Uses Google's S2 spherical geometry library to compute cell IDs
-    from geometry centroids. Cell IDs are stored as hex tokens for portability.
+    """Add an S2 cell column based on geometry location.
+    Cells are computed from geometry centroids and stored as hex tokens.
 
     Args:
         table: Input PyArrow Table
@@ -887,12 +711,6 @@ def add_s2(
 
     Returns:
         New table with S2 column added
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = pq.read_table('input.parquet')
-        >>> table = ops.add_s2(table, level=13)
-        >>> pq.write_table(table, 'output.parquet')
     """
     return add_s2_table(
         table,
@@ -963,16 +781,14 @@ def reproject(
     geometry_column: str | None = None,
     assume_crs84: bool = False,
 ) -> pa.Table:
-    """
-    Reproject geometry to a different coordinate reference system.
+    """Reproject geometry to a different coordinate reference system.
 
     Args:
         table: Input PyArrow Table
         target_crs: Target CRS (default: EPSG:4326)
         source_crs: Source CRS. If None, detected from metadata.
         geometry_column: Geometry column name (auto-detected if None)
-        assume_crs84: Treat an unknown/null input CRS as OGC:CRS84 instead of
-            whatever detection finds (no coordinate change).
+        assume_crs84: Treat an unknown/null input CRS as OGC:CRS84 (no coordinate change).
 
     Returns:
         New table with reprojected geometry
@@ -986,16 +802,8 @@ def reproject(
     )
 
 
-# --------------------------------------------------------------------------
-# Partitioning
-#
-# Partitioning writes a *directory* rather than returning a table, so these
-# functions break the `table in -> table out` shape the rest of this module
-# has: they take the table plus an output directory and return the same stats
-# dict the `Table` methods do. They exist so a caller holding a plain
-# `pa.Table` has the same front door for partitioning that `add`, `sort`,
-# `convert`, `extract` and `process` already give them (#799).
-# --------------------------------------------------------------------------
+# Partitioning writes a directory, so these take a table plus an output directory and return the
+# same stats dict as the `Table` methods.
 
 
 def _partition(
@@ -1006,14 +814,7 @@ def _partition(
     **kwargs,
 ) -> dict:
     """Delegate to the matching ``Table.partition_by_*`` method.
-
-    The partition core functions read a file, and `Table` already owns the
-    temp-file machinery that bridges an in-memory table to them
-    (`_run_partition_with_temp_file`). Delegating keeps both front doors on one
-    code path instead of a second copy that can drift out of step.
-
-    Imported inside the function: `geoparquet_io.api.__init__` imports `ops`
-    before `table`, so a module-level import here would be circular.
+    `Table` is imported inside: a module-level import would be circular.
     """
     from geoparquet_io.api.table import Table
 
@@ -1036,37 +837,24 @@ def partition_by_h3(
     overwrite: bool = False,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by H3 cell.
-
-    Function form of `Table.partition_by_h3`, mirroring `gpio partition h3`.
-    Like both of them it refuses to guess: pass a ``resolution``, or pass
-    ``auto=True`` to size one from the data.
+    """Partition a table into a directory of files split by H3 cell, as `gpio partition h3`.
+    Pass a ``resolution``, or ``auto=True`` to size one from the data.
 
     Args:
         table: Input PyArrow Table with a geometry column
         output_dir: Output directory path
         resolution: H3 resolution level 0-15. Required unless ``auto=True``
-        auto: Calculate the resolution from the data (default: False);
-            mutually exclusive with ``resolution``
+        auto: Calculate the resolution from the data (default: False); excludes ``resolution``
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
         compression: Compression codec (default: ZSTD)
         hive: Use Hive-style ``h3_cell=value/`` directories (default: False)
-        keep_h3_column: Keep the generated ``h3_cell`` column. None (default)
-            follows ``hive``
+        keep_h3_column: Keep the generated ``h3_cell`` column. None (default) follows ``hive``
         overwrite: Overwrite an existing output directory
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_h3(table, 'output/', resolution=6)
-        >>> stats = ops.partition_by_h3(table, 'output/', auto=True)
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
     """
     return _partition(
         table,
@@ -1098,35 +886,24 @@ def partition_by_a5(
     overwrite: bool = False,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by A5 cell.
-
-    Function form of `Table.partition_by_a5`, mirroring `gpio partition a5`.
+    """Partition a table into a directory of files split by A5 cell, as `gpio partition a5`.
     Pass a ``resolution``, or ``auto=True`` to size one from the data.
 
     Args:
         table: Input PyArrow Table with a geometry column
         output_dir: Output directory path
         resolution: A5 resolution level 0-30. Required unless ``auto=True``
-        auto: Calculate the resolution from the data (default: False);
-            mutually exclusive with ``resolution``
+        auto: Calculate the resolution from the data (default: False); excludes ``resolution``
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
         compression: Compression codec (default: ZSTD)
         hive: Use Hive-style ``a5_cell=value/`` directories (default: False)
-        keep_a5_column: Keep the generated ``a5_cell`` column. None (default)
-            follows ``hive``
+        keep_a5_column: Keep the generated ``a5_cell`` column. None (default) follows ``hive``
         overwrite: Overwrite an existing output directory
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_a5(table, 'output/', resolution=12)
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
     """
     return _partition(
         table,
@@ -1158,35 +935,24 @@ def partition_by_s2(
     overwrite: bool = False,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by S2 cell.
-
-    Function form of `Table.partition_by_s2`, mirroring `gpio partition s2`.
+    """Partition a table into a directory of files split by S2 cell, as `gpio partition s2`.
     Pass a ``level``, or ``auto=True`` to size one from the data.
 
     Args:
         table: Input PyArrow Table with a geometry column
         output_dir: Output directory path
         level: S2 level 0-30 (13 is ~1.2 km² cells). Required unless ``auto=True``
-        auto: Calculate the level from the data (default: False); mutually
-            exclusive with ``level``
+        auto: Calculate the level from the data (default: False); excludes ``level``
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
         compression: Compression codec (default: ZSTD)
         hive: Use Hive-style ``s2_cell=value/`` directories (default: False)
-        keep_s2_column: Keep the generated ``s2_cell`` column. None (default)
-            follows ``hive``
+        keep_s2_column: Keep the generated ``s2_cell`` column. None (default) follows ``hive``
         overwrite: Overwrite an existing output directory
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_s2(table, 'output/', level=10)
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
     """
     return _partition(
         table,
@@ -1219,41 +985,25 @@ def partition_by_quadkey(
     overwrite: bool = False,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by quadkey.
-
-    Function form of `Table.partition_by_quadkey`, mirroring
-    `gpio partition quadkey`. Pass both ``resolution`` and
-    ``partition_resolution``, or ``auto=True`` to size them from the data.
+    """Partition a table into a directory of files split by quadkey, as `gpio partition quadkey`.
+    Pass both ``resolution`` and ``partition_resolution``, or ``auto=True`` to size them.
 
     Args:
         table: Input PyArrow Table with a geometry column
         output_dir: Output directory path
-        resolution: Quadkey resolution for sorting (0-23). Required unless
-            ``auto=True``
-        partition_resolution: Resolution for partition boundaries (0-23).
-            Required unless ``auto=True``
-        auto: Calculate both resolutions from the data (default: False);
-            mutually exclusive with the two above
+        resolution: Quadkey resolution for sorting (0-23). Required unless ``auto=True``
+        partition_resolution: Resolution for partition boundaries (0-23), also required without auto
+        auto: Calculate both resolutions from the data (default: False); excludes the two above
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
         compression: Compression codec (default: ZSTD)
         hive: Use Hive-style ``quadkey=value/`` directories (default: False)
-        keep_quadkey_column: Keep the generated ``quadkey`` column. None
-            (default) follows ``hive``
+        keep_quadkey_column: Keep the generated ``quadkey`` column. None (default) follows ``hive``
         overwrite: Overwrite an existing output directory
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_quadkey(
-        ...     table, 'output/', resolution=13, partition_resolution=6
-        ... )
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
     """
     return _partition(
         table,
@@ -1286,44 +1036,27 @@ def partition_by_kdtree(
     compression_level: int | None = None,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by KD-tree cell.
-
-    Function form of `Table.partition_by_kdtree`, mirroring
-    `gpio partition kdtree`. Recursively splits the data spatially, producing
-    ``2 ** iterations`` balanced partitions. Like both of them it refuses to
-    guess: pass ``iterations``, or pass ``auto=True`` to size the tree from the
-    row count. A table already carrying a ``kdtree_cell`` column needs neither
-    -- the existing cells drive the partition and no tree is built.
+    """Partition a table into ``2 ** iterations`` balanced files, as `gpio partition kdtree`.
+    Pass ``iterations`` or ``auto=True``, unless the table already has a ``kdtree_cell`` column.
 
     Args:
         table: Input PyArrow Table with a geometry column
         output_dir: Output directory path
         iterations: Number of KD-tree splits. Required unless ``auto=True``
-        auto: Size the tree from the row count (default: False); mutually
-            exclusive with ``iterations``
+        auto: Size the tree from the row count (default: False); excludes ``iterations``
         target_rows: Target rows per partition when ``auto=True`` (default: 120000)
         hive: Use Hive-style ``kdtree_cell=value/`` directories (default: False)
-        keep_kdtree_column: Keep the generated ``kdtree_cell`` column. None
-            (default) follows ``hive``
+        keep_kdtree_column: Keep the ``kdtree_cell`` column. None (default) follows ``hive``
         overwrite: Overwrite an existing output directory
         compression: Compression codec (default: ZSTD)
         compression_level: Compression level. None lets the codec pick its own
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
 
     Raises:
-        InvalidParameterError: If both ``iterations`` and ``auto`` were given, or
-            neither was and the table does not already carry the column
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_kdtree(table, 'output/', iterations=6)
-        >>> auto = ops.partition_by_kdtree(table, 'output/', auto=True)
+        InvalidParameterError: If ``iterations`` and ``auto`` are both given, or missing if needed
     """
     return _partition(
         table,
@@ -1353,11 +1086,7 @@ def partition_by_string(
     compression_level: int | None = None,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by a string column.
-
-    Function form of `Table.partition_by_string`, mirroring
-    `gpio partition string`.
+    """Partition a table into files split by a string column, as `gpio partition string`.
 
     Args:
         table: Input PyArrow Table
@@ -1371,13 +1100,7 @@ def partition_by_string(
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_string(table, 'output/', 'country_code', hive=True)
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
     """
     return _partition(
         table,
@@ -1406,38 +1129,23 @@ def partition_by_admin(
     compression_level: int | None = None,
     geometry_column: str | None = None,
 ) -> dict:
-    """
-    Partition a table into a directory of files split by administrative boundaries.
-
-    Function form of `Table.partition_by_admin`, mirroring
-    `gpio partition admin`. Spatially joins against an administrative
-    boundaries dataset, so it downloads that dataset on first use.
+    """Partition a table into a directory of files split by administrative boundaries.
+    Mirrors `gpio partition admin`; it downloads the boundaries dataset on first use.
 
     Args:
         table: Input PyArrow Table with a geometry column
         output_dir: Output directory path
         dataset: Boundaries dataset ("gaul", "overture", or a custom URL)
-        levels: Admin levels to partition by (e.g. ["country", "department"]
-            for GAUL, ["country", "region"] for Overture). Defaults to ["country"]
+        levels: Admin levels, e.g. ["country", "department"] for GAUL. Defaults to ["country"]
         hive: Use Hive-style ``level=value/`` directories (default: False)
         overwrite: Overwrite an existing output directory
-        vecorel: Emit Vecorel-compliant admin columns; forces the Overture
-            dataset with country,region levels (default: False)
+        vecorel: Emit Vecorel columns; forces Overture with country,region levels (default: False)
         compression: Compression codec (default: ZSTD)
         compression_level: Compression level. None lets the codec pick its own
         geometry_column: Geometry column name (auto-detected if None)
 
     Returns:
-        ``{'output_dir': str, 'file_count': int, 'hive': bool}`` -- the same
-        dict every ``partition_by_*`` function returns, where ``file_count``
-        counts the ``.parquet`` files under ``output_dir``.
-        The ``int`` partition count that ``partition_by_admin_hierarchical``
-        reports is not passed through (#822); ``file_count`` is counted off
-        the output directory instead.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.partition_by_admin(table, 'output/', levels=['country'])
+        ``{'output_dir': str, 'file_count': int, 'hive': bool}``, counting ``.parquet`` files
     """
     return _partition(
         table,
@@ -1454,20 +1162,8 @@ def partition_by_admin(
     )
 
 
-# --------------------------------------------------------------------------
-# Sub-partitioning a directory
-#
-# `gpio partition <index>` is two operations behind one command: partition a
-# file, or walk a *directory* and split every file over --min-size into a
-# sibling `<file>_<index>/`. The second is what you reach for after partitioning
-# by country or by a string column has left a handful of oversized files.
-#
-# It had no Python front door at all (#811). It cannot be a `Table` method --
-# the unit of work is a directory of files on disk, not an in-memory table --
-# and it does not fit `ops.partition_by_*` either, which take one table. So it
-# is its own family of `ops` functions over a path, one per index, named after
-# the CLI command each mirrors.
-# --------------------------------------------------------------------------
+# Sub-partitioning a directory: each file over the threshold is split into a sibling
+# `<file>_<index>/`. One function per index, named after its `gpio partition` command.
 
 
 def _parse_min_size(min_size: str | int) -> int:
@@ -1488,9 +1184,8 @@ def _parse_min_size(min_size: str | int) -> int:
     except ValueError as exc:
         raise InvalidParameterError("min_size", str(exc)) from None
     if parsed is None:
-        # parse_size_string answers None for a blank string, which is no more a
-        # size than "one hundred megabytes" is; refuse it the same way rather
-        # than hand a None byte count to the size comparison in core.
+        # parse_size_string answers None for a blank string; refuse it here, before it reaches the
+        # size comparison in core.
         raise InvalidParameterError(
             "min_size", f"expected a size string or byte count, got {min_size!r}"
         )
@@ -1521,12 +1216,7 @@ def _sub_partition(
     column_name: str | None = None,
     output_dir: str | Path | None = None,
 ) -> dict:
-    """Shared body of the four `sub_partition_by_*` functions.
-
-    Validates what the CLI validates -- and refuses what it refuses -- then hands
-    the run to `core.sub_partition.sub_partition_directory`, which is the same
-    function `gpio partition <index> <dir> --min-size` reaches.
-    """
+    """Shared body of the four `sub_partition_by_*` functions: validate, run, raise on failures."""
     # `Path` is a TYPE_CHECKING-only import in this module, so the runtime one is
     # aliased rather than shadowing the annotation name.
     from pathlib import Path as _Path
@@ -1612,9 +1302,8 @@ def _sub_partition(
 
     run = {"preview": False, "candidates": candidates, **result}
     if run["errors"]:
-        # Per-file failures are collected rather than raised, so without this a
-        # caller who never inspected `errors` would read a partial run as a
-        # complete one -- the API's version of the exit-0 bug in #778.
+        # Per-file failures are collected, not raised, so a partial run must raise here or it reads
+        # as a complete one.
         failed = len(run["errors"])
         detail = "\n".join(f"  {err['file']}: {err['error']}" for err in run["errors"])
         raise PartitionError(
@@ -1645,12 +1334,8 @@ def sub_partition_by_h3(
     column_name: str | None = None,
     output_dir: str | Path | None = None,
 ) -> dict:
-    """
-    Split every file in a directory over ``min_size`` into H3 sub-partitions.
-
-    Function form of `gpio partition h3 <dir>/ --min-size ...`. Each file over
-    the threshold is partitioned into a sibling ``<file>_h3/`` directory; files
-    under it are left alone. Pass a ``resolution``, or ``auto=True``.
+    """Split every file in a directory over ``min_size`` into a sibling ``<file>_h3/`` directory.
+    Mirrors `gpio partition h3 <dir>/ --min-size`. Pass a ``resolution``, or ``auto=True``.
 
     Args:
         directory: Directory of parquet files, searched recursively
@@ -1659,8 +1344,7 @@ def sub_partition_by_h3(
         auto: Size the resolution from each file (default: False)
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
-        in_place: Delete each original once its sub-partitions hold every row it
-            had (default: False)
+        in_place: Delete each original once its sub-partitions hold every row (default: False)
         preview: List the candidate files and stop, writing and deleting nothing
         hive: Use Hive-style ``h3_cell=value/`` directories (default: False)
         overwrite: Overwrite existing output directories
@@ -1669,27 +1353,15 @@ def sub_partition_by_h3(
         compression: Compression codec (default: ZSTD)
         compression_level: Compression level. None uses the ZSTD default of 15
         verbose: Log each file as it is processed
-        column_name: Rejected unless it is the default ``h3_cell``: directory
-            mode writes one sibling directory per file with the default column
-            name. Partition a single file to control it
-        output_dir: Rejected for the same reason -- output directories are
-            derived per file, not shared
+        column_name: Rejected unless it is the default ``h3_cell``; partition one file to set it
+        output_dir: Rejected -- output directories are derived per file
 
     Returns:
-        dict with ``processed``, ``skipped``, ``errors``, the ``candidates`` the
-        threshold selected, and ``preview``
+        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and ``preview``
 
     Raises:
-        InvalidParameterError: For a path that is not a directory, an
-            unparsable ``min_size``, a missing resolution, or an argument
-            directory mode cannot honour
-        PartitionError: If any file failed to sub-partition. Its ``result``
-            attribute carries the run dict, including the files that succeeded
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.sub_partition_by_h3('by_country/', min_size='100MB', resolution=7,
-        ...                         in_place=True)
+        InvalidParameterError: On a non-directory, bad ``min_size``, no resolution, or bad option
+        PartitionError: If any file failed to sub-partition; ``result`` carries the run dict
     """
     return _sub_partition(
         directory,
@@ -1733,12 +1405,8 @@ def sub_partition_by_a5(
     column_name: str | None = None,
     output_dir: str | Path | None = None,
 ) -> dict:
-    """
-    Split every file in a directory over ``min_size`` into A5 sub-partitions.
-
-    Function form of `gpio partition a5 <dir>/ --min-size ...`. Each file over
-    the threshold is partitioned into a sibling ``<file>_a5/`` directory; files
-    under it are left alone. Pass a ``resolution``, or ``auto=True``.
+    """Split every file in a directory over ``min_size`` into a sibling ``<file>_a5/`` directory.
+    Mirrors `gpio partition a5 <dir>/ --min-size`. Pass a ``resolution``, or ``auto=True``.
 
     Args:
         directory: Directory of parquet files, searched recursively
@@ -1747,8 +1415,7 @@ def sub_partition_by_a5(
         auto: Size the resolution from each file (default: False)
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
-        in_place: Delete each original once its sub-partitions hold every row it
-            had (default: False)
+        in_place: Delete each original once its sub-partitions hold every row (default: False)
         preview: List the candidate files and stop, writing and deleting nothing
         hive: Use Hive-style ``a5_cell=value/`` directories (default: False)
         overwrite: Overwrite existing output directories
@@ -1757,25 +1424,15 @@ def sub_partition_by_a5(
         compression: Compression codec (default: ZSTD)
         compression_level: Compression level. None uses the ZSTD default of 15
         verbose: Log each file as it is processed
-        column_name: Rejected unless it is the default ``a5_cell`` (see
-            `sub_partition_by_h3`)
+        column_name: Rejected unless it is the default ``a5_cell``; partition one file to set it
         output_dir: Rejected -- output directories are derived per file
 
     Returns:
-        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and
-        ``preview``
+        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and ``preview``
 
     Raises:
-        InvalidParameterError: For a path that is not a directory, an
-            unparsable ``min_size``, a missing resolution, or an argument
-            directory mode cannot honour
-        PartitionError: If any file failed to sub-partition; ``result`` carries
-            the run dict
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.sub_partition_by_a5('by_country/', min_size='100MB', resolution=10,
-        ...                         in_place=True)
+        InvalidParameterError: On a non-directory, bad ``min_size``, no resolution, or bad option
+        PartitionError: If any file failed to sub-partition; ``result`` carries the run dict
     """
     return _sub_partition(
         directory,
@@ -1821,32 +1478,19 @@ def sub_partition_by_quadkey(
     column_name: str | None = None,
     output_dir: str | Path | None = None,
 ) -> dict:
-    """
-    Split every file in a directory over ``min_size`` into quadkey sub-partitions.
-
-    Function form of `gpio partition quadkey <dir>/ --min-size ...`. Each file
-    over the threshold is partitioned into a sibling ``<file>_quadkey/``
-    directory; files under it are left alone.
-
-    Quadkey is the one index that takes two numbers: the cell column is built at
-    ``resolution`` and the sub-partitions are the first ``partition_resolution``
-    characters of each cell. Pass both, or ``auto=True`` to size them from the
-    data; a lone ``resolution`` is refused before any file is touched (#854).
-    The partition resolution cannot exceed the column resolution, matching
-    single-file partitioning.
+    """Split every file in a directory over ``min_size`` into a sibling ``<file>_quadkey/``.
+    Pass both resolutions (partition no higher than column), or ``auto=True`` to size them.
 
     Args:
         directory: Directory of parquet files, searched recursively
         min_size: Size threshold -- ``'100MB'`` or a byte count
         resolution: Quadkey resolution 0-23 the cell column is built at
-        partition_resolution: Prefix length 0-23 the sub-partitions are split
-            on. Required alongside ``resolution`` unless ``auto=True``
+        partition_resolution: Prefix length 0-23 to split on. Required with ``resolution``
         use_centroid: Use the geometry centroid when adding the quadkey column
         auto: Size both resolutions from each file (default: False)
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
-        in_place: Delete each original once its sub-partitions hold every row it
-            had (default: False)
+        in_place: Delete each original once its sub-partitions hold every row (default: False)
         preview: List the candidate files and stop, writing and deleting nothing
         hive: Use Hive-style ``quadkey=value/`` directories (default: False)
         overwrite: Overwrite existing output directories
@@ -1855,26 +1499,15 @@ def sub_partition_by_quadkey(
         compression: Compression codec (default: ZSTD)
         compression_level: Compression level. None uses the ZSTD default of 15
         verbose: Log each file as it is processed
-        column_name: Rejected unless it is the default ``quadkey`` (see
-            `sub_partition_by_h3`)
+        column_name: Rejected unless it is the default ``quadkey``; partition one file to set it
         output_dir: Rejected -- output directories are derived per file
 
     Returns:
-        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and
-        ``preview``
+        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and ``preview``
 
     Raises:
-        InvalidParameterError: For a path that is not a directory, an
-            unparsable ``min_size``, a missing resolution, or an argument
-            directory mode cannot honour
-        PartitionError: If any file failed to sub-partition; ``result`` carries
-            the run dict
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.sub_partition_by_quadkey('by_country/', min_size='100MB',
-        ...                              resolution=13, partition_resolution=6,
-        ...                              in_place=True)
+        InvalidParameterError: On a non-directory, bad ``min_size``, no resolution, or bad option
+        PartitionError: If any file failed to sub-partition; ``result`` carries the run dict
     """
     return _sub_partition(
         directory,
@@ -1920,10 +1553,8 @@ def sub_partition_by_s2(
     column_name: str | None = None,
     output_dir: str | Path | None = None,
 ) -> dict:
-    """
-    Split every file in a directory over ``min_size`` into S2 sub-partitions.
-
-    Function form of `gpio partition s2 <dir>/ --min-size ...`.
+    """Split every file in a directory over ``min_size`` into S2 sub-partitions.
+    Mirrors `gpio partition s2 <dir>/ --min-size`. Pass a ``level``, or ``auto=True``.
 
     Args:
         directory: Directory of parquet files, searched recursively
@@ -1932,8 +1563,7 @@ def sub_partition_by_s2(
         auto: Size the level from each file (default: False)
         target_rows: Target rows per partition when ``auto=True`` (default: 100000)
         max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
-        in_place: Delete each original once its sub-partitions hold every row it
-            had (default: False)
+        in_place: Delete each original once its sub-partitions hold every row (default: False)
         preview: List the candidate files and stop, writing and deleting nothing
         hive: Use Hive-style ``s2_cell=value/`` directories (default: False)
         overwrite: Overwrite existing output directories
@@ -1942,25 +1572,16 @@ def sub_partition_by_s2(
         compression: Compression codec (default: ZSTD)
         compression_level: Compression level. None uses the ZSTD default of 15
         verbose: Log each file as it is processed
-        column_name: Rejected unless it is the default ``s2_cell`` (see
-            `sub_partition_by_h3`)
+        column_name: Rejected unless it is the default ``s2_cell``; partition one file to set it
         output_dir: Rejected -- output directories are derived per file
 
     Returns:
-        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and
-        ``preview``
+        dict with ``processed``, ``skipped``, ``errors``, ``candidates`` and ``preview``
 
     Raises:
-        ExtensionUnavailableError: Always, in this release -- see above
-        InvalidParameterError: For a path that is not a directory, an
-            unparsable ``min_size``, a missing level, or an argument directory
-            mode cannot honour
-        PartitionError: If any file failed to sub-partition; ``result`` carries
-            the run dict
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.sub_partition_by_s2('by_country/', min_size='100MB', level=10)
+        ExtensionUnavailableError: If the DuckDB community extension for S2 is unavailable
+        InvalidParameterError: On a non-directory, bad ``min_size``, no level, or a refused option
+        PartitionError: If any file failed to sub-partition; ``result`` carries the run dict
     """
     return _sub_partition(
         directory,
@@ -2002,45 +1623,24 @@ def from_bigquery(
     edges: str | None = None,
     repair_geometry: bool = True,
 ) -> pa.Table:
-    """
-    Read data from a BigQuery table.
-
-    Uses DuckDB's BigQuery extension with the Storage Read API for
-    efficient Arrow-based scanning with filter pushdown.
-
-    Native GEOGRAPHY columns are automatically detected and converted
-    with spherical edges. VARCHAR columns containing WKT or GeoJSON
-    can be parsed by specifying geography_column and geometry_format.
+    """Read a BigQuery table, view or query; native GEOGRAPHY columns get spherical edges.
+    A view runs as a query job billed by bytes scanned, so filter it: a large result can fail.
 
     Args:
-        table_id: Fully qualified BigQuery table ID (project.dataset.table).
-            Omit it when ``sql`` is given.
-        sql: GoogleSQL to run as the source, in place of ``table_id``. For
-            what ``where`` cannot express -- a window function, a join, a
-            GROUP BY. Must be a single SELECT or WITH query. Requires
-            ``project``, and is mutually exclusive with every argument that
-            shapes the query (``where``, ``bbox``,
-            ``bbox_mode``, ``bbox_threshold``, ``limit``, ``columns``,
-            ``exclude_columns``): the statement says all of that itself.
-            Filter inside it -- a query job materializes its whole result
-            first, so an unfiltered statement over a large relation fails
-            with "Response too large to return".
-        project: GCP project ID (overrides project in table_id if set;
-            required with ``sql``)
+        table_id: Fully qualified BigQuery table ID (project.dataset.table). Omit it with ``sql``.
+        sql: One GoogleSQL SELECT/WITH to read instead; excludes column and filter options
+        project: GCP project ID (overrides project in table_id if set; required with ``sql``)
         credentials_file: Path to service account JSON file
-        where: SQL WHERE clause for filtering (BigQuery SQL syntax)
+        where: SQL WHERE clause in BigQuery syntax; on a view, only bare names and '...' strings
         bbox: Bounding box for spatial filter as "minx,miny,maxx,maxy"
         bbox_mode: Filtering mode - "auto" (default), "server", or "local"
         bbox_threshold: Row count threshold for auto mode (default: 500000)
         limit: Maximum rows to extract
         columns: Columns to include (None or [] = all; a blank entry raises)
         exclude_columns: Columns to exclude (a blank entry raises)
-        geography_column: Column containing geometry data. Auto-detected
-            for native GEOGRAPHY columns. Specify to parse VARCHAR columns.
+        geography_column: Geometry column. Native GEOGRAPHY is detected; name a VARCHAR one to parse
         geometry_format: Format of VARCHAR geometry ("wkt" or "geojson")
-        edges: Edge interpretation, one of ``edges.EDGES``: ``"planar"``,
-            ``"spherical"`` or an ellipsoidal algorithm. Native GEOGRAPHY
-            columns default to "spherical", VARCHAR to "planar".
+        edges: One of ``edges.EDGES``. Default "spherical" for GEOGRAPHY, "planar" for VARCHAR.
 
     Returns:
         PyArrow Table with BigQuery data
@@ -2048,48 +1648,14 @@ def from_bigquery(
     Raises:
         FileNotFoundError: If credentials_file doesn't exist
         RuntimeError: If BigQuery query fails
-
-    Note:
-        A view, materialized view or external table is read with a BigQuery
-        query job rather than the Storage Read API, which serves physical
-        tables only. gpio detects this from BigQuery's refusal on the read and
-        retries automatically. The job is billed by bytes scanned, and
-        ``where``, ``bbox`` and ``limit`` are pushed into it rather than
-        applied afterwards, so filter a large view or the job can fail with
-        "Response too large to return". So are the selected columns. On a
-        view ``where`` runs as GoogleSQL, so only bare column names, plain
-        single-quoted strings and no comments are accepted there.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = ops.from_bigquery('myproject.geodata.buildings')
-        >>> table = ops.add_bbox(table)
-        >>> pq.write_table(table, 'output.parquet')
-
-        >>> # Parse VARCHAR column as WKT geometry
-        >>> table = ops.from_bigquery(
-        ...     'myproject.dataset.table',
-        ...     geography_column='geometry',
-        ...     geometry_format='wkt'
-        ... )
-
-        >>> # Run your own GoogleSQL instead of reading a table
-        >>> table = ops.from_bigquery(
-        ...     sql="SELECT name, geog FROM `p.d.t` QUALIFY ROW_NUMBER() "
-        ...         "OVER (PARTITION BY id ORDER BY version DESC) = 1",
-        ...     project='myproject',
-        ... )
     """
     credentials_file = _opt_path_str(credentials_file)
 
     from geoparquet_io.core.column_selection import join_column_list
     from geoparquet_io.core.extract_bigquery import extract_bigquery
 
-    # Convert the list arguments to the comma-separated options the core takes.
-    # join_column_list checks and joins in one call because the gap between the
-    # two steps *is* #992: [""] joins to "", which the core reads as "option not
-    # given" and so widens the request to every column. None or [] is the unset
-    # a list argument has.
+    # Check inside the join: [""] joins to "", which the core reads as "option not given" and
+    # widens the request to every column.
     include_cols = join_column_list(columns, "columns")
     exclude_cols = join_column_list(exclude_columns, "exclude_columns")
 
@@ -2136,10 +1702,8 @@ def from_bigquery(
     return arrow_table
 
 
-#: The pre-#1436 spelling. BigQuery was the one service reader called ``read_*``
-#: while ``from_arcgis``/``from_carto``/``from_wfs`` -- and ``Table.from_bigquery``
-#: itself -- were ``from_*``, so the twin had two names. Kept working, warning
-#: once per process, for one minor release.
+#: The deprecated spelling of ``from_bigquery``: it warns once per process and is kept for one
+#: minor release.
 read_bigquery = _deprecated_alias(from_bigquery, old="ops.read_bigquery", new="ops.from_bigquery")
 
 
@@ -2152,18 +1716,13 @@ def convert_to_geojson(
     id_field: str | None = None,
     repair_geometry: bool = True,
 ) -> str | None:
-    """
-    Convert a GeoParquet table to GeoJSON.
-
-    Writes to file if output_path is provided, otherwise streams to stdout.
+    """Convert a GeoParquet table to GeoJSON, in a file or streamed to stdout.
 
     Args:
         table: Input PyArrow Table with geometry column
         output_path: Output file path, or None to stream to stdout
         rs: Include RFC 8142 record separators (streaming mode only)
-        precision: Coordinate decimal precision (default 7 per RFC 7946).
-            Note: Very low precision values (e.g., 3) may collapse small
-            geometries since coordinates are snapped to a grid.
+        precision: Coordinate decimals (default 7 per RFC 7946); low values can collapse geometries
         write_bbox: Include bbox property for each feature
         id_field: Field to use as feature 'id' member
 
@@ -2212,12 +1771,7 @@ def _file_round_trip(
     func,
     **kwargs,
 ) -> pa.Table:
-    """
-    Execute an input->output file transformation on an in-memory table.
-
-    Writes table to a temp input file, calls func(input_parquet, output_parquet, **kwargs),
-    reads the output back, and cleans up both temp files.
-    """
+    """Run func(input_parquet, output_parquet, **kwargs) on an in-memory table, via temp files."""
     from pathlib import Path
 
     import pyarrow.parquet as pq
@@ -2245,23 +1799,8 @@ def _table_to_temp_parquet_and_convert(
     prefix: str,
     **writer_kwargs,
 ) -> str:
-    """
-    Helper function to convert PyArrow Table to a format via temp parquet file.
-
-    Eliminates repetitive temp file handling across all conversion functions.
-
-    Args:
-        table: Input PyArrow Table
-        output_path: Output file path
-        writer_func: Writer function from format_writers module
-        prefix: Prefix for temp file name
-        **writer_kwargs: Keyword arguments to pass to writer function
-
-    Returns:
-        Output path
-
-    Raises:
-        TypeError: If table is not a PyArrow Table
+    """Write *table* to a temp parquet file, run *writer_func* on it, and return the output path.
+    Raises ``TypeError`` if *table* is not a PyArrow Table.
     """
     output_path = _path_str(output_path)
 
@@ -2306,23 +1845,17 @@ def convert_to_geopackage(
     where: str | None = None,
     use_first_geometry: bool = False,
 ) -> str:
-    """
-    Convert a GeoParquet table to GeoPackage format.
-
-    Writes to file and creates spatial index automatically.
+    """Convert a GeoParquet table to GeoPackage format, with a spatial index.
 
     Args:
         table: Input PyArrow Table with geometry column
         output_path: Output file path (must be local, not cloud URL)
         overwrite: Overwrite existing file (default: False)
         layer_name: Layer name in GeoPackage (default: the output file stem)
-        bbox: Bounding box filter, (xmin, ymin, xmax, ymax) or
-            "xmin,ymin,xmax,ymax"; prunes on the bbox covering column when
-            the table has one
+        bbox: Bounding box filter, (xmin, ymin, xmax, ymax) or "xmin,ymin,xmax,ymax"
         geometry: Geometry filter: GeoJSON or WKT text, or @filepath
         where: DuckDB WHERE clause for filtering rows
-        use_first_geometry: Use the first geometry when ``geometry`` is a
-            FeatureCollection with several
+        use_first_geometry: Use the first geometry when ``geometry`` is a multi-feature collection
 
     Returns:
         Output path
@@ -2351,20 +1884,15 @@ def convert_to_flatgeobuf(
     where: str | None = None,
     use_first_geometry: bool = False,
 ) -> str:
-    """
-    Convert a GeoParquet table to FlatGeobuf format.
-
-    Writes to file and creates spatial index automatically.
+    """Convert a GeoParquet table to FlatGeobuf format, with a spatial index.
 
     Args:
         table: Input PyArrow Table with geometry column
         output_path: Output file path (must be local, not cloud URL)
-        bbox: Bounding box filter, (xmin, ymin, xmax, ymax) or
-            "xmin,ymin,xmax,ymax"
+        bbox: Bounding box filter, (xmin, ymin, xmax, ymax) or "xmin,ymin,xmax,ymax"
         geometry: Geometry filter: GeoJSON or WKT text, or @filepath
         where: DuckDB WHERE clause for filtering rows
-        use_first_geometry: Use the first geometry when ``geometry`` is a
-            FeatureCollection with several
+        use_first_geometry: Use the first geometry when ``geometry`` is a multi-feature collection
 
     Returns:
         Output path
@@ -2393,10 +1921,7 @@ def convert_to_csv(
     where: str | None = None,
     use_first_geometry: bool = False,
 ) -> str:
-    """
-    Convert a GeoParquet table to CSV format.
-
-    Converts geometry to WKT text representation.
+    """Convert a GeoParquet table to CSV format, with geometry as WKT text.
     Complex types (STRUCT, LIST, MAP) are JSON-encoded.
 
     Args:
@@ -2404,12 +1929,10 @@ def convert_to_csv(
         output_path: Output file path (must be local, not cloud URL)
         include_wkt: Include WKT geometry column (default: True)
         include_bbox: Include bbox column if present (default: True)
-        bbox: Bounding box filter, (xmin, ymin, xmax, ymax) or
-            "xmin,ymin,xmax,ymax"
+        bbox: Bounding box filter, (xmin, ymin, xmax, ymax) or "xmin,ymin,xmax,ymax"
         geometry: Geometry filter: GeoJSON or WKT text, or @filepath
         where: DuckDB WHERE clause for filtering rows
-        use_first_geometry: Use the first geometry when ``geometry`` is a
-            FeatureCollection with several
+        use_first_geometry: Use the first geometry when ``geometry`` is a multi-feature collection
 
     Returns:
         Output path
@@ -2436,14 +1959,8 @@ def convert_to_shapefile(
     overwrite: bool = False,
     encoding: str = "UTF-8",
 ) -> str:
-    """
-    Convert a GeoParquet table to Shapefile format.
-
-    Note: Shapefiles have significant limitations:
-    - Column names truncated to 10 characters
-    - File size limit of 2GB
-    - Limited data type support
-    - Creates multiple files (.shp, .shx, .dbf, .prj)
+    """Convert a GeoParquet table to Shapefile format, as .shp, .shx, .dbf and .prj files.
+    Shapefiles cut column names to 10 characters, stop at 2GB and support few data types.
 
     Args:
         table: Input PyArrow Table with geometry column
@@ -2479,18 +1996,11 @@ def from_arcgis(
     max_allowable_offset: float | None = None,
     repair_geometry: bool = True,
     timeout: float = DEFAULT_TIMEOUT,
-    # Convention: `ops` signatures are positional-or-keyword, so a new parameter
-    # is appended last (as max_allowable_offset was in d9c9282) rather than
-    # grouped with its core neighbour; inserting mid-signature would silently
-    # re-map existing positional calls. `Table.extract_arcgis` is keyword-only
-    # and groups by meaning instead.
+    # `ops` signatures are positional-or-keyword, so append new parameters last: one inserted
+    # mid-signature silently re-maps positional calls.
     batch_size: int | None = None,
 ) -> pa.Table:
-    """
-    Fetch ArcGIS Feature Service as a PyArrow Table.
-
-    Lower-level function for users who want direct Arrow table access.
-    Supports server-side filtering for efficient data transfer.
+    """Fetch ArcGIS Feature Service as a PyArrow Table, with server-side filtering.
 
     Args:
         service_url: ArcGIS Feature Service URL with layer ID
@@ -2501,31 +2011,13 @@ def from_arcgis(
         exclude_cols: Comma-separated column names to exclude (client-side)
         limit: Maximum number of features to return
         max_workers: Number of concurrent requests (1 = sequential, 2-3 recommended)
-        output_crs: Preserve native CRS. 'native' uses the layer's advertised SR,
-            or pass an EPSG code (e.g. EPSG:25830). Default None reprojects to WGS84.
-        max_allowable_offset: Server-side geometry generalization tolerance, in
-            output-CRS units (degrees on the default WGS84 path).
-        timeout: Per-request HTTP timeout in seconds (default 60). Increase for
-            layers with very large/complex geometries that are slow to serialize.
-        batch_size: Features requested per page. Default None pages at the
-            server's advertised maxRecordCount, capped at 2000. Lower it for
-            layers the server cannot serialize a full page of (JSON error 500,
-            or a request timeout). Must be a positive integer.
+        output_crs: 'native' for the layer's own CRS, or an EPSG code. None (default) gives WGS84.
+        max_allowable_offset: Server-side geometry generalization tolerance, in output-CRS units
+        timeout: Per-request HTTP timeout in seconds (default 60). Raise it for large geometries.
+        batch_size: Features per page. None uses the server's maximum, up to 2000; lower on errors.
 
     Returns:
         PyArrow Table with WKB geometry column
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = ops.from_arcgis('https://services.arcgis.com/.../FeatureServer/0')
-        >>> table = ops.add_bbox(table)
-        >>> table = ops.sort_hilbert(table)
-        >>>
-        >>> # With server-side filtering
-        >>> table = ops.from_arcgis(url, bbox=(-122.5, 37.5, -122.0, 38.0), limit=1000)
-        >>>
-        >>> # With parallel fetching for large datasets
-        >>> table = ops.from_arcgis(url, limit=100000, max_workers=3)
     """
     from geoparquet_io.core.arcgis import ArcGISAuth, arcgis_to_table
 
@@ -2561,49 +2053,23 @@ def from_wfs(
     auto_tile: bool = True,
     repair_geometry: bool = True,
 ) -> pa.Table:
-    """
-    Fetch WFS layer as PyArrow Table.
-
-    Uses DuckDB's native HTTP streaming for fast extraction. For very large
-    datasets (1M+ features), use max_workers > 1 to enable parallel pagination.
+    """Fetch WFS layer as PyArrow Table.
+    For very large datasets (1M+ features), use max_workers > 1 for parallel pagination.
 
     Args:
         service_url: WFS service URL
         typename: Feature type name (e.g., 'cities' or 'ns:cities')
-        version: WFS version ('auto', '2.0.0', '1.1.0', '1.0.0'). Default 'auto'
-            tries 2.0.0, then 1.1.0, then 1.0.0.
-        bbox: Optional bounding box filter (xmin, ymin, xmax, ymax), x,y, in the
-            CRS requested from the layer (output_crs, else EPSG:4326, else the
-            layer's default CRS). It is not reprojected. When it looks like
-            lon/lat on a projected layer, or matches nothing, a warning prints
-            the box reprojected into the layer CRS as a hint.
+        version: WFS version ('2.0.0', '1.1.0', '1.0.0'). Default 'auto' tries them in that order.
+        bbox: Filter (xmin, ymin, xmax, ymax), x,y, in the requested CRS. It is not reprojected.
         limit: Maximum features to fetch
         max_workers: Parallel requests for large datasets (default: 1)
         page_size: Features per page when using parallel mode (default: 100000)
-        axis_order: Bbox axis order ('auto', 'xy', 'latlon'). Pass the bbox
-            x,y. 'auto' sends it in the form every server reads alike, CRS84
-            for lon/lat and lat,lon with the EPSG URN for other lat,lon CRSs
-            (EPSG:4258). 'xy' always sends x,y with the short EPSG:<code>
-            label (CRS84 for lon/lat). 'latlon' also sends a lon/lat bbox
-            lat,lon, for servers such as ArcGIS WFS that read every 4326 bbox
-            that way. Ignored on WFS 1.0.0, which reads x,y.
-        strict_crs: If True, fail when the server returns a different CRS than
-            requested. If False (default), warn and use the server's actual CRS.
-            The CRS the server declares in its GeoJSON response is authoritative;
-            gpio never guesses from coordinates when the server states it (#499).
-        auto_tile: Automatically subdivide into spatial tiles when the server
-            caps responses (maxFeatures or startIndex limits). Matches the CLI
-            default; setting it False accepts silently truncated results
-            (default: True)
+        axis_order: How the x,y bbox is sent: 'auto', 'xy', or 'latlon' (e.g. for ArcGIS WFS)
+        strict_crs: Fail when the server returns another CRS. False (default) warns and uses it.
+        auto_tile: Tile when the server caps responses (default: True). False can truncate silently.
 
     Returns:
         PyArrow Table with geometry column
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = ops.from_wfs('https://geo.example.com/wfs', 'cities', limit=100)
-        >>> # Accept whatever a capped server returns, without tiling:
-        >>> table = ops.from_wfs('https://geo.example.com/wfs', 'parcels', auto_tile=False)
     """
     from geoparquet_io.core.wfs import wfs_to_table
 
@@ -2641,10 +2107,7 @@ def from_wfs_layers(
     overwrite: bool = False,
     repair_geometry: bool = True,
 ) -> dict[str, str]:
-    """
-    Extract multiple WFS layers in parallel to a directory.
-
-    Each layer is saved as a separate GeoParquet file named after the typename.
+    """Extract multiple WFS layers in parallel, one GeoParquet file per typename in a directory.
 
     Args:
         service_url: WFS service URL
@@ -2658,10 +2121,7 @@ def from_wfs_layers(
         parallel_layers: Number of layers to extract concurrently (default: 1)
         axis_order: Bbox axis order ('auto', 'xy', 'latlon'), as in from_wfs
         strict_crs: If True, fail when the server returns a different CRS than requested
-        auto_tile: Automatically subdivide into spatial tiles when the server
-            caps responses (maxFeatures or startIndex limits). Matches the CLI
-            default; setting it False accepts silently truncated results
-            (default: True)
+        auto_tile: Tile when the server caps responses (default: True). False can truncate silently.
         skip_hilbert: Skip Hilbert curve sorting (default: False)
         skip_bbox: Skip adding bbox column (default: False)
         compression: Compression algorithm (default: 'ZSTD')
@@ -2669,17 +2129,6 @@ def from_wfs_layers(
 
     Returns:
         Dict mapping typename to output file path (only successful extractions)
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> results = ops.from_wfs_layers(
-        ...     'https://geo.example.com/wfs',
-        ...     ['roads', 'buildings', 'parcels'],
-        ...     './output/',
-        ...     parallel_layers=3,
-        ...     max_workers=2
-        ... )
-        >>> print(results)  # {'roads': './output/roads.parquet', ...}
     """
     from geoparquet_io.core.wfs import convert_wfs_layers_to_directory
 
@@ -2719,57 +2168,24 @@ def from_carto(
     repair_geometry: bool = True,
     geometry: bool | None = None,
 ) -> pa.Table:
-    """
-    Fetch Carto SQL API table as PyArrow Table.
-
-    Geometry tables are parsed via DuckDB's ST_Read (GeoJSON) and carry
-    GeoParquet metadata. Geometry-less (tabular) tables are fetched as CSV and
-    returned as a plain table with no ``geo`` metadata. Filters are pushed to
-    the server for optimal performance.
+    """Fetch Carto SQL API table as PyArrow Table, with filters pushed to the server.
+    The geometry column 'the_geom' is renamed to 'geometry'.
 
     Args:
-        url: Carto SQL API URL (e.g., 'https://phl.carto.com/api/v2/sql')
-            or base domain (e.g., 'https://phl.carto.com')
+        url: Carto SQL API URL, or base domain (e.g., 'https://phl.carto.com')
         table_name: Name of the table to query
         where: SQL WHERE clause for filtering
-        bbox: Optional bounding box filter (xmin, ymin, xmax, ymax) in WGS84.
-            Ignored for geometry-less tables.
+        bbox: Filter (xmin, ymin, xmax, ymax) in WGS84. Ignored for geometry-less tables.
         limit: Maximum rows to fetch
         include_cols: Comma-separated columns to include
         exclude_cols: Comma-separated columns to exclude
         api_key: API key for authenticated requests (or set CARTO_API_KEY env var)
         timeout: Request timeout in seconds (default: ``carto.CARTO_REQUEST_TIMEOUT``)
-        repair_geometry: Repair invalid geometry with ST_MakeValid (geometry
-            tables only; default: True)
-        geometry: Extraction mode. ``None`` (default) auto-detects from the
-            table schema; ``True`` forces geometry extraction; ``False`` forces
-            plain/tabular extraction (no ``geo`` metadata).
+        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True)
+        geometry: None (default) auto-detects; True forces geometry; False forces tabular
 
     Returns:
-        PyArrow Table. For geometry tables, a 'geometry' column with GeoParquet
-        metadata; for tabular tables, a plain table with no ``geo`` metadata.
-
-    Note:
-        The Carto geometry column 'the_geom' is renamed to 'geometry'
-        for consistency with other geoparquet-io extractors.
-
-        For authenticated endpoints, either pass api_key or set the
-        CARTO_API_KEY environment variable.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> table = ops.from_carto(
-        ...     'https://phl.carto.com/api/v2/sql',
-        ...     'opa_properties_public',
-        ...     limit=100
-        ... )
-        >>> # With filters:
-        >>> table = ops.from_carto(
-        ...     'https://phl.carto.com/api/v2/sql',
-        ...     'opa_properties_public',
-        ...     where="category_code_description = 'SINGLE FAMILY'",
-        ...     bbox=(-75.2, 39.9, -75.1, 40.0)
-        ... )
+        PyArrow Table, with GeoParquet metadata only for a geometry table
     """
     from geoparquet_io.core.carto import carto_to_table
 
@@ -2789,22 +2205,14 @@ def from_carto(
 
 
 def get_row_group_geo_stats(parquet_file: str | Path) -> list[dict]:
-    """
-    Get per-row-group geo_bbox statistics from a GeoParquet file.
-
-    Returns a list of dicts with row_group_id, num_rows, xmin, ymin,
-    xmax, ymax for each row group. Useful for verifying spatial locality
-    after Hilbert sorting.
-
-    Tries native Parquet geo stats first (GeoParquet 2.0 / parquet-geo-only),
-    then falls back to bbox column statistics if no native stats are available.
+    """Get per-row-group geo_bbox statistics from a GeoParquet file.
+    Reads native Parquet geo stats, or bbox column statistics when there are none.
 
     Args:
         parquet_file: Path to the parquet file
 
     Returns:
-        List of dicts with per-row-group bbox statistics.
-        Empty list if no geo stats are available.
+        Dicts with row_group_id, num_rows, xmin, ymin, xmax, ymax; empty if there are no geo stats
     """
     parquet_file = _path_str(parquet_file)
 
@@ -2835,45 +2243,18 @@ def preview_bbox_filter(
     bbox: Sequence[float],
     geometry_column: str | None = None,
 ) -> BboxFilterPreview:
-    """
-    Preview the row groups a bbox-filtered read would touch, before reading.
-
-    Answers from the Parquet footer alone: which row groups can match the
-    query bbox, and how many rows and compressed bytes those groups hold --
-    a real denominator for a progress bar, or a size warning before a large
-    download. The estimate comes from per-row-group spatial statistics
-    (native Parquet geo statistics, or a bbox covering column's chunk
-    statistics); a file with neither gets an explicit "no estimate", never
-    a guess.
+    """Preview the row groups a bbox-filtered read would touch, from the Parquet footer alone.
 
     Args:
         parquet_file: Path or URL of the (Geo)Parquet file
         bbox: Query bounds as (xmin, ymin, xmax, ymax) in the file's CRS
-        geometry_column: Geometry column whose native statistics to read
-            (auto-detected if None)
+        geometry_column: Geometry column whose native statistics to read (auto-detected if None)
 
     Returns:
-        A ``BboxFilterPreview`` (from ``geoparquet_io.core.preview``) with
-        ``has_estimate``, ``reason``, ``stats_source``, ``row_groups``
-        (row_group_id, num_rows, compressed_bytes each), ``est_rows``,
-        ``est_bytes`` and the file's ``total_row_groups`` / ``total_rows`` /
-        ``total_bytes``. Check ``has_estimate`` before using the estimates.
+        A ``BboxFilterPreview``; check ``has_estimate`` before using ``est_rows`` or ``est_bytes``
 
     Raises:
-        InvalidParameterError: If ``bbox`` is not four finite numbers with
-            xmin <= xmax and ymin <= ymax, or if ``geometry_column`` names
-            a column the file does not have.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> preview = ops.preview_bbox_filter(
-        ...     'https://example.com/places.parquet',
-        ...     bbox=(-122.5, 37.7, -122.3, 37.9),
-        ... )
-        >>> if preview.has_estimate:
-        ...     print(f"~{preview.est_rows} rows, ~{preview.est_bytes} bytes")
-        ... else:
-        ...     print(f"no estimate: {preview.reason}")
+        InvalidParameterError: If ``bbox`` is not four ordered, finite numbers; on an unknown column
     """
     parquet_file = _path_str(parquet_file)
 
@@ -2883,28 +2264,14 @@ def preview_bbox_filter(
 
 
 def compression_stats(path: str | Path) -> list[dict]:
-    """
-    Get per-column compression ratios for a Parquet file.
-
-    Queries Parquet metadata to compute compressed and uncompressed sizes
-    per column, along with the compression ratio.
+    """Get per-column compression ratios for a Parquet file.
+    Each dict has column_name, compression, compressed_bytes, uncompressed_bytes and ratio.
 
     Args:
         path: Path or URL to the Parquet file
 
     Returns:
-        List of dicts ordered by compressed_bytes descending, each with:
-        - column_name: Column path in schema
-        - compression: Compression codec name
-        - compressed_bytes: Total compressed size in bytes
-        - uncompressed_bytes: Total uncompressed size in bytes
-        - ratio: Compression ratio (uncompressed / compressed)
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> stats = ops.compression_stats('data.parquet')
-        >>> for col in stats:
-        ...     print(f"{col['column_name']}: {col['ratio']}x")
+        List of dicts ordered by compressed_bytes descending; ratio is uncompressed / compressed
     """
     from geoparquet_io.core.duckdb_metadata import get_compression_stats
 
@@ -2915,31 +2282,15 @@ def explain_analyze(
     file_path: str | Path,
     query: str | None = None,
 ) -> dict:
-    """
-    Run EXPLAIN ANALYZE on a DuckDB query against a Parquet file.
-
-    Shows per-operator timing, cardinality, filter pushdown detection,
-    and row group pruning analysis.
+    """Run EXPLAIN ANALYZE on a DuckDB query against a Parquet file.
+    Shows per-operator timing, cardinality, filter pushdown and row group pruning.
 
     Args:
         file_path: Path to the input Parquet file.
-        query: Optional SQL query. ``{file}`` is replaced by the file path as a
-               quoted, escaped SQL string literal (``'{file}'`` means the
-               same). Defaults to SELECT * FROM read_parquet({file}).
+        query: SQL where ``{file}`` is the quoted path. Default: SELECT * FROM read_parquet({file}).
 
     Returns:
         Dictionary with operators, timing, and analysis results.
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> result = ops.explain_analyze('input.parquet')
-        >>> for op in result['operators']:
-        ...     print(f"{op['name']}: {op['timing']:.6f}s")
-        >>> # With a custom query:
-        >>> result = ops.explain_analyze(
-        ...     'input.parquet',
-        ...     query="SELECT * FROM read_parquet({file}) WHERE id > 10"
-        ... )
     """
     file_path = _path_str(file_path)
 
@@ -2979,11 +2330,8 @@ def create_pmtiles(
     temporary_directory: str | Path | None = None,
     chunks: str | None = None,
 ) -> None:
-    """
-    Create PMTiles using bundled tylertoo (default) or optional tippecanoe.
-
-    tylertoo reads GeoParquet directly, after gpio preprocessing when needed.
-    Select backend="tippecanoe" for the historical streaming pipeline (requires PATH).
+    """Create PMTiles using bundled tylertoo (default) or optional tippecanoe.
+    ``backend="tippecanoe"`` needs tippecanoe in PATH.
 
     Args:
         input_path: Path to input GeoParquet file
@@ -2993,8 +2341,7 @@ def create_pmtiles(
         layer: Layer name in PMTiles (defaults to output filename)
         min_zoom: Minimum zoom level (optional)
         max_zoom: Maximum zoom (tylertoo: 14; tippecanoe: auto-detected when omitted)
-        bbox: Bounding box filter as "minx,miny,maxx,maxy", in the file's own CRS
-            (lon/lat when src_crs is given)
+        bbox: Bounding box filter as "minx,miny,maxx,maxy" in the file's CRS, or lon/lat with src_crs
         where: SQL WHERE clause for filtering; sees geometry in the same CRS as bbox
         include_cols: Comma-separated list of columns to include
         precision: Tippecanoe-only coordinate precision (None resolves to 6).
@@ -3004,41 +2351,19 @@ def create_pmtiles(
         attribution: Attribution HTML for the tiles
         layer_by_column: Split tiles into layers grouped by the values of this column
         simplify_only_low_zooms: Tippecanoe only (None resolves to True).
-        no_simplification_of_shared_nodes: Preserve shared polygon borders.
-            None uses tylertoo False or tippecanoe True.
-        no_tile_size_limit: True disables both tylertoo caps or tippecanoe's cap.
-            None keeps tylertoo caps and removes tippecanoe's cap; False keeps caps.
-        drop_densest_as_needed: Tippecanoe only (None resolves to True).
-            Only takes effect when there is a tile size limit to drop against.
-        maximum_tile_bytes: Explicit compressed per-tile byte cap.
-            Takes precedence over no_tile_size_limit. tylertoo's 2 MiB raw cap still
-            applies unless no_tile_size_limit is True.
+        no_simplification_of_shared_nodes: Preserve shared borders. None: only tippecanoe does.
+        no_tile_size_limit: True removes every cap, False keeps them. None: only tylertoo caps.
+        drop_densest_as_needed: Tippecanoe only (None resolves to True). Needs a size limit.
+        maximum_tile_bytes: Compressed cap per tile; beats no_tile_size_limit. tylertoo also caps raw size.
         force: Pass --force to overwrite the output file if it already exists.
-        chunks: Tippecanoe-only. Split the input into an ``NxM`` grid of chunks, tile each and
-            tile-join them, bounding tippecanoe's scratch by the chunk (#1116).
-            Needs ``max_zoom``; cannot be combined with ``bbox``.
-        temporary_directory: Existing directory for this run's scratch
-            (the tiler's spill and the gpio children's temp files);
-            defaults to the OS temp directory.
+        chunks: Tippecanoe only. Tile an ``NxM`` grid and join it. Needs ``max_zoom``, no ``bbox``.
+        temporary_directory: Existing directory for scratch files (default: the OS temp directory)
 
     Raises:
         TippecanoeNotFoundError: If backend is tippecanoe and it is not in PATH
         ValueError: If paths contain shell metacharacters
-        GeoParquetError: If the run would overwrite a file it reads, or coordinates without a
-            declared CRS lie outside lon/lat
+        GeoParquetError: If the output is also an input, or undeclared coordinates are not lon/lat
         RuntimeError: If any subprocess fails or writes no archive
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.create_pmtiles('buildings.parquet', 'buildings.pmtiles')
-        >>> # With options:
-        >>> ops.create_pmtiles(
-        ...     'data.parquet',
-        ...     'tiles.pmtiles',
-        ...     layer='buildings',
-        ...     max_zoom=14,
-        ...     bbox='-122.5,37.5,-122.0,38.0'
-        ... )
     """
     input_path = _path_str(input_path)
     output_path = _path_str(output_path)
@@ -3098,62 +2423,31 @@ def create_pmtiles_pyramid(
     temporary_directory: str | Path | None = None,
     memory_limit: str | None = None,
 ) -> None:
-    """
-    Create a banded multi-level PMTiles pyramid from an aggregate file.
-
-    Detects the aggregate's scheme (a5/h3/admin) and base level, assigns each
-    level a zoom band that fits the tile budget, runs tippecanoe once per band,
-    and merges everything into one archive with tile-join. Existing overview
-    siblings (from `gpio process overview` / `ops.create_overviews`) are
-    reused; missing levels are built automatically. Bands are recorded in the
-    PMTiles metadata under ``gpio:pyramid``.
-
-    Requires tippecanoe and tile-join (ships with tippecanoe) in PATH.
+    """Create a banded multi-level PMTiles pyramid from an aggregate file.
+    Existing overview siblings are reused and missing levels built. Needs tippecanoe and tile-join.
 
     Args:
         input_path: Path to a `gpio process aggregate` output (GeoParquet)
         output_path: Path for the output PMTiles archive
-        levels: Explicit overview levels (comma string or list; admin:
-            "country"). Default: auto-select against max_tile_kb
-        bands: Explicit zoom bands as level:minzoom pairs, e.g. "5:0,8:6,10:9".
-            Skips the worst-tile probe, so max_tile_kb no longer applies and
-            levels/bytes_per_cell are rejected alongside it. Use when two
-            pyramids must hand over at the same zooms, so cells keep their
-            size as a viewer switches between them
-        max_tile_kb: Tile-size budget in KB for band selection (default: 500)
+        levels: Overview levels (comma string or list; admin: "country"). Default: fit max_tile_kb
+        bands: Zoom bands as level:minzoom, e.g. "5:0,8:6"; excludes levels and bytes_per_cell
+        max_tile_kb: Tile-size budget in KB for band selection (default: 500); unused with bands
         bytes_per_cell: Override the estimated compressed bytes per cell
         layer_mode: "single", "grouped" (default), or "per-level"
         include_features: Append the original features as the final zoom band
         features_source: GeoParquet source for the features band
-        features_min_zoom: First zoom of the features band (default: base
-            band max zoom + 1)
+        features_min_zoom: First zoom of the features band (default: base band max zoom + 1)
         max_zoom: Max zoom of the base aggregate band
         attribution: Attribution HTML for the tiles
         force: Overwrite the output archive if it exists
         verbose: Enable verbose output
-        temporary_directory: Existing directory for this run's scratch and
-            the intermediate band archives; defaults to the OS temp directory
-        memory_limit: DuckDB memory limit for band planning and the overview
-            rollups (e.g. "2GB"); default: half the memory ceiling (#1191)
+        temporary_directory: Existing directory for scratch files (default: the OS temp directory)
+        memory_limit: DuckDB memory limit, e.g. "2GB" (default: half the memory ceiling)
 
     Raises:
         TippecanoeNotFoundError: If tippecanoe is not in PATH
         TileJoinNotFoundError: If tile-join is not in PATH
         RuntimeError: If a tippecanoe or tile-join run fails
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.create_pmtiles_pyramid('cells.parquet', 'cells.pmtiles')
-        >>> ops.create_pmtiles_pyramid(
-        ...     'cells.parquet',
-        ...     'pyramid.pmtiles',
-        ...     include_features=True,
-        ...     features_source='buildings.parquet',
-        ...     max_zoom=8,
-        ... )
-        >>> ops.create_pmtiles_pyramid(
-        ...     'alltime.parquet', 'alltime.pmtiles', bands='5:0,8:6,10:9'
-        ... )
     """
     input_path = _path_str(input_path)
     output_path = _path_str(output_path)
@@ -3196,26 +2490,19 @@ def simplify(
     simplify_crs: str | None = None,
     verbose: bool = False,
 ) -> pa.Table:
-    """
-    Simplify a table's geometries with coarsen (GEOS-identical Rust).
-
+    """Simplify a table's geometries with coarsen (GEOS-identical Rust).
     Requires the ``simplify`` extra (``pip install 'geoparquet-io[simplify]'``).
 
     Args:
         table: Input PyArrow Table with a WKB geometry column
         tolerance: Simplification tolerance, in the geometry's CRS units
-        coverage: Treat the input as a polygonal coverage: shared edges stay
-            shared and no gaps or overlaps are introduced
+        coverage: Treat the input as a polygonal coverage: shared edges stay shared, with no gaps
         preserve_topology: Keep geometries valid while simplifying (plain mode)
-        simplify_boundary: Also simplify the coverage's outer boundary
-            (coverage mode)
+        simplify_boundary: Also simplify the coverage's outer boundary (coverage mode)
         threads: Worker threads for coarsen (default: let the library decide)
         geometry_column: Geometry column (defaults to the carried primary)
-        drop_empty: Drop rows whose geometry is empty after simplification
-            (default: keep and warn)
-        simplify_crs: Project to this CRS for the simplification (tolerance
-            in its units), then back; 'auto-utm' picks the UTM zone from
-            the data
+        drop_empty: Drop rows whose geometry is empty after simplification (default: keep and warn)
+        simplify_crs: CRS to simplify in (tolerance in its units), then back; 'auto-utm' picks one
         verbose: Whether to print verbose output
 
     Returns:
@@ -3247,11 +2534,8 @@ def polygonize(
     verbose: bool = False,
     repair_geometry: bool = True,
 ) -> pa.Table:
-    """
-    Polygonize a categorical raster band into a GeoParquet-ready table.
-
-    Requires the ``raster`` extra (``pip install 'geoparquet-io[raster]'``;
-    contourrs needs Python >= 3.12).
+    """Polygonize a categorical raster band into a GeoParquet-ready table.
+    Requires the ``raster`` extra; its contourrs dependency needs Python >= 3.12.
 
     Args:
         input_raster: Path to the raster (anything rasterio can open)
@@ -3261,15 +2545,7 @@ def polygonize(
         nodata: Nodata value to exclude (default: the raster's own tag)
         use_mask: Honor the raster's mask/nodata (default: True)
         verbose: Whether to print verbose output
-        repair_geometry: Repair the self-touching rings contourrs emits where a
-            region pinches to one pixel corner -- not OGC-valid, where
-            rasterio's and GDAL's equivalent output is (default: True, as in
-            every command that offers ``--repair-geometry``). Appended last:
-            ops signatures are positional-or-keyword, so inserting it
-            mid-signature would silently re-map existing positional calls.
-            The count is reported either way; the repair itself can cost
-            several times the polygonization, because the self-touching
-            polygons are the large sprawling regions.
+        repair_geometry: Repair contourrs' self-touching rings (default: True; can be slow)
 
     Returns:
         PyArrow Table with one feature per contiguous class region
@@ -3302,17 +2578,13 @@ def contour(
     max_column: str = "max",
     verbose: bool = False,
 ) -> pa.Table:
-    """
-    Extract filled contour bands from an elevation raster band.
-
-    Requires the ``raster`` extra (``pip install 'geoparquet-io[raster]'``;
-    contourrs needs Python >= 3.12).
+    """Extract filled contour bands from an elevation raster band.
+    Requires the ``raster`` extra; its contourrs dependency needs Python >= 3.12.
 
     Args:
         input_raster: Path to the raster (anything rasterio can open)
         levels: Explicit break values (e.g. [0, 100, 250]); or use interval
-        interval: Generate breaks every N units from ``base``, spanning the
-            band's range (mutually exclusive with levels)
+        interval: Breaks every N units from ``base`` across the band's range; excludes levels
         base: Offset for interval breaks (default: 0.0)
         band: Raster band to contour (default: 1)
         nodata: Nodata value to exclude (default: the raster's own tag)
@@ -3354,82 +2626,23 @@ def convert_to_iceberg(
     row_group_size_mb: float | None = None,
     target_file_size_mb: float | None = None,
 ) -> None:
-    """
-    Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table.
-
-    Function form of `gpio convert iceberg`. Unlike most of this module, it
-    takes a path rather than a `pyarrow.Table`: Iceberg output is a table
-    *directory* (`data/` + `metadata/`), not a single table a caller could
-    hold in memory, the same reason `sub_partition_by_*` takes a directory
-    instead of a table.
-
-    Requires DuckDB >= 2.0. DuckDB 1.5.x silently drops the Iceberg
-    format-version-3 COPY option and writes a corrupt, spec-invalid table
-    instead of refusing, so this refuses outright on an older DuckDB rather
-    than risk that write.
-
-    There is no append and no in-place update: every call writes one
-    complete table with one snapshot into a fresh `output_dir`.
+    """Convert a GeoParquet file to a catalog-free Apache Iceberg v3 table, one snapshot per call.
+    Needs DuckDB >= 2.0, since 1.5.x writes a corrupt table; an error in the COPY itself propagates.
 
     Args:
-        input_path: A single GeoParquet file, or a quoted glob matching
-            several that share a schema (``'dir/*.parquet'``); a bare
-            directory path is not read. Must have a resolvable geometry
-            column
-        output_dir: The table's root directory, local only; created fresh.
-            Must not already exist unless ``overwrite=True``
-        overwrite: Replace an existing ``output_dir`` (default: False). A
-            non-empty directory that is not an Iceberg table is refused
-            even so
-        verbose: Log the write's memory-limit decisions, as the CLI's
-            ``--verbose`` does (default: False)
-        location: If given, rewrite every absolute path the write baked
-            into ``output_dir`` (metadata.json, the manifest-list and
-            manifest Avro) to point at this URL/path instead -- run once,
-            right after the local write, before uploading ``output_dir`` to
-            its real home. Needs the ``iceberg`` extra (fastavro), checked
-            before anything is written or replaced
-        compression: Parquet codec for the data files (ZSTD, GZIP, BROTLI,
-            LZ4, SNAPPY, UNCOMPRESSED). None writes gpio's default, ZSTD --
-            not DuckDB's Iceberg default of SNAPPY
-        compression_level: Codec level; None takes this path's own default,
-            `compression.ICEBERG_ZSTD_LEVEL` for ZSTD (9, not the global 15:
-            this command's wall clock is entirely its write)
-        row_group_size_mb: APPROXIMATE target row-group size in MB inside
-            each data file, measured by DuckDB against the rows it holds
-            rather than the bytes it writes -- the groups on disk land well
-            under it, and a row is never split, so very large rows overshoot.
-            None leaves DuckDB's own default, which on a single-file table is
-            one row group holding every row. There is no row-count form: the
-            Iceberg property takes bytes only
-        target_file_size_mb: APPROXIMATE target size per data file in MB,
-            which is what splits the table into several; approximate for the
-            same reason as `row_group_size_mb`. None writes one data file, so
-            the manifest holds one bounds entry for the whole table and a
-            spatial sort of the input buys no file-level pruning
+        input_path: One GeoParquet file, or a quoted glob of files with one schema; not a directory
+        output_dir: The table's local root directory; must not exist unless ``overwrite=True``
+        overwrite: Replace an existing Iceberg table (default: False); other directories are refused
+        verbose: Log the write's memory-limit decisions (default: False)
+        location: URL or path to put in the metadata before you upload; needs the ``iceberg`` extra
+        compression: ZSTD, GZIP, BROTLI, LZ4, SNAPPY or UNCOMPRESSED. None writes ZSTD
+        compression_level: Codec level; None takes this path's own default, 9 for ZSTD
+        row_group_size_mb: APPROXIMATE row-group MB, as rows in memory. None: DuckDB's own default
+        target_file_size_mb: APPROXIMATE MB per data file. None writes one file, so no file pruning
 
     Raises:
-        GeoParquetError: ``output_dir`` is a remote URL, ``input_path`` is
-            ``-`` or a directory/partition, ``location`` is not an absolute
-            URL or path, DuckDB is older than 2.0, ``output_dir`` already
-            exists and ``overwrite`` is not set, ``output_dir`` holds
-            something that is not an Iceberg table, ``input_path`` has no
-            resolvable geometry column, ``input_path`` declares non-planar
-            (geodesic/spherical) edges, or its geometry CRS is in a form
-            DuckDB's Iceberg writer cannot carry (``srid:<n>`` /
-            ``projjson:<key>``), which would declare OGC:CRS84 over other
-            coordinates. A failure from the underlying COPY is not
-            translated: DuckDB's own exception propagates
-        OptionalDependencyError: ``location`` was given and fastavro is not
-            installed
-
-    Example:
-        >>> from geoparquet_io.api import ops
-        >>> ops.convert_to_iceberg('data.parquet', 'table_dir/')
-        >>> ops.convert_to_iceberg(
-        ...     'data.parquet', 'table_dir/',
-        ...     location='https://data.source.coop/acct/repo/table',
-        ... )
+        GeoParquetError: On a refused input, output, location, DuckDB version, edges or CRS
+        OptionalDependencyError: ``location`` was given and fastavro is not installed
     """
     write_iceberg_table(
         _path_str(input_path),

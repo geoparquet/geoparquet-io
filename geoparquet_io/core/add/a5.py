@@ -81,20 +81,7 @@ def add_a5_table(
     resolution: int = SPEC.default_resolution,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add an A5 cell ID column to an Arrow Table.
-
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        a5_column_name: Name for the A5 column (default: 'a5_cell')
-        resolution: A5 resolution level (0-30). Default: 15
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        New table with A5 column added
-    """
+    """Add an A5 cell ID column (resolution 0-30) to an Arrow Table."""
     return add_index_table(SPEC, table, a5_column_name, resolution, geometry_column)
 
 
@@ -114,34 +101,8 @@ def add_a5_column(
     overwrite: bool = False,
     memory_limit: str | None = None,
 ) -> None:
-    """
-    Add an A5 cell ID column to a GeoParquet file.
-
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Computes A5 cell IDs based on geometry centroids using the A5
-    discrete global grid system. The cell ID is stored as a UBIGINT
-    (unsigned 64-bit integer) for efficient storage and indexing.
-
-    Args:
-        input_parquet: Path to the input parquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        a5_column_name: Name for the A5 column (default: 'a5_cell')
-        a5_resolution: A5 resolution level (0-30)
-                      Res 10: ~40.7 km², Res 15: ~39.4 m², Res 20: ~38.5 mm²,
-                      Res 25: ~38 μm², Res 30: ~37 nm²
-                      Default: 15 (good balance for most use cases)
-        dry_run: Whether to print SQL commands without executing them
-        verbose: Whether to print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
+    """Add an A5 cell ID column (UBIGINT, from geometry centroids) to a GeoParquet file.
+    "-" reads stdin or writes stdout; an output of None streams when stdout is piped.
     """
     write = WriteOptions.pick(locals())
     return add_index_column(

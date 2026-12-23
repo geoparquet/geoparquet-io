@@ -1,23 +1,5 @@
 """Every write strategy must give a SECONDARY geometry column the right carrier.
-
-Regression tests for #706. A file may declare more than one geometry column
-(`geo["columns"]` with a `primary_column` plus secondaries; gpio carries them
-through `geometry_info["secondary"]`). Validation applies the same per-version
-requirements to *every* column in `geo["columns"]`, but each strategy decided the
-physical carrier for the **primary only** and let a secondary keep whatever
-DuckDB or the input happened to hand over.
-
-The measured result before this suite existed:
-
-| strategy | secondary at 1.1 | import-state dependent? |
-|---|---|---|
-| duckdb-kv | native GEOMETRY inside a 1.x file -> invalid | no |
-| in-memory | flips plain binary <-> native | **yes** |
-| disk-rewrite | plain binary -> valid | no |
-| streaming | plain binary -> valid (fixed by #688/#707) | no |
-
-Nothing in the suite covered secondary-column carriers outside the streaming
-strategy, which is why the other three went unnoticed.
+Validation applies the same per-version rules to every column in `geo["columns"]`.
 """
 
 import hashlib
@@ -82,9 +64,7 @@ def two_geometry_source(tmp_path):
 
 def _carriers(path: str) -> dict[str, str]:
     """Physical carrier per geometry column: "native" or the Parquet physical type.
-
-    Read without the spatial extension so the answer is the file's own schema,
-    not something DuckDB reconstructed.
+    Read without the spatial extension, so the answer is the file's own schema.
     """
     con = get_duckdb_connection(load_spatial=False)
     try:
@@ -101,18 +81,8 @@ def _carriers(path: str) -> dict[str, str]:
 
 
 def _failed_checks(path: str) -> list[str]:
-    """Validator failures, minus the one Windows fails for a platform reason.
-
-    On win32 `native_geo_stats_contains_data_*` reports every geometry as
-    outside its own column's geospatial statistics, for any native GEOMETRY
-    column written by any code path (#721, #748). The identical write produces a
-    clean result on macOS and Linux, and uv.lock pins the same versions
-    everywhere, so it is a platform read/write gap rather than anything the
-    carrier decision here touches. `tests/test_geoparquet_versions.py` and
-    `tests/test_streaming_write_determinism.py` excuse it the same way.
-
-    Excused by name and only on win32: every other check stays enforced
-    everywhere, which skipping the affected tests would not have preserved.
+    """Validator failures, minus `native_geo_stats_contains_data_*` on win32.
+    That check fails there for any native GEOMETRY column, whatever wrote it.
     """
     failed = sorted(
         {c.name for c in validate_geoparquet(path).checks if c.status.value == "failed"}
@@ -141,12 +111,7 @@ def _write_via_query(source: str, out: str, version: str, strategy: str) -> None
 
 
 class TestSecondaryCarrierMatchesTheTargetVersion:
-    """The carrier decision is per version and applies to every geometry column.
-
-    1.1 and 2.0, and row conservation, are A4's carrier and row legs on every
-    two-geometry shape (tests/test_write_contract_two_geometry.py); 1.0 is not
-    on that version axis, so it stays here.
-    """
+    """The carrier decision is per version and applies to every geometry column."""
 
     @pytest.mark.parametrize("strategy", STRATEGIES)
     @pytest.mark.parametrize("version", ["1.0"])
@@ -182,10 +147,7 @@ class TestSecondaryCarrierOnTheTableEntryPoint:
     @staticmethod
     def _table_with_extension_secondary():
         """A table whose SECONDARY column already carries the geoarrow extension type.
-
-        This is the shape a caller produces in a process that imported
-        ``geoarrow.pyarrow``; PyArrow writes such a column as a native Parquet
-        GEOMETRY logical type, which is illegal below 2.0.
+        PyArrow writes it as a native Parquet GEOMETRY logical type, which is illegal below 2.0.
         """
         import geoarrow.pyarrow as ga
 
@@ -228,12 +190,7 @@ class TestSecondaryCarrierOnTheTableEntryPoint:
     @staticmethod
     def _table_with_metadata_only_secondary():
         """The same table, with the extension name carried in FIELD METADATA only.
-
-        This is the shape gpio's own ``add`` operations hand back (``Table.add_kdtree()``
-        and friends): plain ``large_binary`` plus ``ARROW:extension:name``, which
-        PyArrow leaves unresolved but DuckDB still registers as GEOMETRY. It is the
-        same column as the resolved-extension shape above, so it must get the same
-        carrier (#727).
+        gpio's ``add`` operations return this shape; DuckDB still registers it as GEOMETRY.
         """
         marker = {
             b"ARROW:extension:name": b"geoarrow.wkb",
@@ -282,10 +239,7 @@ class TestSecondaryCarrierOnTheTableEntryPoint:
     @staticmethod
     def _table_with_plain_binary_secondary():
         """The same table with NO extension marker anywhere on the secondary.
-
-        A declared geometry column that is already the canonical plain ``binary``
-        carrier: the writer has nothing to do, and must leave it exactly as it is
-        rather than round-tripping it through a cast.
+        It is already the canonical plain ``binary`` carrier, so the writer must leave it alone.
         """
         schema = pa.schema(
             [
@@ -333,17 +287,8 @@ class TestSecondaryCarrierOnTheTableEntryPoint:
 
     @staticmethod
     def _table_with_native_geoarrow_point_secondary():
-        """A secondary declared as native GeoArrow ``point`` over unresolved storage.
-
-        GeoParquet 1.1 allows a geometry column to use the ``point`` encoding: a
-        ``struct<x: double, y: double>`` carrying ``ARROW:extension:name =
-        geoarrow.point``. When nothing in the process registered
-        ``geoarrow.pyarrow``, PyArrow leaves the extension unresolved and the
-        column arrives as a plain struct plus that field-metadata marker.
-
-        Those are NOT WKB bytes, so nothing may force-cast them to ``binary`` --
-        doing so raises ``ArrowNotImplementedError`` ("Unsupported cast from
-        struct<x: double, y: double> to binary") out of the middle of a write.
+        """A secondary in the GeoArrow ``point`` encoding, as a struct plus a field-metadata marker.
+        Those are NOT WKB bytes: casting them to ``binary`` raises ``ArrowNotImplementedError``.
         """
         geo = _geo_dict()
         geo["columns"]["geom2"] = {"encoding": "point", "geometry_types": ["Point"]}
@@ -428,22 +373,15 @@ _DETERMINISM_SCRIPT = textwrap.dedent(
 )
 
 
-# ``duckdb-kv`` writes the column with DuckDB's ``COPY``: no Arrow extension
-# type is built, so the process's geoarrow registration cannot reach it. Its
-# carrier is ``TestSecondaryCarrierMatchesTheTargetVersion``'s.
+# ``duckdb-kv`` writes the column with DuckDB's ``COPY``: no Arrow extension type is built, so
+# the process's geoarrow registration cannot reach it.
 @pytest.mark.parametrize("strategy", [s for s in STRATEGIES if s != "duckdb-kv"])
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_secondary_carrier_is_independent_of_geoarrow_import(
     strategy, version, two_geometry_source, tmp_path
 ):
     """Same input, same bytes out, whatever the process imported.
-
-    ``in-memory`` flipped the secondary column between plain binary and a native
-    GEOMETRY type depending on whether anything had imported
-    ``geoarrow.pyarrow`` — the #688 nondeterminism, on the secondary column.
-
-    Runs in subprocesses because geoarrow's extension registration is
-    process-global and cannot be undone once done.
+    Runs in subprocesses, because geoarrow's extension registration cannot be undone.
     """
     outputs = {}
     for label in ("clean", "import"):
@@ -525,7 +463,7 @@ class TestCarrierHelperDefensivePaths:
         ids=["bad_json", "bad_utf8", "json_string", "json_list"],
     )
     def test_sanitized_carried_geo_swallows_unreadable_values(self, raw):
-        """An unreadable geo key must not break a write; it just names no columns (it warns, #1367 change 6)."""
+        """An unreadable geo key must not break a write; it warns and names no columns."""
         from geoparquet_io.core.geo_metadata import sanitized_carried_geo
 
         assert sanitized_carried_geo({b"geo": raw}) == {}
@@ -597,13 +535,8 @@ class TestCarrierHelperDefensivePaths:
 
 
 class TestNonGeometryColumnsNamedAsGeometry:
-    """A declared geometry column is not always a GEOMETRY column.
-
-    ``geo["columns"]`` and ``geometry_info`` name columns by *declaration*. What
-    DuckDB actually reads them as is a separate question, and the 1.x BLOB cast
-    has to key on the latter -- ``ST_AsWKB(BLOB)`` does not bind and would abort
-    the whole write, while ``ST_AsWKB(VARCHAR)`` binds and silently reinterprets
-    a text column as WKT.
+    """A declared geometry column is not always one DuckDB reads as GEOMETRY.
+    ``ST_AsWKB(BLOB)`` does not bind, and ``ST_AsWKB(VARCHAR)`` reinterprets text as WKT.
     """
 
     def test_blob_and_text_secondaries_are_left_alone(self):

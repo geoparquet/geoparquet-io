@@ -1,15 +1,4 @@
-"""
-Comprehensive end-to-end conversion tests for all format and version combinations.
-
-Tests verify:
-- All input formats (GeoJSON, GPKG, Shapefile, CSV, Parquet) convert to all GeoParquet versions
-- CRS preservation across conversions
-- Geometry integrity
-- Metadata correctness
-- Data completeness (row counts, attributes)
-
-This test suite provides comprehensive coverage before refactoring metadata write paths.
-"""
+"""Every input format converts to every GeoParquet version with CRS, geometry and rows intact."""
 
 import json
 import os
@@ -33,12 +22,9 @@ from tests.conftest import (
 
 
 def _check_all_passed(results: dict, allow_outdated_version: bool = False) -> bool:
-    """Check if all check_all sub-checks passed.
+    """Whether every check_all() sub-check passed.
 
-    Args:
-        results: Results dict from check_all()
-        allow_outdated_version: If True, ignore "outdated version" issues in bbox check.
-            Use this when testing intentional conversion to older GeoParquet versions.
+    ``allow_outdated_version`` ignores that issue, for intentional conversion to an older version.
     """
     for key, result in results.items():
         if not isinstance(result, dict):

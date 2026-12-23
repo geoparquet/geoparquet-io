@@ -1,22 +1,6 @@
-"""The verdicts ``gpio check spec`` can reach, reached -- each from a file with
-exactly that defect and nothing else.
+"""The verdicts ``gpio check spec`` can reach, each from a file with one defect.
 
-``core/validate.py`` is the oracle every other test package now leans on: WP-1's
-``assert_fix_output_is_sound`` asks it whether a ``--fix`` output is still a
-valid file, and the #997 CRS tests ask it whether two CRS carriers agree. A
-verdict *it* never reaches in the suite is a verdict nobody has checked, and an
-oracle whose own FAILED arms are unexercised can only vouch for the happy path.
-
-Every case below is table-driven and asserts the **check id, its status and its
-message** -- not "something failed". ``check spec`` reports per-check, so
-asserting only ``is_valid`` would pass just as happily when the wrong check
-fires for the wrong reason.
-
-Fixtures are built in ``tmp_path`` rather than committed: each one is a
-one-defect shape used by a single case, which is not what
-``tests/data/generate_test_fixtures.py`` is for.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1018 (WP-3)
+Each case asserts the check id, its status and its message, since another check may fire instead.
 """
 
 from __future__ import annotations
@@ -104,10 +88,6 @@ def assert_verdict(checks: dict, name: str, status: CheckStatus, fragment: str) 
     assert fragment in check.message, f"{name}: {fragment!r} not in {check.message!r}"
 
 
-# =============================================================================
-# Column metadata verdicts (checks 8-13), from a malformed `geo` block
-# =============================================================================
-
 #: ``(id, column-metadata override, check name, status, message fragment)``.
 COLUMN_METADATA_CASES = [
     (
@@ -154,12 +134,9 @@ COLUMN_METADATA_CASES = [
     ),
 ]
 
-#: Table ids whose one defect still fails a second check. The data checks read
-#: the column with DuckDB's geoparquet conversion off, so a malformed ``geo``
-#: block no longer stops DuckDB reading the file (#1080). A ``geometry_types``
-#: string is still compared to the data as if it were a list, so
-#: geometry_types_match_data FAILs on top of geometry_types_list.
-CASCADING_CASES: set[str] = set()  # #1080 fixed: one defect, one FAILED verdict
+#: Table ids whose one defect fails a second check: a ``geometry_types`` string is still compared
+#: to the data as a list, so geometry_types_match_data can FAIL too.
+CASCADING_CASES: set[str] = set()  # one defect, one FAILED verdict
 
 
 @pytest.mark.parametrize(
@@ -222,11 +199,6 @@ def test_geo_block_naming_a_column_the_schema_does_not_have(tmp_path):
         )
 
 
-# =============================================================================
-# covering.bbox verdicts (checks 1.1-2 .. 1.1-7)
-# =============================================================================
-
-
 def test_covering_bbox_missing_a_required_path(tmp_path):
     paths = {key: value for key, value in BBOX_PATHS.items() if key != "xmax"}
     path = write_geoparquet(
@@ -287,20 +259,16 @@ def test_covering_bbox_fields_must_share_one_type(tmp_path):
     ids=["paths", "column_exists", "structure", "field_types"],
 )
 def test_covering_bbox_checks_skip_a_column_with_no_covering(check, name):
-    """``_run_geoparquet_checks`` gates on the same condition, so these SKIPPED arms
-    are only reachable by calling the check directly -- but a caller that stops
-    gating must still get a skip rather than a crash."""
+    """The covering checks skip a column with no covering.
+
+    Reachable only by a direct call, because ``_run_geoparquet_checks`` gates on the same condition.
+    """
     meta = parse_column_meta("geometry", {})
     args = (meta, "geometry") if check is _check_cover_bbox_paths else (meta, "geometry", [])
     result = check(*args)
     assert result.name == name
     assert result.status == CheckStatus.SKIPPED
     assert result.message == "no bbox covering defined"
-
-
-# =============================================================================
-# File extension (check 1.1-8)
-# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -315,10 +283,6 @@ def test_file_extension_warning(tmp_path, suffix, fragment):
     path = write_geoparquet(tmp_path / f"f{suffix}", base_geo())
     assert_verdict(verdicts(path), "file_extension", CheckStatus.WARNING, fragment)
 
-
-# =============================================================================
-# --geoparquet-version matching
-# =============================================================================
 
 PGO_FIXTURE = Path("tests/data/fields_pgo_crs84_zstd.parquet")
 
@@ -418,11 +382,6 @@ def test_geoparquet_file_has_no_native_geo_types(tmp_path):
     )
 
 
-# =============================================================================
-# Parquet native geo types (GeoParquet 2.0 and parquet-geo-only)
-# =============================================================================
-
-
 def native_geo_file(path, wkb: list[bytes], *, crs=None, spherical=False, statistics=True) -> str:
     """A native GEOMETRY/GEOGRAPHY file with no ``geo`` key (see ``write_native_geo_only``)."""
     import geoarrow.pyarrow as ga
@@ -497,12 +456,9 @@ def test_parquet_geo_only_crs_warning(tmp_path, crs, fragment):
 
 
 def test_v2_geo_block_naming_a_column_the_schema_does_not_have(tmp_path):
-    """Every 2.0 check that resolves the column against the schema must report
-    the column missing -- silence here is how a mislabelled 2.0 file passes.
+    """Every 2.0 check that resolves the column against the schema reports it missing.
 
-    The source carries EPSG:5070 rather than CRS84 so that ``v2_crs_in_parquet_type``
-    gets past its "default CRS, nothing to inline" arm and has to resolve the
-    column too.
+    The source carries EPSG:5070, because ``v2_crs_in_parquet_type`` stops early on a default CRS.
     """
     source = Path("tests/data/fields_gpq2_5070_brotli.parquet")
     table = pq.read_table(source)
@@ -543,11 +499,6 @@ def test_v2_geo_block_naming_a_column_the_schema_does_not_have(tmp_path):
     )
 
 
-# =============================================================================
-# Data-validation verdicts
-# =============================================================================
-
-
 def test_orientation_cannot_be_judged_on_a_zero_area_ring(tmp_path):
     """A collinear ring has no winding; claiming either verdict would be a guess."""
     geo = base_geo(geometry_types=["Polygon"], orientation="counterclockwise")
@@ -564,9 +515,10 @@ def test_orientation_cannot_be_judged_on_a_zero_area_ring(tmp_path):
 
 
 class TestChecksAgainstAnUntypedColumn:
-    """DuckDB materialises a declared WKB column as GEOMETRY, so these checks'
-    ``ST_GeomFromWKB`` fallbacks only run on a file with no ``geo`` block --
-    which is exactly what they exist for."""
+    """The ``ST_GeomFromWKB`` fallbacks run on a file with no ``geo`` block.
+
+    DuckDB materialises a declared WKB column as GEOMETRY, so they run nowhere else.
+    """
 
     @staticmethod
     def _plain_wkb_file(path, values):
@@ -584,7 +536,7 @@ class TestChecksAgainstAnUntypedColumn:
         assert check.message == 'all geometry values match "WKB" encoding (2 checked)'
 
     def test_encoding_matches_data_reports_unparsable_bytes(self, tmp_path):
-        """Counted, not DuckDB's raw parse error (#1064)."""
+        """Unparsable bytes are counted, not reported as DuckDB's raw parse error."""
         con = get_duckdb_connection(load_spatial=True)
         try:
             path = self._plain_wkb_file(tmp_path / "f.parquet", [WKB_POINT, b"\x00\x01\x02"])
@@ -643,8 +595,7 @@ def test_geo_metadata_that_is_not_an_object_fails_the_run():
 
 
 def test_a_repeated_geo_key_fails_and_a_single_one_passes():
-    """Two `geo` entries in one footer (#1229). The file-level case lives in
-    tests/test_validate_duplicate_geo_key.py, which builds the footer DuckDB writes."""
+    """Two `geo` entries in one footer fail, and one passes."""
     repeated = _check_geo_key_unique(2)
     assert repeated.name == "geo_key_unique"
     assert repeated.status == CheckStatus.FAILED
@@ -653,15 +604,8 @@ def test_a_repeated_geo_key_fails_and_a_single_one_passes():
     assert _check_geo_key_unique(1).status == CheckStatus.PASSED
 
 
-# =============================================================================
-# The ratchet: a new FAILED arm must not arrive untested and unnoticed
-# =============================================================================
-
-#: Every ``validate.py`` function that can report FAILED, and where that arm is
-#: exercised: ``HERE`` (this file), or a reason it is not. Shrinking the reasons
-#: is the point; a *new* FAILED-reporting function is in neither and fails
-#: ``test_every_failed_arm_is_accounted_for`` until it is placed. Every key must
-#: resolve to a function in the module.
+#: Every ``validate.py`` function that can report FAILED, and where that arm is exercised: ``HERE``
+#: (this file), or a reason it is not. Every key must resolve to a function in the module.
 HERE = "this file"
 ELSEWHERE = "tests/test_validate_*.py, tests/e2e"
 FAILED_ARMS = {
@@ -767,9 +711,7 @@ def test_every_failed_arm_is_accounted_for():
 
 
 def test_every_here_entry_is_asserted_in_this_file():
-    """A ``HERE`` claim is checked against this file's own source: the function's
-    check name must appear in an assertion, so a deleted case cannot leave a
-    stale claim behind."""
+    """A ``HERE`` entry's check name appears in an assertion in this file."""
     source = Path(__file__).read_text(encoding="utf-8")
     for name, where in FAILED_ARMS.items():
         if where is not HERE:
@@ -778,14 +720,8 @@ def test_every_here_entry_is_asserted_in_this_file():
         assert check_name in source or name in source, f"{name} is claimed HERE but not asserted"
 
 
-# =============================================================================
-# A malformed `geo` value gets a verdict that names it, never a traceback (#1062)
-#
-# The defect was one shape: a value whose *type* one check had judged wrong
-# was indexed by a later check as if it had the right type. Each sweep below
-# holds one representative per branch of the guard that now sits in front of
-# that read.
-# =============================================================================
+# A malformed `geo` value gets a verdict that names it, never a traceback. Each sweep holds one
+# representative per branch of the guard in front of the read.
 
 COVERING_BBOX_CHECKS = (
     "covering_bbox_paths_geometry",
@@ -905,8 +841,7 @@ def test_covering_bbox_path_that_is_not_a_path_array(tmp_path, path_value):
 def test_bbox_that_is_not_four_finite_numbers(tmp_path, bbox, fragment):
     """The metadata check FAILs and the data check skips; nothing is coerced into SQL.
 
-    ``"1234"`` and ``["0", "0", "2", "3"]`` are the quiet half of the bug: they
-    never crashed, they were read as numbers and the data was judged against them.
+    ``"1234"`` and ``["0", "0", "2", "3"]`` would coerce to numbers without a crash.
     """
     checks = verdicts(write_geoparquet(tmp_path / "f.parquet", base_geo(bbox=bbox)))
     assert_verdict(checks, "bbox_valid_geometry", CheckStatus.FAILED, fragment)
@@ -926,7 +861,7 @@ def test_a_huge_value_is_quoted_briefly(tmp_path):
 
 
 def test_a_malformed_covering_does_not_crash_inspect_meta(tmp_path):
-    """The same reads live in the ``inspect meta`` printer (#1062)."""
+    """The ``inspect meta`` printer reads the same values without crashing."""
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli

@@ -1,26 +1,4 @@
-"""Pure-Python linearization of curved WKB geometries.
-
-DuckDB's spatial extension cannot parse the curved ISO WKB types and
-GeoParquet cannot represent them (see ``curved_geometry.py``), so the only
-correct conversion is stroking arcs into line segments at ingest — the same
-operation OGR performs for ``-nlt CONVERT_TO_LINEAR`` and PostGIS for
-``ST_CurveToLine``. This module rewrites curved WKB into its linear
-equivalent with the standard library only:
-
-- CIRCULARSTRING (8)  -> LINESTRING (2)
-- COMPOUNDCURVE (9)   -> LINESTRING (2)
-- CURVEPOLYGON (10)   -> POLYGON (3)
-- MULTICURVE (11)     -> MULTILINESTRING (5)
-- MULTISURFACE (12)   -> MULTIPOLYGON (6)
-
-Empty curved geometries yield their empty linear counterpart rather than an
-error. Linear geometries pass through byte-identical (except inside a
-GEOMETRYCOLLECTION whose children changed, which is reserialized). Arcs are
-sampled at a maximum angular step (default 4 degrees, matching GDAL's
-``OGR_ARC_STEPSIZE`` default); arc endpoints are emitted exactly, and Z/M
-values interpolate linearly along the arc parameter. Collinear "arcs"
-degrade to straight segments.
-"""
+"""Pure-Python linearization of curved WKB geometries."""
 
 from __future__ import annotations
 
@@ -104,10 +82,7 @@ def _degenerate_arc(
     p2: tuple[float, ...],
 ) -> list[tuple[float, ...]]:
     """Straight-segment fallback for collinear/zero-radius "arcs".
-
-    Control points that duplicate the previously emitted vertex are skipped —
-    the caller has already emitted ``p0``, so returning it (or a repeat of
-    ``p1``) would produce consecutive duplicate vertices in the output.
+    The caller has already emitted ``p0``, so repeats of it are skipped.
     """
     out: list[tuple[float, ...]] = []
     prev = p0
@@ -124,20 +99,14 @@ def _stroke_arc(
     p2: tuple[float, ...],
     max_angle_rad: float,
 ) -> list[tuple[float, ...]]:
-    """Vertices approximating the circular arc p0->p1->p2, excluding p0.
-
-    Extra ordinates (Z/M) are interpolated linearly along the sweep. A
-    degenerate (collinear or zero-radius) arc falls back to straight segments
-    through the control points. ``p2 == p0`` is the standard compact encoding
-    of a full circle and sweeps one whole turn.
+    """Vertices approximating the circular arc p0->p1->p2, excluding p0, with Z/M interpolated.
+    ``p2 == p0`` is the compact encoding of a full circle and sweeps one whole turn.
     """
     (x0, y0), (x1, y1), (x2, y2) = p0[:2], p1[:2], p2[:2]
 
     if (x2, y2) == (x0, y0):
-        # Closed circle: p1 is diametrically opposite p0, so the centre is
-        # their midpoint. This must be handled before the circumcenter
-        # determinant below, which is identically zero when p2 == p0 and
-        # would collapse the circle to a zero-area line.
+        # Closed circle: p1 is opposite p0, so the centre is their midpoint. Handle it before
+        # the determinant below, which is zero when p2 == p0 and would collapse the circle.
         cx = (x0 + x1) / 2.0
         cy = (y0 + y1) / 2.0
         radius = math.hypot(x0 - cx, y0 - cy)
@@ -189,9 +158,8 @@ class _Linearizer:
     def __init__(self, max_angle_deg: float) -> None:
         self.max_angle_rad = math.radians(max_angle_deg)
         self.changed = False
-        #: Arcs actually sampled. A curved *type* with no arcs in it (an empty
-        #: CIRCULARSTRING, a MULTISURFACE of plain polygons) still sets
-        #: ``changed`` — it is rewritten to a linear type — but strokes nothing.
+        #: Arcs actually sampled. A curved *type* with no arcs in it still sets ``changed``
+        #: but counts zero here.
         self.arcs = 0
 
     # ---- parsing helpers -------------------------------------------------
@@ -316,16 +284,8 @@ def linearize_wkb_stats(
     wkb: bytes | bytearray | memoryview,
     max_angle_deg: float = DEFAULT_MAX_ANGLE_DEG,
 ) -> tuple[bytes, bool, int]:
-    """Return ``(linear_wkb, changed, arcs)`` for one ISO WKB geometry.
-
-    ``changed`` says the geometry was rewritten from a curved type; ``arcs``
-    counts the arcs actually sampled, which is zero for curved types that
-    contain no arc (an empty CIRCULARSTRING, a MULTISURFACE of plain
-    polygons). Reporting both keeps the linearization warning honest.
-
-    Raises :class:`LinearizeError` for WKB that cannot be linearized (EWKB
-    flags, the surface family POLYHEDRALSURFACE/TIN/TRIANGLE, malformed input)
-    and :class:`ValueError` for a non-positive ``max_angle_deg``.
+    """Return ``(linear_wkb, changed, arcs)`` for one ISO WKB geometry; ``arcs`` may be 0.
+    Raises :class:`LinearizeError` for EWKB, surface types or bad WKB, ValueError for a bad angle.
     """
     if max_angle_deg is None or math.isnan(max_angle_deg) or max_angle_deg <= 0:
         raise ValueError(f"max_angle_deg must be a positive number, got {max_angle_deg!r}")
@@ -339,9 +299,9 @@ def linearize_wkb_stats(
 
 
 def contains_curved_wkb(wkb: bytes | bytearray | memoryview) -> bool:
-    """Cheap top-level check: does this WKB's outermost type belong to the
-    curved family? (Curves nested inside a GEOMETRYCOLLECTION are found by
-    :func:`linearize_wkb_stats` itself.)"""
+    """Whether this WKB's outermost type belongs to the curved family.
+    Curves nested in a GEOMETRYCOLLECTION are only found by :func:`linearize_wkb_stats`.
+    """
     b = bytes(wkb[:5])
     if len(b) < 5:
         return False

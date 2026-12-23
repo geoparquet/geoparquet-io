@@ -1,19 +1,5 @@
 """A written ``covering`` always carries a ``bbox`` member, or is not written.
-
-Regression tests for #954: `gpio partition quadkey --keep-quadkey-column` wrote
-a primary geometry column whose ``covering`` was ``{"quadkey": {...}}`` with no
-``"bbox"`` key. The GeoParquet 1.1.0 spec's ``covering`` section says "The keys
-of the 'covering' object MUST be a supported encoding. Currently the only
-supported encoding is 'bbox'" — and real readers rely on that: geopandas
-indexes ``covering["bbox"]["xmin"][0]`` unguarded, so every such file died with
-``KeyError: 'bbox'`` in ``geopandas.read_parquet``.
-
-gpio still records its spatial-index entries (h3/s2/a5/quadkey/kdtree) *beside*
-a bbox member (#694/#738), but a covering with no bbox member to advertise is
-now omitted entirely. The enforcement lives with the owner of the ``geo`` block
-(:func:`geoparquet_io.core.geo_metadata.strip_bboxless_covering`), applied at
-every write funnel, so h3/s2/a5/kdtree partitions and ``gpio add`` are fixed by
-the same gate.
+The 1.1 spec supports no other encoding, and geopandas indexes ``covering["bbox"]`` unguarded.
 """
 
 import json
@@ -120,7 +106,7 @@ class TestStripBboxlessCovering:
 
 class TestAddWithoutBboxColumn:
     def test_add_quadkey_writes_no_bboxless_covering(self, buildings_test_file, tmp_path):
-        """No bbox column in the output → no covering block at all (#954)."""
+        """No bbox column in the output → no covering block at all."""
         output = tmp_path / "quadkey.parquet"
         add_quadkey_column(buildings_test_file, str(output), resolution=6)
 
@@ -157,8 +143,7 @@ class TestPartitionQuadkeyInterop:
                 "--partition-resolution",
                 "2",
                 "--skip-analysis",
-                # Keeping the quadkey column is what kept the covering entry
-                # alive through column pruning — the #954 shape.
+                # Keeping the quadkey column keeps its covering entry alive through column pruning.
                 "--keep-quadkey-column",
             ],
         )
@@ -219,7 +204,7 @@ class TestIndexEntriesBesideABboxColumn:
     def test_every_strategy_declares_the_bbox_beside_the_index_entry(
         self, places_test_file, tmp_path, strategy
     ):
-        """disk-rewrite used to skip the declare step and drop the index entry."""
+        """Every strategy keeps the index entry and declares the bbox beside it."""
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
         from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
@@ -246,7 +231,7 @@ class TestIndexEntriesBesideABboxColumn:
 
 
 def test_add_kdtree_writes_no_bboxless_covering(buildings_test_file, tmp_path):
-    """kdtree records its own entry shape; the same gate applies (#954)."""
+    """kdtree records its own entry shape; the same gate applies."""
     import geopandas as gpd
 
     from geoparquet_io.core.add.kdtree import add_kdtree_column

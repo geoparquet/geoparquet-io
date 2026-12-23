@@ -1,12 +1,4 @@
-"""The bounds pass must read the layer the conversion reads (#1176).
-
-``_calculate_bounds`` rebuilt the source expression from the input path alone,
-dropping ``layer``, so ``gpio convert --layer roads multilayer.gpkg`` measured
-the *first* layer: a binder error when the layers' geometry columns are named
-differently, and a silently wrong Hilbert extent when they are not.
-``tests/test_convert_layer.py`` passes ``--skip-hilbert`` throughout, which is
-why nothing caught it.
-"""
+"""The bounds pass must read the layer the conversion reads, or the Hilbert extent is wrong."""
 
 import pyarrow.parquet as pq
 import pytest

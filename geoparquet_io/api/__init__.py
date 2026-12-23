@@ -1,36 +1,11 @@
-"""
-Python API for GeoParquet transformations.
-
-Provides a fluent API for chaining GeoParquet operations:
-
-    import geoparquet_io as gpio
-
-    # Read existing GeoParquet
-    gpio.read('input.parquet') \\
-        .add_bbox() \\
-        .add_quadkey(resolution=12) \\
-        .sort_hilbert() \\
-        .write('output.parquet')
-
-    # Convert other formats to GeoParquet
-    gpio.convert('data.gpkg') \\
-        .sort_hilbert() \\
-        .upload('s3://bucket/data.parquet')
-
-Also provides pure table-centric functions:
-
-    from geoparquet_io.api import ops
-
-    table = pq.read_table('input.parquet')
-    table = ops.add_bbox(table)
-    table = ops.sort_hilbert(table)
+"""Python API for GeoParquet: the fluent ``Table`` from ``gpio.read`` and ``gpio.convert``.
+``geoparquet_io.api.ops`` holds the same operations as functions on a PyArrow Table.
 """
 
 from geoparquet_io.api import ops
 
-# `read_bigquery` is the deprecated spelling of `from_bigquery` (#1436): kept
-# importable from here, and warning once per process, until it is removed in the
-# next minor release.
+# `read_bigquery` is the deprecated spelling of `from_bigquery`: it warns once per process and
+# goes away in the next minor release.
 from geoparquet_io.api.ops import from_bigquery, read_bigquery
 from geoparquet_io.api.pipeline import pipe
 from geoparquet_io.api.table import Table, convert, extract_arcgis, read, read_partition

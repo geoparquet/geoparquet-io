@@ -23,19 +23,7 @@ def sort_by_column_table(
     columns: str | list[str],
     descending: bool = False,
 ) -> pa.Table:
-    """
-    Sort an Arrow Table by specified column(s).
-
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        columns: Column name or list of column names to sort by
-        descending: Sort in descending order (default: ascending)
-
-    Returns:
-        New table with rows sorted by specified columns
-    """
+    """Sort an Arrow Table by one column name or a list of them."""
     # Parse columns
     if isinstance(columns, str):
         column_list = [c.strip() for c in columns.split(",")]
@@ -87,34 +75,9 @@ def sort_by_column(
     memory_limit: str | None = None,
     allow_schema_diff: bool = False,
 ) -> None:
-    """
-    Sort a GeoParquet file by specified column(s).
+    """Sort a GeoParquet file or Arrow IPC stream (``"-"``) by comma-separated ``columns``.
 
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Reorders rows in the file based on one or more column values, which can
-    improve query performance for filtering operations on those columns.
-
-    Args:
-        input_parquet: Path to input GeoParquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        columns: Column name or comma-separated list of column names to sort by
-        descending: Sort in descending order (default: ascending)
-        verbose: Print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group. When neither this
-            nor ``row_group_size_mb`` is given, the sort default
-            (``DEFAULT_ROW_GROUP_ROWS``) applies.
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
-        allow_schema_diff: For multi-file input, read the union of the files'
-            columns (DuckDB ``union_by_name``) instead of the first file's
-            schema, which silently drops any column the others add
+    Without ``allow_schema_diff``, a multi-file read silently drops columns the first file lacks.
     """
     configure_verbose(verbose)
     row_group_rows = resolve_row_group_rows(row_group_rows, row_group_size_mb)

@@ -1,9 +1,4 @@
-"""``gpio pmtiles`` - PMTiles generation commands.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(pmtiles)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio pmtiles`` - PMTiles generation commands."""
 
 import click
 
@@ -18,11 +13,6 @@ from geoparquet_io.cli.decorators import (
 )
 from geoparquet_io.cli.exception_handler import click_error_for
 from geoparquet_io.core.exceptions import GeoParquetError
-
-# =============================================================================
-# PMTiles Commands
-# =============================================================================
-
 
 # Used by both commands; the module keeps it because no other group tiles.
 temporary_directory_option = click.option(

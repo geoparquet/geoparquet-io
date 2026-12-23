@@ -1,9 +1,5 @@
-"""
-Tests for core/stac.py: STAC Item and Collection generation from local files.
-
-Everything here is offline — STAC generation deliberately refuses remote
-inputs, so the whole module is exercisable against the small committed
-fixtures.
+"""Tests for core/stac.py: STAC Item and Collection generation from local files.
+STAC generation deliberately refuses remote inputs, so everything here is offline.
 """
 
 import json

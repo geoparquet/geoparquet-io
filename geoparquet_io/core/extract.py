@@ -1,12 +1,4 @@
-"""
-Extract columns and rows from GeoParquet files.
-
-Supports column selection, spatial filtering (bbox, geometry),
-SQL filtering, and multiple input files via glob patterns.
-
-Also supports Arrow IPC streaming for Unix-style piping:
-    gpio extract --bbox ... input.parquet | gpio add bbox - output.parquet
-"""
+"""Extract columns and rows from GeoParquet files."""
 
 from __future__ import annotations
 
@@ -108,10 +100,9 @@ def looks_like_latlong_bbox(bbox: tuple[float, float, float, float]) -> bool:
 
 
 def _get_data_bounds(input_parquet: str, geometry_col: str) -> tuple | None:
-    """The file's data bounds through the one file entry point (covering first), or None.
+    """The file's data bounds, or None.
 
-    Only the CRS-mismatch warning reads them, so the owner's refusal of an
-    infinite coordinate is reported there rather than ending the extract.
+    An infinite coordinate is reported here, not raised: only the CRS-mismatch warning reads these.
     """
     try:
         return dataset_bounds(input_parquet, geometry_col, advise=False)
@@ -149,15 +140,7 @@ def _warn_if_crs_mismatch(
 
 
 def convert_geojson_to_wkt(geojson: dict) -> str:
-    """
-    Convert GeoJSON geometry to WKT using DuckDB.
-
-    Args:
-        geojson: GeoJSON geometry dict
-
-    Returns:
-        str: WKT representation
-    """
+    """Convert a GeoJSON geometry dict to WKT using DuckDB."""
     con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
     try:
         geojson_str = sql_literal(json.dumps(geojson))
@@ -183,8 +166,7 @@ def _read_geometry_from_stdin() -> str:
 def _is_bare_geometry_path(geometry_input: str) -> bool:
     """Whether a non-``@`` string has the shape of a geometry file path.
 
-    Shape only, never existence: the one test both the parser's bare-path read
-    and the API's refusal of it share, so they cannot drift apart.
+    Shape only, never existence.
     """
     if geometry_input.strip().startswith(("{", "POLYGON", "POINT", "LINESTRING", "MULTI")):
         return False
@@ -205,17 +187,9 @@ def _resolve_geometry_file(geometry_input: str) -> str | None:
 
 
 def refuse_cli_only_geometry_forms(geometry_input: str | None) -> None:
-    """Refuse the geometry forms only the CLI takes: ``"-"`` and a bare file path (#1321).
+    """Refuse the geometry forms only the CLI takes: ``"-"`` and a bare file path.
 
-    :func:`parse_geometry_input` reads stdin for ``"-"`` and reads a bare string
-    naming an existing ``.geojson``/``.json``/``.wkt`` file. Those are shell
-    conveniences; a library caller passing an untrusted string must not be made
-    to read stdin or a local file, so the Python API calls this first and
-    accepts only GeoJSON/WKT text or the explicit ``@path`` form.
-
-    A bare path is refused by its shape whether or not the file exists yet, so
-    a file created between this check and the parse is still never read. A
-    non-string (a ``pathlib.Path``) is refused too: the file form is ``@path``.
+    The Python API must call this first, so an untrusted string cannot read stdin or a local file.
     """
     if geometry_input is None:
         return
@@ -236,18 +210,9 @@ def refuse_cli_only_geometry_forms(geometry_input: str | None) -> None:
 
 
 def _extract_geometry_from_geojson(geojson: dict, use_first: bool) -> dict:
-    """
-    Extract geometry from GeoJSON, handling Feature and FeatureCollection.
+    """Extract geometry from GeoJSON, handling Feature and FeatureCollection.
 
-    Args:
-        geojson: Parsed GeoJSON object
-        use_first: If True, use first geometry from FeatureCollection
-
-    Returns:
-        dict: The geometry object
-
-    Raises:
-        InvalidParameterError: If geometry cannot be extracted
+    Raises InvalidParameterError if there is none; ``use_first`` picks from a collection.
     """
     if geojson.get("type") == "FeatureCollection":
         features = geojson.get("features", [])
@@ -312,25 +277,9 @@ def _validate_wkt(wkt: str, original_input: str) -> str:
 
 
 def parse_geometry_input(geometry_input: str, use_first: bool = False) -> str:
-    """
-    Parse geometry from various input formats.
+    """Parse GeoJSON, WKT, ``@file``, an existing file path or ``"-"`` (stdin) to WKT.
 
-    Supports:
-    - Inline GeoJSON: {"type": "Polygon", ...}
-    - Inline WKT: POLYGON((...))
-    - File reference: @path/to/file.geojson or @path/to/file.wkt
-    - Stdin: - (reads from sys.stdin)
-    - Auto-detect file: path/to/file.geojson (if file exists)
-
-    Args:
-        geometry_input: Geometry string, file path, or "-" for stdin
-        use_first: If True, use first geometry from FeatureCollection
-
-    Returns:
-        str: WKT representation of the geometry
-
-    Raises:
-        InvalidParameterError: If geometry cannot be parsed or multiple geometries found
+    Raises InvalidParameterError if unparsable, or on multiple geometries without ``use_first``.
     """
     original_input = geometry_input
 
@@ -354,15 +303,7 @@ def parse_geometry_input(geometry_input: str, use_first: bool = False) -> str:
 
 
 def get_schema_columns(input_parquet: str) -> list[str]:
-    """
-    Get list of column names from parquet file schema.
-
-    Args:
-        input_parquet: Path to parquet file (or glob pattern/directory - uses first file)
-
-    Returns:
-        list: Column names
-    """
+    """Return a parquet file's column names; a glob or directory uses the first file."""
 
     # For partitions, use first file for schema
     file_to_check = input_parquet
@@ -393,36 +334,9 @@ def build_column_selection(
     include_option: str = "columns",
     exclude_option: str = "exclude_cols",
 ) -> list[str]:
-    """
-    Build list of columns to select.
+    """Columns to select, in schema order; geometry and bbox stay unless in ``exclude_cols``.
 
-    Rules:
-    - If include_cols only: select those + geometry + bbox
-    - If exclude_cols only: select all except those
-    - If both: select include_cols, but exclude_cols can remove geometry/bbox
-    - geometry and bbox always included unless in exclude_cols
-
-    Names are resolved against the schema (:mod:`core.column_selection`), so an
-    unknown or ambiguous one is reported here by name rather than surfacing later
-    as a writer error about a different column (#731).
-
-    Args:
-        all_columns: All columns in schema
-        include_cols: Columns to include (or None)
-        exclude_cols: Columns to exclude (or None)
-        geometry_col: Name of geometry column (or None for a table that has none)
-        bbox_col: Name of bbox column (or None if not present)
-        include_option: Option to name in an error about ``include_cols``
-        exclude_option: Option to name in an error about ``exclude_cols``
-
-    Returns:
-        list: Columns to select (preserving original order)
-
-    Raises:
-        InvalidParameterError: If a name is blank, absent or ambiguous, or if the
-            exclusion leaves no columns at all (``exclude_columns``' refusal;
-            the empty list used to reach the SQL builders and come back as a raw
-            ``ParserException``, #1176)
+    Raises InvalidParameterError for a blank, absent or ambiguous name, or if none are left.
     """
     include = resolve_columns_against_schema(include_cols, all_columns, include_option)
     if not include:
@@ -445,11 +359,9 @@ def build_spatial_filter(
     bbox_info: dict,
     geometry_col: str,
 ) -> str | None:
-    """
-    Build WHERE clause for spatial filtering.
+    """Build the WHERE clause for spatial filtering.
 
-    Uses bbox column for fast filtering when available (bbox covering),
-    then applies precise geometry intersection.
+    Filters on the bbox column first when there is one, then on precise intersection.
     """
     conditions = []
 
@@ -612,37 +524,16 @@ def extract_table(
     geometry_column: str | None = None,
     repair_geometry: bool = True,
 ) -> pa.Table:
-    """
-    Extract columns and rows from an Arrow Table.
+    """Extract columns and rows from an Arrow Table.
 
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        columns: Columns to include (None = all)
-        exclude_columns: Columns to exclude
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax)
-        where: SQL WHERE clause
-        limit: Maximum rows to return
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        Filtered PyArrow Table
-
-    Raises:
-        InvalidParameterError: If a requested column does not exist, if a column
-            is in both ``columns`` and ``exclude_columns``, if an explicitly
-            named ``geometry_column`` is absent, or if ``bbox`` is requested on a
-            table that has no geometry column.
+    Raises InvalidParameterError for an unknown or overlapping column, or ``bbox`` with no geometry.
     """
     all_columns, _, bbox_info = _get_table_column_info(table)
     # None for an attribute table; a named column the table lacks raises.
     geom_col = resolve_geometry_column(table, geometry_column, where="the table", required=False)
     bbox_col = bbox_info.get("bbox_column_name")
 
-    # A table with no geometry column is a legitimate input (an attribute table
-    # from an earlier exclude_columns=['geometry'], say): project and filter its
-    # rows like any other table, and only refuse what actually needs geometry.
+    # A table with no geometry column is a valid input: refuse only what needs geometry.
     if geom_col is None and bbox is not None:
         raise InvalidParameterError(
             "bbox",
@@ -650,9 +541,8 @@ def extract_table(
             f"(columns: {', '.join(all_columns)})",
         )
 
-    # Validate before selecting, so an unknown name is reported here by name
-    # rather than surfacing later as a writer error about a different column
-    # (#731). These are the checks --include-cols/--exclude-cols already make.
+    # Validate before selecting, so an unknown name is reported here by name rather than
+    # later as a writer error about a different column.
     _validate_column_overlap(
         columns, exclude_columns, geom_col, bbox_col, param_name="columns/exclude_columns"
     )
@@ -690,7 +580,7 @@ def extract_table(
                 source_ref, selected_columns, spatial_filter, where, limit
             )
 
-        # Repair invalid geometry (issue #506) before materializing the result.
+        # Repair invalid geometry before materializing the result.
         geometry_repaired = False
         if keeps_geometry:
             query, geometry_repaired = _repair_geometry_in_query(
@@ -705,16 +595,12 @@ def extract_table(
         if table.schema.metadata:
             metadata = _carry_metadata_to_columns(table.schema.metadata, result.column_names)
             if geometry_repaired:
-                # The repair rewrote rows, so the carried stats no longer
-                # describe them (#812): drop them and recompute from the result,
-                # which is what the file path asks the writer to do. A carried
-                # orientation declaration is dropped outright — ST_MakeValid
-                # can rewind rings and gpio does not re-orient.
+                # Repair rewrote rows, so recompute the carried stats. Drop a carried orientation:
+                # ST_MakeValid can rewind rings and gpio does not re-orient.
                 metadata = backfill_derived_stats(strip_derived_stats(metadata), result)
                 metadata = strip_orientation(metadata, geom_col)
             result = result.replace_schema_metadata(metadata)
-        # The geometry passes through unless the planar repair rewrote it; a
-        # repaired column is planar GEOMETRY now and must not be relabelled (#1253).
+        # A repaired column is planar GEOMETRY and must not be relabelled with its old edges.
         passed_through = [c for c in registered.fields if not (geometry_repaired and c == geom_col)]
         return registered.restore_edges(result, passed_through)
     finally:
@@ -726,14 +612,7 @@ def _repair_geometry_in_query(
 ) -> tuple[str, bool]:
     """Run the geometry repair pass, reporting whether it rewrote the query.
 
-    :func:`repair_query_geometry` returns ``query`` unchanged when repair is off,
-    when the column is not repairable in place, when the column declares
-    non-planar edges (planar validity is the wrong test there — #1287), and when
-    it counted zero invalid rows; it returns a rewritten query only when at
-    least one row will actually be repaired. That distinction is what decides
-    whether the input's derived stats and orientation survive into the output: a
-    pass that changed nothing keeps them, so a file with no invalid geometry is
-    never rescanned for nothing.
+    If it did not, the input's derived stats and orientation still hold and can be kept.
     """
     repaired_query = repair_query_geometry(
         con, query, geometry_column, repair=repair, nonplanar_edges=nonplanar_edges
@@ -742,15 +621,9 @@ def _repair_geometry_in_query(
 
 
 def _carry_metadata_to_columns(metadata: dict, columns: list[str]) -> dict | None:
-    """Return the input's KV metadata rewritten to describe only ``columns``.
+    """The input's KV metadata rewritten to describe only ``columns``.
 
-    A column projection can drop the bbox column a ``covering`` points at, a
-    secondary geometry column, or the primary geometry column itself. Carrying
-    the input's ``geo`` block over verbatim would stamp the result with metadata
-    naming schema roots it no longer has, which readers and ``gpio check spec``
-    both reject. The primary is re-pointed at a surviving declared geometry
-    column when there is one, and the whole ``geo`` key is dropped when there is
-    not — an attribute table is plain Parquet, not GeoParquet.
+    Re-points a dropped primary at another geometry column, or drops ``geo`` when none is left.
     """
     return prune_geo_metadata_to_columns(metadata, columns, repoint_primary=True)
 
@@ -768,36 +641,9 @@ def _stale_stat_columns(
     geometry_column: str | None,
     geometry_repaired: bool = False,
 ) -> Collection[str] | None:
-    """Which columns' carried bbox/geometry_types cannot describe the output.
+    """Which columns' carried bbox/geometry_types cannot describe the output; ``None`` means all.
 
-    Three independent reasons, which do not all reach the same columns. The
-    difference decides what a SECONDARY geometry column's output metadata says:
-    no file-write path recomputes one, so whatever survives here is what ships.
-
-    * A row filter (``--bbox``/``--geometry``/``--where``/``--limit``) keeps only
-      part of the input, so the carried stats OVER-cover the result. Over-cover
-      is safe rather than blessed: the spec asks that ``geometry_types`` be
-      "strictly correct" and its worked example is about UNDER-declaring, but a
-      list naming a type no row has, and a bbox wider than the rows, cost a
-      reader a rejected candidate — never a skipped row. Every reader tolerates
-      it and gpio's own ``check spec`` passes it. A secondary column's stats
-      therefore still describe it and are left alone; only the primary is named,
-      and only so the write path retightens it. Where the exact answer is free
-      it is taken instead — see the stdout branch in ``_extract_streaming``.
-    * The repair pass (``--repair-geometry``, on by default) rewrote at least one
-      row: ``ST_MakeValid`` can change a geometry's type (a bowtie ``Polygon``
-      comes back a ``MultiPolygon``) and its extent, so the carried
-      ``geometry_types`` UNDER-declares what the output holds and ``gpio check
-      spec`` fails the file gpio just wrote (#812). It rewrites the primary
-      column and no other, so again only the primary is stale. A repair pass
-      that found nothing to fix is not a reason: it left every row as it was.
-    * A glob/directory input merges several files, but ``get_parquet_metadata``
-      reads the footer of the FIRST file only — carrying its stats would
-      UNDER-cover the merged output, which makes conformant readers skip data.
-      That holds for every column, so every column is stale.
-
-    Returns ``None`` for "every column" (the ``columns=`` convention of
-    :func:`strip_derived_stats`) and :data:`_NOTHING_STALE` for "no column".
+    Merged files stale every column (only one footer is read); a filter or repair, the primary.
     """
     if is_partition_path(input_path):
         return None
@@ -857,7 +703,7 @@ def _extract_streaming(
         # Build query
         query = _build_query_for_source(source, selected_columns, spatial_filter, where, limit)
 
-        # Repair invalid geometry (issue #506) before streaming the write.
+        # Repair invalid geometry before streaming the write.
         query, geometry_repaired = _repair_geometry_in_query(
             con,
             query,
@@ -871,31 +717,21 @@ def _extract_streaming(
         if verbose:
             debug(f"Streaming extraction query: {query}")
 
-        # `write_output` goes two ways: the stdout stream recomputes the stats of
-        # EVERY column from the rows it writes (`backfill_derived_stats`, which
-        # reads the empty list below as the gap it is), while a file output
-        # recomputes the primary column's only. So the primary is stripped
-        # outright -- an absent key is what asks for the recompute -- and any
-        # other stale column keeps `geometry_types` as the spec's empty "not
-        # known" list, since deleting a REQUIRED key nothing puts back is what
-        # made the output unreadable (#934).
+        # A file output recomputes only the primary's stats, so strip that outright. Any other stale
+        # column keeps an empty `geometry_types`: a missing REQUIRED key makes the file unreadable.
         stale_columns = _stale_stat_columns(
             input_path, spatial_filter, where, limit, geom_col, geometry_repaired
         )
         if should_stream_output(output_path) and stale_columns:
-            # The stdout stream can do better than the file path: it recomputes
-            # EVERY column from the rows it writes, so widening the strip past
-            # the primary costs nothing and buys the exact answer. Scoping it
-            # here as the file path does would ship a secondary column's carried
-            # over-cover when the precise stats were free.
+            # The stdout stream recomputes EVERY column from the rows it writes, so strip them
+            # all and get exact stats at no cost.
             stale_columns = None
         if stale_columns is None or stale_columns:
             metadata = strip_derived_stats(
                 metadata, columns=stale_columns, recomputed_columns={geom_col}
             )
         if geometry_repaired:
-            # ST_MakeValid can rewind rings, so a carried orientation
-            # declaration no longer holds; it is dropped, not recomputed.
+            # ST_MakeValid can rewind rings, so a carried orientation declaration is dropped.
             metadata = strip_orientation(metadata, geom_col)
 
         # Write output
@@ -975,32 +811,12 @@ def _advise_spatial_stats_on_merge(
 ) -> None:
     """Tell a merge that will not prune that ``--geoparquet-version 2.0`` would.
 
-    A merged file is the one later reads window into again and again, so it is
-    the write that benefits most from per-row-group spatial statistics -- and
-    the one where their absence costs most. 219 per-country inputs concatenated
-    without them made every downstream ``--bbox`` shard job read 12,764 of
-    12,764 row groups, twelve times over a 90 GB file (#1151). Writing the merge
-    as 2.0 in the first place is one pass; the alternative the reporting
-    pipeline was paying for is a second whole-file ``gpio convert`` afterwards.
-
-    ``sort hilbert`` already names the flag when sorting to 1.1 buys no
-    pushdown, and #1151 asks the merge path to advertise the same way. It is an
-    advisory, not a default: promoting a 1.x merge to 2.0 unasked would hand the
-    caller a file older readers cannot open.
-
-    Scoped to the case that is actually unprunable. A single-file extract is not
-    a merge. The versions :func:`should_skip_bbox` says need no bbox covering are
-    exactly the versions that carry their own per-row-group spatial statistics,
-    so they are already prunable. And a *surviving* bbox covering column carries
-    ordinary Parquet min/max per row group, which prunes too -- #1151 accepts
-    either -- so it only speaks up when neither is there.
+    Advice only, never a default: older readers cannot open 2.0. A bbox covering prunes too.
     """
     if is_remote_url(input_parquet) or not is_partition_path(input_parquet):
         return
-    # Nothing spatial to collect statistics over: merging plain Parquet writes
-    # no geo key at all, and 2.0 is a verified no-op for it. Advising the flag
-    # there sends the reader after a setting that cannot help (review of #1151).
-    # A geometry column dropped by --exclude-cols is the same case (#1163).
+    # Without a geometry column in the output there are no spatial statistics to collect,
+    # so 2.0 would not help.
     if not geometry_col or geometry_col not in selected_columns:
         return
     if bbox_col and bbox_col in selected_columns:
@@ -1073,14 +889,11 @@ def _execute_extraction(
         try:
             metadata, _ = get_parquet_metadata(input_parquet, verbose=False)
         except Exception as e:
-            # Preservation is best-effort (a corrupt footer surfaces as anything
-            # from OSError to GeoParquetError to an Arrow exception), but don't
-            # silently drop all geo/kv metadata: warn so it is visible.
+            # Preservation is best-effort (a corrupt footer raises many exception types), but
+            # never drop the metadata silently.
             warn(f"Could not read input metadata for preservation; skipping: {e}")
 
-        # Repair invalid geometry (issue #506). Auto-detects GEOMETRY vs WKB
-        # encoding and rewrites the query to repair in place before the write.
-        # Runs before the staleness decision, which depends on its outcome.
+        # Repair must run before the staleness decision, which depends on its outcome.
         geometry_repaired = False
         if geometry_col:
             query, geometry_repaired = _repair_geometry_in_query(
@@ -1095,8 +908,7 @@ def _execute_extraction(
             input_parquet, spatial_filter, where, limit, geometry_col, geometry_repaired
         )
         if geometry_repaired:
-            # ST_MakeValid can rewind rings, so a carried orientation
-            # declaration no longer holds; it is dropped, not recomputed.
+            # ST_MakeValid can rewind rings, so a carried orientation declaration is dropped.
             metadata = strip_orientation(metadata, geometry_col)
 
         # Write output
@@ -1155,17 +967,9 @@ def extract(
     memory_limit: str | None = None,
     repair_geometry: bool = True,
 ) -> None:
-    """
-    Extract columns and rows from GeoParquet files.
+    """Extract columns and rows from GeoParquet files, a glob, or an Arrow IPC stream (``"-"``).
 
-    Supports column selection, spatial filtering (bbox, geometry),
-    SQL filtering, and multiple input files via glob patterns.
-
-    Also supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    S3 access mode (anonymous vs authenticated) is auto-detected per bucket.
+    S3 access mode (anonymous or authenticated) is auto-detected per bucket.
     """
     _extract_impl(
         input_parquet,
@@ -1205,8 +1009,7 @@ def _validate_column_overlap(
 ) -> None:
     """Validate that only special columns appear in both include and exclude lists.
 
-    ``param_name`` names the pair in the error message, so the Python API reports
-    ``columns``/``exclude_columns`` and the CLI reports its own option names.
+    ``param_name`` names the pair in the error message, as the caller spells it.
     """
     if not (include_list and exclude_list):
         return
@@ -1255,7 +1058,6 @@ def _extract_impl(
     exclude_list = split_column_list(exclude_cols, "--exclude-cols")
     is_streaming = is_stdin(input_parquet) or should_stream_output(output_parquet)
 
-    # Check if output file exists and handle overwrite (fixes issue #278)
     if output_parquet and not is_streaming and not dry_run:
         handle_output_overwrite(output_parquet, overwrite, input_parquet)
 
@@ -1279,10 +1081,7 @@ def _extract_impl(
             repair_geometry=repair_geometry,
         )
 
-    # File-based mode
-    # Every read below goes at the first file's footer, so an empty dataset has
-    # to be named here -- the shared resolver only sees it once the read
-    # expression is built, several DuckDB errors too late (#867).
+    # Every read below uses the first file's footer, so an empty dataset must be named here.
     require_parquet_files(input_parquet)
     all_columns = get_schema_columns(input_parquet)
     geometry_col = primary_geometry_column(input_parquet, verbose=verbose)

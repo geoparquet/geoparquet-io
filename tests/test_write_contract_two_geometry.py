@@ -1,37 +1,5 @@
-"""A4 — write entry x strategy x two-geometry shape, against the INPUT's declaration.
-
-The secondary-geometry / covering / CRS bugs are the longest recurrence chain
-in the repo (#1000 -> #1175 -> #1214, #953 -> #1171 -> #1172 -> #1212, then
-#1400: a secondary's CRS lost on every strategy after the owner refactor). Each
-fix came with a test for the one path it fixed, so the next path regressed
-unseen. This matrix runs every write entry and strategy over every
-two-geometry shape and asserts what lands on disk against what the input
-*declared* — not path-vs-path agreement, which two equally wrong paths pass.
-
-Kept apart from ``tests/test_write_contract.py`` because that suite's shapes
-are single-geometry and its oracle is a fixed ``Expect``; this one needs its
-own two-column builders and a declared-vs-written comparison. It reuses that
-suite's adjudication, and its divergences live in the same
-``KNOWN_STRATEGY_DIVERGENCES`` table, keyed ``(entry, "<shape>@<version>")``.
-
-Axes:
-
-* **entry** — the query funnel (``write_parquet_with_metadata``) per strategy;
-  the same with ``rebuild_geo_metadata=True`` (what ``gpio convert`` passes);
-  ``write_geoparquet_table`` per strategy; and ``write_geoparquet_table`` with
-  ``write_strategy=None``, its separate ``_apply_geoparquet_metadata`` route.
-  ``Table.write`` stays in A1: it resolves its own CRS and covering first.
-* **shape** — {primary first, secondary first} x {WKB, native GEOMETRY}; the
-  #1400 grid, a primary declaring ``crs: null`` plus ``orientation`` or
-  ``epoch`` beside a projected (EPSG:3857) or unknown-CRS secondary; a
-  secondary with its own bbox struct, declared under the exact name ``bbox`` or
-  undeclared as ``other_bbox`` (#953); spherical ``edges`` on the primary.
-* **version** — 1.1 and 2.0.
-
-Pruned: ``rebuild_geo_metadata`` on in-memory, streaming and disk-rewrite runs
-one shape, not all of them. ``convert``, its only caller, always writes through
-duckdb-kv, so the full shape axis runs there; the other three keep one cell
-each per version, which is enough to hold their recorded divergence.
+"""Every write entry x strategy x two-geometry shape writes what the INPUT declared.
+Not path-vs-path agreement; divergences are recorded in ``KNOWN_STRATEGY_DIVERGENCES``.
 """
 
 from __future__ import annotations
@@ -105,13 +73,13 @@ SHAPES = {
     "wkb_secondary_first": Shape(secondary_first=True),
     "native_primary_first": Shape(native=True),
     "native_secondary_first": Shape(native=True, secondary_first=True),
-    # #1400: a declaration on the primary sends the write down the carried-block
-    # route, which composed a stripped block and lost the secondary's CRS.
+    # A declaration on the primary sends the write down the carried-block route, which must keep
+    # the secondary's CRS.
     "orientation_projected_secondary": Shape(primary_extra=ORIENTATION),
     "orientation_unknown_secondary": Shape(primary_extra=ORIENTATION, secondary_epsg=None),
     "epoch_projected_secondary": Shape(primary_extra=EPOCH),
     "epoch_unknown_secondary": Shape(primary_extra=EPOCH, secondary_epsg=None),
-    # #953: the secondary's envelope must never become the primary's covering,
+    # The secondary's envelope must never become the primary's covering,
     # neither through the exact conventional name nor a `*_bbox` suffix match.
     "secondary_declares_bbox": Shape(secondary_bbox="bbox", declare_secondary_covering=True),
     "secondary_bbox_undeclared": Shape(secondary_bbox="other_bbox"),
@@ -180,11 +148,6 @@ def two_geometry_sources(tmp_path_factory) -> dict[str, str]:
     return {name: _build_source(tmp / f"{name}.parquet", shape) for name, shape in SHAPES.items()}
 
 
-# ---------------------------------------------------------------------------
-# Entries
-# ---------------------------------------------------------------------------
-
-
 def _via_query(strategy: str, rebuild: bool = False):
     def write(source: str, out: str, version: str) -> None:
         _write_via_query(
@@ -212,7 +175,7 @@ ENTRIES = {
 
 
 def _runs(entry: str, shape: str) -> bool:
-    """False for the pruned cells (see the module docstring)."""
+    """False for the pruned cells."""
     rebuild_off_default = entry.startswith("query_rebuild[") and "duckdb-kv" not in entry
     return not rebuild_off_default or shape == "wkb_primary_first"
 
@@ -224,11 +187,6 @@ CASES = [
     for version in VERSIONS
     if _runs(entry, shape)
 ]
-
-
-# ---------------------------------------------------------------------------
-# The declared-vs-written assertion
-# ---------------------------------------------------------------------------
 
 
 def _covering_refs(column_meta: dict) -> set[str]:
@@ -347,10 +305,7 @@ def test_rebuild_declares_a_secondary_crs_only_when_emitted(
     keep_secondary, footer, version, rebuild_footer_sources, tmp_path, monkeypatch
 ):
     """A rebuild restores a secondary's declared CRS only if the query emits it.
-
-    Probed once per write: by the pruning step when the stripped metadata is
-    non-empty, by the CRS restore when ``geo`` was the only key and pruning had
-    nothing to probe for.
+    The query is probed once per write.
     """
     from geoparquet_io.core import write_funnels
 

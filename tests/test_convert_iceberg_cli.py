@@ -1,11 +1,4 @@
-"""``gpio convert iceberg``: the thin CLI wrapper around ``write_iceberg_table``.
-
-The writer itself (version gate, refusals, manifest bounds) is pinned by
-``tests/test_iceberg.py``; this module only exercises the CLI door: argument
-wiring, the ``--help`` text naming the DuckDB >= 2.0 floor, and that a refusal
-reaches the terminal as a clean ``ClickException`` message rather than a raw
-traceback.
-"""
+"""``gpio convert iceberg``: the thin CLI wrapper around ``write_iceberg_table``."""
 
 from __future__ import annotations
 
@@ -32,13 +25,7 @@ def test_writes_a_table(places_test_file, tmp_path):
 
 @requires_iceberg_v3
 def test_location_relocates_the_written_table(places_test_file, tmp_path):
-    """``--location`` reaches ``write_iceberg_table`` and relocates the fresh table.
-
-    The relocation mechanics themselves (prefix safety, Avro re-emission,
-    no-op rerun) are pinned in ``tests/test_iceberg.py`` against
-    ``relocate_iceberg_table`` directly; this only proves the CLI option is
-    wired through to it.
-    """
+    """``--location`` reaches ``write_iceberg_table`` and relocates the fresh table."""
     output_dir = tmp_path / "table"
     new_root = "https://data.source.coop/acct/repo/table"
 
@@ -76,13 +63,7 @@ def test_help_mentions_the_duckdb_2_0_requirement():
 
 
 def test_refuses_an_existing_output_without_overwrite(places_test_file, tmp_path):
-    """A clean ``ClickException`` message, not a raw traceback.
-
-    ``handle_output_overwrite`` runs first inside ``write_iceberg_table``, so
-    this refusal fires on every DuckDB version -- no ``requires_iceberg_v3``
-    skip needed, matching ``test_refuses_existing_table_without_overwrite``
-    in ``tests/test_iceberg.py``.
-    """
+    """An existing output without ``--overwrite`` is refused with a clean ``ClickException``."""
     output_dir = tmp_path / "table"
     output_dir.mkdir()
     sentinel = output_dir / "sentinel.txt"
@@ -98,13 +79,7 @@ def test_refuses_an_existing_output_without_overwrite(places_test_file, tmp_path
 
 
 def test_refuses_a_remote_output_dir_with_a_clean_message(places_test_file):
-    """A remote OUTPUT_DIR names the supported route instead of half-trying.
-
-    The core refusal is pinned by ``tests/test_iceberg.py::
-    test_refuses_a_remote_output_dir``; this is the message a user actually
-    reads, and that it reaches them as a ``ClickException`` rather than a
-    traceback or a confusing httpfs error from deep inside DuckDB's COPY.
-    """
+    """A remote OUTPUT_DIR is refused with a message that names the supported route."""
     result = CliRunner().invoke(cli, ["convert", "iceberg", places_test_file, "s3://bucket/table"])
 
     assert result.exit_code != 0
@@ -127,13 +102,7 @@ def test_refuses_stdin_input_with_a_clean_message(tmp_path):
 
 
 def test_refuses_duckdb_1_5_with_a_clean_message(places_test_file, tmp_path):
-    """On an older DuckDB the version gate fires before anything is written.
-
-    ``pretend_duckdb_version`` fakes the capability cache ``write_iceberg_table``
-    itself reads, regardless of what DuckDB is actually installed -- the same
-    fake ``tests/test_iceberg.py::test_refuses_duckdb_1_5`` uses for the core
-    function, pinned here for the CLI door's error presentation.
-    """
+    """On an older DuckDB the version gate fires before anything is written."""
     output_dir = tmp_path / "table"
 
     with pretend_duckdb_version("1.5.6"):
@@ -148,10 +117,7 @@ def test_refuses_duckdb_1_5_with_a_clean_message(places_test_file, tmp_path):
 @requires_iceberg_v3
 def test_write_options_reach_the_written_files(places_test_file, tmp_path):
     """--compression, --row-group-size-mb and --target-file-size-mb all land in the output.
-
-    The resolution itself is pinned in ``tests/test_iceberg.py``; this is the
-    CLI door, including that the size strings are parsed (``'512'`` is MB,
-    ``'4KB'`` is bytes) rather than passed through as text.
+    Size strings are parsed: ``'512'`` is MB, ``'4KB'`` is bytes.
     """
     output_dir = tmp_path / "table"
 
@@ -201,12 +167,7 @@ def test_refuses_an_unparsable_size(places_test_file, tmp_path):
 
 @requires_iceberg_v3
 def test_success_line_names_the_table_and_what_is_in_it(places_test_file, tmp_path):
-    """A successful run says what it wrote, so a mistyped --location can be noticed.
-
-    Before this the command printed nothing on success (and nothing but the
-    memory limit under -v), so there was no way to see that ``--location``
-    had baked in the wrong URL until a reader failed on the published table.
-    """
+    """A successful run says what it wrote, so a mistyped --location can be noticed."""
     output_dir = tmp_path / "table"
     new_root = "https://data.source.coop/acct/repo/table"
 
@@ -223,12 +184,8 @@ def test_success_line_names_the_table_and_what_is_in_it(places_test_file, tmp_pa
 
 
 def test_help_keeps_every_example_block_verbatim():
-    """Each example paragraph needs its own ``\\b``, or click reflows it into run-on lines.
-
-    Click treats ``\\b`` as "the NEXT paragraph is preformatted", and a blank
-    line starts a new paragraph -- so one ``\\b`` above a multi-paragraph
-    Examples block left every example after the first rewrapped, running its
-    comment and its command together on one line.
+    """Each example paragraph in the help keeps its line breaks.
+    Click's no-rewrap marker covers only the next paragraph, so every paragraph needs its own.
     """
     result = CliRunner().invoke(cli, ["convert", "iceberg", "--help"])
 

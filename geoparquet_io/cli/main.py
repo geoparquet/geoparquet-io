@@ -196,18 +196,8 @@ def _process_status(code: object) -> int:
 
 
 def _leave_process(status: int) -> NoReturn:
-    """End the process on gpio's status, skipping interpreter finalization.
-
-    The atexit handlers run first (logging's shutdown, coverage's data write),
-    then the streams are flushed, then ``os._exit``. What is skipped is the
-    unloading of DuckDB, its spatial extension, Arrow, GEOS and PROJ, which is
-    where a run that had already succeeded could abort (#1053).
-
-    Not on Windows: there ``os._exit`` (ExitProcess) tears the loaded DLLs
-    down while DuckDB's worker threads are still running, and *that* access-
-    violates (exit 0xC0000005) after ``gpio check all`` on the CI runners.
-    The #1053 abort has only ever been seen on Linux, so Windows keeps the
-    interpreter's own exit.
+    """End the process on *status*, skipping the native teardown that can abort a finished run.
+    Not on Windows: there ``os._exit`` access-violates while DuckDB's threads still run.
     """
     if os.environ.get("GPIO_INTERPRETER_EXIT") or sys.platform == "win32":
         sys.exit(status)
@@ -232,30 +222,8 @@ def _leave_process(status: int) -> NoReturn:
 
 
 def main() -> NoReturn:
-    """The ``gpio`` console script.
-
-    Runs the root group as Click would, then ends the process on the status
-    Click chose rather than on what interpreter finalization makes of it:
-    measured on Linux under CPU contention, roughly one run in twenty of
-    ``gpio add geometry-metrics`` printed its success line and then died with
-    ``terminate called without an active exception`` and status 134 while
-    CPython unloaded the native extensions (#1053). Set
-    ``GPIO_INTERPRETER_EXIT=1`` to leave through ``sys.exit`` instead, when
-    that teardown is the thing being debugged; Windows always does.
-
-    Only this function ends the process. ``cli`` itself is a plain Click group:
-    ``CliRunner``, ``cli(standalone_mode=False)`` and the Python API are
-    untouched; an embedding program is never ``os._exit``-ed. (A first version
-    put the exit on the group's ``__call__``, which is Click's documented alias
-    for ``main`` and so killed embedders' processes.)
-
-    What was ruled out: closing DuckDB connections first (there is nothing to
-    close; every connection is closed by its caller, and the abort is in native
-    teardown, not a leaked handle); changing import order (moves Python-level
-    teardown, not the C++ static destruction ``std::terminate`` comes from);
-    skipping the atexit handlers as well (forfeits logging's shutdown and
-    coverage's data write for every run, to avoid a crash that happens after
-    them). The retirement condition is an upstream fix in duckdb/pyarrow.
+    """The ``gpio`` console script: run the root group, then end on the status Click chose.
+    Only this ends the process, never ``cli``. ``GPIO_INTERPRETER_EXIT=1`` exits normally.
     """
     try:
         cli.main()

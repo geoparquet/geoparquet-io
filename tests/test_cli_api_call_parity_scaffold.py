@@ -1,74 +1,5 @@
-"""Call parity: every front end hands core the same values for the same knob.
-
-This module deliberately knows *call structure*: it patches the core function
-each front end imports and compares the keyword arguments the front ends hand
-down. It began as scaffolding for the write facade (#664); the facade landed in
-`core/parquet_writer.py` and did not make it redundant, because the three doors
-of most commands (`gpio add h3`, `ops.add_h3`, `Table.add_h3`) still meet only
-inside core. This harness is what notices when one door starts passing a
-different resolution, column name or codec than the others; the *answers* the
-doors give are compared in `tests/test_api_cli_behaviour_parity.py`.
-
-How it works
-------------
-Each `ParityCase` names, per front end:
-
-* the *patch site* -- the namespace the front end resolved the core function
-  into, as a ``(module_or_class, attribute)`` pair. `ops` binds its core imports
-  at module import time, so `ops` is patched on `ops`; `Table` imports inside
-  each method body, so `Table` is patched on the *core* module; the CLI imports
-  under an ``_impl`` alias, so the CLI is patched on the module that owns the
-  command. That is `cli.main` for groups still living there, and
-  `cli.commands.<group>` for groups already extracted (#3.2) -- pass
-  ``module=`` to `_cli` for those.
-* the *reference callable* -- the real function, used only for its signature.
-  Captured calls are bound through it with ``apply_defaults()``, so a value
-  passed positionally by one front end and by keyword (or not at all) by
-  another still compares equal. What is compared is the **effective** value the
-  core sees, which is the contract users actually feel.
-* how to *invoke* it with nothing but defaults.
-
-`ParityCase.normalize` then maps a canonical parameter name onto the parameter
-name each side spells it with, e.g. ``"resolution": ("h3_resolution",
-"resolution")``. **These maps are the contract.** They record which CLI option
-and which API argument are meant to be the same knob; every entry is a claim
-that those two names must always carry the same value. A key absent from the
-map is a knob one side does not have (the table-centric `add_*_table` functions
-take no compression or row-group options at all -- they do not write).
-
-Known gaps live in `KNOWN_PARITY_GAPS` (in `tests/parity_registry.py`), keyed by ``(case id, front end,
-canonical name, repr(CLI value), repr(API value))`` with a written
-justification, following `KNOWN_DIVERGENCES` beside it. The two reprs are part of the key on
-purpose: an allowlist recording only "these differ" would stay green if
-`ops.sort_str` changed `tile_size` from 50000 to 40000 -- still a divergence, but a
-different one nobody reviewed.
-
-A per-key allowlist is used rather than `xfail` on the parametrized case because
-`xfail` is case-granular: xfailing `partition h3` over its known auto-resolution
-gap would also stop `hive`, `overwrite` and `keep_h3_column` from being checked.
-`test_known_parity_gap_still_diverges_the_same_way` re-surfaces every entry as
-its own named test, so the findings stay visible in the pytest report and a gap
-that gets *fixed* fails until its entry is deleted.
-
-Complements (does not duplicate) `tests/test_cli_api_default_parity.py`, which
-diffs *declared signature defaults* across the whole CLI by introspection. This
-module diffs *values actually delivered to core* -- which catches the cases
-introspection cannot see, such as the CLI deriving `iterations` from
-`--partitions` or upper-casing `--compression` on the way down.
-
-The census
-----------
-Every CLI leaf is either a `ParityCase` or carries an `EXEMPT[leaf]["call_case"]`
-reason in `tests/parity_registry.py`; `tests/test_parity_registry.py` fails on a
-new command that is neither.
-
-Patching note (project memory): dotted-string `mock.patch("...cli.main.X")`
-targets fail on Python 3.10. Every patch here is `patch.object(module, name)`,
-which is unaffected -- the trap is about string targets only.
-
-Running note: this file mocks core out, so it covers very little of the package
-and running it *alone* trips the coverage floor. Use `--no-cov` when running
-it in isolation; in the full suite it is a non-issue.
+"""Call parity: every front end hands core the same effective values for the same knob.
+Each `ParityCase` patches core where a door resolves it; `normalize` maps each side's names.
 """
 
 from __future__ import annotations
@@ -151,9 +82,8 @@ from geoparquet_io.core.process.raster import contour as core_contour
 from geoparquet_io.core.process.raster import polygonize as core_polygonize
 from tests.parity_registry import KNOWN_PARITY_GAPS
 
-# Sentinel: the recorder returns its first positional argument. The table-centric
-# core functions return a table that the API front ends immediately re-wrap, so a
-# stub returning `None` would blow up before we could inspect anything.
+# Sentinel: the recorder returns its first positional argument, because the API front ends
+# re-wrap the returned table and would fail on `None`.
 ECHO_FIRST_ARG = object()
 
 MISSING = object()
@@ -161,11 +91,7 @@ MISSING = object()
 
 class _Recorder:
     """Stand-in for a core function that records the arguments it was handed.
-
-    Calls are normalized through `reference`'s signature with
-    ``apply_defaults()``, so `self.calls[0]` is always a full
-    ``{parameter: effective value}`` mapping regardless of how the caller split
-    its positional and keyword arguments.
+    `self.calls[0]` is a full ``{parameter: effective value}`` mapping, bound through `reference`.
     """
 
     def __init__(self, reference: Callable | None, result: Any = None):
@@ -231,19 +157,8 @@ class Ctx:
         return self.cli_result
 
     def scratch(self, name: str) -> str:
-        """A per-front-end output path.
-
-        Several commands refuse to overwrite an existing output, and both front
-        ends of a case run against the same `Ctx`. Without a distinct path the
-        second invocation would be rejected by that guard rather than reaching
-        core.
-        """
+        """An output path per front end, so one door cannot trip the next's overwrite guard."""
         return str(self.tmp_path / name)
-
-
-# --------------------------------------------------------------------------
-# Front-end constructors
-# --------------------------------------------------------------------------
 
 
 def _cli(
@@ -302,19 +217,10 @@ def _table(
     )
 
 
-# An `ops` front end that reaches core through `Table`.
-#
-# `ops.partition_by_*` delegates to the matching `Table` method rather than keeping a
-# second copy of the temp-file plumbing, and `Table` imports its core function inside
-# the method body -- so this one is patched on the *core* module, like a `Table` front
-# end, not on `ops`. That makes it constructed exactly like `_table`; the alias keeps
-# the call sites at the case list reading as "ops, via Table" without a duplicate body.
+# An `ops` front end that reaches core through `Table`, which imports its core function inside
+# the method body, so it is patched on the *core* module, not on `ops`.
 _ops_via_table = _table
 
-
-# --------------------------------------------------------------------------
-# The case table
-# --------------------------------------------------------------------------
 
 SORT_COLUMN = "name"  # a real column of tests/data/places_test.parquet
 STAC_BUCKET = "s3://example-bucket/data/"
@@ -350,9 +256,8 @@ def _inspect_geo_case(leaf: str, call: Callable[[Ctx], Any], normalize: dict, no
     )
 
 
-# A one-row geometry table for a recorded core function whose caller wraps the
-# result in a `Table` (`Table.polygonize`, `Table.from_bigquery`): the echo of a
-# path or a keyword would not survive the wrap.
+# A one-row geometry table for a recorded core function whose caller wraps the result in a
+# `Table`: the echo of a path or a keyword would not survive the wrap.
 _TINY_GEOMETRY_TABLE = pa.table(
     {"geometry": pa.array([bytes.fromhex("0101000000000000000000F03F0000000000000040")])}
 )
@@ -377,12 +282,7 @@ def _swallow(call: Callable[[], Any]) -> Any:
 
 
 def _collection_json(ctx: Ctx) -> str:
-    """A STAC Collection on disk, so both front ends name the same file.
-
-    `gpio add stac-metadata --collection` takes a path and `ops.add_stac_metadata`
-    takes a path or a dict; handing both the same path is what makes the captured
-    `collection` values comparable.
-    """
+    """A STAC Collection on disk, so both front ends are given the same path."""
     path = Path(ctx.scratch("parity-collection.json"))
     if not path.exists():
         path.write_text(json.dumps({"type": "Collection", "id": "parity"}))
@@ -391,9 +291,7 @@ def _collection_json(ctx: Ctx) -> str:
 
 def _cell_partition_case(index: str, core_module: Any, unit: str, value: int) -> ParityCase:
     """`partition s2` / `partition a5`: the `partition h3` case, one index over.
-
-    The sizing unit (`level` for S2, `resolution` for A5) is supplied on every
-    side for the reason the h3 case gives: no front end accepts a call without it.
+    The sizing unit is supplied on every side, because no front end accepts a call without it.
     """
     reference = getattr(core_module, f"partition_by_{index}")
     return ParityCase(
@@ -688,9 +586,8 @@ CASES: list[ParityCase] = [
             lambda c: c.gpio_table.extract(),
         ),
         normalize={
-            # The CLI takes comma-joined strings and the API takes lists, but the
-            # *default* on both sides means "every column", so the values are
-            # comparable as long as neither side invents a non-empty default.
+            # The CLI takes comma-joined strings and the API takes lists, but the default on both
+            # means "every column", so the values are comparable.
             "columns": ("include_cols", "columns"),
             "exclude_columns": ("exclude_cols", "exclude_columns"),
             "bbox": ("bbox", "bbox"),
@@ -707,9 +604,8 @@ CASES: list[ParityCase] = [
             lambda c: ["convert", "geoparquet", c.convert_input, c.output_file],
             module=cli_convert,
         ),
-        # `Table.write` has no core twin of `convert_to_geoparquet`: it resolves a
-        # write strategy and calls the shared table-write funnel. Capture that
-        # boundary before the funnel writes or repairs the output layout.
+        # `Table.write` has no core twin of `convert_to_geoparquet`, so catch the shared table-write
+        # funnel before it writes or repairs the output layout.
         table=Frontend(
             patch_site=(core_write_funnels, "write_geoparquet_table"),
             reference=None,
@@ -728,10 +624,8 @@ CASES: list[ParityCase] = [
             "write boundary. Both mean 'auto'; the values cannot be equal here.",
         ),
     ),
-    # The three filtered converters (#1308). Every door resolves its writer from
-    # core.format_writers inside the call, and the geopackage/flatgeobuf wrappers
-    # forward to write_gdal_format through their module globals -- so that one
-    # function is the shared seam all three doors are patched on.
+    # The geopackage and flatgeobuf wrappers forward to write_gdal_format through their module
+    # globals, so that one function is the seam all three doors are patched on.
     ParityCase(
         id="convert geopackage",
         cli=_cli(
@@ -915,18 +809,8 @@ CASES: list[ParityCase] = [
             "compression": ("compression", "compression"),
         },
     ),
-    # ----------------------------------------------------------------------
-    # WP-7 (#1018): the seven command groups that had no call-parity case.
-    #
-    # `check`, `benchmark`, `process`, `pmtiles` and `publish` are added here.
-    # `inspect` has its cases below the check group (#1087); `skills` cannot
-    # have one: see `EXEMPT` in tests/parity_registry.py.
-    #
-    # A recurring shape in this batch: `verbose` and `quiet` are deliberately
-    # absent from every `normalize` map. They are rendering knobs, and the API
-    # is *required* to differ -- a library call must not print a check report to
-    # stdout. What these cases pin is the knobs that change the answer.
-    # ----------------------------------------------------------------------
+    # `verbose` and `quiet` are absent from every `normalize` map below: the API must differ,
+    # because a library call must not print a check report to stdout.
     ParityCase(
         id="check all",
         cli=_cli(
@@ -1090,11 +974,7 @@ CASES: list[ParityCase] = [
             "A move on either side changes what the API is willing to call valid.",
         ),
     ),
-    # ----------------------------------------------------------------------
-    # inspect (#1087): each door makes exactly one call to the shared seam. The
-    # answers are compared in tests/test_api_cli_behaviour_parity.py::
-    # TestInspectGroupAgreesWithTable.
-    # ----------------------------------------------------------------------
+    # inspect: each door makes exactly one call to the shared seam.
     _inspect_geo_case(
         "summary",
         lambda c: c.gpio_table.info(verbose=False),
@@ -1452,9 +1332,6 @@ CASES: list[ParityCase] = [
         },
         notes=("The twin is `geoparquet_io.generate_stac` in `api/stac.py` (#1065).",),
     ),
-    # ----------------------------------------------------------------------
-    # #1085: the fifteen leaves the census deferred.
-    # ----------------------------------------------------------------------
     ParityCase(
         id="partition string",
         cli=_cli(
@@ -1711,10 +1588,8 @@ CASES: list[ParityCase] = [
             lambda c: ["convert", "iceberg", c.convert_input, c.scratch("parity-cli-table")],
             module=cli_convert,
         ),
-        # `convert_to_iceberg` has no `Table` twin: Iceberg output is a table
-        # *directory*, not a single in-memory table (the `sub_partition_by_*`
-        # shape, one command over). Both doors call `write_iceberg_table`
-        # directly on a path -- there is no table-centric core function here.
+        # `convert_to_iceberg` has no `Table` twin: Iceberg output is a table *directory*, so both
+        # doors call `write_iceberg_table` directly on a path.
         ops=_ops(
             "write_iceberg_table",
             write_iceberg_table,
@@ -1907,18 +1782,10 @@ CASES: list[ParityCase] = [
 CASES_BY_ID = {case.id: case for case in CASES}
 
 
-# --------------------------------------------------------------------------
-# Fixtures
-# --------------------------------------------------------------------------
-
-
 @pytest.fixture
 def parity_ctx(places_test_file, geojson_input, tmp_path, monkeypatch):
     """A real input file, a real table, and somewhere to write.
-
-    The CLI's S3 activation reads the ambient AWS environment (#1055) and
-    `Table.upload` does not, so a developer's exported profile would read as a
-    parity failure; the variables are cleared for the case.
+    AWS variables are cleared, because the CLI's S3 setup reads them and `Table.upload` does not.
     """
     import pyarrow.parquet as pq
 
@@ -1934,11 +1801,6 @@ def parity_ctx(places_test_file, geojson_input, tmp_path, monkeypatch):
         runner=CliRunner(),
         tmp_path=tmp_path,
     )
-
-
-# --------------------------------------------------------------------------
-# Harness
-# --------------------------------------------------------------------------
 
 
 def _capture(frontend: Frontend, ctx: Ctx) -> dict[str, Any]:
@@ -1967,11 +1829,7 @@ def _capture(frontend: Frontend, ctx: Ctx) -> dict[str, Any]:
 
 
 def _flatten_options(call: dict[str, Any]) -> dict[str, Any]:
-    """A call's ``options=AggregateOptions(...)`` as the keywords it carries.
-
-    The grid-aggregate layers hand core one options object; parity is about the
-    values, so the comparison reads them out by field name.
-    """
+    """A call's ``options=AggregateOptions(...)`` as the keywords it carries."""
     options = call.get("options")
     if not isinstance(options, AggregateOptions):
         return call
@@ -1982,10 +1840,7 @@ def _mismatches(
     case: ParityCase, side: str, cli_call: dict, api_call: dict
 ) -> dict[str, tuple[str, str]]:
     """Diff one front end against the CLI over the case's canonical parameters.
-
-    Returns ``{canonical name: (repr(CLI value), repr(API value))}`` for the knobs
-    that disagree. The values -- not just the fact of disagreement -- are what the
-    allowlist matches on.
+    Returns ``{canonical name: (repr(CLI value), repr(API value))}`` for the knobs that disagree.
     """
     out: dict[str, tuple[str, str]] = {}
     for canonical, (cli_name, api_name) in sorted(case.normalize.items()):
@@ -2069,12 +1924,7 @@ def test_cli_and_table_pass_the_same_values_to_core(case_id, parity_ctx):
 @pytest.mark.parametrize("gap", sorted(KNOWN_PARITY_GAPS), ids=lambda g: " / ".join(g[:3]))
 def test_known_parity_gap_still_diverges_the_same_way(gap, parity_ctx):
     """Each recorded gap must still diverge, and diverge with the recorded values.
-
-    Two ways this earns its keep. A gap fixed in the code would otherwise sit in
-    the allowlist forever, silently re-permitting the divergence later. And a gap
-    whose values merely *shifted* -- `ops.sort_str` going from `tile_size=50000`
-    to `40000` -- is a different divergence that nobody reviewed, so pinning only
-    "these differ" would let it through unnoticed.
+    A fixed gap or a shifted value fails here until its entry is deleted or reviewed.
     """
     case_id, side, canonical, cli_repr, api_repr = gap
     case = CASES_BY_ID[case_id]

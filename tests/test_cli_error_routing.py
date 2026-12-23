@@ -1,10 +1,6 @@
-"""Every command group's failure reaches the user as one sanitized line (#1034, #1367).
+"""Every command group's failure reaches the user as one sanitized ``Error:`` line.
 
-Each case makes the command's core call raise the exception type the command
-catches, with a message that carries a presigned-URL signature and an
-``api_key=``. The CLI's whole output must be a single ``Error:`` line with
-neither secret, and no traceback. Reverting any one file's ``click_error_for``
-routing back to ``click.ClickException(str(e))`` fails its case.
+The raised message carries a presigned-URL signature and an ``api_key=``; neither may be shown.
 """
 
 from __future__ import annotations

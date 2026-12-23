@@ -1,4 +1,4 @@
-"""The issue #1368 command matrix and its deterministic invocation adapters."""
+"""The profiling command matrix and its deterministic invocation adapters."""
 
 from __future__ import annotations
 

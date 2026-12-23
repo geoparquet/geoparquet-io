@@ -63,13 +63,7 @@ from geoparquet_io.core.streaming import (
 def _bbox_metadata_advice(parquet_file: str, declare_by_name: str | None = None) -> str:
     """Advice for a file that has a bbox column but no covering metadata.
 
-    'covering' is 1.1-only, so a 1.0 file cannot be fixed by 'add bbox-metadata'
-    (which refuses) — it needs a version upgrade first.
-
-    ``declare_by_name`` is set when the column is one ``add bbox-metadata`` will
-    not find on its own — an explicitly requested ``bounds`` or
-    ``geometry_bbox`` — so the advice names the ``--bbox-name`` flag instead of
-    sending the user to a command that would report no bbox column at all.
+    ``declare_by_name`` is a column ``add bbox-metadata`` finds only when given ``--bbox-name``.
     """
 
     version = declared_version(sanitized_carried_geo_of_file(parquet_file))
@@ -88,18 +82,7 @@ def _bbox_metadata_advice(parquet_file: str, declare_by_name: str | None = None)
 def _explicitly_named_bbox_struct(input_parquet: str, bbox_column_name: str) -> bool:
     """Whether ``--bbox-name`` names an existing bbox struct this run may reuse.
 
-    Detection answers for the PRIMARY geometry column, so a legal but undeclared
-    ``bounds`` is not "the file's bbox column" (#738/#1171) -- correct, and it
-    left an *explicit* ``--bbox-name bounds`` with nowhere to go: the file path
-    fell through to ``add_computed_column``, which refused the duplicate name,
-    while the streaming path (which tests the requested name by shape) passed the
-    same input through. Naming the column is the user supplying the provenance
-    detection cannot infer, exactly as it is for ``add bbox-metadata``.
-
-    What naming it still cannot do is claim a struct some NON-primary geometry
-    column already declares as *its* covering: those values bound that column's
-    geometry. Such a column, and one that is not a bbox struct at all, keep the
-    plain name-collision refusal.
+    False for a struct that a non-primary geometry column declares as its own covering.
     """
     if bbox_column_name not in bbox_shaped_struct_columns(get_schema_info(input_parquet)):
         return False
@@ -113,13 +96,7 @@ def _note_bbox_structs_computed_beside(
 ) -> None:
     """Name the bbox-shaped structs this run is about to compute a column next to.
 
-    Purely informational, and deliberately NOT part of detection: declaring a
-    column gpio did not compute asserts a relationship only its name suggests,
-    which is exactly what #738/#1171 removed. The duplication is the documented
-    intent; the silence was not. Before the narrowing a ``bounds`` struct
-    name-matched, so this ran into ``_handle_existing_bbox``'s "File will have 2
-    bbox columns" warning; afterwards ``check_bbox_structure`` reports no bbox
-    column at all and that branch is never reached.
+    Informational only: a name alone does not prove which geometry a column bounds.
     """
     for name in bbox_shaped_struct_columns(get_schema_info(input_parquet)):
         if name == bbox_column_name:
@@ -135,15 +112,7 @@ def _note_bbox_structs_computed_beside(
 def _has_bbox_struct_column(con, source: str, bbox_column_name: str) -> bool:
     """Whether ``source`` already has a usable bbox struct under ``bbox_column_name``.
 
-    Mirrors what :func:`check_bbox_structure` decides for files, but from a live
-    DuckDB relation, so the streaming path can take the same "already has a bbox"
-    decision as the file-based one.
-
-    Reads the relation's Arrow schema (zero rows) rather than DuckDB's rendered
-    type string: that string was upper-cased and substring-tested, so a ``bbox``
-    struct spelled ``XMIN/YMIN/XMAX/YMAX`` -- the user's own data, which no
-    ``covering`` may point at -- passed as gpio's own and the stream wrote
-    nothing at all (#1176).
+    Reads the Arrow schema, not DuckDB's type string: child names are matched case-sensitively.
     """
     schema = query_schema(con, f"SELECT * FROM {source}")
     found = find_column(bbox_column_name, schema.names, option_name="bbox_column_name")
@@ -155,32 +124,14 @@ def add_bbox_table(
     bbox_column_name: str = "bbox",
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add a bbox struct column to an Arrow Table.
-
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        bbox_column_name: Name for the bbox column (default: 'bbox')
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        New table with bbox column added
-    """
+    """Add a bbox struct column to an Arrow Table; the geometry column is detected if None."""
     # Find geometry column
     geom_col = resolve_geometry_column(table, geometry_column, where="the table")
 
     table, bbox_column_name = _prepare_table_bbox_column(table, bbox_column_name)
 
-    # Register only the geometry column: registration is zero-copy, and DuckDB
-    # computes nothing but the bbox struct — 32 bytes a row. Round-tripping the
-    # whole table (every attribute plus an ST_AsWKB re-encode of the geometry)
-    # materialized a second full copy of the data for four doubles of new
-    # information (#1268), and re-ordered the columns while doing it.
-    # The stats owner's per-row kernel over the geometry column alone: four
-    # doubles a row and no copy of the attributes (#1268). Everything else
-    # keeps its exact bytes, Arrow types and column order.
+    # Computed from the geometry column alone, so every other column keeps its
+    # exact bytes, Arrow type and position.
     warn_planar_math("add_bbox", table, geom_col)
     bbox_column = bbox_struct_array(table, geom_col, bbox_struct_type())
     result = table.append_column(bbox_column_name, bbox_column)
@@ -188,15 +139,9 @@ def add_bbox_table(
 
 
 def _prepare_table_bbox_column(table: pa.Table, bbox_column_name: str) -> tuple[pa.Table, str]:
-    """``(table, name)``: drop the bbox struct being replaced, or move aside.
+    """``(table, name)``: drop the bbox struct being replaced, or pick a free name.
 
-    A column of the requested name that really is a bbox struct is the column
-    this call recomputes, so it goes -- the documented replace behaviour. One
-    that is *not* a bbox struct is the user's own data (a label, a tile id), and
-    replacing it silently is what #1176 reports: the computed column takes a free
-    name instead, the same answer ``gpio convert`` and ``gpio add bbox`` give.
-    Resolution is case-insensitive because the computed column is aliased in SQL,
-    where ``BBOX`` and ``bbox`` are one name.
+    A same-named column that is not a bbox struct is user data and stays. Names match in any case.
     """
     found = find_column(bbox_column_name, table.column_names, option_name="bbox_column_name")
     if found is not None and is_bbox_struct_field(table.schema.field(found)):
@@ -207,13 +152,7 @@ def _prepare_table_bbox_column(table: pa.Table, bbox_column_name: str) -> tuple[
 def _declare_computed_bbox(table: pa.Table, geometry_column: str, bbox_column_name: str):
     """``table`` whose geo block declares ``bbox_column_name`` as ``geometry_column``'s bbox.
 
-    The column was computed from that geometry right here, which is the
-    provenance a ``covering`` needs (#738). Recording it on the table's own
-    block is what lets a writer declare a column not named exactly ``bbox``;
-    none will on name alone (#953). The composer declares it, at the version
-    a write of this table declares (the facade's: a 1.0 block, which cannot
-    say a covering, is said as the 1.1 its write would be). No geo block (or
-    no entry for the column) means nothing to record.
+    Unchanged when there is no geo block or no entry for the column. A 1.0 block becomes 1.1.
     """
     geo = sanitized_carried_geo(table.schema.metadata)
     if not isinstance((geo.get("columns") or {}).get(geometry_column), dict):
@@ -232,10 +171,7 @@ def _declare_computed_bbox(table: pa.Table, geometry_column: str, bbox_column_na
 def _version_a_copy_would_miss(input_parquet: str) -> str | None:
     """The facade's version for this input, when a verbatim copy would declare another.
 
-    A copy keeps whatever version the input declares, so it can answer this
-    run only where that already is the facade's answer: a 1.0 input writes
-    1.1, and a native-geo-only one (no ``geo`` key) writes 2.0, like every
-    other command (approved change 7 of #1367: the facade decides).
+    None when a copy already matches. A 1.0 input writes 1.1; a native-geo-only one writes 2.0.
     """
     target = resolve_output_geoparquet_version(None, input_file=input_parquet)
     declared = declared_version(sanitized_carried_geo_of_file(input_parquet), default=None)
@@ -262,49 +198,9 @@ def add_bbox_column(
     *,
     report: bool = True,
 ) -> None:
-    """
-    Add a bbox struct column to a GeoParquet file.
+    """Add a bbox struct column to a GeoParquet file or Arrow IPC stream (``"-"``).
 
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Checks for existing bbox columns before adding. If a bbox column already exists,
-    nothing is recomputed, but the requested output is still produced: the input is
-    copied verbatim to ``output_parquet`` (or passed through unchanged when
-    streaming), so a pipeline step never silently ends with no output (#728).
-
-    - **With covering metadata**: Reports it and copies the input to the output
-    - **Without metadata**: Also suggests `gpio add bbox-metadata`
-    - **With --force**: Replaces the existing bbox column with a fresh computation
-    - **With no output path**: Reports only -- there is nothing to write
-    - **With an explicit write option** (``compression``, ``compression_level``,
-      ``row_group_size_mb``/``row_group_rows`` or ``geoparquet_version``): the
-      column is recomputed rather than copied, since a verbatim copy cannot
-      honour a write setting the input does not already have
-
-    Args:
-        input_parquet: Path to the input parquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        bbox_column_name: Name for the bbox column (default: 'bbox')
-        dry_run: Whether to print SQL commands without executing them
-        verbose: Whether to print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED);
-            None means "not requested" and writes the ZSTD default
-
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name (S3 only, optional)
-        force: Whether to replace an existing bbox column
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
-        report: Report completion; nested repair callers report after publication.
-
-    Note:
-        Bbox covering metadata is automatically added when the file is written,
-        except for GeoParquet 1.0 output: 'covering' was introduced in 1.1, so a
-        1.0 file gets the bbox column without the covering key.
+    An existing bbox is copied through unless ``force`` or a write option asks for a rewrite.
     """
     # Built before anything is defaulted: None means "the caller did not ask",
     # which is what decides whether a copy of the input could satisfy the call.
@@ -355,10 +251,8 @@ def _add_bbox_streaming(
     if should_stream_output(output_path):
         verbose = False
 
-    # The pass-through decision needs the source open, but it also decides what
-    # metadata the write may declare -- so drive open_input/write_output directly
-    # rather than through execute_transform, which fixes both before the query is
-    # built. (add_bbox's query builder takes no source CRS, so nothing is lost.)
+    # Drive open_input/write_output directly: the pass-through decision needs the source
+    # open and also decides the metadata, which execute_transform fixes too early.
     with open_input(input_path, verbose=verbose) as (source, metadata, _is_stream, con):
         query, passed_through, bbox_column_name, custom_metadata = prepare_streaming_bbox(
             source,
@@ -409,15 +303,9 @@ def prepare_streaming_bbox(
     *,
     reuse_existing: bool = False,
 ) -> tuple[str, bool, str, dict | None]:
-    """Build the add-bbox query for a streaming source.
+    """Build ``(query, passed_through, bbox_column_name, custom_metadata)`` for a stream.
 
-    Returns ``(query, passed_through, bbox_column_name, custom_metadata)``. ``passed_through``
-    means the requested column already carries a usable bbox struct, so the query is a
-    plain copy and the caller must not claim anything about a column gpio did not
-    compute. Sort callers set ``reuse_existing`` to accept any existing covering.
-    The name comes back because a source column of the requested name
-    that is *not* a bbox struct moves the computed one aside (#1176), and the
-    caller declares the covering over the name actually written.
+    When ``passed_through``, gpio did not compute the column, so the caller must not declare it.
     """
     if reuse_existing and not force:
         declared = bbox_column_to_declare(
@@ -426,9 +314,8 @@ def prepare_streaming_bbox(
         if declared:
             bbox_column_name = declared
 
-    # Same guard as the file-based path (#728): a source that already carries a
-    # bbox struct is passed through untouched rather than silently gaining a
-    # second column named 'bbox_1'.
+    # As on the file path, a source that already has a bbox struct passes through untouched
+    # rather than gaining a second column named 'bbox_1'.
     has_bbox_struct = _has_bbox_struct_column(con, source, bbox_column_name)
     if not force and has_bbox_struct:
         return f"SELECT * FROM {source}", True, bbox_column_name, None
@@ -436,7 +323,7 @@ def prepare_streaming_bbox(
     # Get column names from query result (works with both table names and read_parquet)
     described = describe_query(con, f"SELECT * FROM {source}")
     col_names = [name for name, _ in described]
-    # The owner over the typed columns and the stream's carried block (#1367).
+    # Resolved over the typed columns and the stream's carried geo block.
     geom_col = require_geometry_column(
         geometry_column or primary_geometry_column(described, geo=sanitized_carried_geo(metadata)),
         "the input stream",
@@ -474,7 +361,6 @@ def _add_bbox_file_based(
     report: bool = True,
 ) -> None:
     """Handle file-based add_bbox operation."""
-    # Check if output file exists and handle overwrite (fixes issue #278)
     handle_output_overwrite(output_parquet, overwrite, input_parquet)
 
     # Check for partition input (not supported)
@@ -490,9 +376,7 @@ def _add_bbox_file_based(
                 "row group statistics. Proceeding with bbox addition anyway."
             )
 
-    # Check for an existing bbox column. Dry-run takes the same decision, so the
-    # preview describes what the real run would do (a copy) rather than SQL it
-    # would never execute; nothing is written either way.
+    # Dry-run takes the same decision, so the preview describes what the real run would do.
     done, replace_column = _handle_existing_bbox(
         check_bbox_structure(input_parquet, verbose),
         bbox_column_name,
@@ -503,8 +387,7 @@ def _add_bbox_file_based(
         # A copy cannot carry a write setting the input does not already have,
         # and with no OUTPUT_FILE there is nothing to write it to either.
         write_options_requested=write_options_requested and output_parquet is not None,
-        # Nor a version other than the one it declares: a 1.0 input writes 1.1
-        # like every other command (approved change 7 of #1367).
+        # A copy cannot change the declared version, and a 1.0 input writes 1.1.
         version_upgrade=(
             _version_a_copy_would_miss(input_parquet)
             if output_parquet is not None and not write_options_requested
@@ -515,11 +398,8 @@ def _add_bbox_file_based(
     if done:
         return
 
-    # Not replacing a bbox column the input already has, so the computed one has
-    # to find a free name: a column of that name which `check_bbox_structure`
-    # rejected (a string tile id, a label) is the user's own data. Without this
-    # `add_computed_column` refused the whole run, while `gpio convert` on the
-    # same file wrote `bbox_1` (#1176).
+    # A same-named column that `check_bbox_structure` rejected is user data, so the
+    # computed column takes a free name.
     if replace_column is None:
         bbox_column_name = resolve_bbox_name(
             get_usable_column_names(input_parquet),
@@ -577,18 +457,12 @@ def _handle_existing_bbox(
     dry_run: bool = False,
     version_upgrade: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Decide what a bbox column the input already has means for this run.
+    """Return ``(done, replace_column)`` for a bbox column the input already has.
 
-    Returns ``(done, replace_column)``. ``done`` means the command is finished --
-    the output it was asked for has been written as a copy of the input (or, in
-    dry-run, that copy has been described). Otherwise the caller computes the
-    column, excluding ``replace_column`` from the copy of the input schema.
+    ``done`` means the output is written; else compute the column, excluding ``replace_column``.
     """
-    # An explicit --bbox-name over a legal, unclaimed bbox struct detection does
-    # not report is the same situation as an existing bbox column, so it takes
-    # the same branches below rather than falling through to the duplicate-name
-    # refusal. `declare_by_name` makes the advice name the flag that can declare
-    # it: plain `add bbox-metadata` would report no bbox column for it.
+    # An explicit --bbox-name over an unclaimed bbox struct counts as an existing bbox
+    # column. `declare_by_name` makes the advice name the flag that can declare it.
     declare_by_name = None
     if bbox_info["status"] not in ("optimal", "suboptimal"):
         if not _explicitly_named_bbox_struct(input_parquet, bbox_column_name):
@@ -599,9 +473,8 @@ def _handle_existing_bbox(
     existing_bbox_col = bbox_info.get("bbox_column_name")
 
     if bbox_column_name != existing_bbox_col:
-        # Not a conflict: the requested column does not exist yet, so compute it
-        # and leave the existing one alone. Copying the input would not satisfy
-        # the request, since the copy would not carry the requested column.
+        # The requested column does not exist yet: compute it and leave the existing one.
+        # A copy of the input would not carry the requested column.
         warn(
             f"Warning: Adding '{bbox_column_name}' alongside existing "
             f"'{existing_bbox_col}'. File will have 2 bbox columns."
@@ -613,9 +486,8 @@ def _handle_existing_bbox(
         return False, existing_bbox_col
 
     if write_options_requested:
-        # A verbatim copy reproduces the input's compression, row groups and
-        # GeoParquet version, so it cannot answer a request for different ones.
-        # Rewrite instead, replacing the column that is already there.
+        # A verbatim copy keeps the input's compression, row groups and version, so it
+        # cannot answer a request for different ones. Rewrite and replace the column.
         progress(
             f"File already has bbox column '{existing_bbox_col}', but the requested "
             "output settings need a rewrite, so it is recomputed rather than copied."
@@ -686,12 +558,7 @@ def _preview_copy_instead_of_recomputing(
 def _copy_instead_of_recomputing(
     input_parquet: str, output_parquet: str | None, verbose: bool
 ) -> None:
-    """Write OUTPUT_FILE as a verbatim copy of an input that already has a bbox (#728).
-
-    The end state the caller asked for -- a file at OUTPUT_FILE carrying a bbox
-    column -- is already satisfiable from the input, so satisfy it instead of
-    exiting 0 with no output at all and breaking the pipeline step that follows.
-    The copy is announced so nobody has to wonder whether the bbox was rebuilt.
+    """Write OUTPUT_FILE as a verbatim copy of an input that already has a bbox.
 
     With no OUTPUT_FILE (the report-only form) there is nothing to write.
     """

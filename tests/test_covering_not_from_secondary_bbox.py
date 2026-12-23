@@ -1,22 +1,6 @@
 """The primary geometry's ``covering`` never names another column's bbox struct.
 
-Regression tests for #953: a multi-geometry file whose SECONDARY column
-``boundary`` travels with a ``boundary_bbox`` struct came out of the in-memory
-and streaming write strategies with that struct declared as the PRIMARY
-column's ``covering.bbox`` — a Point column advertising a Polygon column's
-extents, so a reader pruning row groups for the primary consults the wrong
-column entirely.
-
-The gate is :func:`geoparquet_io.core.geo_metadata.bbox_column_to_declare`.
-Its no-provenance fallback name-matched ANY conventional bbox name
-(``bounds``, ``extent``, ``*_bbox``), contradicting the #738 policy the module
-itself documents on ``SELF_EVIDENT_BBOX_COLUMN``: only the exact name ``bbox``
-is self-evidently the *primary geometry's* envelope; every broader name
-requires explicit provenance (a declared ``covering`` on the primary's own
-entry). gpio's own writers never emit ``{primary}_bbox`` — ``add bbox``
-defaults to ``bbox`` and declares any ``--bbox-name`` explicitly through
-``custom_metadata`` — so no gpio-written file loses its covering to this
-tightening.
+Only the exact name ``bbox`` is self-evidently the primary's; other names need a declared covering.
 """
 
 import json
@@ -64,7 +48,7 @@ def _covering_columns(col_meta) -> set[str]:
 
 
 class TestBboxColumnToDeclare:
-    """Unit contract of the one gate, `bbox_column_to_declare` (#953/#738)."""
+    """Unit contract of the one gate, `bbox_column_to_declare`."""
 
     def _schema(self, *extra_fields) -> pa.Schema:
         return pa.schema(
@@ -102,7 +86,7 @@ class TestBboxColumnToDeclare:
         assert bbox_column_to_declare(schema, self._geo_meta()) == "bbox"
 
     def test_broad_conventional_names_require_provenance(self):
-        """`bounds`/`extent` matching is read-side only; declaring needs provenance (#738)."""
+        """`bounds`/`extent` matching is read-side only; declaring needs provenance."""
         for name in ("bounds", "extent"):
             schema = self._schema(pa.field(name, BBOX_STRUCT))
             assert bbox_column_to_declare(schema, self._geo_meta()) is None, name
@@ -135,11 +119,7 @@ class TestBboxColumnToDeclare:
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 class TestRewriteNeverCrossesColumns:
-    """End-to-end (#953): every strategy, same rule.
-
-    An undeclared ``*_bbox`` beside a secondary is A4's
-    ``secondary_bbox_undeclared`` shape (tests/test_write_contract_two_geometry.py).
-    """
+    """Every strategy leaves an undeclared secondary ``*_bbox`` out of the covering."""
 
     def test_secondarys_own_declared_covering_survives_on_its_own_entry(self, strategy, tmp_path):
         """The input's provenance for the SECONDARY is carried where it belongs."""
@@ -158,11 +138,7 @@ class TestRewriteNeverCrossesColumns:
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 class TestTheExactNameIsNotExempt:
-    """#953 through the conventional name: `bbox` may be the SECONDARY's envelope.
-
-    The negative half, a ``bbox`` the secondary declares, is A4's
-    ``secondary_declares_bbox`` shape (tests/test_write_contract_two_geometry.py).
-    """
+    """A column named `bbox` may still be the secondary's envelope."""
 
     def test_an_undeclared_exact_bbox_is_still_declared(self, strategy, tmp_path):
         """The positive half, on every strategy (disk-rewrite included)."""
@@ -196,11 +172,7 @@ def _places_like(tmp_path):
 
 
 def test_the_primarys_own_covering_survives_in_memory(tmp_path):
-    """The in-memory gate reads the input's block, not the empty DuckDB table's.
-
-    It used to see no provenance at all, so the secondary's `bbox` replaced the
-    covering the primary itself declared.
-    """
+    """The in-memory gate reads the input's block, not the empty DuckDB table's."""
     input_file = tmp_path / "in.parquet"
     output_file = tmp_path / "out.parquet"
     create_multi_geometry_with_secondary_bbox(
@@ -349,11 +321,6 @@ class TestDeclareComputedBbox:
         assert _declare_computed_bbox(table, "geometry", "bounds") is table
 
 
-# ---------------------------------------------------------------------------
-# #1171: the same mistake in the second detector, `check_bbox_structure`
-# ---------------------------------------------------------------------------
-
-
 def _check_bbox_structure(path):
     from geoparquet_io.core.bbox_structure import check_bbox_structure
 
@@ -367,13 +334,7 @@ def _secondary_bbox_file(tmp_path, name, **kwargs):
 
 
 class TestCheckBboxStructureAnswersForThePrimary:
-    """`bbox_structure.check_bbox_structure` reports the PRIMARY's bbox or none (#1171).
-
-    Its covering lookup took the first `covering.bbox` of ANY column and its
-    name fallback matched any name ending in `bbox`, so a `boundary_bbox` — the
-    SECONDARY `boundary` column's envelope — was handed to every caller as the
-    primary's bbox column.
-    """
+    """`bbox_structure.check_bbox_structure` reports the primary's bbox or none."""
 
     @pytest.mark.parametrize(
         ("case", "kwargs"),
@@ -411,15 +372,7 @@ class TestCheckBboxStructureAnswersForThePrimary:
 
 
 class TestEveryConsumerGetsThePrimarysAnswer:
-    """`check spatial` and `inspect` read the primary's bbox column, not any name.
-
-    `duckdb_metadata.has_bbox_column` matched any column whose name *ends* in
-    `bbox`/`bounds`/`extent`, so these consumers still took a SECONDARY
-    geometry's `boundary_bbox` as the primary's: `check spatial` measured row
-    group overlap on the Polygon column's extents while `check bbox` reported
-    no bbox column at all, and `inspect meta` printed those extents as the
-    primary's bounds (#1171).
-    """
+    """`check spatial` and `inspect` read the primary's bbox column, not a secondary's."""
 
     def test_check_spatial_refuses_what_check_bbox_does_not_see(self, tmp_path):
         from geoparquet_io.core.check_spatial_order import check_spatial_order
@@ -460,12 +413,7 @@ class TestEveryConsumerGetsThePrimarysAnswer:
 
 
 class TestAMalformedPrimaryColumnIsNotALookupKey:
-    """`primary_column` can be any JSON value in someone else's file (#947/#1171).
-
-    The primary-only lookup indexes `columns` by it, so a list or an object
-    raised `unhashable type: 'list'` where the truthful answer is that the block
-    names no primary entry and so declares no covering.
-    """
+    """`primary_column` can be any JSON value; an unhashable one means no covering is declared."""
 
     BLOCKS = [["geometry"], {"name": "geometry"}, 42, None]
     IDS = ["list", "object", "number", "null"]
@@ -506,10 +454,10 @@ class TestAMalformedPrimaryColumnIsNotALookupKey:
 
 
 class TestGoodFilesKeepTheirBboxAdvice:
-    """The tightening must not report "no bbox column" on a sound file (#1171)."""
+    """A sound file is not told "no bbox column"."""
 
     def test_a_covering_the_primary_declares_stays_optimal(self, austria_bbox_covering_file):
-        """A non-conventional name the primary itself declares is the whole point of #738."""
+        """A non-conventional bbox name the primary itself declares stays optimal."""
         info = _check_bbox_structure(austria_bbox_covering_file)
 
         assert info["bbox_column_name"] == "geometry_bbox"
@@ -533,7 +481,7 @@ class TestGoodFilesKeepTheirBboxAdvice:
 
 
 class TestConvertDoesNotCrossColumns:
-    """`gpio convert geoparquet` of the #1171 shape (the #953 output, second route)."""
+    """`gpio convert geoparquet` does not declare a secondary's bbox struct on the primary."""
 
     def test_the_primary_does_not_get_the_secondarys_bbox(self, tmp_path):
         input_file = _secondary_bbox_file(tmp_path, "in")
@@ -579,7 +527,7 @@ class TestConvertDoesNotCrossColumns:
 
 
 class TestAddBboxMetadataDoesNotCrossColumns:
-    """`gpio add bbox-metadata` declared the SECONDARY's struct on the primary (#1171)."""
+    """`gpio add bbox-metadata` does not declare a secondary's struct on the primary."""
 
     def test_it_refuses_rather_than_declare_a_secondarys_bbox(self, tmp_path):
         input_file = _secondary_bbox_file(tmp_path, "in")
@@ -615,7 +563,7 @@ class TestAddBboxMetadataDoesNotCrossColumns:
         assert _covering_columns(_geo(target)["columns"]["geometry"]) == {"geometry_bbox"}
 
     def test_bbox_name_cannot_claim_a_secondarys_declared_bbox(self, tmp_path):
-        """The flag is an escape hatch from the naming policy, not from #1171."""
+        """--bbox-name bypasses the naming policy, but not another column's declaration."""
         target = _secondary_bbox_file(tmp_path, "in", declare_boundary_covering=True)
 
         result = self._add(target, "--bbox-name", "boundary_bbox")
@@ -649,10 +597,7 @@ class TestAddBboxMetadataDoesNotCrossColumns:
 def _unclaimed_bbox_struct_file(tmp_path, column, field_order=("xmin", "ymin", "xmax", "ymax")):
     """A 1.1 file whose only bbox struct is called ``column`` and is undeclared.
 
-    What OGR and friends write: the struct is named after the geometry column
-    (``geometry_bbox``) or something descriptive (``bounds``), which the
-    #738/#1171 policy will not vouch for on its own. ``--bbox-name`` is how the
-    user vouches for it.
+    The user vouches for it with ``--bbox-name``; the naming policy alone does not.
     """
     import struct
 
@@ -679,12 +624,7 @@ def _unclaimed_bbox_struct_file(tmp_path, column, field_order=("xmin", "ymin", "
 class TestAddBboxSaysWhatItIsComputingBeside:
     """`gpio add bbox` names the bbox-shaped struct it is adding a column next to.
 
-    The duplication is the documented intent -- gpio cannot vouch for a column
-    it did not compute -- but it used to be announced ("File will have 2 bbox
-    columns"), because the old suffix match made a `bounds` struct the
-    "existing" bbox column. After #1171 `check_bbox_structure` reports none, so
-    `_handle_existing_bbox` returns on its first guard and the second struct
-    appeared with no notice at all.
+    The duplication is intended: gpio cannot vouch for a column it did not compute.
     """
 
     def test_it_names_the_struct_it_is_computing_beside(self, tmp_path):
@@ -699,7 +639,7 @@ class TestAddBboxSaysWhatItIsComputingBeside:
         assert {"bounds", "bbox"} <= set(columns), columns
 
     def test_the_note_does_not_make_it_the_detected_column(self, tmp_path):
-        """Mentioning the struct must not feed back into detection (#1171)."""
+        """Mentioning the struct must not feed back into detection."""
         source = _unclaimed_bbox_struct_file(tmp_path, "bounds")
         output_file = tmp_path / "out.parquet"
 
@@ -718,14 +658,9 @@ class TestAddBboxSaysWhatItIsComputingBeside:
 
 
 class TestAddBboxHonoursAnExplicitlyNamedStruct:
-    """``--bbox-name bounds`` over a legal, unclaimed ``bounds`` struct is honoured.
+    """``--bbox-name bounds`` over a legal, unclaimed ``bounds`` struct is honoured on every path.
 
-    Naming the column is the user supplying the provenance detection cannot
-    infer -- the same reasoning as ``add bbox-metadata --bbox-name``. Detection
-    reports no bbox column for it, so ``_handle_existing_bbox`` returned on its
-    status guard and ``add_computed_column`` then refused the duplicate name
-    outright; the streaming path, which tests the REQUESTED name by shape, passed
-    the same input through. The two must agree.
+    Naming the column is the user supplying the provenance that detection cannot infer.
     """
 
     def _add(self, source, output_file, *args):
@@ -759,12 +694,7 @@ class TestAddBboxHonoursAnExplicitlyNamedStruct:
         assert _covering_columns(geo["columns"][geo["primary_column"]]) == {"bounds"}
 
     def test_a_struct_another_column_claims_is_not_adopted_by_the_primary(self, tmp_path):
-        """#1171 still holds: the secondary's envelope is not the primary's to reuse.
-
-        #1176 moves the computed column aside rather than refusing, so the run
-        succeeds -- but the primary's covering must name the column gpio
-        computed, never the `boundary_bbox` the SECONDARY declares.
-        """
+        """The primary's covering names the column gpio computed, not the secondary's."""
         source = _secondary_bbox_file(tmp_path, "in", declare_boundary_covering=True)
         output_file = tmp_path / "out.parquet"
 
@@ -786,7 +716,7 @@ class TestAddBboxHonoursAnExplicitlyNamedStruct:
         )
 
     def test_a_same_named_column_that_is_not_a_bbox_struct_is_left_alone(self, tmp_path):
-        """A string column called `bounds` is the input's own data (#1176)."""
+        """A string column called `bounds` is the input's own data."""
         import struct as _struct
 
         geo = {
@@ -816,7 +746,7 @@ class TestAddBboxHonoursAnExplicitlyNamedStruct:
 
 
 class TestExtractBboxFiltersOnThePrimary:
-    """`gpio extract geoparquet --bbox` pre-filtered on the SECONDARY's extents (#1171)."""
+    """`gpio extract geoparquet --bbox` pre-filters on the primary's extents, not a secondary's."""
 
     def _extract(self, input_file, output_file, bbox):
         result = CliRunner().invoke(
@@ -844,9 +774,7 @@ class TestExtractBboxFiltersOnThePrimary:
 
 
 class TestAnIncompleteCoveringIsNotAPointer:
-    """The primary's own ``covering.bbox`` must name all four axes with
-    well-formed ``[column, field]`` paths. ``_covering_column`` accepts the
-    first list-shaped ref it sees, so these reach the stricter check above it."""
+    """The primary's ``covering.bbox`` must name all four axes as ``[column, field]``."""
 
     @staticmethod
     def _block(bbox_refs):
@@ -876,9 +804,7 @@ class TestAnIncompleteCoveringIsNotAPointer:
 
 
 class TestTheClaimedNameIsExplainedWhenAsked:
-    """``--verbose`` says why the conventional name was not read as the
-    primary's bbox, so a user whose `bbox` struct is another column's covering
-    can tell that from a file that simply has none."""
+    """``--verbose`` says why the conventional name was not read as the primary's bbox."""
 
     @staticmethod
     def _schema_info_of_a_file_with_a_bbox_struct(tmp_path):

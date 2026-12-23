@@ -1,32 +1,6 @@
-"""One row-group policy: every write path lands on the facade's count (#1367 T2c).
+"""Every write path lands on the row-group count ``resolve_row_group_rows`` computes.
 
-``parquet_writer.resolve_row_group_rows`` is the only place a row-group count is
-decided: an explicit row count (snapped to a whole writer vector), else an MB
-target measured from the data (``resolve_row_group_rows_for_table`` /
-``resolve_row_group_rows_for_query``), else ``DEFAULT_ROW_GROUP_ROWS``. This
-file holds the owner's unit tests and one routing check per path.
-
-The default reaching every write path is G7's ``row_groups`` invariant
-(tests/test_write_path_invariants.py), so the table here runs each path that
-takes ``--row-group-size`` / ``--row-group-size-mb`` with the two *explicit*
-options only, on one small fixture, and asserts the group count each output has
-is the count the owner computes from the input -- a path that re-derives a
-number, or leaves it to its writer, shows up as the one cell that disagrees.
-``partition admin`` (not a G7 path) also runs the default.
-
-The commands that take no row-group option and G7 does not run
-(``process aggregate --out-geometry polygon``, ``add bbox-metadata``'s
-fallback rewrite) are held to the default here; ``process overview`` and the
-geometry-free aggregate are G9's #1030 pin. The default is lowered to 8,192 rows
-for those cells (``small_default``): the owner reads it at call time, so every
-path that asks the owner moves with it and the fixture stays at 20,480 rows.
-Only the network (the admin boundary download) is replaced, by a local
-boundary file; ``add bbox-metadata`` is made to take its fallback rewrite the
-way its own tests do, by refusing the footer patch.
-
-The guard at the bottom keeps the policy in one place: no ``49152`` literal, no
-``row_group_size=`` / ``ROW_GROUP_SIZE`` with a literal count, no row-group
-constant and no ``rows or <fallback>`` second default outside the owner.
+``small_default`` lowers the default, which the owner reads at call time.
 """
 
 from __future__ import annotations
@@ -61,10 +35,8 @@ N_ROWS = 20_480
 SOURCE_ROW_GROUP_ROWS = 2_048
 #: ``DEFAULT_ROW_GROUP_ROWS`` as ``small_default`` lowers it: three groups here.
 SMALL_DEFAULT_ROWS = 8_192
-#: option name -> CLI flags. 3,000 rows snaps to 4,096 (five groups). 1.85 MB
-#: over ~379-byte rows is ~5,100 rows: the middle of the 4,096-6,144 vector
-#: step (four groups), so a DuckDB sample and a pyarrow table that weigh a few
-#: bytes apart still land on one count.
+#: option name -> CLI flags. 3,000 rows snaps to 4,096. 1.85 MB is the middle of a vector step, so
+#: samples that weigh a few bytes apart still land on one count.
 OPTIONS = {
     "default": (),
     "rows": ("--row-group-size", "3000"),
@@ -79,7 +51,7 @@ SIZED_PATHS = (
     "partition_admin",
     *(f"table_write_{s}" for s in ("duckdb-kv", "in-memory", "streaming", "disk-rewrite")),
 )
-#: ``aggregate_h3_none`` is G7's; it and ``overview`` are G9's #1030 pin.
+#: ``aggregate_h3_none`` and ``overview`` are covered by other files.
 DEFAULT_ONLY_PATHS = ("aggregate_h3_polygon", "add_bbox_metadata")
 
 
@@ -104,13 +76,9 @@ def small_default(monkeypatch) -> int:
 
 @pytest.fixture(scope="module")
 def source(tmp_path_factory) -> Path:
-    """``N_ROWS`` distinct points (one per H3 r15 cell) with a fixed-width pad
-    column, written in 2,048-row groups so no policy matches the input's layout.
+    """``N_ROWS`` distinct points, one per H3 r15 cell, in 2,048-row groups that match no policy.
 
-    The input's groups are whole writer vectors on purpose. DuckDB's ``COPY``
-    closes a row group on the first chunk that reaches ``ROW_GROUP_SIZE``, and a
-    5,000-row input group reads back as 2,048 + 2,048 + 904, so a 12,288-row
-    request over it lands at 14,096: the writer's chunking, not a policy.
+    The groups are whole writer vectors, because DuckDB's chunking would otherwise shift the counts.
     """
     n = N_ROWS
     table = grid_points_table(n, with_bbox=False)
@@ -239,9 +207,8 @@ def test_every_unsized_path_lands_on_the_default(
             raise FooterPatchUnsupported("planted: take the fallback rewrite")
 
         monkeypatch.setattr("geoparquet_io.core.parquet_footer._patch_footer_file", refuse)
-        # The same rows and layout with an undeclared `bbox` struct to declare.
-        # Not made by `gpio add bbox`, whose own 49,152-row groups would hide
-        # the input-average rule this rewrite used to apply.
+        # An undeclared `bbox` struct to declare. Not made by `gpio add bbox`, whose 49,152-row
+        # groups would hide a count taken from the input's average.
         out = tmp_path / "out.parquet"
         pq.write_table(
             grid_points_table(n).replace_schema_metadata(
@@ -263,11 +230,6 @@ def test_the_fixture_makes_the_options_distinguishable(source, small_default):
     assert pq.read_metadata(str(source)).num_row_groups not in counts.values()
 
 
-# ---------------------------------------------------------------------------
-# The rewrite rule (#1098)
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("num_rows", "groups", "expected"),
     [
@@ -286,24 +248,12 @@ def test_a_rewrite_keeps_at_least_the_input_row_groups(num_rows, groups, expecte
         assert math.ceil(num_rows / rows) >= groups
 
 
-# The guard against a second row-group policy outside the owner is G1's
-# ``row_group_policy`` arm in tests/test_owner_guards.py; its exemptions are in
-# scripts/owner_exemptions.toml with every other owner guard's.
-
-
-# ---------------------------------------------------------------------------
-# The pyarrow kwargs take the owner's answer; they hold no fallback of their own
-# ---------------------------------------------------------------------------
+# The guard against a second row-group policy is the ``row_group_policy`` arm in
+# tests/test_owner_guards.py, with its exemptions in scripts/owner_exemptions.toml.
 
 
 def test_the_pyarrow_settings_take_the_resolved_count_and_decide_none_of_their_own():
-    """``get_pyarrow_kwargs`` once fell back to ``self.row_group_rows or DEFAULT``.
-
-    That branch skipped the validation and the vector snap and ignored an MB
-    target: a second policy, dormant only because its one caller always passed
-    the resolved count. The count is now a required argument and the settings
-    carry no row-group fields to fall back to.
-    """
+    """``get_pyarrow_kwargs`` requires the resolved count and holds no fallback."""
     import dataclasses
 
     from geoparquet_io.core.parquet_writer import ParquetWriteSettings
@@ -316,22 +266,13 @@ def test_the_pyarrow_settings_take_the_resolved_count_and_decide_none_of_their_o
 
 
 def test_the_mb_option_states_the_owners_rule():
-    """``--row-group-size-mb``'s help said only what units it took.
-
-    The rule the owner applies -- measured once, snapped to whole writer
-    vectors, never below one -- is the one the docs state; the help is built
-    from the same constants as ``--row-group-size``'s, so it cannot drift.
-    """
+    """``--row-group-size-mb``'s help states the owner's rule, built from the owner's constants."""
     command = cli.commands["sort"].commands["hilbert"]
     option = next(p for p in command.params if p.name == "row_group_size_mb")
     assert f"{WRITER_VECTOR_ROWS:,}-row" in option.help
     assert "never below" in option.help
     assert "--row-group-size" in option.help
 
-
-# ---------------------------------------------------------------------------
-# A dry run prints the COPY gpio runs, row-group count included
-# ---------------------------------------------------------------------------
 
 _DRY_RUN_COMMANDS = {
     "extract": ("extract",),
@@ -357,11 +298,6 @@ def test_a_dry_run_prints_the_row_group_count_the_write_uses(
 
     _run(*args)
     assert [int(n) for n in shown] == [_group_sizes(tmp_path / "out.parquet")[0]]
-
-
-# ---------------------------------------------------------------------------
-# The owner's MB measurement, and the 32-bit offsets it counts at
-# ---------------------------------------------------------------------------
 
 
 def _int64_rows(n: int) -> pa.Table:
@@ -398,8 +334,10 @@ def test_an_mb_target_is_always_a_whole_vector_and_grows_with_the_target(mb):
 
 
 def test_large_offset_types_weigh_what_the_small_ones_do():
-    """#1215: a DuckDB sample (large types) and a pyarrow table (small types)
-    holding the same rows must weigh the same, or one MB target lands on two counts."""
+    """One MB target lands on one count for a DuckDB sample and a pyarrow table.
+
+    The same rows weigh the same in large and small Arrow types.
+    """
     from geoparquet_io.core.parquet_writer import estimate_row_size
 
     names = [f"name-{i:05d}" for i in range(1_000)]
@@ -418,11 +356,6 @@ def test_large_offset_types_weigh_what_the_small_ones_do():
     large = table(pa.large_string(), pa.large_binary())
     assert large.get_total_buffer_size() > small.get_total_buffer_size()
     assert estimate_row_size(large) == estimate_row_size(small)
-
-
-# ---------------------------------------------------------------------------
-# The funnel's geometry-free door
-# ---------------------------------------------------------------------------
 
 
 def _plain_table(n: int) -> pa.Table:

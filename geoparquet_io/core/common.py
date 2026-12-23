@@ -1,23 +1,4 @@
-"""What is left of the old grab-bag after the split.
-
-This module grew to 4,138 lines with 50 importers, and the deferred
-(function-level) imports written across ``core/`` to dodge cycles through it
-were the symptom. Everything that answered a single question moved out to a
-module named for that question -- ``arrow_geo_metadata``, ``arrow_types``,
-``bbox_structure``, ``compression``, ``derive_geo_from_file``, ``file_type``,
-``format_writers``, ``sizing``, ``write_funnels`` -- and the compatibility
-re-exports that kept the old import paths alive are gone: every caller now
-imports from the owner. The ``core-common-split-layers`` import-linter contract
-keeps it that way -- this module is the top of that stack, so nothing below it
-may import it back -- and ``tests/test_common_split_guards.py`` refuses a new
-re-export shim.
-
-What remains is the stage-C residue, each block with a home already named in
-#1010's plan: ``get_parquet_metadata``, ``add_computed_column``/``add_bbox`` and
-``should_skip_bbox``. The geometry-type, dimension and bounds helpers went to
-their owner, ``geo_metadata`` (#1367 concept 5).
-Nothing new belongs here.
-"""
+"""Residue of a split module: Parquet metadata and computed columns. Add nothing here."""
 
 import pyarrow.parquet as pq
 
@@ -61,31 +42,17 @@ from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
 
 def should_skip_bbox(geoparquet_version):
-    """Check if bbox column should be skipped for this GeoParquet version.
+    """Whether this GeoParquet version needs no bbox column.
 
-    For GeoParquet 2.0 and parquet-geo-only, bbox columns are not needed because
-    native Parquet geo types provide row group statistics for spatial filtering.
-
-    Args:
-        geoparquet_version: Version string (e.g., "1.1", "2.0", "parquet-geo-only")
-
-    Returns:
-        bool: True if bbox should be skipped, False if bbox should be added
+    True for 2.0 and parquet-geo-only, whose native geo types have row group statistics.
     """
     return geoparquet_version in ("2.0", "parquet-geo-only", "1.1-geoarrow")
 
 
 def get_parquet_metadata(parquet_file, verbose=False):
-    """Get Parquet file metadata using DuckDB for kv_metadata and PyArrow for schema.
+    """Return ``(kv_metadata dict, PyArrow schema)`` for a Parquet file.
 
-    For partitioned datasets (directories or glob patterns), reads metadata
-    from the first file.
-
-    Returns:
-        tuple: (kv_metadata dict, PyArrow schema)
-
-    Note: Uses DuckDB for metadata extraction but returns PyArrow schema for
-    backward compatibility with code that expects schema.field() methods.
+    For a directory or glob, reads the first file only.
     """
 
     from geoparquet_io.core.duckdb_metadata import get_kv_metadata
@@ -110,10 +77,8 @@ def get_parquet_metadata(parquet_file, verbose=False):
         # Create a simple object that mimics PyArrow schema for basic usage
         schema = _DuckDBSchemaWrapper(schema_info)
     else:
-        # Closed before returning, not left to the collector. `check compression
-        # --fix` and `check row-group --fix` call this on the file they then
-        # rewrite in place, and Windows refuses to rename over a path this
-        # process still holds open (#1032).
+        # Close before returning: callers rewrite this file in place, and Windows refuses to
+        # rename over a path this process still holds open.
         with pq.ParquetFile(file_to_check) as pf:
             schema = pf.schema_arrow
 
@@ -152,24 +117,9 @@ def add_computed_column(
 ):
     """Add a SQL-derived column through the shared file write funnel.
 
-    Resolves input paths and geometry, checks for existing columns, loads
-    dependencies, reports progress and preserves metadata. Dry runs print the
-    SQL without writing; write settings go to write_parquet_with_metadata.
-
-    Args:
-        sql_expression: SQL expression yielding the new column value
-        extensions: Additional DuckDB extensions beyond spatial
-        dry_run_description: Description shown before the SQL preview
-        custom_metadata: Additional metadata (for example index covering)
-        replace_column: Existing column to exclude from the SELECT
-        from_clause: Optional SQL source, including reader options
-        connection_setup: Optional callable(con) loading computation dependencies
-        report_count: Report the input feature count before writing
-        progress_message: Optional computation-specific progress message
-        memory_limit: DuckDB write limit; None auto-detects available memory
+    ``replace_column`` is excluded from the copy. A dry run prints the SQL without writing.
     """
-    # RAW path: the dry-run header below shows it to the user, and every SQL
-    # interpolation escapes it through sql_path (#802).
+    # RAW path: the dry-run header shows it, and all SQL escapes it through sql_path.
     input_path = resolve_file_url(input_parquet, verbose)
 
     # For the dry-run header only (no SQL here reads it), so None stays None.
@@ -252,9 +202,8 @@ def add_computed_column(
     if verbose:
         debug(f"Creating column '{column_name}'...")
 
-    # Closed deterministically, success or not: the caller may os.replace() the
-    # input right after this returns, which Windows refuses while a reader
-    # holds it (#1032), and a failed write removes its staging file the same way.
+    # Close deterministically: the caller may os.replace() the input right after this, which
+    # Windows refuses while a reader holds it.
     write = WriteOptions.pick(locals())
     try:
         write_parquet_with_metadata(
@@ -274,25 +223,9 @@ def add_computed_column(
 
 
 def add_bbox(parquet_file, bbox_column_name="bbox", verbose=False):
-    """
-    Add a bbox struct column to a GeoParquet file in-place.
+    """Add a bbox struct column to a GeoParquet file in place; returns True.
 
-    Internal helper function used by --add-bbox flags in other commands
-    (hilbert_order). Modifies the file in-place by
-    writing to a temporary file and replacing the original.
-
-    Raises an error if the bbox column already exists.
-
-    Args:
-        parquet_file: Path to the parquet file (will be modified in-place)
-        bbox_column_name: Name for the bbox column (default: 'bbox')
-        verbose: Whether to print verbose output
-
-    Returns:
-        bool: True if bbox was added successfully
-
-    Raises:
-        click.ClickException: If column already exists or operation fails
+    Raises an error if the bbox column already exists or the operation fails.
     """
 
     # Check if column already exists (as a query can name it)
@@ -314,12 +247,8 @@ def add_bbox(parquet_file, bbox_column_name="bbox", verbose=False):
     sql_expression = bbox_struct_sql(quoted_geom_col, geom_col)
 
     try:
-        # Declare the covering explicitly rather than leaving a writer to infer
-        # it from the column's name. gpio computed this column from the geometry
-        # in this same statement, so the assertion "these values bound that
-        # geometry" is one we can actually make here -- and nowhere else (#738).
-        # `custom_metadata` is the existing route for that, and it is already
-        # version-gated: strip_unsupported_covering drops the key for 1.0 output.
+        # Declare the covering explicitly: this statement computed the column from the geometry,
+        # so the claim holds here. strip_unsupported_covering drops it for 1.0 output.
         bbox_covering = {"covering": {"bbox": build_bbox_covering(bbox_column_name)}}
 
         # Staged beside the file and moved over it (file_utils.atomic_write).

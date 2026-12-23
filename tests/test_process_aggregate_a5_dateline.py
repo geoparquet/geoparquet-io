@@ -1,18 +1,5 @@
-"""A5 cells astride the antimeridian, at the resolutions real catalogs use (#1180).
-
-`a5_cell_to_boundary` keeps a cell ring contiguous but lets its longitudes run
-past the valid range: the Fiji cell pinned below reports vertices at -180.20,
-and the Chukotka one at +180.20. Tile exporters read those as outside the world
-and drop the whole cell, so dateline cells vanish from any map built on the
-aggregate.
-
-The shared seam repair in ``wrap_grid_geometry`` already cuts such a ring into a
-MultiPolygon (#911). These tests hold it to the acceptance the field report
-asked for, which the ring-case suite in
-``test_process_aggregate_antimeridian.py`` does not cover: the *a5* grid at the
-resolutions the FTW global runs use (r7 base, r5 overview parents), one pinned
-cell shape, the invariance of counts and metrics across the repair, and that a
-cell nowhere near the seam is handed through untouched.
+"""A5 cells astride the antimeridian are cut into range, at the resolutions real catalogs use.
+`a5_cell_to_boundary` lets longitudes pass +/-180, and tile exporters drop such cells.
 """
 
 import pytest
@@ -27,14 +14,8 @@ from geoparquet_io.core.process.aggregate.common import geometry_to_geom_expr
 from geoparquet_io.core.process.aggregate.grid_common import wrap_grid_geometry
 from geoparquet_io.core.process.aggregate.options import AggregateOptions
 
-# a5 cell *ids* are not stable across a5 extension builds: the Query.Farm
-# build installed on DuckDB 2.0 (#1347) numbers cells differently from the
-# 1.5-era community build, while `a5_cell_to_boundary` draws the same ground
-# cell identically on both (verified: identical lon spans and repaired WKT).
-# So the pins here are places, and `_cell_at` derives the running build's id.
-#
-# The r7 cell over Fiji. `a5_cell_to_boundary` reports it spanning
-# -180.2016 .. -179.6540, i.e. with vertices west of -180.
+# a5 cell *ids* differ between extension builds, so the pins are places and `_cell_at` derives
+# the id. This one is the r7 cell over Fiji, whose boundary has vertices west of -180.
 FIJI_LONLAT = (179.95, -16.20)
 # The r7 cell on the Chukotka side, reported spanning 179.0883 .. 180.1986.
 CHUKOTKA_LONLAT = (179.99, 66.00)
@@ -116,11 +97,6 @@ def _vertex_report(parquet_file):
         con.close()
 
 
-# ---------------------------------------------------------------------------
-# What the grid library reports, before anything is done about it.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.slow
 @pytest.mark.network
 @pytest.mark.parametrize(
@@ -143,11 +119,6 @@ def test_the_raw_a5_boundary_leaves_the_valid_range(lonlat, side):
     finally:
         con.close()
     assert lo < -180.0 or hi > 180.0, f"cell {cell} was expected to run {side}"
-
-
-# ---------------------------------------------------------------------------
-# What the aggregate writes.
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.slow
@@ -245,17 +216,10 @@ def test_the_seam_repair_leaves_counts_and_metrics_alone(dateline_parquet, tmp_p
     assert sum(float(r[2]) for r in rows) == pytest.approx(sum(p[2] for p in DATELINE_POINTS))
 
 
-# ---------------------------------------------------------------------------
-# ... and what the overview writes for the same cells' parents.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.slow
 @pytest.mark.network
 def test_a5_overview_parents_are_dateline_safe(dateline_parquet, tmp_path):
-    """`process overview` regenerates parent polygons through the same builder,
-    so an r5 parent of a dateline r7 cell must be cut too -- and must keep the
-    rolled-up metric while it is at it."""
+    """An r5 parent of a dateline r7 cell is cut too, and keeps the rolled-up metric."""
     from geoparquet_io.core.process.overview.run import create_overviews
 
     base = tmp_path / "a5_base.parquet"

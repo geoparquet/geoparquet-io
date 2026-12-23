@@ -1,25 +1,5 @@
-"""``gpio sort`` must default to the row-group size it advertises (#775).
-
-Before this suite, a bare ``gpio sort hilbert`` passed ``ROW_GROUP_SIZE`` to
-DuckDB as *nothing at all*, so DuckDB's own 122,880-row default applied while
-``--help`` advertised 100,000 and the guide recommended 10,000-50,000 rows per
-group for the spatial queries sorting exists to serve. Four numbers, none of
-them agreeing.
-
-The sort commands now resolve their own default -- ``DEFAULT_ROW_GROUP_ROWS``
--- and hand it down explicitly, so the advertised default *is* the effective
-default on every write path.
-
-"Effective" has a second half, added for #961. DuckDB's Parquet writer emits row
-groups in whole vectors and rounds a ``ROW_GROUP_SIZE`` request *up* to a
-multiple of 2,048, so a 50,000-row request used to land on 51,200-row groups --
-outside the 10,000-50,000 band ``gpio check`` advises, which scored a freshly
-sorted file ``[fail]``. gpio now snaps a row-group request to a whole vector
-itself, *the same way the writer would* -- upwards -- except where that would
-push a request that is inside the band out of the top of it, where it snaps
-down to the largest whole vector the band allows. So the number gpio asks for
-is the number that lands, and the assertions below are exact equalities rather
-than round-ups.
+"""``gpio sort`` must default to the row-group size it advertises, ``DEFAULT_ROW_GROUP_ROWS``.
+gpio snaps a request to whole 2,048-row vectors, so the assertions are exact equalities.
 """
 
 from __future__ import annotations
@@ -53,36 +33,23 @@ from geoparquet_io.core.parquet_writer import (
 )
 from geoparquet_io.core.str_order import DEFAULT_STR_TILE_SIZE
 
-# The fewest rows that still tell the layouts apart: more than one default
-# group (49,152 + 10,848) and at most one of DuckDB's old 122,880, so the new
-# default and the old one are two groups against one. An explicit 50,000 also
-# needs a full group to show it landed on 49,152.
+# The fewest rows that tell the layouts apart: more than one default group (49,152) and at most
+# one of DuckDB's own 122,880. An explicit 50,000 also needs a full group to show its size.
 ROW_COUNT = 60_000
 
-# DuckDB's Parquet writer rounds a ROW_GROUP_SIZE up to a multiple of its
-# vector-chunk size, so an exact row count is not what lands on disk unless the
-# request is already a whole number of vectors.
+# DuckDB's Parquet writer rounds a ROW_GROUP_SIZE up to a multiple of its vector size.
 WRITER_CHUNK_ROWS = 2048
 
 
 def _writer_ceiling(rows: int) -> int:
-    """What the writer itself would make of a request, independent of gpio.
-
-    Measured in ``test_the_writer_rounds_a_request_up_to_a_whole_vector``: a
-    strict ceiling to a whole vector, never a nearest. Spelled out here so the
-    alignment tests below compare gpio's rule against the writer's rather than
-    against a restatement of gpio's own code.
+    """What the writer itself would make of a request: a strict ceiling to a whole vector.
+    Independent of gpio's code, so the alignment tests do not compare gpio with itself.
     """
     return max(1, math.ceil(rows / WRITER_CHUNK_ROWS)) * WRITER_CHUNK_ROWS
 
 
 def _pseudo_quadkey(value: int, digits: int = 13) -> str:
-    """A quadkey-shaped string, so ``sort quadkey`` need not compute a real one.
-
-    ``gpio sort quadkey`` auto-adds the column when it is missing, which costs
-    far more than the write this suite is measuring. The column only has to
-    exist and sort; its cells are never interpreted here.
-    """
+    """A quadkey-shaped string, so ``sort quadkey`` need not compute a real one."""
     out = []
     for _ in range(digits):
         out.append(str(value % 4))
@@ -139,12 +106,7 @@ SORT_COMMANDS = {
 
 def _help_default_rows(command: str) -> int:
     """The row count ``--row-group-size --help`` advertises as its default.
-
-    Read off the option's own help string rather than the rendered block:
-    Click wraps that block to the terminal width and breaks long words at
-    hyphens, so a regex spanning the rendered text depends on where the wrap
-    happens to fall. The rendered output is still checked -- it has to carry
-    the option and the number -- but the number is parsed from the source.
+    Parsed from the option's own help string, because Click wraps the rendered block.
     """
     result = CliRunner().invoke(cli, ["sort", command, "--help"])
     assert result.exit_code == 0, result.output
@@ -170,11 +132,7 @@ def test_help_advertises_the_sort_default(command):
 # ``test_sorted_output_lands_on_exactly_the_advertised_default`` below.
 @pytest.mark.parametrize("command", sorted(set(SORT_COMMANDS) - {"hilbert"}))
 def test_default_row_groups_match_the_advertised_default(command, points_file, tmp_path):
-    """A bare ``gpio sort <cmd>`` writes groups of the size ``--help`` promises.
-
-    This is the #775 regression: the advertised default was inert, so DuckDB's
-    122,880-row default applied instead.
-    """
+    """A bare ``gpio sort <cmd>`` writes groups of the size ``--help`` promises."""
     output = tmp_path / f"{command}.parquet"
     result = CliRunner().invoke(
         cli, ["sort", command, points_file, str(output), *SORT_COMMANDS[command]]
@@ -194,13 +152,7 @@ def test_default_row_groups_match_the_advertised_default(command, points_file, t
 
 
 def test_default_is_inside_the_recommended_spatial_band(points_file, tmp_path):
-    """The sort default must sit inside the 10,000-50,000 band gpio recommends.
-
-    ``gpio check`` prints that band as advice; a default outside it means the
-    tool contradicts itself the moment a user runs ``sort`` then ``check``.
-    This is the #961 regression: the band has to hold for the rows that land on
-    disk, not merely for the number gpio asked the writer for.
-    """
+    """The rows that land on disk sit inside the 10,000-50,000 band ``gpio check`` recommends."""
     spatial_low, spatial_high = SPATIAL_ROW_COUNT_RANGE
     assert spatial_low <= DEFAULT_ROW_GROUP_ROWS <= spatial_high
 
@@ -222,12 +174,7 @@ def test_explicit_row_group_size_still_wins(points_file, tmp_path):
 
 
 def test_row_group_size_mb_is_not_overridden_by_the_default(points_file, tmp_path):
-    """``--row-group-size-mb`` must still size groups, not collide with the default.
-
-    The default is resolved only when *neither* sizing option is given, so an
-    MB target must not raise the mutually-exclusive usage error nor be silently
-    replaced by a row count.
-    """
+    """``--row-group-size-mb`` must still size groups, not collide with the default."""
     output = tmp_path / "mb.parquet"
     result = CliRunner().invoke(
         cli,
@@ -241,12 +188,7 @@ def test_row_group_size_mb_is_not_overridden_by_the_default(points_file, tmp_pat
 
 def test_streaming_path_receives_the_resolved_default(points_file, tmp_path, monkeypatch):
     """The streaming branch gets the resolved default, not a bare ``None``.
-
-    ``hilbert_order`` forks into a streaming path whenever input is stdin or
-    output is stdout, and that path writes through a different code path than
-    the file-based one. The default is resolved *before* the fork precisely so
-    both sides get it; a resolver placed in the CLI, or after the branch, would
-    leave ``gpio sort hilbert - out.parquet`` on DuckDB's 122,880-row default.
+    The default is resolved before ``hilbert_order`` forks on stdin/stdout.
     """
     with pq.ParquetFile(points_file) as source:
         table = source.read()
@@ -272,44 +214,18 @@ def test_streaming_path_receives_the_resolved_default(points_file, tmp_path, mon
 
 def test_str_tile_size_tracks_the_sort_default():
     """``sort str``'s in-memory tile size is the sort default, not a stray constant.
-
-    ``DEFAULT_STR_TILE_SIZE`` is the public default of ``ops.sort_str()`` and
-    ``Table.sort_str()``, and it also picks the strip count the CLI builds. If
-    it drifts from ``DEFAULT_ROW_GROUP_ROWS``, ``gpio sort str`` lays out
-    different strips depending on whether ``--row-group-size-mb`` was passed,
-    and the documented Python default stops matching the CLI's.
+    If it drifts, the strips depend on whether ``--row-group-size-mb`` was passed.
     """
     assert DEFAULT_STR_TILE_SIZE == DEFAULT_ROW_GROUP_ROWS
 
 
 class TestWriterVectorAlignment:
-    """A row-group request must survive the writer intact (#961).
-
-    ``gpio sort`` asked for 50,000 rows per group -- the top of the
-    10,000-50,000 band ``gpio check`` advises -- and DuckDB wrote 51,200,
-    because it rounds a ``ROW_GROUP_SIZE`` request *up* to a whole 2,048-row
-    vector. ``gpio check optimization`` then scored the file gpio had just
-    written ``[fail]`` on its row-group factor and told the user to
-    re-partition it. gpio now snaps the request to a whole vector itself, so
-    what it asks for is what lands.
-
-    The rule is the writer's own -- ceiling -- with one exception: a request
-    that is inside the band but whose ceiling would leave it (anything above
-    49,152 up to 50,000) snaps *down* to 49,152 instead. Rounding to the
-    *nearest* vector was tried and reverted: it rounds down wherever the
-    fractional part is under a half, so ``--row-group-size 9000`` produced
-    8,192-row groups -- below the band's 10,000 floor, which is #961 again at
-    the other end.
+    """gpio snaps a row-group request up to a whole 2,048-row vector, as DuckDB's writer does.
+    49,153 to 50,000 snap down to 49,152 instead, to stay in the band ``gpio check`` advises.
     """
 
     def test_the_writer_rounds_a_request_up_to_a_whole_vector(self, tmp_path):
-        """The premise of #961, measured rather than assumed.
-
-        The rounding is a *ceiling*, not a nearest: 3,000 rows becomes 4,096,
-        not the nearer 2,048. That direction is what pushes a 50,000-row
-        request out of the top of the band, and it is why gpio's own alignment
-        has to happen before the request reaches the writer.
-        """
+        """The writer's rounding is a *ceiling*: 3,000 rows becomes 4,096, not the nearer 2,048."""
         import duckdb
 
         requests = (3_000, 8_193, 9_000, 9_215, 50_000, DEFAULT_ROW_GROUP_ROWS)
@@ -339,11 +255,8 @@ class TestWriterVectorAlignment:
         assert WRITER_VECTOR_ROWS == duckdb.__standard_vector_size__
 
     def test_the_local_band_top_matches_the_band_check_uses(self):
-        """``parquet_writer`` cannot import the band (``check`` imports *it*).
-
-        It keeps its own copy of the top of ``SPATIAL_ROW_COUNT_RANGE`` so the
-        two modules do not form an import cycle. This is what keeps the copy
-        honest.
+        """``parquet_writer``'s copy of the band top matches ``SPATIAL_ROW_COUNT_RANGE``.
+        It keeps a copy because ``check`` imports it, so importing the band would be a cycle.
         """
         assert SPATIAL_BAND_TOP_ROWS == SPATIAL_ROW_COUNT_RANGE[1]
 
@@ -378,13 +291,7 @@ class TestWriterVectorAlignment:
         assert align_to_writer_vector(requested) == expected
 
     def test_alignment_is_the_writers_own_rounding_outside_the_band_top(self):
-        """gpio must agree with the writer everywhere it can.
-
-        The only requests where gpio deliberately differs are the ones inside
-        the band whose ceiling would leave it -- 49,153 to 50,000. Everywhere
-        else, aligning here and letting the writer round produce the same file,
-        which is what lets gpio state the number that will land.
-        """
+        """Alignment equals the writer's rounding for every request except 49,153 to 50,000."""
         for requested in range(1, 210_001, 97):
             aligned = align_to_writer_vector(requested)
             if requested <= SPATIAL_BAND_TOP_ROWS < _writer_ceiling(requested):
@@ -393,14 +300,8 @@ class TestWriterVectorAlignment:
                 assert aligned == _writer_ceiling(requested), requested
 
     def test_no_request_below_the_band_floor_is_rounded_down(self):
-        """The regression a band-only sweep could not see.
-
-        Snapping to the *nearest* vector rounds down whenever the fractional
-        part is under a half, and below the band's 10,000-row floor that window
-        starts at 8,193: ``--row-group-size 9000`` produced 8,192-row groups,
-        under the floor, so ``gpio check optimization`` failed the file for the
-        opposite reason to #961. Walking only ``[10_000, 50_000]`` is
-        structurally blind to it, so this walks from 1 up to the floor.
+        """No request from 1 up to the band's 10,000-row floor is rounded down.
+        Nearest-vector rounding would put a 9,000-row request at 8,192, under the floor.
         """
         spatial_low = SPATIAL_ROW_COUNT_RANGE[0]
         for requested in range(1, spatial_low + 1):
@@ -422,7 +323,7 @@ class TestWriterVectorAlignment:
                 assert requested <= SPATIAL_BAND_TOP_ROWS, requested
 
     def test_every_request_inside_the_spatial_band_stays_inside_it(self):
-        """The band property #961 exists to defend, walked end to end."""
+        """Every request inside the 10,000-50,000 band stays inside it."""
         spatial_low, spatial_high = SPATIAL_ROW_COUNT_RANGE
         assert align_to_writer_vector(spatial_low) >= spatial_low
         assert align_to_writer_vector(spatial_high) <= spatial_high
@@ -470,7 +371,7 @@ class TestWriterVectorAlignment:
         assert max(_row_group_rows(output)) == DEFAULT_ROW_GROUP_ROWS
 
     def test_sorted_output_passes_the_optimization_row_group_factor(self, points_file, tmp_path):
-        """The #961 repro: ``gpio check optimization`` must not fail gpio's own output."""
+        """``gpio check optimization`` must not fail gpio's own output."""
         from geoparquet_io.core.check_optimization import _check_row_group_size
 
         output = tmp_path / "scored.parquet"
@@ -480,17 +381,10 @@ class TestWriterVectorAlignment:
         factor = _check_row_group_size(str(output))
         assert factor["passed"] is True, factor["detail"]
 
-    # The alignment of every value is the owner's table above; 9,000 is
-    # ``test_a_below_floor_request_still_passes_the_optimization_factor``. 50,000
-    # is #961 itself, the request the writer used to round out of the band.
+    # 50,000 is the request whose ceiling (51,200) would leave the band.
     @pytest.mark.parametrize("requested", [50_000])
     def test_an_explicit_in_band_request_is_written_in_band(self, requested, points_file, tmp_path):
-        """The band has to hold for a value the user typed, not just for the default.
-
-        9,000 is deliberately *below* the band: a user asking for less than the
-        floor should still land on it rather than under it, which is where
-        rounding to the nearest vector put them.
-        """
+        """The band has to hold for a value the user typed, not just for the default."""
         spatial_low, spatial_high = SPATIAL_ROW_COUNT_RANGE
         output = tmp_path / f"explicit_{requested}.parquet"
         result = CliRunner().invoke(
@@ -503,12 +397,7 @@ class TestWriterVectorAlignment:
     def test_a_below_floor_request_still_passes_the_optimization_factor(
         self, points_file, tmp_path
     ):
-        """``--row-group-size 9000`` end to end: 10,240-row groups, and a pass.
-
-        Under the nearest-vector rule this wrote 8,192-row groups and
-        ``gpio check optimization`` scored the result ``[fail]`` -- #961
-        relocated from the top of the band to just under the bottom.
-        """
+        """``--row-group-size 9000`` end to end: 10,240-row groups, and a pass."""
         from geoparquet_io.core.check_optimization import _check_row_group_size
 
         output = tmp_path / "below_floor.parquet"
@@ -521,12 +410,7 @@ class TestWriterVectorAlignment:
 
     @pytest.mark.parametrize("requested", [0, -5])
     def test_a_non_positive_request_is_rejected_rather_than_clamped(self, requested):
-        """A garbage row count must not be quietly turned into one vector.
-
-        Before the guard moved here, ``sort str`` raised and the other three
-        clamped to 2,048 and wrote a file, so the four subcommands disagreed
-        about the same option.
-        """
+        """A garbage row count must not be quietly turned into one vector."""
         with pytest.raises(InvalidParameterError):
             resolve_row_group_rows(requested, None)
 

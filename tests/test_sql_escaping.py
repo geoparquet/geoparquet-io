@@ -1,16 +1,6 @@
-"""SQL escaping has one owner: ``core/duckdb_utils.py`` (#1367 concept 10).
+"""Hostile column, header and table names survive every SQL path.
 
-``quote_identifier`` (identifiers), ``_escape_sql_string`` (string-literal
-bodies), ``sql_path`` (file paths) and ``sql_literal`` (a Python value as a
-DuckDB literal) live there. BigQuery SQL is a different dialect and has its
-own two helpers in ``extract_bigquery``'s owner section. This module checks:
-
-* a column named ``it's "odd"`` whose values carry quotes and a NUL byte
-  through ``gpio process aggregate h3 --breakdown``;
-* a CSV with such a header through ``gpio convert geoparquet``, and that the
-  WKT-column probe quotes the name it found;
-* a hostile BigQuery table name through the ``__TABLES__`` row-count query;
-* a guard: no quote-doubling ``replace`` outside the owner.
+No quote-doubling ``replace`` exists outside ``core/duckdb_utils.py``; BigQuery has its own helpers.
 """
 
 from __future__ import annotations
@@ -159,9 +149,10 @@ def _string_args(sql):
     ],
 )
 def test_googlesql_string_backslash_escapes(raw, literal):
-    """GoogleSQL escapes with a backslash, not DuckDB's doubling: ``it's`` is
-    ``'it\\'s'``, and a backslash is escaped first so ``\\'`` cannot end the
-    string."""
+    """GoogleSQL escapes with a backslash, not by doubling.
+
+    The backslash is escaped first, so an escaped quote cannot end the string.
+    """
     from geoparquet_io.core.extract_bigquery import _googlesql_string
 
     assert _googlesql_string(raw) == literal

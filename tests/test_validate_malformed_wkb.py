@@ -1,15 +1,5 @@
-"""Empty and unparsable WKB values are counted, not fatal (#1082, #1064).
-
-``gpio check spec`` must judge the bytes a file stores. A zero-length value or a
-value ``ST_GeomFromWKB`` cannot parse used to either pass ``encoding_matches_data``
-(DuckDB's GeoParquet reader decodes lazily, so a ``COUNT(*)`` never touched it) or
-abort the scan with DuckDB's raw error, and then fail every later data check with
-the same error, or, for an internal error, with "database has been invalidated".
-
-Most files here are written with pyarrow's default writer, which
-dictionary-encodes the column. That is the shape on which ``TRY()`` nulls a whole
-vector when one row fails, so the counts below are the regression guard.
-Carried over from #1249.
+"""Empty and unparsable WKB values are counted, not fatal.
+Most files are dictionary-encoded, where ``TRY()`` nulls a whole vector when one row fails.
 """
 
 from __future__ import annotations
@@ -133,8 +123,7 @@ def _idecor_values() -> list:
 
 
 def test_real_idecor_file_parses_every_value(tmp_path):
-    """64 MultiPolygons, some invalid as geometries but all well-formed WKB. The
-    #737/#747 file, run through TRY() on its real data layout."""
+    """64 MultiPolygons, some invalid as geometries but all well-formed WKB."""
     path = write_wkb_file(tmp_path / "f.parquet", _idecor_values(), ["MultiPolygon"])
     checks = verdicts(path, sample_size=0)
 
@@ -165,9 +154,9 @@ def test_real_idecor_file_with_bad_values_mixed_in(tmp_path):
 
 
 class _PoisonableConnection:
-    """A real connection that a query marked ``/*poison*/`` invalidates, the way a
-    DuckDB InternalException does. That query raises it, and every later one raises
-    the "database has been invalidated" error DuckDB gives afterwards."""
+    """A connection that a query marked ``/*poison*/`` invalidates, as InternalException does.
+    Every later query raises DuckDB's "database has been invalidated" error.
+    """
 
     def __init__(self, inner):
         self._inner = inner
@@ -224,10 +213,7 @@ def test_a_check_that_invalidates_the_connection_does_not_poison_the_rest(tmp_pa
 
 def _dictionary_file_with_one_bad_value(tmp_path) -> str:
     """250 dictionary-encoded points (10 distinct) with garbage at row 7.
-
-    DuckDB 1.5.6 evaluates a bare ``ST_GeomFromWKB`` in a CASE branch over the
-    whole dictionary once a file has about 100 rows, so a guard that only
-    protects the WHEN still raises.
+    DuckDB 1.5.6 evaluates a CASE branch over the whole dictionary from about 100 rows up.
     """
     values = [wkb_point(i % 10, i % 10) for i in range(250)]
     values[7] = GARBAGE

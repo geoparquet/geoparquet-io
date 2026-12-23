@@ -1,4 +1,4 @@
-"""New aggregate geometry must not inherit a projected input's CRS (#1257)."""
+"""New aggregate geometry must not inherit a projected input's CRS."""
 
 import json
 from pathlib import Path
@@ -34,9 +34,8 @@ def _assert_geographic_output(result, path, version="1.1"):
         assert "crs" not in geo["columns"]["geometry"]
 
 
-#: Every scheme x every ``out_geometry`` on 1.1, where the replacement is
-#: decided; each other output version once, on h3 polygons. Which version a
-#: written CRS lands in is the write facade's question (G7), not aggregate's.
+#: Every scheme x every ``out_geometry`` on 1.1, where the replacement is decided; each other
+#: output version once, on h3 polygons.
 GRID_CASES = [
     *(
         ("1.1", out_geometry, scheme, resolution)

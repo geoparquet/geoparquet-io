@@ -1,9 +1,5 @@
-"""Guard against ambiguous admin-transform column refs (todo 015).
-
-The Overture region transform must qualify its column references with the admin
-alias `b.`. Otherwise, when the input file already has a `region` column, the
-two-sided join (`a.*` forwards the user's columns) makes the bare reference
-ambiguous and DuckDB raises `BinderException: Ambiguous reference ... "region"`.
+"""The Overture region transform qualifies its columns with the admin alias ``b.``.
+A bare ``region`` is ambiguous in the join when the input already has a ``region`` column.
 """
 
 from geoparquet_io.core.add.admin_divisions import _build_admin_select_clause

@@ -1,11 +1,6 @@
-"""WFS extraction over a stubbed transport.
+"""WFS extraction over a stubbed transport, offline through ``tests/http_transport.py``.
 
-Runs offline through ``tests/http_transport.py``: the GetFeature/hits traffic
-goes through ``httpx.MockTransport``, and OWSLib is handed a canned
-GetCapabilities document so it parses the real thing without a network. The
-oracle is the request issued (merged query string, page offsets, retry count,
-``time.sleep`` argument) and the file written (``check spec`` clean, both CRS
-carriers read separately).
+The oracle is the request issued and the file written; OWSLib parses a canned GetCapabilities.
 """
 
 from __future__ import annotations
@@ -115,11 +110,6 @@ def stub_service(http, *, total, page_size=100_000, startindex_limit=None):
     return http
 
 
-# ---------------------------------------------------------------------------
-# the WFS GET through the one HTTP owner (http_retry)
-# ---------------------------------------------------------------------------
-
-
 def _make_request(url, params=None, accept=None, timeout=60.0, retry_delay=1.0):
     """How wfs issues a GET: the shared owner, raw bytes, optional Accept."""
     return make_request_with_retry(
@@ -213,7 +203,7 @@ def test_a_429_honours_an_integer_retry_after(monkeypatch):
 
 
 def test_a_huge_retry_after_is_capped(monkeypatch, caplog):
-    """A day-long Retry-After must not park ``gpio extract wfs`` for a day (#1052)."""
+    """A day-long Retry-After must not park ``gpio extract wfs`` for a day."""
     http = FakeTransport.install(monkeypatch)
     http.respond(SERVICE, error_reply(503, retry_after=86400), xml_reply(b"<ok/>"))
 
@@ -293,11 +283,6 @@ def test_an_unclassified_status_is_not_retried(monkeypatch):
     assert len(http.requests) == 1
 
 
-# ---------------------------------------------------------------------------
-# Capabilities and version negotiation
-# ---------------------------------------------------------------------------
-
-
 def test_capabilities_are_parsed_into_layer_contents(monkeypatch):
     wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
 
@@ -360,11 +345,6 @@ def test_a_server_speaking_no_supported_version_reports_all_attempts(monkeypatch
     assert message.count("no capabilities canned") == 3
 
 
-# ---------------------------------------------------------------------------
-# Layer metadata
-# ---------------------------------------------------------------------------
-
-
 def test_layer_info_reads_crs_bbox_and_formats_from_capabilities(monkeypatch):
     wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
 
@@ -409,11 +389,6 @@ def test_list_available_layers_reports_every_feature_type(monkeypatch):
     assert [layer["typename"] for layer in layers] == ["test:cities", "test:roads"]
     assert layers[1]["bbox"] == (-125.0, 24.0, -66.0, 50.0)
     assert layers[0]["title"] == "Cities"
-
-
-# ---------------------------------------------------------------------------
-# The feature-count probe
-# ---------------------------------------------------------------------------
 
 
 def test_wfs_10_has_no_hits_probe_to_issue(monkeypatch):
@@ -481,11 +456,6 @@ def test_a_speculative_probe_failure_stays_quiet(monkeypatch, caplog):
     assert caplog.text == ""
 
 
-# ---------------------------------------------------------------------------
-# The startIndex probe
-# ---------------------------------------------------------------------------
-
-
 def test_the_startindex_probe_reads_the_cap_out_of_the_rejection(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(
@@ -530,7 +500,7 @@ def test_a_failed_startindex_probe_warns_about_unbounded_pagination(monkeypatch,
 
 
 def test_the_probe_does_not_pin_the_timeout_of_later_requests(monkeypatch):
-    """Probe first (30s builds the client), then a page and a plain request (#1184)."""
+    """Probe first (30s builds the client), then a page and a plain request."""
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     http.respond(_is_hits, xml_reply(b'<wfs:FeatureCollection numberMatched="3"/>'))
@@ -553,11 +523,6 @@ def test_probe_handles_400_error_without_startindex_keyword(monkeypatch):
 
     result = _probe_startindex_limit(SERVICE, TYPENAME, "1.1.0")
     assert result is None
-
-
-# ---------------------------------------------------------------------------
-# _fetch_wfs_page - streaming, content-type dispatch, retries
-# ---------------------------------------------------------------------------
 
 
 def test_a_geojson_page_becomes_an_arrow_table(monkeypatch):
@@ -659,11 +624,6 @@ def test_the_accept_header_follows_the_negotiated_output_format(monkeypatch):
     _fetch_wfs_page(SERVICE, output_format="text/xml; subtype=gml/3.1.1")
 
     assert "gml" in http.last.headers["accept"]
-
-
-# ---------------------------------------------------------------------------
-# Pagination
-# ---------------------------------------------------------------------------
 
 
 def test_a_small_layer_is_fetched_in_one_request(monkeypatch):
@@ -778,17 +738,10 @@ def test_an_unknowable_count_falls_back_to_a_single_request(monkeypatch, caplog)
     assert len(http.matching(_is_getfeature)) == 1
 
 
-# ---------------------------------------------------------------------------
-# convert_wfs_to_geoparquet - the file that gets written
-# ---------------------------------------------------------------------------
-
-
 def test_every_request_runs_with_the_timeout_its_caller_asked_for(monkeypatch, tmp_path):
-    """The hits probe (60s) builds the shared client first; pages still get 600s (#1184).
+    """The hits probe (60s) builds the shared client first; pages still get 600s.
 
-    The shared client keeps the timeout it was built with, so a timeout has to
-    travel with each request. A page fetch that took 80s failed because it ran
-    under the first caller's timeout, not the 600s it asked for.
+    The client keeps the timeout it was built with, so a timeout travels with each request.
     """
     http = stub_service(FakeTransport.install(monkeypatch), total=30)
     wfs_capabilities(monkeypatch, CAPABILITIES, schema=SCHEMA)
@@ -864,7 +817,7 @@ def test_an_existing_output_is_refused_without_overwrite(monkeypatch, tmp_path):
     out = tmp_path / "exists.parquet"
     out.write_bytes(b"not parquet")
 
-    # The owner's refusal, not a WFS-local re-raise (#1367 T2e, after T4b)
+    # The owner's refusal, not a WFS-local re-raise
     with pytest.raises(GeoParquetError, match="Output file already exists"):
         convert_wfs_to_geoparquet(SERVICE, TYPENAME, str(out), version="1.1.0")
     assert http.requests == []
@@ -884,7 +837,7 @@ def test_overwrite_replaces_the_file(monkeypatch, tmp_path):
 
 
 def test_a_service_url_query_parameter_survives_every_request(monkeypatch, tmp_path):
-    """httpx `params=` replaces a URL's query; gpio merges instead (#828)."""
+    """httpx `params=` replaces a URL's query; gpio merges instead."""
     http = FakeTransport.install(monkeypatch)
     wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
     stub_service(http, total=8)
@@ -896,11 +849,6 @@ def test_a_service_url_query_parameter_survives_every_request(monkeypatch, tmp_p
 
     assert http.requests
     assert all(request.params.get("apikey") == "secret" for request in http.requests)
-
-
-# ---------------------------------------------------------------------------
-# --bbox on a projected layer (#640) and server CRS strings (#1046)
-# ---------------------------------------------------------------------------
 
 
 def _projected_capabilities(srs: str) -> bytes:
@@ -933,7 +881,7 @@ def _stub_projected_layer(monkeypatch, srs: str):
 
 
 def test_a_bbox_on_a_projected_layer_is_labelled_with_the_layer_crs(monkeypatch, tmp_path):
-    """#640: the bbox names the layer CRS, so the server applies the filter."""
+    """The bbox names the layer CRS, so the server applies the filter."""
     http = _stub_projected_layer(monkeypatch, "urn:ogc:def:crs:EPSG::25830")
     out = tmp_path / "madrid.parquet"
 
@@ -955,7 +903,7 @@ def test_a_bbox_on_a_projected_layer_is_labelled_with_the_layer_crs(monkeypatch,
 
 
 def test_a_legacy_urn_layer_crs_is_written_as_its_epsg_code(monkeypatch, tmp_path):
-    """#1046: the legacy geographicCRS URN is EPSG:25830, not a CRS84 default."""
+    """The legacy geographicCRS URN is EPSG:25830, not a CRS84 default."""
     _stub_projected_layer(monkeypatch, "urn:EPSG:geographicCRS:25830")
     out = tmp_path / "legacy.parquet"
 
@@ -966,7 +914,7 @@ def test_a_legacy_urn_layer_crs_is_written_as_its_epsg_code(monkeypatch, tmp_pat
 
 
 def test_an_unresolvable_layer_crs_is_refused_and_nothing_is_written(monkeypatch, tmp_path):
-    """#1046: a file that labels projected coordinates as lon/lat is worse than none."""
+    """A file that labels projected coordinates as lon/lat is worse than none."""
     _stub_projected_layer(monkeypatch, "urn:EPSG:def:crs:::999999")
     out = tmp_path / "refused.parquet"
 
@@ -986,11 +934,9 @@ def _hits_matching_the_bbox(request):
 def test_a_server_bbox_is_counted_with_the_bbox_so_a_small_result_is_not_a_cap(
     monkeypatch, tmp_path
 ):
-    """#640: the count gpio compares a page with is the filtered count.
+    """The count gpio compares a page with is the filtered count.
 
-    Measured against the whole layer's count, a bbox that matches 3 features
-    looked like a server cap of 3, and gpio paged the rest one feature at a
-    time with sortBy, which MapServer rejects (seen live on wfs.nrw.de).
+    Against the whole layer's count, a bbox matching 3 features would look like a server cap of 3.
     """
     http = FakeTransport.install(monkeypatch)
     wfs_capabilities(monkeypatch, _projected_capabilities("urn:ogc:def:crs:EPSG::25830"), SCHEMA)
@@ -1016,11 +962,6 @@ def test_a_server_bbox_is_counted_with_the_bbox_so_a_small_result_is_not_a_cap(
     assert len(pages) == 1
     assert "sortBy" not in pages[0].params
     assert pq.read_metadata(out).num_rows == 3
-
-
-# ---------------------------------------------------------------------------
-# A geographic layer CRS whose authority order is lat,lon (#1278 review)
-# ---------------------------------------------------------------------------
 
 
 def _geographic_layer(monkeypatch, srs: str):
@@ -1144,10 +1085,9 @@ def test_extract_wfs_retries_a_503_through_the_shared_owner(monkeypatch, tmp_pat
 
 
 def test_json_object_limit_is_sized_per_response_not_one_gibibyte(monkeypatch):
-    """#1344: a small response must not ask DuckDB for a 1 GiB object limit.
+    """A small response does not ask DuckDB for a 1 GiB object limit.
 
-    The JSON reader allocates a multiple of ``maximum_object_size`` per active
-    reader, so the fixed 1 GiB ran a 3 KB page out of memory on a 7 GiB host.
+    The JSON reader allocates a multiple of ``maximum_object_size`` per active reader.
     """
     from geoparquet_io.core import wfs as wfs_module
 

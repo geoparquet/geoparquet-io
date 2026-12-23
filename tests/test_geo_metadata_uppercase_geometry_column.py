@@ -1,55 +1,6 @@
-"""``geo.columns`` must not name a column the file does not contain.
+"""``geo.columns`` uses the column's own spelling, such as ``GEOMETRY``, on every write path.
 
-A file whose sole geometry column is spelled in a case that is not the one in
-``STANDARD_GEOMETRY_NAMES`` -- ``GEOMETRY`` rather than ``geometry`` -- used to
-come out of every gpio write path with a ``geo.columns`` entry keyed by the
-*lowercase* literal. No such column was in the schema, and the real one was left
-without the metadata that belonged to it (its ``covering``, when ``--add-bbox``
-had computed one).
-
-Measured on 1.5.0, on a 50-row file whose only geometry column is ``GEOMETRY``,
-after ``gpio sort str in.parquet out.parquet --add-bbox``:
-
-    schema:  ['id', 'GEOMETRY', 'bbox']
-    geo.primary_column: 'GEOMETRY'
-    geo.columns['GEOMETRY'].covering  -> absent
-    geo.columns['geometry'].covering  -> {'bbox': {'xmin': ['bbox', 'xmin'], ...}}
-
-``geometry`` was a phantom, and gpio's own validator said so about gpio's own
-output -- ``gpio check spec`` on that file reported five failures, all of the
-form ``column "geometry" not found in schema``. So this was not a question of
-how strictly a reader should treat a missing covering; the written file was
-internally inconsistent, and a downstream validator reading ``covering`` (the
-per-row box a row-order check needs) saw none.
-
-**It was never an ``--add-bbox`` bug.** The fault sat in the write funnel's
-geometry detection, so it reached every write path. On this fixture, before the
-fix:
-
-    GEOMETRY  / gpio sort hilbert         phantom={'geometry'}  primary='GEOMETRY'
-    GEOMETRY  / gpio add h3 -r 7          phantom={'geometry'}  primary='GEOMETRY'
-    GEOMETRY  / gpio sort str --add-bbox  phantom={'geometry'}  primary='GEOMETRY'
-    footprint / ...                       phantom=set()
-    the_geom  / ...                       phantom=set()
-
-``footprint`` and ``the_geom`` came out clean because no standard name matches
-them at all, so control fell to the type-based branch, which returns the
-column's real name. The trigger was the *case* of a standard name, not the word
--- so a publisher whose GeoPackage column is ``GEOMETRY`` (INSPIRE-derived
-national downloads use exactly that) could never get a valid ``geo`` block, and
-nothing on the command line overrode it: ``-g GEOMETRY`` made no difference, and
-GeoParquet 1.1 output behaved the same way.
-
-Cause -- ``geoparquet_io/core/geometry_detection.py``,
-``_detect_geometry_from_query``: it lowercased the ``DESCRIBE`` column list and
-then, on a standard-name match, returned ``std_name`` (the lowercase literal)
-rather than the column's own spelling, unlike its own ``primary_column`` branch
-directly above it and unlike the owner's name match.
-``write_funnels.write_parquet_with_metadata`` took that as ``geometry_column``
-and handed it to the strategy block builder (now ``compose_geo_block``), which wrote ``geo["columns"]["geometry"]``.
-
-Found while mirroring Czech national open geodata (ČÚZK), where 19 layers could
-not be published because the covering never appeared.
+It must never name a column the file does not contain.
 """
 
 import json
@@ -79,11 +30,8 @@ def _write_uppercase_geometry_parquet(path) -> None:
     finally:
         con.close()
 
-    # The whole scenario rests on the input declaring the uppercase column as
-    # its primary -- that is what the writer has to carry through. If a
-    # DuckDB/spatial upgrade stops emitting the geo block, the tests below would
-    # go on passing for an unrelated reason and quietly stop testing anything,
-    # so the fixture states its own premise rather than assuming it.
+    # The input must declare the uppercase column as its primary; otherwise the tests below would
+    # pass for an unrelated reason.
     geo = _geo_metadata(path)
     assert geo["primary_column"] == "GEOMETRY", (
         "fixture premise: the input must declare the uppercase column as primary"
@@ -124,10 +72,8 @@ def test_add_bbox_writes_the_physical_bbox_column(tmp_path):
     assert "bbox" in table.column_names
     assert "GEOMETRY" in table.column_names
 
-    # Keyed by id rather than by row position: `sort str` is what produces
-    # this file, so positional indices would pin its output order as a side
-    # effect. Reading the values is the point -- a regression that computed the
-    # bbox off the wrong column, or wrote nulls, passes a names-only check.
+    # Keyed by id, so the sort order is not pinned. Reading the values catches a bbox computed off
+    # the wrong column, which a names-only check passes.
     boxes = table.column("bbox").combine_chunks().to_pylist()
     assert len(boxes) == 50
     ids = table.column("id").combine_chunks().to_pylist()

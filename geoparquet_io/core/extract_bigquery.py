@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""
-BigQuery extraction to GeoParquet.
-
-Uses DuckDB BigQuery extension to read from BigQuery tables,
-converting GEOGRAPHY columns to GeoParquet geometry with spherical edges.
-"""
+"""BigQuery extraction to GeoParquet, through DuckDB's BigQuery extension."""
 
 from __future__ import annotations
 
@@ -59,28 +54,8 @@ _TABLE_PART_PATTERN = r"^[a-zA-Z0-9_\-]+$"
 
 
 def _quote_bigquery_identifier(name: str) -> str:
-    """Quote a RAW identifier for **BigQuery** (GoogleSQL), not for DuckDB.
-
-    The two dialects disagree about the delimiter, so they need different
-    helpers. GoogleSQL quotes identifiers with backticks and reads ``"..."`` as
-    a *string literal*: running :func:`quote_identifier` output through BigQuery
-    would silently compare a constant instead of the column. Inside backticks
-    GoogleSQL applies the string-literal escape sequences, so a backslash and
-    the delimiter itself are backslash-escaped.
-
-    Like :func:`quote_identifier`, this takes a **bare** name exactly as it
-    appears in the table's schema and is deliberately not idempotent -- escaping
-    an already-quoted name embeds the backticks in the identifier.
-
-    Args:
-        name: The identifier to quote, raw and unescaped
-
-    Returns:
-        The name as a backtick-quoted GoogleSQL identifier
-
-    Raises:
-        ValueError: If the name is empty or contains a NUL byte, neither of
-            which has a quoted GoogleSQL spelling.
+    """Quote a RAW identifier for **BigQuery** with backticks; raises ValueError if empty or NUL.
+    Never use :func:`quote_identifier` here: GoogleSQL reads ``"..."`` as a string literal.
     """
     if not name:
         raise ValueError("Cannot quote an empty BigQuery identifier")
@@ -91,17 +66,7 @@ def _quote_bigquery_identifier(name: str) -> str:
 
 
 def _validate_project_id(project: str) -> str:
-    """Validate GCP project ID to prevent SQL injection.
-
-    Args:
-        project: Project ID to validate
-
-    Returns:
-        The validated project ID
-
-    Raises:
-        ValueError: If project ID doesn't match GCP naming rules
-    """
+    """Return the GCP project ID, or raise ValueError; it is interpolated into SQL."""
     import re
 
     if not re.match(_PROJECT_ID_PATTERN, project):
@@ -116,18 +81,7 @@ def _validate_project_id(project: str) -> str:
 
 
 def _validate_table_part(part: str, part_name: str) -> str:
-    """Validate a single part of a BigQuery table ID.
-
-    Args:
-        part: Part to validate (project, dataset, or table name)
-        part_name: Name of the part for error messages
-
-    Returns:
-        The validated part
-
-    Raises:
-        ValueError: If part contains invalid characters
-    """
+    """Return one part of a BigQuery table ID, or raise ValueError on invalid characters."""
     import re
 
     if not re.match(_TABLE_PART_PATTERN, part):
@@ -141,20 +95,8 @@ def _validate_table_part(part: str, part_name: str) -> str:
 
 
 def _normalize_table_id(table_id: str, project: str | None = None) -> str:
-    """Normalize and validate BigQuery table ID.
-
-    Supports both 2-part (dataset.table) and 3-part (project.dataset.table) formats.
-    When project is provided, it overrides any project in the table_id.
-
-    Args:
-        table_id: BigQuery table ID (dataset.table or project.dataset.table)
-        project: Optional project ID to use (overrides table_id project)
-
-    Returns:
-        Fully qualified table ID (project.dataset.table)
-
-    Raises:
-        ValueError: If table_id format is invalid or project is missing when needed
+    """Return a validated project.dataset.table ID; ``project`` overrides the one in ``table_id``.
+    Raises ValueError if the format is invalid or no project is known.
     """
     parts = table_id.split(".")
 
@@ -198,9 +140,7 @@ def _normalize_table_id(table_id: str, project: str | None = None) -> str:
 
 class BigQueryConnection:
     """Context manager for DuckDB connection with BigQuery extension.
-
-    Handles proper cleanup of environment variables and connection resources.
-    Safely restores state even if setup fails partway through.
+    Restores environment variables even if setup fails partway through.
     """
 
     def __init__(
@@ -267,17 +207,7 @@ class BigQueryConnection:
 
 
 def _setup_bigquery_connection() -> duckdb.DuckDBPyConnection:
-    """Create and configure a DuckDB connection with BigQuery extension.
-
-    Sets up spatial (via get_duckdb_connection), then layers BigQuery on top
-    with ZSTD Arrow compression for efficient network transfer.
-
-    DuckDB 1.5+: GEOGRAPHY maps to GEOMETRY automatically (core type),
-    so bq_geography_as_geometry is no longer needed.
-
-    Returns:
-        Configured DuckDB connection with spatial + BigQuery extensions
-    """
+    """Create a DuckDB connection with spatial, BigQuery and ZSTD Arrow compression."""
     # Use get_duckdb_connection for consistent setup (spatial + geometry_always_xy)
     con = get_duckdb_connection(load_spatial=True, load_httpfs=False, isolated=True)
 
@@ -304,21 +234,8 @@ def _setup_bigquery_connection() -> duckdb.DuckDBPyConnection:
 
 
 def _googlesql_string(value: str) -> str:
-    """Quote a RAW value as a **GoogleSQL** single-quoted string literal.
-
-    The string-literal twin of :func:`_quote_bigquery_identifier`: GoogleSQL
-    backslash-escapes inside quotes, so a backslash and the delimiter are
-    escaped with a backslash (DuckDB's ``''`` doubling would end the string).
-
-    This is not a second copy of :func:`~geoparquet_io.core.duckdb_utils.sql_literal`:
-    GoogleSQL and DuckDB SQL are different dialects with different escape
-    rules, and each literal is built by its own dialect's owner. For SQL that
-    BigQuery runs, never for DuckDB SQL; a GoogleSQL statement that travels
-    inside DuckDB SQL is then escaped once more, as a DuckDB literal, by
-    :func:`_bigquery_query_relation`.
-
-    Raises:
-        ValueError: If the value contains a NUL byte.
+    """Quote a RAW value as a **GoogleSQL** string literal; raises ValueError on a NUL byte.
+    Never for DuckDB SQL: GoogleSQL escapes with a backslash, not a doubled quote.
     """
     if "\x00" in value:
         raise ValueError(clean_error_text(f"GoogleSQL string contains a NUL byte: {value!r}"))
@@ -330,19 +247,7 @@ def _get_table_row_count(
     con: duckdb.DuckDBPyConnection,
     table_id: str,
 ) -> int | None:
-    """
-    Get approximate row count from BigQuery table metadata.
-
-    Uses __TABLES__ metadata which is fast and doesn't scan the table.
-    Returns None if metadata lookup fails.
-
-    Args:
-        con: DuckDB connection with BigQuery extension loaded
-        table_id: Fully qualified BigQuery table ID (project.dataset.table)
-
-    Returns:
-        Row count or None if lookup fails
-    """
+    """Get approximate row count from __TABLES__ metadata without a scan, or None on failure."""
     try:
         # Parse table_id to get project.dataset.table
         parts = table_id.split(".")
@@ -355,10 +260,8 @@ def _get_table_row_count(
         else:
             return None
 
-        # Build metadata query using __TABLES__. The GoogleSQL quotes the
-        # dataset path as a backtick identifier and the table as a GoogleSQL
-        # string; _bigquery_query_relation then escapes the whole statement
-        # once into the DuckDB literal.
+        # The path is a GoogleSQL backtick identifier and the table a GoogleSQL string.
+        # _bigquery_query_relation then escapes the whole statement once for DuckDB.
         path = f"{project}.{dataset}.__TABLES__" if project else f"{dataset}.__TABLES__"
         googlesql = (
             f"SELECT row_count FROM {_quote_bigquery_identifier(path)} "
@@ -371,9 +274,8 @@ def _get_table_row_count(
         return None
 
 
-# The Storage Read API backs bigquery_scan, and it serves physical tables
-# only. BigQuery refuses a view, a materialized view or an external table in
-# these words. Matched lowercased, against the message of the raised error.
+# BigQuery's words when the Storage Read API behind bigquery_scan is given a view,
+# materialized view or external table. Lowercased, to match a lowercased error message.
 _NON_TABLE_ENTITY = "non-table entities cannot be read with the storage api"
 
 
@@ -388,12 +290,8 @@ _SQL_EXCLUSIVE_MESSAGE = (
 )
 
 
-# One GoogleSQL lexeme the statement check must step over whole, so that a
-# ';' or a keyword inside it is not mistaken for code: a triple-quoted, quoted
-# or backtick-quoted literal (any r/b prefix; a backslash always escapes the
-# next character as far as finding the end is concerned), or a comment in any
-# of GoogleSQL's three spellings. Block comments do not nest in GoogleSQL.
-# (\x22 is a double quote, spelled out so the pattern reads as no quoting.)
+# One GoogleSQL lexeme to step over whole, so a ';' or keyword inside it is not taken for
+# code: a literal or a comment. Block comments do not nest. \x22 is a double quote.
 _GOOGLESQL_OPAQUE = re.compile(
     r"(?:[rRbB]{1,2})?(?:'{3}(?:\\.|[^\\])*?'{3}|\x22{3}(?:\\.|[^\\])*?\x22{3})"
     r"|(?:[rRbB]{1,2})?(?:'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\")"
@@ -406,22 +304,8 @@ _READ_ONLY_LEADS = ("SELECT", "WITH")
 
 
 def _require_single_query(sql: str) -> None:
-    """Refuse a ``--sql`` that is not exactly one SELECT (or WITH) query.
-
-    ``extract`` reads, but BigQuery runs whatever it is handed, and it runs it
-    while gpio is still only describing the schema. A DELETE, a CREATE, a
-    MERGE -- or a script that appends one after a ``;`` -- would change the
-    warehouse before a single row came back. So the statement must open with
-    SELECT or WITH (after any comments and opening parentheses) and contain no
-    ``;`` but an optional trailing one. Literals and comments are stepped over
-    with GoogleSQL's own quoting rules, so a ``;`` inside them is data.
-
-    This is a guard against accidents, with the same standing as the --where
-    keyword check, not a permission boundary: the credentials decide what the
-    job may touch.
-
-    Raises:
-        InvalidParameterError: If the statement is not a single query.
+    """Raise InvalidParameterError unless ``--sql`` is exactly one SELECT (or WITH) query.
+    BigQuery runs it while gpio only describes the schema. Not a permission boundary.
     """
     from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -442,27 +326,8 @@ def _require_single_query(sql: str) -> None:
 
 
 def _bigquery_query_relation(project: str, googlesql: str) -> str:
-    """Wrap a GoogleSQL statement as a DuckDB ``bigquery_query(...)`` relation.
-
-    The one place GoogleSQL crosses into DuckDB. Both callers -- the view
-    fallback in :func:`_bigquery_view_relation` and the ``--sql`` source --
-    come through here, so the escaping contract is stated once: the statement
-    travels inside a DuckDB **single-quoted string literal** and is escaped
-    exactly once, here, at the point of interpolation, by ``sql_literal``.
-    Escaping is not idempotent, so no caller may pre-escape.
-
-    Containment, not sanitation, is what this guarantees. ``--sql`` exists to
-    run arbitrary BigQuery SQL, so there is nothing to sanitize on the
-    BigQuery side; what must hold is that the value cannot close the DuckDB
-    literal and become a second *DuckDB* statement, where it would reach
-    ``COPY ... TO``, ``ATTACH`` and the local filesystem.
-    ``TestHostileSqlCannotBreakTheDuckDbWrapper`` asserts that with
-    ``duckdb.extract_statements``.
-
-    Args:
-        project: Billing project for the query job, pre-validated by
-            :func:`_validate_project_id` or taken from a normalized table id
-        googlesql: The statement BigQuery should run, raw and unescaped
+    """Wrap a RAW GoogleSQL statement as a DuckDB ``bigquery_query(...)`` relation.
+    Escapes it exactly once, so it cannot close the DuckDB literal; never pre-escape.
     """
     return f"bigquery_query({sql_literal(project)}, {sql_literal(googlesql)})"
 
@@ -473,28 +338,8 @@ def _bigquery_view_relation(
     limit: int | None = None,
     columns: list[str] | None = None,
 ) -> str:
-    """Build a ``bigquery_query(...)`` relation for a non-table entity.
-
-    ``bigquery_scan`` reads through the Storage Read API, which serves physical
-    tables only. ``bigquery_query`` runs a real query job instead, so it reads
-    a view the same way the BigQuery console does. It takes no ``filter=``
-    argument, so a server-side predicate becomes a GoogleSQL ``WHERE`` inside
-    the statement -- the better place for it anyway, because BigQuery can then
-    prune partitions rather than filtering a materialised stream.
-
-    The GoogleSQL travels inside a DuckDB string literal, so it is escaped
-    once, here, at the point of interpolation. ``table_id`` is interpolated raw
-    for the same reason as in :func:`_schema_rows`: the caller must have run it
-    through :func:`_normalize_table_id`, whose ``_TABLE_PART_PATTERN`` admits
-    only ``[A-Za-z0-9_-]`` per part and so cannot carry a backtick or a quote.
-
-    Args:
-        table_id: Pre-validated, fully qualified ``project.dataset.name``
-        conditions: GoogleSQL predicates to AND into the statement
-        limit: Row cap to push into the statement, when nothing filters after it
-        columns: RAW column names to project, or None for ``*``. A query job is
-            billed by the columns it reads, and BigQuery prunes columns through
-            a view only when the statement names them.
+    """Build a ``bigquery_query(...)`` relation for a view, which ``bigquery_scan`` cannot read.
+    ``table_id`` must come from :func:`_normalize_table_id`: it is interpolated raw.
     """
     # bigquery_query bills the job to its first argument. _normalize_table_id
     # has already made the id fully qualified, so its project is the right one.
@@ -508,10 +353,8 @@ def _bigquery_view_relation(
     return _bigquery_query_relation(project, inner)
 
 
-# The only string literal both dialects lex identically: single quotes, with no
-# quote or backslash inside. DuckDB doubles a quote to escape it and treats a
-# backslash as a plain character; GoogleSQL backslash-escapes and reads three
-# quotes as a triple-quoted string.
+# The only string literal both dialects lex identically: single quotes, with no quote or
+# backslash inside.
 _PORTABLE_STRING = re.compile(r"'[^'\\]*'\s*")
 # Any other token is one unbroken word or operator; whitespace followed by more
 # text inside its span means a comment the tokenizer skipped.
@@ -536,21 +379,8 @@ def _where_portability_problem(text: str, kind: object) -> str | None:
 
 
 def _require_where_portable_to_googlesql(where: str) -> None:
-    """Refuse a --where that BigQuery would read differently from DuckDB.
-
-    On a view the clause runs inside the GoogleSQL query job, but it was
-    validated -- and on a table is evaluated -- as DuckDB SQL. Where the two
-    lexers disagree the clause can silently change meaning (``"col"`` is a
-    STRING literal in GoogleSQL, so ``"name" = 'x'`` compares two constants),
-    and worse, a string boundary DuckDB saw can move: a backslash escape, a
-    doubled or tripled quote, or a nested ``/* */`` comment (DuckDB nests them,
-    GoogleSQL does not) can turn what DuckDB validated as data into GoogleSQL
-    code outside the WHERE. So only the lexical subset both dialects agree on
-    is let through: bare names, plain single-quoted strings, no comments.
-    Functions that differ between the dialects fail loudly in BigQuery.
-
-    Raises:
-        ValidationError: If any token falls outside that subset.
+    """Raise ValidationError on a --where that BigQuery would read differently from DuckDB.
+    It was validated as DuckDB SQL, so only bare names and plain single-quoted strings pass.
     """
     tokens = duckdb.tokenize(where)
     if not tokens:
@@ -581,41 +411,7 @@ def _schema_rows(
     relation: str | None = None,
 ) -> list[tuple[str, str]]:
     """Return ``(column name, column type)`` for every column, in schema order.
-
-    The module's single ``DESCRIBE``. Every function here that needs a schema
-    goes through this one, and a caller holding the result can pass it on
-    (``schema_rows=``) instead of paying for a second round-trip against
-    BigQuery.
-
-    ``table_id`` is interpolated raw on the BigQuery branch, and that is not an
-    oversight to be fixed with ``sql_path()`` or ``quote_identifier()``:
-    ``bigquery_scan`` takes a ``project.dataset.table`` **string literal**, not
-    a path or an identifier. **The caller must have run the id through**
-    :func:`_normalize_table_id`, whose ``_TABLE_PART_PATTERN`` admits only
-    ``[A-Za-z0-9_-]`` per part and so cannot carry a quote. Consolidating the
-    five copies of this query is what makes that contract statable in one
-    place; ``tests/test_extract_bigquery.py::TestSchemaIsReadOnce`` keeps it
-    there. The local branch takes a real table name and quotes it.
-
-    ``relation`` is the third source: a relation expression the caller has
-    already built, which is how a ``--sql`` statement is described. It is
-    interpolated verbatim, so it must come from
-    :func:`_bigquery_query_relation`, which did the escaping -- never hand
-    this a raw string that came from a user.
-
-    Describing a ``--sql`` relation does not cost a second query job, which
-    is the thing worth knowing: the DESCRIBE and the read that follows name
-    the same relation, and the extension answers both out of one. Measured
-    against ``INFORMATION_SCHEMA.JOBS_BY_USER`` -- one ``--sql`` extraction,
-    one billed job.
-
-    Args:
-        con: DuckDB connection
-        table_id: Pre-validated BigQuery table ID, or a local table name.
-            Unused, and may be None, when ``relation`` is given.
-        table_source: "bigquery" for bigquery_scan, "local" for local tables
-        relation: A pre-built, already-escaped relation expression to describe
-            in place of one derived from ``table_id``
+    ``table_id`` must come from :func:`_normalize_table_id`; ``relation`` must already be escaped.
     """
     if relation is None:
         if table_source == "bigquery":
@@ -632,25 +428,8 @@ def _detect_geometry_column_from_schema(
     table_source: str = "bigquery",
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> str | None:
-    """
-    Detect native GEOMETRY-typed column from table schema.
-
-    Only detects columns with DuckDB GEOMETRY type (e.g., BigQuery GEOGRAPHY
-    columns that are automatically mapped). Does NOT detect VARCHAR columns
-    containing WKT/GeoJSON by name - users must specify those explicitly
-    with --geography-column.
-
-    Args:
-        con: DuckDB connection
-        table_id: Table identifier
-        geography_column: If provided and matches a native GEOMETRY column,
-            returns it. Otherwise returns None (caller handles VARCHAR columns).
-        table_source: "bigquery" for bigquery_scan, "local" for local tables
-        schema_rows: The schema, when the caller has already read it. Saves a
-            DESCRIBE round-trip against BigQuery.
-
-    Returns:
-        Name of detected GEOMETRY column, or None
+    """Detect the native GEOMETRY-typed column, or None.
+    VARCHAR columns holding WKT/GeoJSON are never detected; the user must name them.
     """
     if schema_rows is None:
         schema_rows = _schema_rows(con, table_id, table_source)
@@ -692,14 +471,7 @@ def _schema_column_names(
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Return the table's column names, in schema order.
-
-    Args:
-        con: DuckDB connection
-        table_id: BigQuery table ID or local table name
-        table_source: "bigquery" for bigquery_scan, "local" for local tables
-        schema_rows: The schema, when the caller has already read it. Saves a
-            DESCRIBE round-trip, and is the only way to answer for a ``--sql``
-            relation, which has no table id to describe.
+    A ``--sql`` relation has no table id, so it needs ``schema_rows``.
     """
     if schema_rows is None:
         schema_rows = _schema_rows(con, table_id, table_source)
@@ -712,18 +484,7 @@ def _get_column_type(
     column_name: str,
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> str:
-    """
-    Get the DuckDB type of a column in a BigQuery table.
-
-    Args:
-        con: DuckDB connection
-        table_id: BigQuery table ID
-        column_name: Column name to check
-        schema_rows: The schema, when the caller has already read it
-
-    Returns:
-        Uppercase type string (e.g. "GEOMETRY", "VARCHAR")
-    """
+    """Get the uppercase DuckDB type of a column in a BigQuery table."""
     if schema_rows is None:
         schema_rows = _schema_rows(con, table_id)
     found = find_column(column_name, [name for name, _ in schema_rows])
@@ -739,19 +500,7 @@ def _resolve_column_name(
     table_source: str = "bigquery",
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> str:
-    """
-    Resolve a column name to its actual schema spelling (case-sensitive).
-
-    Args:
-        con: DuckDB connection
-        table_id: BigQuery table ID or local table name
-        column_name: Column name (possibly with different case)
-        table_source: "bigquery" for bigquery_scan, "local" for local tables
-        schema_rows: The schema, when the caller has already read it
-
-    Returns:
-        The actual column name from the schema, or the input if not found
-    """
+    """Resolve a column name to its schema spelling, or return the input if not found."""
     names = _schema_column_names(con, table_id, table_source, schema_rows)
     return find_column(column_name, names) or column_name
 
@@ -761,22 +510,7 @@ def _build_geometry_select_expr(
     column_type: str,
     geometry_format: str = "wkt",
 ) -> str:
-    """
-    Build the SELECT expression for a geometry column based on its DuckDB type.
-
-    Handles three scenarios:
-    - Native GEOMETRY type: ST_AsWKB("col")
-    - VARCHAR with WKT: ST_AsWKB(ST_GeomFromText("col"))
-    - VARCHAR with GeoJSON: ST_AsWKB(ST_GeomFromGeoJSON("col"))
-
-    Args:
-        column_name: Name of the geometry column
-        column_type: DuckDB type of the column (e.g. "GEOMETRY", "VARCHAR")
-        geometry_format: Format of geometry in VARCHAR columns ("wkt" or "geojson")
-
-    Returns:
-        SQL expression string for the SELECT clause
-    """
+    """Build the ST_AsWKB(...) expression for a native, WKT or GeoJSON geometry column."""
     if duckdb_type_is_geometry(column_type):
         return f"{as_wkb_sql(quote_identifier(column_name))} AS {quote_identifier(column_name)}"
     elif geometry_format == "geojson":
@@ -794,25 +528,8 @@ def _build_select_with_wkb(
     geometry_format: str = "wkt",
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> tuple[str, list[str]]:
-    """
-    Build SELECT clause with ST_AsWKB for geometry columns.
-
-    DuckDB's GEOMETRY type uses an internal binary format when exported to Arrow,
-    not standard WKB. We must use ST_AsWKB() to convert to proper WKB for GeoParquet.
-
-    Handles native GEOMETRY columns, VARCHAR columns containing WKT, and
-    VARCHAR columns containing GeoJSON.
-
-    Args:
-        columns: List of columns to select (None = all)
-        geometry_column: Name of geometry column (already detected)
-        con: DuckDB connection
-        table_id: BigQuery table ID
-        geometry_format: Format of geometry in VARCHAR columns ("wkt" or "geojson")
-        schema_rows: The schema, when the caller has already read it
-
-    Returns:
-        Tuple of (SELECT clause string, list of actual column names)
+    """Build the SELECT clause with ST_AsWKB on geometry, and the list of actual column names.
+    DuckDB exports GEOMETRY to Arrow in an internal format, not standard WKB.
     """
     # Get all column names if selecting all
     if columns is None:
@@ -865,12 +582,7 @@ def _handle_dry_run(
 
 def _handle_sql_dry_run(project: str, sql: str) -> None:
     """Print the statement a ``--sql`` run would issue, without connecting.
-
-    There is nothing to decide here, unlike :func:`_handle_dry_run`: no bbox
-    strategy to weigh, no filters to place. The statement is the user's, and
-    the only gpio adds is the ``bigquery_query`` wrapper and the ``ST_AsWKB``
-    the geometry column gets once its type is known -- which needs the
-    schema, which needs a connection, which is what --dry-run is avoiding.
+    It omits the ``ST_AsWKB`` on geometry, whose type is only known after a connection.
     """
     progress(f"SQL: SELECT * FROM {_bigquery_query_relation(project, sql)}")
     progress("(Actual query will use ST_AsWKB for geometry columns)")
@@ -925,16 +637,8 @@ def _build_column_list(
     geom_col: str | None,
     schema_columns: list[str] | None = None,
 ) -> list[str] | None:
-    """
-    Build the column list for SELECT based on include/exclude lists.
-
-    Args:
-        schema_columns: The table's columns, when the caller has already read
-            them (``_execute_bigquery_extraction`` always has). Saves a DESCRIBE
-            round-trip against BigQuery on the exclude branch.
-
-    Returns:
-        List of columns to select, or None for all columns
+    """Build the column list for SELECT from include/exclude lists, or None for all columns.
+    ``schema_columns`` saves a DESCRIBE round-trip against BigQuery.
     """
     if include_list is not None:
         # Ensure geometry column is included unless explicitly excluded
@@ -961,12 +665,7 @@ def _determine_bbox_strategy(
     bbox_threshold: int,
     is_view: bool = False,
 ) -> bool:
-    """
-    Determine whether to use server-side bbox filtering.
-
-    Returns:
-        True if server-side filtering should be used, False for local filtering
-    """
+    """Return True to filter the bbox server-side, False to filter locally."""
     if bbox_mode == "server":
         debug("Using server-side bbox filter (forced by --bbox-mode server)")
         return True
@@ -974,10 +673,8 @@ def _determine_bbox_strategy(
         debug("Using local bbox filter (forced by --bbox-mode local)")
         return False
 
-    # Auto mode weighs a row count against the threshold, but a view has no
-    # __TABLES__ entry to count. Falling through to the local default would
-    # stream the whole view across the wire to discard most of it, so a view
-    # filters server-side: BigQuery evaluates the predicate and can prune.
+    # A view has no __TABLES__ row count for auto mode to weigh. Filter it server-side, or
+    # the whole view is streamed only to be discarded.
     if is_view:
         debug("Using server-side bbox filter (a view has no row count to weigh)")
         return True
@@ -1004,20 +701,8 @@ def _build_bbox_filters(
     is_native_geometry: bool = True,
     geometry_format: str = "wkt",
 ) -> tuple[list[str], list[str]]:
-    """
-    Build bbox filter strings for server-side and local filtering.
-
-    Args:
-        bbox: Bounding box string "xmin,ymin,xmax,ymax"
-        geom_col: Geometry column name
-        use_server_side: Whether to use BigQuery server-side filtering
-        is_native_geometry: Whether the column is native GEOMETRY type
-        geometry_format: Format of VARCHAR geometry columns ("wkt" or "geojson")
-
-    Returns:
-        Tuple of (bq_filters list, local_conditions list). The BigQuery filters
-        are returned as plain GoogleSQL -- the caller escapes them once when
-        embedding them in the ``filter='...'`` DuckDB string literal.
+    """Build (bq_filters, local_conditions) for a "xmin,ymin,xmax,ymax" bbox.
+    bq_filters are unescaped GoogleSQL: the caller escapes them once, in the DuckDB literal.
     """
     parsed = parse_bbox(bbox)
     bq_filters = []
@@ -1062,32 +747,8 @@ def _validate_sql_source(
     project: str | None,
     query_shaping: dict[str, object],
 ) -> None:
-    """Check the ``--sql`` source against the table source and the other options.
-
-    ``--sql`` *replaces* the table source rather than filtering it, which is
-    what makes the exclusivity rule worth enforcing rather than merging: a
-    statement can select its own columns, filter its own rows and cap itself,
-    and the flags that do those things have nowhere sensible to go once it
-    does. Pushing ``--limit`` outside the statement would also be actively
-    wrong -- a query job materializes its whole result first, so an outer cap
-    saves nothing and an unfiltered one fails with "Response too large to
-    return".
-
-    ``--project`` becomes required because ``bigquery_query`` bills the job to
-    its first argument, and with no table id there is nothing to take one from.
-
-    Args:
-        table_id: The positional table source, if given
-        sql: The ``--sql`` statement, if given
-        project: The billing project, if given
-        query_shaping: Option name -> value, for every option that shapes the
-            query. A value the caller judged to be user-supplied raises; the
-            caller decides what "supplied" means, because only the CLI can
-            tell an explicit ``--bbox-mode auto`` from an untouched default.
-
-    Raises:
-        InvalidParameterError: If no source, both sources, a source without a
-            billing project, or ``--sql`` with a query-shaping option
+    """Raise InvalidParameterError on a missing or ambiguous source, or ``--sql`` with shaping.
+    ``--sql`` needs ``project`` to bill; ``query_shaping`` holds only what the user supplied.
     """
     from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -1153,76 +814,13 @@ def extract_bigquery(
     repair_geometry: bool = True,
     memory_limit: str | None = None,
 ) -> pa.Table | None:
-    """
-    Extract data from BigQuery table to GeoParquet or plain Parquet.
-
-    Uses DuckDB's BigQuery extension with the Storage Read API for
-    efficient Arrow-based scanning with filter pushdown.
-
-    If a GEOGRAPHY column is detected (native GEOMETRY type), it is
-    automatically converted. If --geography-column is specified, the
-    named column is parsed as WKT or GeoJSON geometry.
-
-    If no geometry column is found, the table is written as plain Parquet
-    without GeoParquet metadata.
-
-    ``sql`` replaces ``table_id`` as the source: the statement is run as a
-    BigQuery query job and its result becomes the relation. It is for what a
-    ``where`` clause cannot express -- a window function, a join, a GROUP BY.
-    Because the statement already says which columns, which rows and how
-    many, it is mutually exclusive with every option that shapes the query
-    (see :func:`_validate_sql_source`); the options that shape the output file
-    all still apply.
-
-    Args:
-        table_id: BigQuery table ID. Supports both formats:
-            - project.dataset.table (fully qualified)
-            - dataset.table (requires --project parameter)
-            Omit it when ``sql`` is given.
-        output_parquet: Output GeoParquet file path (None = return table only)
-        sql: GoogleSQL to run as the source, in place of ``table_id``.
-            Requires ``project``, and excludes every query-shaping argument.
-        project: GCP project ID. Required for dataset.table format and for
-            ``sql``. Overrides project in table_id if both are specified.
-        credentials_file: Path to service account JSON file
-        where: SQL WHERE clause for filtering (BigQuery SQL syntax)
-        bbox: Bounding box for spatial filter as "minx,miny,maxx,maxy"
-        bbox_mode: Filtering mode - "auto" (default), "server", or "local"
-        bbox_threshold: Row count threshold for auto mode (default: 500000)
-        limit: Maximum rows to extract
-        include_cols: Comma-separated columns to include
-        exclude_cols: Comma-separated columns to exclude
-        geography_column: Name of column containing geometry data.
-            Auto-detected for native GEOGRAPHY columns. Use this to
-            specify a VARCHAR column containing WKT or GeoJSON geometry.
-        geometry_format: Format of geometry in VARCHAR columns ("wkt" or "geojson")
-        edges: Edge interpretation for GeoParquet metadata, one of ``edges.EDGES``.
-            If None (default), uses "spherical" for native GEOGRAPHY columns (BigQuery
-            uses S2 spherical geometry) and "planar" for VARCHAR columns.
-        dry_run: Show SQL without executing
-        show_sql: Print SQL being executed
-        verbose: Enable verbose output
-        compression: Output compression type
-        compression_level: Compression level
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact rows per row group
-        geoparquet_version: GeoParquet version to write
-        memory_limit: DuckDB memory_limit for the BigQuery scan (e.g. "4GB").
-            The write goes through PyArrow, so this bounds the read side only.
-
-    Returns:
-        PyArrow Table if output_parquet is None, otherwise None
-
-    Raises:
-        ValueError: If table_id format is invalid, project is missing when needed,
-            or project ID doesn't match GCP naming rules
+    """Extract a BigQuery table, view or ``sql`` statement to (Geo)Parquet, or return a Table.
+    Without a geometry column the output is plain Parquet. ``memory_limit`` bounds the read only.
     """
     configure_verbose(verbose)
 
-    # Settle the source before anything else: which of table_id and sql is in
-    # play decides what every step below is even about. The dict spells the
-    # Python API argument names: the CLI refuses these combinations itself,
-    # by flag name, before it gets here, so only an API caller reads them.
+    # The dict uses the Python API argument names: the CLI refuses these combinations
+    # itself, by flag name, so only an API caller reads them.
     _validate_sql_source(
         table_id,
         sql,
@@ -1238,15 +836,13 @@ def extract_bigquery(
         },
     )
 
-    # Validate --where before it is interpolated into any query (dry-run or
-    # real), and before any network connection is established (gpio #612 parity).
+    # Validate --where before it is interpolated into any query and before any connection.
     if where:
         validate_where_clause(where)
 
     if sql:
-        # --sql carries no table id, so the project is the one given, and the
-        # statement is its own relation. _validate_project_id is what keeps
-        # the id out of the DuckDB string literal's reach.
+        # --sql carries no table id, so use the given project. _validate_project_id keeps
+        # the id from breaking out of the DuckDB string literal.
         validated_table_id = None
         normalized_project = _validate_project_id(project)
     else:
@@ -1261,7 +857,7 @@ def extract_bigquery(
     include_list = split_column_list(include_cols, "--include-cols")
     exclude_list = split_column_list(exclude_cols, "--exclude-cols")
 
-    # Check if output file exists and handle overwrite (fixes issue #278)
+    # Check if output file exists and handle overwrite
     if output_parquet and not dry_run:
         handle_output_overwrite(output_parquet, overwrite)
 
@@ -1319,22 +915,8 @@ def _read_with_view_fallback(
     *,
     show_sql: bool,
 ) -> pa.Table:
-    """Read through ``bigquery_scan``, retrying as a query job for a non-table.
-
-    Whether an id is a table or a view is settled here, by BigQuery, rather
-    than guessed beforehand: a DESCRIBE answers out of table metadata and so
-    succeeds for a view, which leaves the read as the only place the
-    difference shows. The refused attempt opens no read session and scans no
-    bytes, so a table pays nothing for this and a view pays one wasted
-    round-trip. Reacting to the error also covers the external tables the
-    Storage Read API refuses in the same words.
-
-    Args:
-        con: DuckDB connection
-        build_query: ``is_view -> SQL``, i.e. :func:`_build_bigquery_query`
-            with everything but that one argument already bound
-        validated_table_id: The id being read, for the fallback notice
-        show_sql: Echo each statement before issuing it
+    """Read through ``bigquery_scan``, retrying as a query job for a view or external table.
+    Only the read can tell: a DESCRIBE succeeds for a view too.
     """
     try:
         return _run_read(con, build_query(is_view=False), show_sql)
@@ -1384,22 +966,17 @@ def _execute_bigquery_extraction(
             else nullcontext()
         ),
     ):
-        # The BigQuery scan is what actually consumes memory here (the result is
-        # materialised as an Arrow table before the PyArrow write), so the
-        # user's limit -- and the thread cap it affords -- bound this connection.
+        # The scan's result is materialised as an Arrow table before the PyArrow write, so the
+        # memory limit and its thread cap must bound this connection.
 
-        # --sql is its own relation. Building it once here means every step
-        # below -- the DESCRIBE, the geometry detection, the read -- is
-        # pointed at the same statement, and that the escaping happens once.
+        # Build the --sql relation once, so every step below reads the same
+        # statement and it is escaped once.
         sql_relation = _bigquery_query_relation(project, sql) if sql else None
         # Everything downstream that wants a name for the source in a message
         # has to say something when there is no table id.
         source_name = validated_table_id if validated_table_id else _SQL_SOURCE_LABEL
 
-        # One DESCRIBE serves everything that needs the schema here: the
-        # geometry detection below and the --include-cols/--exclude-cols check
-        # further down. Validation therefore costs no BigQuery round-trip at
-        # all, on either branch.
+        # One DESCRIBE serves both the geometry detection and the column check below.
         schema_rows = _schema_rows(con, validated_table_id, relation=sql_relation)
 
         # Detect geometry column from schema (native GEOMETRY type only)
@@ -1411,9 +988,8 @@ def _execute_bigquery_extraction(
             debug(f"Detected geometry column: {geom_col}")
         else:
             if geography_column:
-                # User explicitly specified a column that isn't native GEOMETRY -
-                # still use it, parsing as WKT or GeoJSON
-                # Resolve to actual schema spelling for case-insensitive matching
+                # A named column that is not native GEOMETRY is parsed as WKT or GeoJSON.
+                # Resolve its schema spelling, since matching is case-insensitive.
                 geom_col = _resolve_column_name(
                     con, validated_table_id, geography_column, schema_rows=schema_rows
                 )
@@ -1427,10 +1003,8 @@ def _execute_bigquery_extraction(
                     "specify a column containing WKT or GeoJSON geometry."
                 )
 
-        # Determine edge interpretation for GeoParquet metadata
-        # - If explicitly set, use that value
-        # - Native GEOGRAPHY columns use spherical edges (BigQuery uses S2)
-        # - VARCHAR columns default to planar (None) since edge interpretation is unknown
+        # Edges: an explicit value wins; native GEOGRAPHY is spherical (BigQuery uses S2);
+        # VARCHAR stays planar (None) because its edge interpretation is unknown.
         if edges is not None:
             final_edges = edges
         elif is_native_geometry:
@@ -1438,8 +1012,7 @@ def _execute_bigquery_extraction(
         else:
             final_edges = None  # Planar (no edges metadata)
 
-        # Check the requested columns against the table before any of them is
-        # quoted into the SELECT (#969), reusing the schema read above.
+        # Check the requested columns against the table before any is quoted into the SELECT.
         schema_columns = [name for name, _ in schema_rows]
         include_list = resolve_columns_against_schema(
             include_list, schema_columns, "--include-cols"
@@ -1490,11 +1063,8 @@ def _execute_bigquery_extraction(
         # Determine if geometry column is in the final result
         final_geom_col = geom_col if geom_col and geom_col in result.column_names else None
 
-        # Repair invalid geometry (issue #506). The geometry column is already
-        # WKB-encoded by the SELECT; the helper preserves schema metadata. A
-        # native GEOGRAPHY export declares spherical edges (final_edges), which
-        # skips the planar repair — it would corrupt pole-enclosing and
-        # antimeridian-winding rings that are valid on the sphere (#1287).
+        # Repair invalid geometry (already WKB here). Spherical edges skip the planar repair, which
+        # would corrupt pole-enclosing and antimeridian rings that are valid on the sphere.
         if final_geom_col and result.num_rows > 0:
             result, _ = repair_arrow_table_geometry(
                 result, final_geom_col, repair=repair_geometry, nonplanar_edges=final_edges
@@ -1512,13 +1082,8 @@ def _execute_bigquery_extraction(
                     **write.funnel_kwargs(),
                 )
             else:
-                # No geometry: plain Parquet through the geometry-free funnel,
-                # which takes the row-group count, codec and level the geometry
-                # branch above gets and stages a remote output (#1021, #1026).
-                # Not write_geoparquet_table: it reads geometry_column=None as
-                # "auto-detect by name" and would stamp a geo key on a plain
-                # VARCHAR column named `geom` or `shape`, which is precisely
-                # what BigQuery's own schema said this table does not have.
+                # Not write_geoparquet_table: it reads geometry_column=None as "auto-detect by
+                # name" and would stamp a geo key on a plain VARCHAR column named `geom`.
                 write_plain_parquet_table(
                     result,
                     output_parquet,
@@ -1549,9 +1114,7 @@ def _build_bigquery_query(
     source_columns: list[str] | None = None,
 ) -> str:
     """Build the BigQuery query with filters applied.
-
-    ``source_columns`` are the RAW names ``select_cols`` reads, or None when it
-    reads every column; only the view path uses them, to project the query job.
+    ``source_columns`` are the RAW names ``select_cols`` reads, or None for every column.
     """
     bq_filters: list[str] = []
     local_conditions: list[str] = []
@@ -1580,9 +1143,8 @@ def _build_bigquery_query(
             geom_col=geom_col,
         )
     if bq_filters:
-        # The GoogleSQL filter travels inside a DuckDB string literal, so it is
-        # escaped once, here, at the point of interpolation. A BigQuery flexible
-        # column name may legally contain an apostrophe (gpio #932).
+        # The GoogleSQL filter travels inside a DuckDB string literal, so escape it once, here:
+        # a BigQuery flexible column name may contain an apostrophe.
         filter_literal = sql_literal(" AND ".join(bq_filters))
         query = (
             f"SELECT {select_cols} FROM bigquery_scan({sql_literal(validated_table_id)}, "
@@ -1619,17 +1181,7 @@ def _build_view_query(
     geom_col: str | None,
 ) -> str:
     """Build the DuckDB query that reads a view through a BigQuery query job.
-
-    A view opens no Storage Read API session and so has no filter= argument;
-    the predicates ride inside the GoogleSQL instead.
-
-    --where goes down with them rather than staying an outer DuckDB filter. A
-    scan streams, so filtering late there only wastes bandwidth, but a query
-    job must finish its whole result first: left outside, ``SELECT * FROM
-    <view>`` asks BigQuery to materialise the entire relation, which on a
-    billion-row view fails outright with "Response too large to return", and
-    a partitioned view could not prune. The clause is checked first for the
-    DuckDB spellings that would silently change meaning in GoogleSQL.
+    --where must run inside the job: left outside, BigQuery materialises the whole view first.
     """
     view_conditions = list(bq_filters)
     if where:
@@ -1642,9 +1194,8 @@ def _build_view_query(
     columns = list(source_columns) if source_columns is not None else None
     if columns is not None and local_conditions and geom_col and geom_col not in columns:
         columns.append(geom_col)
-    # LIMIT only goes down when nothing filters after it. With a local bbox
-    # condition outside, an inner LIMIT would cut the candidates before that
-    # filter ran and return fewer rows than asked for.
+    # Push LIMIT down only when nothing filters after it, or a local bbox filter
+    # would run on too few candidates.
     push_limit = limit if not local_conditions else None
     relation = _bigquery_view_relation(validated_table_id, view_conditions, push_limit, columns)
     query = f"SELECT {select_cols} FROM {relation}"

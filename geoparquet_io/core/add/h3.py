@@ -67,20 +67,7 @@ def add_h3_table(
     resolution: int = SPEC.default_resolution,
     geometry_column: str | None = None,
 ) -> pa.Table:
-    """
-    Add an H3 cell ID column to an Arrow Table.
-
-    This is the table-centric version for the Python API.
-
-    Args:
-        table: Input PyArrow Table
-        h3_column_name: Name for the H3 column (default: 'h3_cell')
-        resolution: H3 resolution level (0-15). Default: 9
-        geometry_column: Geometry column name (auto-detected if None)
-
-    Returns:
-        New table with H3 column added
-    """
+    """Add an H3 cell ID column (resolution 0-15) to an Arrow Table."""
     return add_index_table(SPEC, table, h3_column_name, resolution, geometry_column)
 
 
@@ -100,34 +87,9 @@ def add_h3_column(
     overwrite: bool = False,
     memory_limit: str | None = None,
 ) -> None:
-    """
-    Add an H3 cell ID column to a GeoParquet file.
+    """Add an H3 cell ID column to a GeoParquet file or Arrow IPC stream (``"-"``).
 
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Computes H3 cell IDs based on geometry centroids using the H3
-    hierarchical hexagonal grid system. The cell ID is stored as a
-    VARCHAR (string) for maximum portability.
-
-    Args:
-        input_parquet: Path to the input parquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        h3_column_name: Name for the H3 column (default: 'h3_cell')
-        h3_resolution: H3 resolution level (0-15)
-                      Res 7: ~5 km², Res 9: ~0.1 km², Res 11: ~1,770 m²,
-                      Res 13: ~44 m², Res 15: ~0.9 m²
-                      Default: 9 (good balance for most use cases)
-        dry_run: Whether to print SQL commands without executing them
-        verbose: Whether to print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
+    IDs are VARCHAR and come from geometry centroids. Resolution is 0-15; 9 is about 0.1 km².
     """
     write = WriteOptions.pick(locals())
     return add_index_column(

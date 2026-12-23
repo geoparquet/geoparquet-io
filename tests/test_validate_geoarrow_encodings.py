@@ -1,11 +1,6 @@
-"""Validation of GeoArrow-encoded GeoParquet 1.1 files (gpio #691).
+"""GeoArrow-encoded GeoParquet 1.1 files validate end to end, and no check crashes on them.
 
-GeoParquet 1.1 permits the single-geometry-type GeoArrow encodings
-("point", "linestring", "polygon", "multipoint", "multilinestring",
-"multipolygon") alongside "WKB". 1.0 and 2.0 are WKB-only per their spec
-text. gpio's own ``--geoparquet-version 1.1-geoarrow`` output must therefore
-pass ``validate_geoparquet`` end-to-end, and no check may crash (DuckDB binder
-error) on a nested GeoArrow column.
+1.1 permits the single-geometry-type GeoArrow encodings beside WKB; 1.0 and 2.0 are WKB-only.
 """
 
 import json
@@ -348,13 +343,9 @@ class TestGeoArrowEdgeCases:
 
 
 class TestDuckDBSchemaPath:
-    """The schema checks must survive parquet_schema()'s group nodes.
+    """The schema checks survive parquet_schema()'s group nodes, whose "type" is None.
 
-    get_schema_info() falls back to DuckDB whenever the pyarrow reader bails —
-    which happens locally, not just for remote files (an ``srid:``-style CRS
-    makes geoarrow-pyarrow raise, see duckdb_metadata._pyarrow_get_schema_info).
-    That path reports a nested column as a group node whose "type" is None,
-    where a native GeoArrow column has children and no type string at all.
+    get_schema_info() falls back to DuckDB when the pyarrow reader bails, e.g. on an ``srid:`` CRS.
     """
 
     def test_schema_checks_survive_a_typeless_group_node(self):
@@ -372,11 +363,7 @@ class TestDuckDBSchemaPath:
         assert "BYTE_ARRAY" in check.message
 
     def test_covering_bbox_field_types_survives_typeless_children(self):
-        """Same bug class: a covering.bbox naming a group column, DuckDB path.
-
-        The child rows of a group are themselves groups with type=None, so the
-        field-type scan hit the same `.get("type", "")` trap.
-        """
+        """A covering.bbox may name a group column whose DuckDB children have type=None."""
         schema_info = [
             {"name": "geometry", "type": None, "num_children": 1},
             {"name": "list", "type": None, "num_children": 1},
@@ -462,9 +449,8 @@ class TestGeoArrowDimensionSuffix:
         assert _geoarrow_zm_suffix(col_type) == expected
 
 
-# Encodings that share a list depth, and therefore cannot be told apart by
-# nesting level alone: swapping the labels within a pair leaves a file whose
-# coordinate data is byte-identical to a valid file of the other encoding.
+# Encodings that share a list depth: swapping the labels within a pair leaves coordinate data
+# byte-identical to a valid file of the other encoding.
 DEPTH_TWIN_SWAPS = [
     ("linestring", "multipoint"),
     ("multipoint", "linestring"),
@@ -474,14 +460,9 @@ DEPTH_TWIN_SWAPS = [
 
 
 class TestGeoArrowDepthTwinsAreDistinguished:
-    """A mislabelled encoding must fail even when its list depth is right.
+    """A mislabelled encoding fails even when its list depth is right.
 
-    `_GEOARROW_LIST_DEPTH` cannot separate linestring from multipoint (both one
-    list level) or polygon from multilinestring (both two). Without a second
-    signal, relabelling a column as its twin produces a file that validates
-    clean, because every depth-based check agrees with the lie. The outer list
-    field name geoarrow.pyarrow renders (`vertices` / `points` / `rings` /
-    `linestrings`) is what actually separates them.
+    The outer list field name (`vertices`, `points`, `rings`, `linestrings`) separates the twins.
     """
 
     @pytest.mark.parametrize("real,claimed", DEPTH_TWIN_SWAPS)
@@ -521,12 +502,9 @@ class TestGeoArrowDepthTwinsAreDistinguished:
         assert layout.status == CheckStatus.PASSED, layout.message
 
     def test_unnamed_list_field_is_not_treated_as_a_mismatch(self):
-        """A type string without a recognised field name says nothing either way.
+        """A type string without a recognised field name is not evidence of a wrong encoding.
 
-        `get_schema_info()` only renders geoarrow's field names on its local
-        pyarrow path. The DuckDB path used for remote files reports the group
-        node with no type at all, and a plain-Arrow list renders the generic
-        `element`. Neither is evidence of a wrong encoding, so neither may fail.
+        The DuckDB path reports no type for a group node, and a plain-Arrow list renders `element`.
         """
         from geoparquet_io.core.validate import _check_geoarrow_layout, _list_field_names
 
@@ -546,10 +524,7 @@ class TestGeoArrowDepthTwinsAreDistinguished:
 class TestPyArrowSchemaPath:
     """The pyarrow fast path renders nesting in the type string, not in rows.
 
-    It emits child rows only for structs, so a list or map column declares
-    ``num_children: 0`` (issue #931). "Is this a group?" therefore has to be
-    read off the type, or a geometry column stored as a list under a declared
-    "WKB" encoding sails through the not-grouped check on local files.
+    A list or map declares ``num_children: 0``, so "is this a group?" is read off the type.
     """
 
     def test_wkb_geometry_stored_as_a_list_is_grouped(self):

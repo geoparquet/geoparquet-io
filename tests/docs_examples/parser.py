@@ -12,10 +12,8 @@ from pathlib import Path
 # Languages the harness knows how to execute.
 EXECUTABLE_LANGUAGES = ("bash", "python")
 
-# Languages that are documentation, not instructions: nothing to execute, and
-# nothing to explain. Anything outside these two sets is a typo or an alias
-# (``sh``, ``py``, ``console``) that would silently escape the harness, so the
-# meta-test rejects it rather than guessing.
+# Languages with nothing to execute. The meta-test rejects any language outside these two sets,
+# because a typo or an alias (``sh``, ``py``, ``console``) would silently escape the harness.
 INERT_LANGUAGES = ("", "text", "json", "yaml", "toml", "sql", "js", "powershell")
 
 #: ``<!-- doctest: skip="reason" -->`` on the line above a fence.
@@ -42,37 +40,26 @@ DIRECTIVE_KEYWORDS = {
     # keyword: takes a value?
     "skip": "optional",  # skip="reason"; the reason is shown in the skip report
     "network": "no",  # needs the internet -> pytest.mark.network
-    "slow": "no",  # legacy lane hint; all examples are slow (#1402)
-    "fast": "no",  # legacy lane hint; cannot override slow policy (#1402)
+    "slow": "no",  # legacy lane hint; all examples are slow
+    "fast": "no",  # legacy lane hint; cannot override slow policy
     "needs-tippecanoe": "no",  # skipif tippecanoe is not installed
     "needs-ogr": "no",  # skipif ogr2ogr is not installed
     "setup": "required",  # setup="shell command"; may be repeated
     "prelude": "required",  # prelude="source"; prepended to the block before it
-    # runs. For the tabbed guides, where a later Python tab continues the
-    # session the first one started: the doc stays uncluttered and the block
-    # still executes, with the precondition stated in the source.
+    # runs, such as an earlier tab whose session this block continues.
     "demonstrates-error": "no",  # the fence deliberately shows a command failing,
     # so the commands around it passing is the point, not wasted coverage. Lets a
     # block out of the no-passing-commands-in-a-skipped-fence check below.
     "skip-on": "required",  # skip-on="win32: reason"; sys.platform prefix, then
-    # why. For a command the shell on that platform cannot deliver intact --
-    # Git Bash's MSYS runtime expands a quoted glob before the program sees it,
-    # so `gpio check spatial "part/*.parquet"` arrives as N positional paths.
-    # Unlike `skip`, the block still runs everywhere else, so it is not hiding
-    # a working command and the no-passing-commands check leaves it alone.
+    # why. For a command that platform's shell cannot deliver intact, such as a quoted glob that
+    # Git Bash expands. The block still runs everywhere else.
     "menu": "no",  # the lines are alternatives, not a script: run each from a
-    # freshly seeded directory. Without it, a fence listing four ways to call
-    # one command fails on the second, because the first already wrote the
-    # output file and gpio (rightly) refuses to clobber it.
+    # freshly seeded directory, so one line's output file does not block the next line.
 }
 
 
 class DirectiveSyntaxError(ValueError):
-    """A ``<!-- doctest: ... -->`` comment that cannot be understood.
-
-    Raised at collection time so a malformed directive fails loudly instead of
-    quietly leaving a block unguarded.
-    """
+    """A ``<!-- doctest: ... -->`` comment that cannot be understood, raised at collection time."""
 
 
 @dataclass(frozen=True)
@@ -114,12 +101,7 @@ class Directives:
 
     @property
     def runs(self) -> bool:
-        """True when the block is actually executed in some lane.
-
-        ``skip_on`` does not make a block stop running: it runs on every
-        platform but the named one, which is the whole difference between it
-        and ``skip``.
-        """
+        """True when some lane executes the block; ``skip_on`` excludes only the named platform."""
         return not self.skip
 
     def skipped_here(self, platform: str) -> str:
@@ -142,9 +124,8 @@ class Block:
     line: int
     source: str
     directives: Directives = field(default_factory=Directives)
-    #: 1-based line of the closing fence. Used by the fence-parity meta-test,
-    #: which checks that every ``` marker in a page belongs to a block the
-    #: parser found — a stray marker silently swallows the next real block.
+    #: 1-based line of the closing fence. The fence-parity meta-test checks that every ``` marker
+    #: belongs to a parsed block, because a stray marker silently swallows the next one.
     end_line: int = 0
 
     @property
@@ -210,10 +191,7 @@ def parse_directives(text: str) -> Directives:
 
 def _directives_above(text: str, fence_start: int) -> Directives:
     """Read the ``doctest`` comment immediately preceding a fence.
-
-    Only blank lines may sit between the comment and the fence, so a directive
-    always visibly belongs to the block below it. Indentation is ignored, which
-    lets a directive inside a tabbed section line up with its fence.
+    Only blank lines may sit between the comment and the fence; indentation is ignored.
     """
     preceding = text[:fence_start].rstrip("\n")
     for line in reversed(preceding.split("\n")):

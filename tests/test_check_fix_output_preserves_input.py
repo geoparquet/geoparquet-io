@@ -1,34 +1,5 @@
 """``gpio check ... --fix --fix-output OTHER`` must leave the input byte-identical.
-
-``--fix-output`` is the option a user reaches for precisely *because* they do not
-want their file touched. On the branch where ``check bbox --fix`` had only a
-``covering`` key to add, ``fix_bbox_all`` reached ``shutil.move(current_file,
-output_file)`` with ``current_file`` still the user's own path, so the input was
-renamed away -- and, because ``handle_fix_common`` only makes a ``.bak`` for an
-in-place fix, there was no backup either (#1036).
-
-The invariant these tests pin:
-
-    The user's input is never moved, unlinked or written over unless the
-    operation is explicitly in place, and an in-place operation takes the
-    backup first.
-
-So the assertion is a SHA-256 of the input taken before the run and compared
-after it -- existence alone cannot tell a file that was left alone from one that
-was rewritten in place under a different name. It is checked for **every**
-``check`` subcommand that accepts ``--fix-output``, because the same "move
-whatever ``current_file`` happens to be" shape lived in
-``_apply_compression_fix``'s no-rewrite-needed branch, which ``check all --fix``
-reaches. And "in place" is decided by :func:`is_same_file_path`, not by string
-equality: an aliased ``--fix-output`` (``./in.parquet``, or ``IN.parquet`` on a
-case-insensitive filesystem) is an in-place fix and gets the backup.
-
-Every case runs a fix that actually *does* something -- a fix that declines to
-run cannot destroy anything -- so each one asserts the command did not print
-"No fix needed", that the output holds the input's rows, and that the fix left
-the output with no ``check spec`` failure the input did not already have.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1036
+Only an in-place fix may touch the input, and it takes the backup first.
 """
 
 from __future__ import annotations
@@ -49,17 +20,11 @@ from geoparquet_io.core.check_fixes import _place_result, fix_bbox_all
 from geoparquet_io.core.exceptions import GeoParquetError
 from tests.native_geo_probes import spec_problems
 
-# ---------------------------------------------------------------------------
 # Inputs: one per defect a `--fix` repairs, each built so the fix really runs.
-# ---------------------------------------------------------------------------
 
 
 def build_bbox_covering_missing(places_v11_file: str | Path, tmp_path: Path) -> Path:
-    """1.1, a ``bbox`` column, no ``covering``: the exact shape of #1036.
-
-    The one branch of ``fix_bbox_all`` that needed no rewrite, so
-    ``current_file`` was never redirected away from the user's path.
-    """
+    """1.1, a ``bbox`` column, no ``covering``: the ``fix_bbox_all`` branch with no rewrite."""
     target = tmp_path / "input.parquet"
     shutil.copy2(places_v11_file, target)
     return target
@@ -106,10 +71,8 @@ def build_unsorted(unsorted_test_file: str | Path, tmp_path: Path) -> Path:
     return target
 
 
-#: ``(subcommand, builder, fixture the builder needs)``. One entry per
-#: ``--fix-output``-accepting subcommand, and one per *branch* of ``check bbox``,
-#: because the branches differ in whether a rewrite ever redirects the path that
-#: is eventually placed at the output.
+#: ``(subcommand, builder, fixture the builder needs)``, with one entry per *branch* of
+#: ``check bbox``, because the branches differ in whether they rewrite.
 CASES = [
     pytest.param("bbox", build_bbox_covering_missing, "places_v11_file", id="bbox-covering-only"),
     pytest.param("bbox", build_bbox_column_missing, "places_test_file", id="bbox-add-column"),
@@ -124,11 +87,8 @@ CASES = [
 ]
 
 
-#: Spec failures a fix is known to *introduce*, by case id. The only one today
-#: is #1035: ``check spatial --fix`` on the 1.0 ``unsorted`` fixture upgrades it
-#: to 1.1 and derives a covering over its ``xmin, xmax, ymin, ymax`` struct,
-#: which the spec orders differently. ``places_v11_file``'s own failure (#1037)
-#: is on the input already, so it needs no entry here.
+#: Spec failures a fix is known to *introduce*, by case id. ``check spatial --fix`` upgrades the
+#: 1.0 fixture to 1.1 with a covering whose struct order the spec does not accept.
 KNOWN_INTRODUCED_SPEC_FAILURES = {
     "spatial": {"covering_bbox_structure_geometry"},
 }
@@ -140,9 +100,7 @@ def _spec_failure_names(path: Path) -> set[str]:
 
 def _dot_alias(path: Path) -> str:
     """``dir/./name``: a second spelling of one path.
-
-    Built as a string on purpose -- ``pathlib`` collapses a ``.`` segment, so
-    ``tmp_path / "." / name`` is not an alias at all, it is the same string.
+    Built as a string, because ``pathlib`` collapses a ``.`` segment.
     """
     return f"{path.parent}{os.sep}.{os.sep}{path.name}"
 
@@ -201,11 +159,8 @@ def test_a_fix_to_another_path_leaves_the_input_byte_identical(
     _assert_nothing_left_behind(tmp_path)
 
 
-# ---------------------------------------------------------------------------
-# A second spelling of the input's own path is an in-place fix, and takes the
-# backup first. `is_same_file_path` decides that; raw string equality is what
-# let `check all` and a case-only alias write over an input with no `.bak`.
-# ---------------------------------------------------------------------------
+# A second spelling of the input's own path is an in-place fix and takes the backup first.
+# `is_same_file_path` decides that, not string equality.
 
 
 @pytest.mark.parametrize("subcommand", ["bbox", "all"])
@@ -244,11 +199,8 @@ def test_check_all_with_an_aliased_fix_output_and_no_backup_still_asks(places_v1
 
 
 def test_a_fix_output_differing_only_in_case_is_an_in_place_fix(places_v11_file, tmp_path):
-    """``--fix-output IN.parquet`` for ``in.parquet`` on macOS or Windows.
-
-    ``Path.resolve()`` does not fold case on macOS, so the resolve-based
-    comparison saw two files: no backup, no prompt, and then the staged
-    rewrite landed on the input's inode anyway.
+    """``--fix-output IN.parquet`` for ``in.parquet`` is in place on a case-insensitive filesystem.
+    ``Path.resolve()`` does not fold case on macOS.
     """
     source = build_bbox_covering_missing(places_v11_file, tmp_path)
     alias = tmp_path / "INPUT.parquet"
@@ -267,13 +219,8 @@ def test_a_fix_output_differing_only_in_case_is_an_in_place_fix(places_v11_file,
     assert _spec_failure_names(source) <= problems_in
 
 
-# ---------------------------------------------------------------------------
-# The rule at the level it is written down. `check all --fix` cannot currently
-# reach `_place_result` with the user's own file -- every check that sets
-# `fix_available` today routes step 1, 2 or 3 through a scratch file first --
-# but `apply_all_fixes` takes its check results from the caller, and the next
-# check to grow a `fix_available` key gets there for free.
-# ---------------------------------------------------------------------------
+# `apply_all_fixes` takes its check results from the caller, so `_place_result` must be safe
+# with the user's own file even if `check all --fix` never hands it one.
 
 
 class TestPlaceResult:
@@ -294,10 +241,7 @@ class TestPlaceResult:
 
     def test_an_aliased_output_is_left_alone(self, tmp_path, monkeypatch):
         """``--fix-output ./out.parquet`` for ``out.parquet`` is not a second file.
-
-        Comparing the raw strings would see two paths and try to place the file
-        on top of itself -- ``shutil.copy2`` raises ``SameFileError`` for that
-        (#959).
+        Copying it onto itself would raise ``SameFileError``.
         """
         output = tmp_path / "output.parquet"
         output.write_bytes(b"already in place")
@@ -362,11 +306,7 @@ class TestFixBboxAllStaging:
     def test_a_failed_in_place_column_fix_keeps_the_original(
         self, places_test_file, tmp_path, monkeypatch
     ):
-        """The #959 rule: a rewrite that never landed takes its scratch with it.
-
-        The original is untouched because it was only ever read -- the swap is
-        an ``os.replace`` that never happened.
-        """
+        """A failed rewrite removes its scratch file and leaves the original untouched."""
         target = build_bbox_column_missing(places_test_file, tmp_path)
         before = _digest(target)
 
@@ -385,11 +325,7 @@ class TestFixBboxAllStaging:
         _assert_nothing_left_behind(tmp_path)
 
     def test_nothing_to_do_writes_nothing(self, places_test_file, tmp_path):
-        """Both flags false is unreachable from the CLI, and must stay inert.
-
-        ``fix_bbox_all`` is a public core function, and the one thing it must
-        not do with nothing to do is relocate the input -- or report a fix.
-        """
+        """With both flags false, ``fix_bbox_all`` neither moves the input nor reports a fix."""
         source = tmp_path / "input.parquet"
         shutil.copy2(places_test_file, source)
         before = _digest(source)
@@ -400,11 +336,6 @@ class TestFixBboxAllStaging:
         assert result == {"fix_applied": None, "success": True}
         assert _digest(source) == before
         assert not output.exists()
-
-
-# ---------------------------------------------------------------------------
-# The chain's scratch files: created in the system temp dir, always removed.
-# ---------------------------------------------------------------------------
 
 
 class TestCheckAllScratchFiles:

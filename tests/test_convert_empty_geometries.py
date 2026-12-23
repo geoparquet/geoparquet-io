@@ -1,16 +1,4 @@
-"""Conversion of sources containing empty geometries (issue #649).
-
-`ST_Hilbert` rejects empty geometries, and `gpio convert` ordered every row
-with it, so a single `POLYGON EMPTY` failed the whole conversion:
-
-    Error: Conversion failed: Invalid Input Error: ST_Hilbert(geom, bounds)
-    does not support empty geometries
-
-`gpio sort hilbert` never had the problem — it orders the non-empty rows and
-appends the rest (`core/hilbert_order.py`). Empty geometries are common in
-GeoPackage/Shapefile/FileGDB exports, and #647's linearization produces them
-too (`CIRCULARSTRING EMPTY` becomes `LINESTRING EMPTY`).
-"""
+"""Sources containing empty geometries convert, although `ST_Hilbert` rejects them."""
 
 from pathlib import Path
 
@@ -161,8 +149,7 @@ class TestEmptyGeometryFromCsv:
 
 class TestLinearizedEmptyCurve:
     def test_curved_source_with_empty_curve_converts(self, tmp_path):
-        """#647 turns CIRCULARSTRING EMPTY into LINESTRING EMPTY, which then met
-        this bug in the same command."""
+        """CIRCULARSTRING EMPTY linearizes to LINESTRING EMPTY and still converts."""
         import shutil
         import sqlite3
         import struct

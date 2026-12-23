@@ -8,9 +8,7 @@ from pathlib import Path
 
 import pytest
 
-# Repo tooling checks: these shell out to codespell and duplicate what the CI
-# lint job already runs via pre-commit, so they live in the meta lane instead
-# of the fast suite.
+# Repo tooling checks that shell out to codespell, so they run in the meta lane.
 pytestmark = pytest.mark.meta
 
 # Resolve project root relative to this test file, so tests work

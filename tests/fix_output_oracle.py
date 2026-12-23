@@ -1,42 +1,6 @@
 """The oracle every ``gpio check --fix`` output has to satisfy.
 
-``--fix`` is the one command whose whole promise is that the file it leaves
-behind is *better* than the file it found. Before this module the suite's 103
-``--fix`` invocations each asserted only the metric they had just repaired --
-``current_compression == "ZSTD"``, ``num_row_groups == 1``, ``"bbox" in
-schema`` -- so a repair that fixed its metric while corrupting the ``geo``
-block, dropping a CRS, losing rows or declaring a covering over a column that
-cannot legally be one was invisible. That is the "gpio writes a file gpio
-rejects" shape of #890, #954, #972 and #1003.
-
-:func:`assert_fix_output_is_sound` asks four independent questions, because
-each has shipped a green test past a real defect:
-
-1. **Does gpio's own validator pass the output?** ``check spec`` with zero
-   FAILED checks -- compared as an exact set against ``known_spec_failures``,
-   so a repair that silently *starts* failing a check is visible and so is one
-   that stops.
-2. **Are the rows still there?** A rewrite that drops or duplicates rows is a
-   data-loss bug no metric assertion can see.
-3. **What CRS does the output claim, in each carrier separately?** The ``geo``
-   block and the Parquet ``GEOMETRY`` logical type are read independently
-   through :mod:`tests.native_geo_probes`, never through
-   ``crs_utils.source_crs_string`` (which falls back from one to the other and
-   so cannot see them disagree; #997 shipped green under it). Every carrier
-   that speaks has to say the same thing.
-4. **Does the covering name a column that exists**, with all four corners as
-   floats? #1003 was ``check all --fix`` dropping a covering; the mirror image
-   is declaring one that points at nothing.
-
-What it does *not* see, by design: row content (the count is preserved, not
-the values), an all-null geometry column, and whether the fix did anything --
-a ``check spatial --fix`` that leaves the rows unsorted writes a perfectly
-valid file. The matrix in ``test_check_fix_output_is_valid.py`` asks each
-fix's own check about the output for that, and
-:func:`assert_bbox_column_matches_geometry` covers the one metric the
-validator never reads: the bbox *values*.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1018 (WP-1)
+It does not see row values, or whether the fix did anything; each fix's own check covers that.
 """
 
 from __future__ import annotations
@@ -66,20 +30,15 @@ NormalisedCrs = str | tuple[object, object] | None
 #: What both carriers say when they mean "the GeoParquet default".
 CRS84 = "OGC:CRS84"
 
-#: ``expected_version_prefix`` sentinel: the output must carry no ``geo`` key at
-#: all -- a native-geo-only input has to stay native-geo-only (#1001).
+#: ``expected_version_prefix`` sentinel: the output must carry no ``geo`` key at all.
 NO_GEO_BLOCK = "<no geo block>"
 
 #: The two fixtures most ``--fix`` tests are built from.
 PLACES_ROWS = 766  # tests/data/places_test.parquet: 1.0, CRS84, has a bbox column
 BUILDINGS_ROWS = 42  # tests/data/buildings_test.parquet: 1.0, CRS84, no bbox column
 
-#: ``tests/conftest.py::places_v11_file`` declares 1.1.0 but DuckDB writes its
-#: geometry with a native Parquet GEOMETRY logical type, which is 2.0-only, so
-#: the fixture fails ``check spec`` before any fix touches it (gpio #1037).
-#: Carried as an explicit baseline rather than a weakened oracle: a second
-#: failure still fails the test, and so does this one going away once the
-#: fixture is repaired.
+#: ``places_v11_file`` declares 1.1.0 over a native GEOMETRY type, which is 2.0-only, so it fails
+#: ``check spec`` before any fix. An explicit baseline still catches any second failure.
 PLACES_V11_FIXTURE_BASELINE = {
     "version_features_match": (
         "tests/conftest.py::places_v11_file declares 1.1.0 while DuckDB gives it "
@@ -164,26 +123,9 @@ def assert_fix_output_is_sound(
     expected_version_prefix: str | None = None,
     known_spec_failures: Mapping[str, str] | None = None,
 ) -> None:
-    """Assert a ``--fix`` output is a file gpio would accept.
+    """Assert gpio accepts a ``--fix`` output: spec checks, row count, CRS, covering, version.
 
-    Args:
-        path: the file the fix wrote.
-        expected_rows: the input's row count. A repair never changes it.
-        expected_crs: what the output must claim, as a PROJJSON ``id`` mapping
-            or :data:`CRS84`. Every carrier that states a CRS at all has to
-            state this one, and at least one carrier has to state it.
-        geometry_column: the primary column's name.
-        expects_covering: ``True`` requires a ``covering`` naming a real column,
-            ``False`` requires none, ``None`` does not care. Pass a bool for any
-            fix that touches the bbox.
-        expected_version_prefix: e.g. ``"1.1"``; :data:`NO_GEO_BLOCK` for an
-            output that must carry no ``geo`` key. A fix that silently upgrades
-            the file a user asked it to *repair* is a defect of the same family
-            as one that loses its CRS, so say which version you expect.
-        known_spec_failures: ``{check name: why it is legitimate}`` for failures
-            the fix cannot be blamed for -- a fixture whose coordinates are
-            outside its CRS's area of use, say. Compared as a set, so a new
-            failure and a repaired one both fail the test.
+    ``known_spec_failures`` maps check name to reason and is compared as an exact set.
     """
     expected_failures = dict(known_spec_failures or {})
     assert all(expected_failures.values()), (
@@ -252,13 +194,9 @@ def assert_fix_output_is_sound(
 def assert_bbox_column_matches_geometry(
     path: StrPath, *, geometry_column: str = "geometry"
 ) -> None:
-    """Every row's declared bbox is its geometry's envelope.
+    """Every row's declared bbox is its geometry's envelope, which ``check spec`` does not read.
 
-    The one thing neither ``check spec`` nor question 4 reads: the validator
-    checks the file-level ``bbox`` against the data, and the covering check
-    only that the corners exist and are floats. A ``fix_bbox_column`` that
-    wrote ``ymin`` into ``xmin`` passes both. Compared with a tolerance that
-    admits float32 storage of float64 bounds.
+    The tolerance admits float32 storage of float64 bounds.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, quote_identifier, sql_path
 
@@ -295,11 +233,6 @@ def assert_bbox_column_matches_geometry(
     assert wrong == 0, f"{path}: {wrong} rows whose bbox is not their geometry's envelope"
 
 
-# ---------------------------------------------------------------------------
-# The two fixtures most --fix tests share, with their facts written once
-# ---------------------------------------------------------------------------
-
-
 def assert_places_output_is_sound(
     path: StrPath,
     *,
@@ -323,9 +256,7 @@ def assert_buildings_output_is_sound(
 ) -> None:
     """The oracle for anything derived from ``buildings_test.parquet``.
 
-    Defaults to what a bbox fix leaves behind: adding a bbox column means
-    declaring it in a ``covering``, a 1.1-only key, so the 1.0 input comes out
-    as 1.1 (#686).
+    Defaults to a bbox fix, whose 1.1-only ``covering`` turns the 1.0 input into a 1.1 output.
     """
     assert_fix_output_is_sound(
         path,

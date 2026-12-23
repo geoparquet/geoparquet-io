@@ -1,9 +1,5 @@
-"""``check bbox`` numbers rows the way DuckDB lets it (audit of #1395).
-
-DuckDB refuses ``file_row_number=true`` on a file with a *root* column of that
-name -- in any case, since its binder folds -- and accepts it beside a nested
-field of that name. ``_row_source`` falls back to a window function only for the
-first.
+"""``check bbox`` numbers rows with a window function when a *root* column is ``file_row_number``.
+DuckDB refuses the option then, in any case, but accepts it beside a nested field of that name.
 """
 
 import pytest

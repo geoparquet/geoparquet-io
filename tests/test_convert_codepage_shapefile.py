@@ -1,11 +1,5 @@
-"""Shapefiles whose DBF is in a code page DuckDB's GDAL cannot recode (#1242).
-
-DuckDB spatial's bundled GDAL has no iconv. Its ``ENCODING`` open option, and a
-shapefile's own ``.cpg`` or DBF language driver id, recode ISO-8859-1 and
-nothing else: a Shift_JIS (CP932), GBK, CP1251 or even CP1252 attribute table
-reaches DuckDB byte for byte. ``COPY ... TO parquet`` then wrote those bytes
-into STRING columns, and ``gpio convert`` reported a valid file that no reader
-could open.
+"""Shapefiles whose DBF is in a code page DuckDB's GDAL cannot recode.
+DuckDB spatial's bundled GDAL has no iconv and recodes ISO-8859-1 only.
 """
 
 from __future__ import annotations
@@ -367,7 +361,7 @@ class TestEncodingResolution:
 
 
 class TestCrsFromReadTypeFallback:
-    """The ``ST_Read`` type fallback never aborts CRS detection (#1242)."""
+    """The ``ST_Read`` type fallback never aborts CRS detection."""
 
     @staticmethod
     def _con_with_type(type_string):

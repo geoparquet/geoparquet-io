@@ -1,16 +1,7 @@
 name: Security Audit
 
-# Proactive security scanning — PR-first, issue-as-fallback.
-#
-# Runs pip-audit daily against the locked dependency tree (honoring the
-# self-expiring ignore list in .pip-audit-ignores). When vulnerabilities are
-# found it does NOT just file an issue: it first tries to fix them
-# automatically by upgrading the vulnerable packages in uv.lock and running
-# the fast test suite. If the upgrade actually changes the lockfile and tests
-# still pass, it opens (or updates) a pull request with the fix so a human can
-# review and merge. Only when no upstream fix is available (the lockfile does
-# not change) or the upgraded tests fail does it fall back to opening a
-# tracking issue. This catches CVEs BEFORE they fail regular CI.
+# Daily pip-audit of the locked tree: opens a PR when an upgrade changes the lockfile and passes
+# the fast tests, and otherwise falls back to a tracking issue.
 
 on:
   schedule:
@@ -36,9 +27,8 @@ jobs:
           # No direct git push happens here (create-pull-request uses its own
           # token input), so don't leave GITHUB_TOKEN credentials in .git/config.
           persist-credentials: false
-          # The verification pytest run includes the corpus conformance suite,
-          # which lives in the geoparquet-testing submodule — without it those
-          # tests silently skip and an upgrade could be "verified" untested.
+          # The corpus tests live in the geoparquet-testing submodule and silently
+          # skip without it, so an upgrade could be "verified" untested.
           submodules: true
 
       - name: Install uv
@@ -58,13 +48,10 @@ jobs:
         run: |
           set +e
           IGNORE_ARGS=$(uv run python scripts/pip_audit_ignores.py)
-          # Machine-readable JSON for extracting vulnerable package names.
-          # word-splitting intended: emits repeated --ignore-vuln flags
+          # Word-splitting intended: emits repeated --ignore-vuln flags.
           # shellcheck disable=SC2086
           uv run pip-audit -f json -o audit.json $IGNORE_ARGS
-          # Human-readable output for the PR/issue body. This drives the
-          # vulnerabilities_found decision via its exit code.
-          # word-splitting intended: emits repeated --ignore-vuln flags
+          # This exit code decides vulnerabilities_found. Word-splitting intended.
           # shellcheck disable=SC2086
           uv run pip-audit $IGNORE_ARGS > audit-results.txt 2>&1
           EXIT_CODE=$?
@@ -101,9 +88,8 @@ jobs:
             uv lock --upgrade-package "$p"
           done
 
-          # Guard the sync explicitly: under `set +e` a failed resolution would
-          # otherwise fall through to the diff/test checks and could mark a fix
-          # verified against a broken environment. Bail to the issue path instead.
+          # Under `set +e` a failed sync would fall through and could mark a fix
+          # verified against a broken environment, so bail to the issue path.
           uv sync --all-extras
           SYNC_EXIT=$?
           if [ $SYNC_EXIT -ne 0 ]; then
@@ -134,9 +120,8 @@ jobs:
 
       - name: Open automated fix pull request
         if: steps.fix.outputs.fix_works == 'true'
-        # Use a dedicated bot token (not the default GITHUB_TOKEN): PRs opened
-        # with GITHUB_TOKEN never trigger further workflow runs, so CI would
-        # not run on the fix PR. BOT_PR_TOKEN lets the PR exercise CI normally.
+        # PRs opened with the default GITHUB_TOKEN never trigger workflow runs,
+        # so a dedicated bot token is needed for CI to run on the fix PR.
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ secrets.BOT_PR_TOKEN }}

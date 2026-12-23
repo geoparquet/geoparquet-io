@@ -1,398 +1,66 @@
-# Contributing
-
-Thanks for contributing! This guide explains how we work, what a finished
-pull request looks like, and how to get set up. The short version: send a
-PR, test it against real data, get it reviewed hard, and let CI do its job.
-
-## How we work
-
-**Prefer pull requests to issues.** If you can describe a problem clearly,
-you can usually also open a PR that fixes it. Open an issue instead only
-when the change genuinely needs discussion first (a design decision, a
-breaking change, a new dependency) or when you can't attempt the fix
-yourself.
-
-**Start from a reproducible example.** A failing test that demonstrates a
-bug is a better bug report than any amount of prose. If you hit a bug, try
-to capture it as a small test case first. From there, an AI coding
-assistant (Claude, Copilot, or similar) can often carry you the rest of the
-way to a working PR — we encourage that. AI-assisted PRs are welcome here;
-they're held to the same bar as any other PR, and the CI is built so we can
-trust them.
-
-**The CI is strict on purpose.** Every gate described below exists so that
-maintainers don't have to manually re-verify each change. Strict, automated
-checks are what make it safe for us to accept fast, autonomous
-contributions — including ones written largely by AI. The guardrails aren't
-there to slow you down; they're what let us say yes quickly.
-
-## What a finished PR looks like
-
-Before you ask for a merge, check that your PR clears this bar:
-
-- [ ] **Tests run against real data.** This project reads and writes real
-      GeoParquet files, so tests should too. Use actual (small) files
-      rather than mocks or toy fixtures wherever that's feasible.
-- [ ] **Integration tests for anything that crosses a boundary.** If your
-      change spans modules, file formats, or an external service, add a
-      test that exercises the whole path — unit tests alone aren't enough.
-- [ ] **At least one adversarial review.** Someone (or something) whose job
-      is to *break* the change: feed it wrong data, hit the edge cases,
-      probe the failure modes. An AI review counts, but it has to be
-      adversarial in intent, not a rubber stamp.
-- [ ] **All CI checks green.** The required checks are the contract. A red
-      check blocks the merge, by design — fix it rather than working around
-      it.
-- [ ] **CodeRabbit comments addressed.** Every automated review comment is
-      either fixed or answered with a reason. Silence isn't an answer.
-- [ ] **Docs updated** if you changed user-facing behavior (guides, CLI
-      reference, Python API docs).
-
-## Prerequisites
-
-- Python 3.11+
-- [uv](https://docs.astral.sh/uv/)
-
-## Setup
-
-```bash
-git clone https://github.com/geoparquet/geoparquet-io.git
-cd geoparquet-io
-uv sync --all-extras
-uv run pre-commit install
-```
-
-## Tests
-
-The collected-count ratchet in `tests/test_suite_budget.py` limits the fast suite using
-`tests/suite_budget.toml`; its numbers only go down, and raising one needs a reason in the PR.
-The per-test time cap is `timeout = 60` in `pyproject.toml`, with explicit timeout marks
-ratcheted by `max_timeout_marks` in `tests/suite_budget.toml`.
-The duplicate-body gate in `tests/test_duplicate_tests.py` checks test bodies and their
-execution context to prevent identical tests from growing back.
-
-```bash
-uv run pytest                                              # Full suite
-uv run pytest tests/test_yourfile.py -v                   # Single file
-uv run pytest -m "not slow and not network and not meta"  # Fast tests only
-uv run pytest -m meta                                     # Repo tooling checks
-uv run pytest --cov=geoparquet_io --cov-report=term-missing --cov-fail-under=0  # With coverage
-```
-
-Local runs are **not** instrumented for coverage — pass `--cov` yourself when you
-want a report. Instrumenting every run slowed single-file runs by 39-49%, and a
-partial run can never clear a whole-suite floor, so the default invocation used to
-exit 1 on a gate that measured nothing. Both gates below still run in CI.
-
-Add `--cov-fail-under=0` when you opt in on a subset: `[tool.coverage.report]`
-sets `fail_under = 87`, so coverage re-arms the floor on any `--cov` run even
-though `addopts` no longer requests one.
-
-Branch coverage is on (`[tool.coverage.run] branch = true`), so that floor is
-measured against the combined line+branch figure, not the line figure.
-
-CI runs four test tiers:
-
-- **Fast tests** (`not slow and not network and not meta`) — **block
-  merging**. A PR runs three cells: Ubuntu on Python 3.11 (with coverage),
-  Ubuntu on 3.13, and Windows on 3.13. After merge and nightly, macOS on 3.13
-  joins them. `test-duckdb-2` runs the fast tests on 3.12 for every PR.
-- **Docs examples** (`docs_example and not network`) — the guide's fenced
-  examples, run on every PR on one ubuntu runner with GDAL and tippecanoe
-  installed so the `needs-ogr`/`needs-tippecanoe` fences execute instead of
-  skipping. Advisory for now (not a required check). Network-marked fences
-  stay in the network tier below, so a docs fence marked `slow` or `network`
-  still waits for its tier despite this pre-merge lane.
-- **Slow tests** (`(slow or meta) and not network`) — run on Ubuntu and
-  Windows after merge to main, and on macOS too nightly; opt in on a PR by
-  adding the `run-slow-tests` label. This tier
-  also carries the `meta` lane: repo-tooling checks (codespell, commitizen,
-  doc-sync, mypy, validate-claude-md, security tool availability) that shell
-  out to subprocesses. Most re-check something the lint job already runs via
-  pre-commit, so `uv run pytest -m meta` is mainly for when you skip
-  pre-commit — except commitizen (a `commit-msg`-stage hook, which
-  `pre-commit run --all-files` never runs), where it is the only local check.
-- **Network tests** (`network`) — hit live third-party services (ArcGIS, WFS,
-  Carto, ...). They are **non-blocking**: failures open/update a tracking issue
-  instead of failing CI, because a remote server's behavior is not something a
-  PR author can fix. They run serially with per-test timeouts, retries, and
-  process isolation (`--forked`).
-
-Coverage gates (both enforced in CI):
-
-- Global floor: `[tool.coverage.report] fail_under` in `pyproject.toml` (87 at the time of writing), measured as combined line+branch coverage.
-- **Changed lines: 90%** — `diff-cover` checks that the lines your PR touches
-  are covered *by fast tests*. New code ships with tests that run on every PR,
-  not only in the post-merge slow suite.
-
-<!-- BEGIN GENERATED: test-markers -->
-### Test Markers
-
-| Marker | Description |
-|--------|-------------|
-| `@pytest.mark.fresh_duckdb` | requires an independent database to inspect connection initialization or extension state |
-| `@pytest.mark.slow` | marks tests as slow (deselect with '-m "not slow"') |
-| `@pytest.mark.network` | marks tests requiring network access (deselect with '-m "not network"') |
-| `@pytest.mark.integration` | marks end-to-end integration tests; runs in the fast suite unless also marked slow/network (see tests/e2e/test_integration_lane.py) |
-| `@pytest.mark.corpus` | tests against the official geoparquet-testing corpus (requires git submodule) |
-| `@pytest.mark.meta` | repo tooling checks, excluded from the fast suite |
-| `@pytest.mark.docs_example` | a fenced example block executed out of docs/guide/*.md |
-<!-- END GENERATED: test-markers -->
-
-### Documentation examples are tests
-
-Every fenced `bash` and `python` block in `docs/guide/*.md` is collected as a
-test and executed against a seeded scratch directory, so an example you add to
-a guide runs in CI. If a block cannot run, mark it in the doc with an HTML
-comment on the line above the fence — `<!-- doctest: skip="why" -->`,
-`network`, `setup="…"`, `needs-tippecanoe`, and friends. The reason is
-mandatory and has to be true of the whole fence.
-
-**[`tests/docs_examples/README.md`](https://github.com/geoparquet/geoparquet-io/blob/main/tests/docs_examples/README.md)
-is the reference**: the full directive vocabulary, how the seeding works, what
-the meta-test rejects, and how to write a reason that will still mean something
-to the next person.
-
-```bash
-uv run pytest docs/guide -n 4 -m "not network"   # run the guides' examples
-```
-
-Keep the `-m "not network"`. Without it the run also picks up the 29 blocks
-marked `network`, each of which downloads hundreds of megabytes of
-administrative boundaries from a live service; they belong to the network CI
-lane, and locally they mostly just time out.
-
-### Proving a refactor is byte-identical
-
-A change that moves write-path code without meaning to change output proves it
-with `scripts/byte_identity.py`. It runs one command matrix (every `convert`,
-`sort`, `extract`, `add`, `check bbox --fix`, `process` and `partition` write
-path, plus `Table.write` with each strategy, over the fixtures in `tests/data/`)
-in two checkouts, each through its own `.venv`, and compares the outputs byte
-for byte. Check out the base in a second worktree with its own environment, then:
-
-```bash
-uv run python scripts/byte_identity.py --base ../base --branch . --out report.md
-uv run python scripts/byte_identity.py --base ../base --branch . --out report.md --only sort_hilbert,extract_where
-uv run python scripts/byte_identity.py --list   # the case names
-```
-
-The report has a summary table (identical, differs, same-error or skipped per
-case) and, for every Parquet output that differs, a footer-level diff: codec and
-compressed size per column, row groups, the KV key set, the `geo` block as a
-JSON diff, the schema, and whether the data tables are equal. An intended
-change should be the only line in that diff. The script exits 1 when any case
-differs. Run a checkout against itself (`--base . --branch .`) to confirm a
-clean run is all-identical on your machine before reading a difference as real.
-
-## Code Quality
-
-`.pre-commit-config.yaml` is the **single source of truth** for every quality
-rule. CI runs the exact same hooks (`pre-commit run --all-files`, plus the
-pre-push stage), so a check can never pass locally and fail in CI for a
-different rule set — and skipping local hook install just moves the same
-failure to CI.
-
-```bash
-uv run pre-commit run --all-files                        # commit-stage hooks
-uv run pre-commit run --all-files --hook-stage pre-push  # deptry, vulture,
-                                                         # xenon, mypy,
-                                                         # import-linter
-```
-
-One ignore file gates quality over time:
-
-- `.pip-audit-ignores` — self-expiring CVE ignore list shared by the CI
-  security job and the daily security audit. Each entry needs an expiry date
-  and a reason; expired entries automatically re-fail CI.
-
-## How the CI is set up (and why)
-
-Merging to `main` requires two status checks to pass:
-
-- `all-checks` — the last job in `.github/workflows/tests.yml`. It waits for
-  every other job in that workflow (`lint`, `security`, `embeddable-import`,
-  the `test` matrix, `test-duckdb-2`, `notebooks`, `docs-examples`,
-  `slow-tests`, `network-tests`) and fails if any of them failed, was
-  cancelled, or was skipped. Only `slow-tests` and `network-tests` may be
-  skipped, because they do not run on every pull request. A job added to
-  `tests.yml` must be added to its `needs:` list, and
-  `tests/test_ci_wiring.py` fails until it is.
-- `pr-title` — `.github/workflows/pr-title.yml` checks that the pull-request
-  title follows the commit convention. It is its own workflow so that editing
-  the title reruns it without rerunning the suite.
-
-That list lives in code — `scripts/apply_branch_protection.sh` declares the
-required checks and review rules as GitHub rulesets, and an admin re-runs it
-whenever the list changes. If your PR is blocked on a check, that's the system
-working as intended: fix the check.
-
-One heavier gate exists but doesn't run on every PR, so it won't slow down
-day-to-day contributions:
-
-- **Benchmark regression** — label-triggered; fails if performance drops
-  10% or more against the baseline.
-
-The repository also maintains itself where it can:
-
-- The **daily security audit** opens an automated fix PR when a dependency
-  vulnerability has a clean upgrade path.
-- **Renovate** opens dependency updates every Monday. Minor and patch updates
-  auto-merge once all required checks pass, and major updates wait for a review.
-  The policy is in `.github/renovate.json5`.
-
-Bot-opened PRs go through the exact same required checks as human ones.
-That's the deal across the board: nothing merges without the checks, and
-because of that, a lot can merge without a human bottleneck.
-
-## Documentation
-
-```bash
-uv run zensical serve
-```
-
-## Commits
-
-Use [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): message`
-
-Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`
-
-## Architecture
-
-New CLI commands need corresponding Python API:
-
-1. Core logic in `geoparquet_io/core/<feature>.py`
-2. CLI wrapper in `geoparquet_io/cli/commands/<group>.py`, registered in
-   `geoparquet_io/cli/main.py` with `cli.add_command()`. Where a helper goes: shared by
-   many groups → `cli/_shared.py`; a reusable option or `cls=` command class →
-   `cli/decorators.py`; used by one group only → it travels with that group's module.
-3. Python API in `geoparquet_io/api/table.py` and `api/ops.py`
-
-See `CLAUDE.md` for full architecture details.
-
-### Owner guards
-
-Each concept (writing a file, the memory ceiling, the `geo` block, CRS checks, HTTP
-retries, ...) has one owner module, and these checks fail a new copy of it:
-
-- **G1, banned calls** — ruff `TID251` bans `pyarrow.parquet.write_table`/`ParquetWriter`,
-  `psutil`, `os.sysconf`, `requests`, `httpx` and `urllib.request` outside their owners
-  (the message names the owner); `tests/test_owner_guards.py` walks the AST, through
-  import aliases and simple constants, for a `json.loads` of the `geo` key (also when the
-  key was fetched an assignment or two earlier), `SET`/`PRAGMA memory_limit` or a
-  `memory_limit` connection config, hand-rolled SQL escapes, `/sys/fs/cgroup`, reading
-  DuckDB's version, private HTTP retry policy (a request plus a wait in a loop, also via a
-  helper the loop calls, or in a recursive call; retry, tries, backoff and attempt
-  constants at any level, or a `*_TIMEOUT` restating the owner's default; retry-named
-  parameter defaults that are not `None` or an owner constant; retryable statuses as
-  literals, names, `HTTPStatus` members, `range()` or comparisons; `Retry-After` reads;
-  short wrappers, lambdas, `functools.partial` or policy literals around an owner
-  function) and `json.dumps`/`json.dump` in `cli/` and `core/` (modules that only
-  serialize metadata are allowed per file).
-- **G2, owner-only definitions** — `scripts/check_owner_defs.py` (the
-  `owner-only-defs` hook): a `def` named like `is_geographic*`, `resolve_*version*`,
-  `parse_size*`, `atomic_write`, ... (a leading underscore does not matter, and
-  `[G2.known_copies]` names renamed copies) lives only in its owner, per the
-  `[G2.owners]` table.
-- **G3, near-duplicate functions** — `scripts/check_duplicates.py` (the `check-duplicates`
-  hook) renames identifiers by first occurrence in the body (the signature does not
-  count) and fails a new pair of functions with 8 or
-  more statements at 0.90 similarity or above; the pairs that exist are in
-  `scripts/duplicate_pairs_baseline.txt`, which only falls (`--update` drops a gone pair).
-  pylint `R0801` (8 similar lines) runs at both hook stages through
-  `scripts/check_pylint_duplicates.py`, held to the blocks pinned under `[G3.pylint]` (the
-  module and function on each side, so swapping one copy for another still fails).
-- **G6, public-API snapshot** — `tests/data/snapshots/public_api.json` pins the public names
-  of `api`, `api.ops`, `api.table` and every owner module. A rename, move or deletion is a
-  diff to it: re-record with `GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_api.py -k
-  public_api_matches` and review the diff.
-- **G13, shared options** — `tests/test_cli_shared_options.py` walks the Click tree: an
-  option name on several commands has one type, default, callback and `multiple`/`is_flag`.
-  Declare a shared option once in `cli/decorators.py`; the differences that exist are
-  pinned under `[G13]`. It also fails a `cli/` function that parses a bbox itself
-  (`float()` over `.split(",")`) instead of calling `parse_bbox`.
-- **G4, dead code** — vulture at `min_confidence = 60`, the package on its own (a test
-  calling a name is not a use; baseline `scripts/vulture_whitelist.py`) and the tests on
-  their own (the `vulture-tests` hook; `scripts/vulture_whitelist_tests.py`). Each
-  whitelist line is tagged `dynamic: <how>`; no dead-code allowances remain.
-- **G5, `core/common.py`** — `tests/test_common_split_guards.py` pins its public and
-  private names and its size, both ways: shrinking it fails until the pin is lowered.
-
-Every exemption lives in `scripts/owner_exemptions.toml` with a reason, and
-`tests/test_owner_guards.py` pins how many each check has and fails on an entry whose
-`count` no longer matches the tree. A failure means: call the owner. When you delete a
-copy, delete its entry and lower the count in the same commit. Never add an entry to make
-new code pass.
-
-A G1 failure prints `path:line`, the enclosing function, the offending expression
-and the arm (for example `geo_parse` or `staging`). Read that arm's docstring in
-`tests/test_owner_guards.py` to find the owner and the forbidden shape, then route
-the caller to the owner. A `TID251` import diagnostic names the owner directly.
-A stale-exemption failure means the recorded copy disappeared: remove the entry
-and lower `EXPECTED_COUNTS` in the same change.
-
-All guards block: G1/G2/G4/G5/G12 run in the fast suite; `owner-only-defs`,
-`check-duplicates`, `pylint-duplicates`, `vulture` and `vulture-tests` return failure
-at both hook stages. G6–G10 and G13 assert their contracts in pytest/CI. The AST
-duplicate baseline is empty. A disappeared historical duplicate may be removed
-with `--update`; this never admits a new pair.
-
-An exemption is justified only for a reviewed semantic false positive, such as a
-benchmark measuring pyarrow itself, a scratch spool rather than a final write,
-or dynamic Click dispatch. Record the exact site, count and enduring reason in
-`scripts/owner_exemptions.toml`; dynamic vulture entries explain their dispatch
-beside the whitelist name. Review the source before keeping an allowance. An issue
-name or a promise to fix a copy later is not a permanent justification. Counts
-only go down; never raise a baseline or add an exemption to make a new copy pass.
-
-### External extractors
-
-Extractors that page through a remote service (`wfs`, `arcgis`, `carto`, `bigquery`) keep
-re-discovering the same edge cases. Reuse the shared schema helpers in `core/arrow_types.py`
-(`_compute_unified_schema`, `_cast_table_to_schema`, `_promote_numeric_type`) rather than
-hand-rolling schema reconciliation — the `owner-only-defs` pre-commit hook
-enforces this. Known edge cases to handle:
-
-- **Pagination**: detect server `startIndex`/page-size limits; supply a stable sort
-  (`sortBy`/`orderByFields`) for layers without a primary key.
-- **Schema across pages**: never trust the first page's inferred schema. Where a source has an
-  authoritative schema (ArcGIS layer metadata), cast each page to it via `_cast_table_to_schema`.
-  Where it does not (WFS), unify with `_compute_unified_schema` (handles int/float/decimal mixes,
-  uint64 overflow).
-- **Empty/null responses**: handle empty result sets and null properties without crashing.
-- **CRS/SR**: normalize WKID/SR; resolve native WKT → EPSG; unset CRS for unresolvable codes; honor
-  `--output-crs` by reprojecting when the server returns a different CRS.
-- **Network**: retry transient errors; surface upstream stderr.
-
-**Testing an extractor.** Drive it through `tests/http_transport.py` rather than a
-`mock.patch` on the request function. `FakeTransport.install(monkeypatch)` swaps the
-shared `httpx` client for one built on `httpx.MockTransport`, records every request
-(merged query string, form body, per-request timeout) and captures `time.sleep`, so a
-test asserts what was *sent* and how long the retry would have waited — not that a
-mock was called. Unrouted requests fail loudly, so an offline test cannot reach the
-internet by accident. `tests/test_arcgis_transport.py` and `tests/test_wfs_transport.py`
-are the pattern; tests that need a live service carry `@pytest.mark.network` and run in
-the network lane only.
-
-## Releasing
-
-(Maintainers only)
-
-Uses commitizen + automated CI workflow:
-
-```bash
-# 1. Create bump PR (updates versions only, the changelog section is reviewed first)
-uv run cz bump --yes
-git push origin HEAD
-
-# 2. Open PR, merge to main
-# 3. CI automatically: creates tag, publishes to PyPI, creates GitHub Release
-```
-
-**Recovery** (if release fails after merge). Do not delete the tag. The upload is the last step, so nothing is half-published. Fix the cause on `main`, then re-run:
-```bash
-gh workflow run publish.yml --ref main
-```
+# Contributing to geoparquet-io
+
+Thanks for contributing to geoparquet-io! Please also make sure to read our [AI policy](https://github.com/geoparquet/geoparquet-io/blob/main/AI_POLICY.md) and [code of conduct](https://github.com/geoparquet/geoparquet-io/blob/main/CODE_OF_CONDUCT.md). For setup, tests, and CI, see the [development guide](development.md).
+
+We welcome AI-assisted contributions, and a pull request is a fine way to start. But every contribution needs a human being who is responsible for it: someone who has thought it through, answers for it, and engages meaningfully with the community. We prioritize community over code. Please don't point a bunch of bots at this repo to open issues and pull requests. We will close contributions that don't appear to be made in good faith by someone who cares about the long-term maintainability of the project, and the maintainers are the judge of that. In short, be a decent human being.
+
+## Getting started
+
+geoparquet-io aims to be a welcoming, inclusive community. New contributions are great! Here are some things to keep in mind for first-timers.
+
+### Proposing changes
+
+Small changes like bug fixes are generally accepted provided they pass CI and adversarial review, and a human maintainer has signed off on them. (Maintainers may self-merge.)
+
+Substantive design discussions happen in GitHub issues. Large changes require an issue with a discussion before any code is committed to the codebase (a PR with an example implementation may help for clarification, but please make sure it deserves maintainer attention). Examples of large changes include:
+- Refactoring thousands of lines of code
+- Adding a command or command group
+- Adding a runtime dependency
+
+(If you are not sure if a change is large, it's probably large.)
+
+When proposing a large change, open an issue that explains who needs the change, why, and what the current limitations are. Make sure to use the existing issue templates, and make sure to include a use case unless that's clearly not necessary. Proposed use cases should be closer to user stories (e.g., "A user wants to partition a national dataset by admin boundary") rather than a list of features (e.g., "It would be good if `gpio partition admin` had more options").
+
+All pull requests must follow the [PR template requirements](https://github.com/geoparquet/geoparquet-io/blob/main/.github/pull_request_template.md).
+
+### A note on AI bug reports/feature requests
+
+Opening tickets has become incredibly cheap thanks to agents. Implementing those tickets has, too, for the same reason, which means that the bottleneck is now the time it takes for a maintainer to read your ticket, understand it, and hand it off to their own agent to implement. Sometimes this is appropriate, such as in the case of large changes (see above). But for small changes where the fix is pretty clear, we strongly prefer that tickets be accompanied by a fix PR so that maintainers are not just spending all their time [being meat proxies](https://gruhn.me/blog/2026-08-03/). (For large fixes, too, we really appreciate contributors who are willing to handle the PR themselves once maintainers have signed off on the proposal.)
+
+### Conventions
+
+Commits must follow [Conventional Commits](https://www.conventionalcommits.org/). The pull request title becomes the changelog entry, so it must follow them too.
+
+### Agents and code quality
+
+Agents are great! We use them a lot to build geoparquet-io. But we still expect code to be good. So:
+- We enforce strict [CI quality gates](development.md#how-the-ci-is-set-up-and-why). Make sure your PR passes these.
+- Make sure your changes include thorough, meaningful tests.
+- Update docs where needed (but avoid adding a bunch of AI slop to them).
+- Actually test that your code does what it claims to do -- don't just trust an agent blindly.
+- Run at least one or two adversarial review passes on your PR and push the relevant fixes.
+
+Humans are always responsible for their contributions to geoparquet-io, even (and especially) when using agents. Contributors must be able to explain their contributions. See our [AI policy](https://github.com/geoparquet/geoparquet-io/blob/main/AI_POLICY.md) for more detail.
+
+### Core vs. community tooling
+
+geoparquet-io's goal is not to build comprehensive tooling for every possible use case. We distinguish between 1) core commands that we build and maintain because they serve what we consider general-purpose use cases, and 2) non-essential tooling that we are happy to see community members build and maintain, but that we do not have the bandwidth to maintain ourselves. (Discretion for what constitutes "core" tooling lies with the maintainers.) With that in mind, we will do our best to make the core tooling easy to extend and build on. Community tooling can add commands to `gpio` through the [plugin system](guide/plugins.md).
+
+We may adopt some community plugins into core over time, at the discretion of the maintainers. If you are developing a plugin that you hope will eventually be promoted to core, we strongly encourage you to align it with the [development guide](development.md), which will make it easier to eventually integrate your code.
+
+### Communication
+
+Day-to-day communication happens in [GitHub issues](https://github.com/geoparquet/geoparquet-io/issues) and pull requests. Security issues should be reported privately per the [security policy](https://github.com/geoparquet/geoparquet-io/blob/main/SECURITY.md), never in a public issue.
+
+The [code of conduct](https://github.com/geoparquet/geoparquet-io/blob/main/CODE_OF_CONDUCT.md) applies in all community spaces.
+
+### Maintainer bandwidth
+
+Please be respectful of [maintainers' time and attention](https://github.com/geoparquet/geoparquet-io/blob/main/AI_POLICY.md#distractive-contributions). geoparquet-io is led by a small core of maintainers. Generally, we try to respond to issues and PRs within a couple of days, but we can't always get to things immediately. If you think we've missed a message or forgotten something, feel free to leave a quick comment on the issue or PR, but avoid sending repeated follow-ups or contacting maintainers on platforms other than GitHub.
+
+## Becoming a maintainer
+
+Contributors can become maintainers by generally showing an interest in doing so; participating actively in issues and reviews; consistently contributing good, substantive code; and doing maintainer-y work such as reviewing PRs and updating docs and CI. Please open an issue if you're interested in being a maintainer on the project.
 
 ## License
 

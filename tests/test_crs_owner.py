@@ -1,17 +1,5 @@
-"""The CRS owner (#1367 concept 8): one answer each for the questions the
-extractors, the validators and the writers used to answer on their own.
-
-``crs_utils`` owns four questions and these tables pin them:
-
-* ``is_geographic(crs)`` -- pyproj, not a name list. ``None`` and an omitted
-  ``crs`` key are the lon/lat default and answer True; a CRS nothing can read
-  answers False.
-* ``crs_equal(a, b)`` -- the one equality, with the structural-dict fallback
-  and axis order ignored (GeoParquet stores x, y).
-* ``projjson_for_label(label)`` -- a label to PROJJSON, and a refusal (the
-  owner's error, naming the label) for a label nothing resolves: never an
-  ``{"id": ...}`` stub.
-* ``crs_of(source)`` -- the CRS of a file's or table's primary geometry column.
+"""``crs_utils`` owns ``is_geographic``, ``crs_equal``, ``projjson_for_label`` and ``crs_of``.
+A label nothing resolves is refused, never turned into an ``{"id": ...}`` stub.
 """
 
 from __future__ import annotations
@@ -40,10 +28,6 @@ def _projjson(label: str, *, drop_id: bool = False) -> dict:
         found.pop("id", None)
     return found
 
-
-# ---------------------------------------------------------------------------
-# projjson_for_label
-# ---------------------------------------------------------------------------
 
 #: (label, the authority:code the PROJJSON names)
 RESOLVING_LABELS = [
@@ -134,10 +118,6 @@ def test_the_stub_resolver_is_gone():
     assert not hasattr(crs_utils, "parse_crs_string_to_projjson")
 
 
-# ---------------------------------------------------------------------------
-# is_geographic
-# ---------------------------------------------------------------------------
-
 GEOGRAPHIC_CASES = [
     # (id, value, expected)
     ("absent key", CRS_ABSENT, True),
@@ -194,10 +174,6 @@ def test_the_four_is_geographic_copies_are_gone():
     assert not hasattr(quadkey, "_is_geographic_crs")
     assert not hasattr(wfs, "_is_geographic_crs")
 
-
-# ---------------------------------------------------------------------------
-# crs_equal
-# ---------------------------------------------------------------------------
 
 EQUAL_PAIRS = [
     ("absent == absent", CRS_ABSENT, CRS_ABSENT, True),
@@ -280,11 +256,6 @@ def test_the_equality_copies_are_gone():
     assert not hasattr(wfs, "_crs_matches")
 
 
-# ---------------------------------------------------------------------------
-# crs_of
-# ---------------------------------------------------------------------------
-
-
 def _geo_block(column: str, crs, **extra) -> bytes:
     entry = {"encoding": "WKB", "geometry_types": ["Point"], **extra}
     if crs is not CRS_ABSENT:
@@ -336,11 +307,6 @@ def test_the_two_extract_readers_are_gone():
     assert not hasattr(streaming, "extract_crs_from_table")
 
 
-# ---------------------------------------------------------------------------
-# the one regex, the retired alias
-# ---------------------------------------------------------------------------
-
-
 def test_one_authority_code_regex():
     from geoparquet_io.core import duckdb_metadata
 
@@ -353,11 +319,6 @@ def test_one_authority_code_regex():
 def test_crs_transform_sql_expr_is_retired():
     assert not hasattr(crs_utils, "crs_transform_sql_expr")
     assert not hasattr(crs_utils, "_is_native_geo_column")
-
-
-# ---------------------------------------------------------------------------
-# #1014: a block that names the default on purpose beats a different logical type
-# ---------------------------------------------------------------------------
 
 
 def _file_with_block_and_logical_type(tmp_path, block_crs):
@@ -429,13 +390,8 @@ def test_one_web_mercator_alias_table_for_both_extractors():
     assert arcgis._projjson_from_wkid(102100)["id"] == {"authority": "EPSG", "code": 3857}
 
 
-# ---------------------------------------------------------------------------
-# one table reading order (block, then the GeoArrow field); Table.crs shows it
-# ---------------------------------------------------------------------------
-
-
 def test_a_table_with_a_block_and_a_different_geoarrow_crs_answers_with_the_block():
-    """Maintainer flag: ``Table.crs`` used to read the registered extension type first."""
+    """The ``geo`` block beats the GeoArrow field's CRS, and ``Table.crs`` shows it."""
     import geoarrow.pyarrow as ga
 
     import geoparquet_io as gpio

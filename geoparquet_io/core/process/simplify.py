@@ -1,14 +1,4 @@
-"""Simplify GeoParquet geometries with coarsen (``gpio process simplify``).
-
-The geometry op runs in coarsen (Rust, byte-identical to GEOS — ADR-0007)
-over shapely arrays; everything around it stays on gpio rails: the carried
-``geo`` block is stripped of stats the simplification invalidates so the
-write funnel recomputes them, a declared bbox covering column is recomputed
-from the simplified geometries, and the write goes through
-:func:`~geoparquet_io.core.write_funnels.write_geoparquet_table`.
-
-Docs: docs/guide/process-simplify.md
-"""
+"""Simplify GeoParquet geometries with coarsen (``gpio process simplify``)."""
 
 from __future__ import annotations
 
@@ -94,11 +84,7 @@ def _simplify_crs_transformers(
     sample_wkb: bytes | None,
 ):
     """(forward, inverse) shapely-transform callbacks for ``simplify_crs``.
-
-    ``auto-utm`` derives the UTM zone from a sample geometry's centroid —
-    the right answer for per-zone partitioned global data. The source CRS
-    comes from the carried geo block, defaulting to OGC:CRS84 like the rest
-    of gpio.
+    ``auto-utm`` takes the zone from a sample geometry's centroid; no source CRS means OGC:CRS84.
     """
     from pyproj import Transformer
 
@@ -133,14 +119,7 @@ def _first_wkb(values_iter) -> bytes | None:
 
 def _first_wkb_of(column) -> bytes | None:
     """The first non-null WKB value in an Arrow array or chunked array.
-
-    Scans chunk by chunk and locates the first valid row with an index kernel
-    over the validity bitmap, so a column whose first batches are all null
-    costs a bitmap read — not the materialized Python list per chunk that the
-    generator over ``to_pylist()`` cost (lazy or not, ``to_pylist`` builds the
-    whole list before the generator sees its first element), and not the
-    filtered copy of a chunk's non-null bytes that ``drop_null()`` builds just
-    to read one element.
+    Reads only the validity bitmap, never a Python list or a filtered copy.
     """
     chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
     for chunk in chunks:
@@ -166,14 +145,8 @@ def _geometry_column_of(table: pa.Table, override: str | None) -> str:
 
 
 def _with_wkb_storage(table: pa.Table, geom_col: str) -> pa.Table:
-    """Unwrap a WKB extension column (#1198) to its plain-WKB storage.
-
-    ``is_wkb_extension_field`` is the single definition of "WKB bytes"
-    (geoarrow.wkb and ogc.wkb alike); only the resolved-extension carrier
-    needs unwrapping — the metadata-only carrier is already plain binary.
-    The output's native 2.0 shape is the write funnel's job (auto version
-    resolution preserves the carried 2.0 declaration and converts the
-    column back on write).
+    """Unwrap a WKB extension column to its plain-WKB storage.
+    Restoring the output's native 2.0 shape is the write funnel's job.
     """
     column = table.column(geom_col)
     if not isinstance(column.type, pa.ExtensionType) or not is_wkb_extension_field(
@@ -201,28 +174,8 @@ def _simplify_values(
     forward=None,
     inverse=None,
 ) -> tuple[Any, int, Any, Any, Any]:
-    """Simplify one Arrow WKB array or chunked array (nulls pass through).
-
-    Returns the new WKB values as an object array, the count of geometries the
-    operation collapsed to empty, a per-row boolean mask that is True where the
-    output geometry is empty (nulls are never marked), the simplified shapely
-    geometry array for the non-null rows, and those rows' positions — so
-    callers fold stats and bounds without re-parsing the output WKB.
-
-    A chunked column is taken as-is: ``to_numpy`` and ``pc.is_valid`` fold it
-    chunk by chunk, so coverage mode never concatenates at the Arrow level —
-    on a ``binary`` column past 2 GiB of WKB that concat overflows the int32
-    offsets (ArrowInvalid), and below it it holds a second full copy of the
-    column (#1285 fixed the same hazard in ``hilbert_order``).
-
-    Everything per-row here is a numpy or Arrow kernel, never a Python loop.
-    These costs are flat per row, so on a file of many small geometries they,
-    not the Rust kernel, set the pace: in a 1M-building profile
-    ``coarsen._core`` was 7% of the time and the loops this replaced were most
-    of the rest (#1300). ``column`` is an Arrow (chunked) array rather than a
-    list for the same reason — the bytes objects still have to exist for
-    shapely, but the per-row Scalar boxing and the second list that
-    ``to_pylist`` plus a comprehension built are gone.
+    """Simplify one Arrow WKB array: (values, collapsed count, empty mask, geometries, positions).
+    Never concatenate the chunks: past 2 GiB of WKB the int32 offsets overflow.
     """
     coarsen = require_coarsen()
     shapely = load_module("shapely")
@@ -289,22 +242,8 @@ def _coverage_out(
     threads: int | None,
     transformed: bool,
 ) -> tuple[Any, Any]:
-    """Coverage-simplify ``geoms``, via coarsen's WKB kernel when it applies.
-
-    ``coarsen.simplify_wkb`` is the coverage kernel ``coverage_simplify``
-    wraps, taking and returning WKB directly: handing it the column's own
-    bytes skips the wrapper's ``to_wkb`` pass over the inputs, and its output
-    lands in the result column without a second serialization (#1223). It is
-    undocumented API and skippable by design: when a ``--simplify-crs``
-    transform rewrote the geometries (``transformed`` — the column's WKB is
-    no longer the kernel's input) or the installed coarsen does not export
-    the symbol, the wrapped kernel runs exactly as before.
-
-    Returns ``(out_geoms, out_wkb)``; ``out_wkb`` is None on the wrapped
-    path, where the caller serializes ``out_geoms`` itself. The non-polygonal
-    pre-check reproduces the wrapper's own refusal — same TypeError, same
-    message — because the kernel's is a differently-typed, differently-worded
-    ``ValueError`` (pinned in TestCoverageWkbShortcut).
+    """Coverage-simplify ``geoms`` to ``(out_geoms, out_wkb)``; serialize if ``out_wkb`` is None.
+    ``coarsen.simplify_wkb`` is undocumented API, so the wrapped kernel is the fallback.
     """
     simplify_wkb = getattr(coarsen, "simplify_wkb", None)
     if transformed or simplify_wkb is None:
@@ -323,12 +262,7 @@ def _coverage_out(
 
 def _refresh_bbox_column(table: pa.Table, geom_col: str) -> pa.Table:
     """Rebuild a declared bbox covering column over ``geom_col``'s simplified data.
-
-    The covering lookup is the owner module's (:func:`bbox_covering_column_for`):
-    a partial or dangling covering is not a declaration and must not be
-    rewritten. The rows are built by the stats owner
-    (:func:`~geoparquet_io.core.geo_metadata.bbox_struct_array`) in the
-    column's own struct type.
+    A partial or dangling covering is not a declaration and must not be rewritten.
     """
     geo = sanitized_carried_geo(table.schema.metadata)
     bbox_col = bbox_covering_column_for(geo, geom_col)
@@ -342,9 +276,7 @@ def _refresh_bbox_column(table: pa.Table, geom_col: str) -> pa.Table:
 
 def _with_stripped_geo(table: pa.Table, geometry_column: str) -> pa.Table:
     """Strip the simplified column's stale stats from the carried ``geo`` block.
-
-    A carried block's stats win over recomputation in the write funnel, so the
-    transformed column's must go; another geometry column's are still true.
+    Carried stats win over recomputation in the write funnel.
     """
     metadata = strip_derived_stats(
         table.schema.metadata, columns=[geometry_column], recomputed_columns=[geometry_column]
@@ -353,12 +285,8 @@ def _with_stripped_geo(table: pa.Table, geometry_column: str) -> pa.Table:
 
 
 def _with_carried_edges(table: pa.Table, geometry_column: str, edges: str | None) -> pa.Table:
-    """Keep the edges the input declared, in its type or its block (#1269).
-
-    Unwrapping the column to plain WKB drops its edge type, so the edges move
-    to the carried ``geo`` block, where a 1.x input already keeps them. The
-    write funnel then restores them on the output. ``edges`` is the answer of
-    ``table_nonplanar_edges``, which already let a stated block win (#1288).
+    """Keep the edges the input declared, in its type or its block.
+    Unwrapping to plain WKB drops the edge type, so the edges move to the ``geo`` block.
     """
     if not edges:
         return table
@@ -388,19 +316,8 @@ def simplify_table(
     simplify_crs: str | None = None,
     verbose: bool = False,
 ) -> pa.Table:
-    """Simplify a table's geometry column; metadata stats are refreshed.
-
-    ``simplify_crs`` projects to that CRS for the simplification (tolerance
-    in its units — meters for UTM) and projects the result back (#1197);
-    ``"auto-utm"`` picks the UTM zone from the data.
-
-    ``drop_empty=True`` drops rows whose geometry is empty after
-    simplification (#1199); nulls are kept either way — null is "unknown",
-    empty is "nothing", and only the latter is a simplification artifact.
-
-    Plain mode runs coarsen chunk by chunk; coverage mode hands the whole
-    column to ``coverage_simplify`` in one call, which is what preserves
-    shared edges across the coverage.
+    """Simplify a table's geometry column and refresh its stats; tolerance is in CRS units.
+    ``drop_empty`` drops only empty results; nulls stay. Coverage mode takes the whole column.
     """
     if tolerance < 0:
         raise InvalidParameterError("tolerance", "must be >= 0")
@@ -462,18 +379,14 @@ def simplify_table(
     return _refresh_bbox_column(result, geom_col)
 
 
-#: Output versions the streaming writer can produce faithfully: plain WKB
-#: columns plus a ``geo`` footer key. 2.0/native outputs convert the column
-#: to Parquet's geometry logical type, which only the in-memory funnel does.
+#: Output versions the streaming writer can produce faithfully: plain WKB columns plus a
+#: ``geo`` footer key. Only the in-memory funnel writes the geometry logical type.
 _STREAMABLE_VERSIONS = ("1.0", "1.1")
 
 
 def _can_stream(pf: pq.ParquetFile, geom_col: str, resolved_version: str | None) -> bool:
     """Whether the bounded-memory writer reproduces the funnel's output.
-
-    Plain-mode simplification is per-geometry, so the only questions are
-    about the *write*: the output version must be a plain-WKB one, and the
-    funnel's large-type normalization must have nothing to do.
+    Needs a plain-WKB output version and nothing for large-type normalization to do.
     """
     if resolved_version not in _STREAMABLE_VERSIONS:
         return False
@@ -490,19 +403,11 @@ def _footer_kv_via_funnel(
     write: WriteOptions,
 ) -> dict[str, str]:
     """The streamed file's footer metadata, produced by the real funnel.
-
-    A zero-row table carrying the merged ``geometry_types``/``bbox`` as
-    its geo block goes through :func:`write_geoparquet_table` into a scratch
-    file; the footer that comes back is exactly what the in-memory path
-    would have written (carried stats win over recomputation, so the empty
-    table contributes nothing). One assembly of the geo block, one owner.
+    Writes a zero-row table to a scratch file; its carried stats win over recomputation.
     """
     metadata = dict(schema.metadata or {})
-    # A description of the merged stats (``version=None`` keeps the input's
-    # version); the funnel composes the output's block from it. Zero valid
-    # geometries leave ``geometry_types`` to the funnel's own empty-table
-    # behavior, and nothing measurable (every geometry NULL or EMPTY) omits
-    # ``bbox``, as the bounds owner does for the in-memory path.
+    # A description of the merged stats (``version=None`` keeps the input's version). With no
+    # measurable geometry, ``bbox`` is omitted, as in the in-memory path.
     geo = compose_geo_block(
         SchemaSource(schema, metadata),
         GeoBlockOptions(
@@ -544,10 +449,8 @@ def _simplify_file_streaming(
         schema = pa.schema(
             [f for f in schema if f.name not in drop_columns], metadata=schema.metadata
         )
-    # Batches are read at the facade's row count (an explicit one, else the
-    # default). The written groups follow the facade's answer for the whole
-    # pair: a byte target is measured on the leading simplified rows by
-    # parquet_writer.sized_stream, the facade's one buffering loop.
+    # Read at the facade's row count. The written groups follow the facade's answer for the
+    # pair: a byte target is measured on the leading simplified rows.
     read_rows = resolve_row_group_rows(write.row_group_rows, None)
     writer_schema = schema.with_metadata(None)
     batch_stats: list[GeometryStats] = []
@@ -558,12 +461,8 @@ def _simplify_file_streaming(
     dropped = 0
     forward = inverse = None
     if simplify_crs:
-        # Scan the geometry column alone (bounded memory) until a sample turns
-        # up: the first batch can be all nulls, and auto-utm falling back to
-        # "nothing to transform" would silently apply a metre tolerance in
-        # degrees to the rest of the file. No sample at all means every
-        # geometry is null, so there genuinely is nothing to transform —
-        # matching the in-memory path's whole-column scan.
+        # Scan until a sample turns up: the first batch can be all nulls, and auto-utm with nothing
+        # to transform would apply a metre tolerance in degrees to the rest of the file.
         sample = _first_wkb(
             _first_wkb_of(sample_batch.column(geom_col))
             for sample_batch in pf.iter_batches(batch_size=read_rows, columns=[geom_col])
@@ -610,15 +509,11 @@ def _simplify_file_streaming(
         codec_kwargs = resolve_codec(
             write.compression, write.compression_level, context="write"
         ).pyarrow_kwargs()
-        # Streamed into a staged sibling and published only once the footer is
-        # complete (file_utils.atomic_write): pyarrow's writer finalizes a
-        # readable file even when the loop raises, and a mid-run failure must
-        # not leave a truncated, geo-less file at the user's destination.
+        # Publish only once the footer is complete: pyarrow's writer finalizes a readable file even
+        # when the loop raises, which would leave a truncated, geo-less file at the destination.
         with atomic_write(actual_output) as write_target:
-            # store_schema=False: the geo footer arrives via add_key_value_metadata
-            # at close (stats are only known then), and an embedded ARROW:schema
-            # written at open would shadow it on read. DuckDB-written GeoParquet
-            # carries no ARROW:schema either, so readers already live without it.
+            # store_schema=False: the geo footer is added at close, and an ARROW:schema embedded at
+            # open would shadow it on read.
             with open_parquet_writer(
                 write_target,
                 writer_schema,
@@ -640,14 +535,8 @@ def _simplify_file_streaming(
                         write,
                     )
                 )
-        # This loop cuts its own row groups, so it owes the file the same
-        # spatial-layout guarantee the two write funnels apply after their
-        # writers choose groups: no group of only NULL/EMPTY geometry while the
-        # file has located rows (#1146). Simplify's input is typically a sorted
-        # file, whose unlocated rows sit last, and simplify also *makes* rows
-        # empty at the tolerance, so either can leave a covering-less group.
-        # Before apply_nonplanar_edges, as in the funnels: layout precedes the
-        # final statistics patch.
+        # This loop cuts its own row groups, so no group may hold only NULL/EMPTY geometry while
+        # the file has located rows. Must run before apply_nonplanar_edges patches statistics.
         ensure_located_row_groups(
             actual_output,
             geom_col,
@@ -656,9 +545,8 @@ def _simplify_file_streaming(
             row_group_rows=write.row_group_rows,
             row_group_size_mb=write.row_group_size_mb,
         )
-        # A non-planar column's block bbox is the geodesic bound over the
-        # written rows, which the zero-row footer table cannot give: the funnel
-        # computes it from the real file, as for every other write.
+        # A non-planar column's bbox is the geodesic bound over the written rows, which the
+        # zero-row footer table cannot give.
         nonplanar = table_nonplanar_edges(schema.empty_table(), geom_col, None)
         if nonplanar:
             apply_nonplanar_edges(
@@ -732,29 +620,12 @@ def simplify_file(
     _drop_columns: list[str] | None = None,
 ) -> None:
     """Simplify a GeoParquet file's geometries and write the result.
-
-    ``refresh_metrics`` recomputes the vecorel ``metrics:area`` /
-    ``metrics:perimeter`` columns from the simplified geometry (#1200) by
-    routing the output through the ``add geometry-metrics`` core — one
-    owner for the geodesic math. It refreshes, never adds: inputs without
-    the columns get a warning and a plain simplify.
-
-    Plain mode streams batch by batch, so peak memory is bounded by one row
-    group regardless of file size (a planet-scale file simplifies on a
-    laptop). Coverage mode has to see every geometry at once to preserve
-    shared edges — splitting a coverage pass measurably introduces gaps and
-    overlaps along the seam — so it reads the whole table; partition first
-    (``gpio partition``) for coverage simplification at global scale. The
-    in-memory path is also taken for native/2.0 outputs. A byte-sized row
-    group target streams too: the facade's resolver measures it on the
-    input's first row group.
+    Plain mode streams in bounded memory; coverage mode and native/2.0 outputs read it all.
     """
     if not is_remote_url(input_parquet) and not os.path.exists(input_parquet):
         raise FileNotFoundGeoParquetError(input_parquet)
-    # Resolved once, here, so every branch below -- streamed, in-memory, or
-    # routed through add geometry-metrics -- writes at the same level. The
-    # streaming writer would otherwise inherit pyarrow's default of 1 and the
-    # funnel the global 15, from one unset argument (#1299).
+    # Resolved once, so every branch below writes at the same level. pyarrow's own default
+    # is 1 and the funnel's is 15.
     compression_level = resolve_codec(compression, compression_level, context="process").level
     write = WriteOptions.pick(locals())
     options = {
@@ -837,14 +708,8 @@ def _simplify_then_refresh_metrics(
     write: WriteOptions,
     options: dict,
 ) -> None:
-    """Simplify, then recompute vecorel metric columns from the result.
-
-    The stale columns are dropped during the simplify pass (streamed or
-    in-memory) into a scratch copy (``file_utils.scratch_file``) -- never a
-    sibling of a remote output nobody can clean up, nor a cwd-relative path,
-    which collides across concurrent jobs -- and the
-    ``add geometry-metrics`` core computes them fresh while writing the
-    final file. Inherits that core's WGS84 geodesic assumption.
+    """Simplify to a scratch copy, then recompute vecorel metric columns from the result.
+    Inherits the WGS84 geodesic assumption of ``add geometry-metrics``.
     """
     from geoparquet_io.core.add.geometry_metrics import (
         AREA_COLUMN,

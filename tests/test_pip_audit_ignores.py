@@ -1,9 +1,4 @@
-"""Tests for scripts/pip_audit_ignores.py — the centralized pip-audit ignore list.
-
-The ignore list lives in .pip-audit-ignores at the repo root and is consumed by
-both the tests.yml security job and the security-audit.yml workflow, replacing
-the inline bash version-compare hack that previously drifted between the two.
-"""
+"""Tests for scripts/pip_audit_ignores.py, which reads .pip-audit-ignores for both audit jobs."""
 
 import datetime
 from pathlib import Path

@@ -1,10 +1,6 @@
-"""`_patch_footer_file` edits the footer and copies the data bytes verbatim (#1141).
+"""`_patch_footer_file` edits the footer and copies the data bytes verbatim.
 
-The oracle throughout is the file itself: everything below the footer must come
-out byte for byte identical, and patching a file with no changes at all must
-reproduce it exactly. A rewrite cannot pass either of those, which is the point
--- `add bbox-metadata` used to re-encode every page to add one key, at DuckDB's
-default compression level, and inflated a zstd-15 file by 11.6%.
+Everything below the footer must be byte-identical, and an empty patch must reproduce the file.
 """
 
 import io
@@ -62,8 +58,7 @@ def _footer(path) -> bytes:
 def _entries(path) -> list[tuple[bytes, bytes | None]]:
     """The footer's key-value entries in file order, duplicates included.
 
-    pyarrow hands them back as a mapping, which is exactly what must not be
-    used here: a file may carry the same key twice.
+    pyarrow returns a mapping, which would hide a repeated key.
     """
     footer = _footer(path)
     fields, _ = _struct_fields(footer)
@@ -78,10 +73,7 @@ def _keys(path) -> list[bytes]:
 def _write_geoparquet(path, *, geo=GEO, level=15, duplicate_geo=False, rows=4000, label="n"):
     """A zstd-15 file with bloom filters, native GEOMETRY and a bbox column.
 
-    `duplicate_geo` asks DuckDB to write its own `geo` block as well as the one
-    passed through `KV_METADATA`, which leaves the file carrying the key twice.
-    `rows` and `label` are there to build a second file that differs from the
-    first in a chosen way.
+    `duplicate_geo` makes DuckDB write its own `geo` block too, so the key appears twice.
     """
     version = "V2" if duplicate_geo else "NONE"
     conn = get_duckdb_connection(load_spatial=True)
@@ -203,11 +195,7 @@ class TestTheKeys:
         assert _data_section(keyless_file) == before
 
     def test_the_insert_keeps_the_fields_that_follow(self, keyless_file):
-        """`key_value_metadata` is field 5, and field 7 usually follows it.
-
-        Inserting ahead of a field means re-encoding that field's delta, so the
-        fixture is only a regression test if it really has a later field.
-        """
+        """Inserting `key_value_metadata` (field 5) re-encodes the next field's delta."""
         fields, _ = _struct_fields(_footer(keyless_file))
         ids_before = [field.field_id for field in fields]
         assert 5 not in ids_before and max(ids_before) > 5, "fixture does not exercise the insert"
@@ -291,19 +279,9 @@ class TestTheFileOnDisk:
 
 
 class TestAnInputThatChangesUnderTheCall:
-    """`os.replace` is atomic; it is not a compare-and-swap.
+    """An input replaced during the copy, or before the replace, raises ``FooterPatchRaced``.
 
-    Another writer landing while the pages are being copied would leave a file
-    pairing one version's footer with another version's data; one landing after
-    that, before the replace, would be overwritten by a staged file that is
-    already stale. gpio takes no locks, so the call checks and refuses at both
-    points, and the second check is the last thing it does.
-
-    Both refusals raise ``FooterPatchRaced``, not the bare
-    ``FooterPatchUnsupported`` a structural refusal raises: "this footer cannot
-    be patched" invites a caller to rewrite the file instead, and "the input
-    changed under us" must not, because the rewrite would read the bytes that
-    arrived and describe them with metadata derived from the bytes that left.
+    Unlike ``FooterPatchUnsupported``, a race must not invite the caller to rewrite the file.
     """
 
     def test_the_race_is_a_footer_patch_unsupported(self):
@@ -336,12 +314,7 @@ class TestAnInputThatChangesUnderTheCall:
         assert geo_file.read_bytes() == other.read_bytes(), "the other writer's file was clobbered"
 
     def test_a_file_replaced_after_the_copy_is_refused(self, geo_file, tmp_path, monkeypatch):
-        """The narrow window: the staged file is complete and verified by now.
-
-        `_verify_data_untouched` is the last thing before the check, so a writer
-        landing there lands as late as this can still see. What is left after it
-        is the owner's mode copy and one syscall, which no check can cover.
-        """
+        """A file replaced after the copy is verified, but before the final check, is refused."""
         other = _write_geoparquet(tmp_path / "other.parquet", rows=2500, label="other")
         real_verify = parquet_footer._verify_data_untouched
 
@@ -360,12 +333,7 @@ class TestAnInputThatChangesUnderTheCall:
 
 
 class TestTheGuards:
-    """Every refusal reached directly.
-
-    These are the promise that the module publishes nothing it cannot vouch
-    for, so each one is worth a case of its own rather than being left to a
-    file that happens to trigger it.
-    """
+    """Every refusal reached directly."""
 
     def test_a_runaway_varint(self):
         with pytest.raises(FooterPatchUnsupported, match="past 64 bits"):
@@ -519,9 +487,7 @@ def _varint(value: int) -> bytes:
 class TestTheThriftSkip:
     """The skip table, on types a Parquet footer does not necessarily carry.
 
-    A footer that used one of these and was skipped wrongly would take the
-    rewrite of `key_value_metadata` to the wrong offset, so each is exercised
-    directly rather than through a file that happens not to have one.
+    A wrong skip would take the `key_value_metadata` rewrite to the wrong offset.
     """
 
     def test_every_compact_type_is_skipped_to_the_right_offset(self):
@@ -552,13 +518,9 @@ class TestTheThriftSkip:
 
 
 class TestTheEmbeddedArrowSchema:
-    """A patched key must not stay shadowed by pyarrow's second copy of it.
+    """A patched key must also change in pyarrow's second copy, base64'd under `ARROW:schema`.
 
-    pyarrow writes the Arrow schema into the footer twice: once as the plain
-    key-value entries, and once base64'd under `ARROW:schema`. An Arrow reader
-    reads the blob, so patching only the plain entry left such a file
-    disagreeing with itself -- DuckDB saw the new value and pyarrow, pandas and
-    geopandas went on reporting the old one.
+    Arrow readers read that blob, so they would otherwise report the old value.
     """
 
     def test_a_patched_key_is_visible_to_pyarrow(self, tmp_path):

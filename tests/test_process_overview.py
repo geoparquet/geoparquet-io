@@ -19,10 +19,6 @@ from geoparquet_io.core.process.overview.detect import (
 )
 from geoparquet_io.core.process.overview.run import overview_output_path
 
-# ---------------------------------------------------------------------------
-# Fixture builders
-# ---------------------------------------------------------------------------
-
 
 # Exercise the connection and detector directly after retiring the convenience wrapper.
 def _detect_file(path):
@@ -95,11 +91,6 @@ def fake_country_cache(tmp_path, monkeypatch):
     return cache
 
 
-# ---------------------------------------------------------------------------
-# Detection
-# ---------------------------------------------------------------------------
-
-
 class TestDetection:
     def test_no_cell_column_errors_with_hint(self, tmp_path):
         path = tmp_path / "plain.parquet"
@@ -164,13 +155,8 @@ class TestDetection:
         assert info.out_geometry == "none"
 
 
-# ---------------------------------------------------------------------------
-# Grid detection / rollup with stub UDFs (fast: no community extensions)
-# ---------------------------------------------------------------------------
-#
-# The a5/h3 helper functions are stubbed with DuckDB Python UDFs so the SQL
-# paths execute for real without installing community extensions. Stub cell id
-# encoding: id = resolution * 1000 + n; parent(id, L) = L * 1000 + n // 4.
+# DuckDB Python UDFs stand in for the a5/h3 functions, so the SQL runs without extensions.
+# Stub cell ids: id = resolution * 1000 + n; parent(id, L) = L * 1000 + n // 4.
 
 
 def _register_a5_stubs(con):
@@ -352,12 +338,7 @@ class TestGridDetectionStubbed:
         con.close()
 
     def test_ensure_grid_extension_statements(self, monkeypatch):
-        """Loads a5 through the shared helper, so the telemetry opt-out applies.
-
-        A raw INSTALL/LOAD here brought back the #779 segfault on
-        ``gpio process overview``, which is why this asserts the opt-out is in
-        the environment by the time LOAD runs rather than pinning the SQL text.
-        """
+        """Loads a5 through the shared helper, so the telemetry opt-out is set before LOAD."""
         import os
 
         from geoparquet_io.core.process.overview.detect import ensure_grid_extension
@@ -709,11 +690,6 @@ class TestProbeWorstTileCounts:
         con.close()
 
 
-# ---------------------------------------------------------------------------
-# Rollup SQL builders (pure string construction, nothing executed)
-# ---------------------------------------------------------------------------
-
-
 def _grid_info(scheme="a5", out_geometry="polygon"):
     from geoparquet_io.core.process.overview.detect import AggregateInfo, RollupColumn
 
@@ -958,11 +934,6 @@ class TestRollupSqlBuilders:
         assert parse_levels("5, 3", _grid_info()) == [3, 5]
 
 
-# ---------------------------------------------------------------------------
-# In-memory rollups and API wrappers (fast)
-# ---------------------------------------------------------------------------
-
-
 class TestInMemoryAndWrappers:
     @pytest.mark.usefixtures("fake_country_cache")
     def test_rollup_table_admin(self, tmp_path):
@@ -1008,11 +979,6 @@ class TestInMemoryAndWrappers:
         assert recorded["show_sql"] is True
 
 
-# ---------------------------------------------------------------------------
-# Output naming
-# ---------------------------------------------------------------------------
-
-
 class TestOutputNaming:
     # Compare Path objects / name+parent, not raw strings: the separator is
     # platform-specific (backslashes on Windows).
@@ -1032,11 +998,6 @@ class TestOutputNaming:
         out = Path(overview_output_path("/x/cells.parquet", "a5", 4, output_dir="/y"))
         assert out.name == "cells_r4.parquet"
         assert out.parent == Path("/y")
-
-
-# ---------------------------------------------------------------------------
-# Admin rollup (fast: fake country cache, no network)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.usefixtures("fake_country_cache")
@@ -1179,11 +1140,6 @@ class TestAdminRollup:
         assert forced == [result]
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
 class TestCli:
     @pytest.mark.usefixtures("fake_country_cache")
     def test_cli_admin_rollup(self, tmp_path):
@@ -1215,10 +1171,6 @@ class TestCli:
         assert result.exit_code != 0
         assert "cell-column" in result.output
 
-
-# ---------------------------------------------------------------------------
-# Grid gold rollups (slow: DuckDB community extensions)
-# ---------------------------------------------------------------------------
 
 _GOLD_POINTS = [
     # Clusters around three cities plus outliers, with crop + area attributes.
@@ -1304,12 +1256,8 @@ def test_gold_rollup_a5(tmp_path):
 @pytest.mark.slow
 @pytest.mark.network
 def test_gold_rollup_h3(tmp_path):
-    """H3 hexagons do not nest exactly, so a point near a cell edge can have a
-    res-7 cell whose res-5 *ancestor* differs from the point's direct res-5
-    cell. The rollup follows the true hierarchy (h3_cell_to_parent), so the
-    gold expectation here is computed hierarchy-faithfully in SQL: key every
-    raw point by parent-of-its-res-7-cell, then aggregate. This also proves
-    the count-weighted avg equals the true mean when the metric has no NULLs.
+    """The h3 rollup equals aggregating each raw point by the parent of its res-7 cell.
+    Hexagons do not nest exactly, so that parent can differ from the point's direct res-5 cell.
     """
     from geoparquet_io.core.process.aggregate.by_h3 import aggregate_by_h3
 
@@ -1440,7 +1388,7 @@ def test_table_overview_api(tmp_path):
 
 
 class TestGridDetectionThroughSpec:
-    """Auto-detection reads each grid scheme's column and storage from its spec (#1367)."""
+    """Auto-detection reads each grid scheme's column and storage from its spec."""
 
     def _renamed(self, monkeypatch):
         import dataclasses

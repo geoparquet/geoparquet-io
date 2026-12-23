@@ -1,14 +1,5 @@
-"""One fold of per-row-group geospatial statistics, one policy (#1367 concept 5).
-
-``geo_metadata.merged_geometry_stats`` is the one fold and
-``geo_metadata.row_group_geometry_stats`` its row-group reader;
-``duckdb_metadata.aggregate_native_geo_stats`` is a thin dict view of it. The inspect
-"Overall Bbox" (``metadata_utils._calculate_overall_bbox``) and the derived
-2.0 block (``derive_geo_from_file._geo_col_meta_from_stats``) used to fold the
-same row-group extents themselves with a plain min/max, which turns a chunk
-that wraps the antimeridian (xmin > xmax, permitted by the Parquet geospatial
-statistics) into its complement; and the fold's own type formatter spelled a
-DuckDB ``polygon_z`` as ``Polygon_ Z`` and kept ``Unknown(9)`` in a type list.
+"""Per-row-group geospatial statistics have one fold, ``geo_metadata.merged_geometry_stats``.
+A chunk with xmin > xmax wraps the antimeridian, so a plain min/max would be wrong.
 """
 
 from __future__ import annotations
@@ -127,8 +118,7 @@ def test_the_spatial_order_extent_and_the_geodesic_whole_use_the_one_fold():
 
 
 def test_every_fold_is_told_whether_the_coordinates_are_geographic():
-    # One policy, every fold: no default lets a projected file's inverted
-    # extent read as an antimeridian wrap (#886).
+    # No default lets a projected file's inverted extent read as an antimeridian wrap.
     import pytest
 
     from geoparquet_io.core.geo_metadata import merged_geometry_stats, row_group_geometry_stats

@@ -1,16 +1,5 @@
-"""The derived-stats scan must not re-sort the input (gpio #1177, item 1).
-
-``convert`` applies its Hilbert ``ORDER BY`` to the query it hands the write
-funnel, and the funnel's stats scan wraps that same query. DuckDB keeps the
-``ORDER_BY`` operator in the plan, so every write whose carried ``bbox`` or
-``geometry_types`` has to be recomputed sorted the input twice: once to measure
-it and once to write it. ``bbox`` and ``geometry_types`` are aggregates over
-every row, so the order they are read in cannot change either answer.
-
-The one order that *is* load-bearing is a ``LIMIT``'s: there the ORDER BY
-decides *which* rows exist, so it has to stay. And the COPY must keep its
-ordering whatever happens here -- a Hilbert-sorted output that came out
-unsorted would be a far worse bug than the one being fixed.
+"""The derived-stats scan must not sort the input, because no row order changes an aggregate.
+A ``LIMIT``'s ORDER BY stays, since it picks the rows, and the COPY keeps its ordering.
 """
 
 import json
@@ -43,9 +32,7 @@ class _RecordingConnection:
 
     def scanning_statements(self) -> list[str]:
         """Statements that actually read every row, not binder-only probes.
-
-        ``DESCRIBE (...)`` and ``... LIMIT 0`` quote the query back verbatim but
-        bind it without running it, so they are not what sorts anything.
+        ``DESCRIBE (...)`` and ``... LIMIT 0`` bind the query without running it.
         """
         return [
             s
@@ -80,7 +67,7 @@ def spatial_con():
 
 
 def test_stats_scan_does_not_sort_the_input(spatial_con, scrambled_points):
-    """The stats scan must not carry the caller's trailing ORDER BY (#1177)."""
+    """The stats scan must not carry the caller's trailing ORDER BY."""
     recorder = _RecordingConnection(spatial_con)
     query = f"SELECT * FROM '{scrambled_points.as_posix()}' {_HILBERT_ORDER}"
 
@@ -116,11 +103,11 @@ def test_stats_scan_keeps_an_order_that_a_limit_depends_on(spatial_con, scramble
 def test_the_funnels_stats_scan_drops_the_order_but_the_copy_keeps_it(
     spatial_con, scrambled_points, tmp_path
 ):
-    """End to end through the funnel: scan unsorted, COPY sorted (#1177)."""
+    """End to end through the funnel: scan unsorted, COPY sorted."""
     from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
     # The "not known" geometry_types sentinel a merge/partition write leaves
-    # behind (#934) is what makes the funnel run the stats scan at all.
+    # behind is what makes the funnel run the stats scan at all.
     original = {
         "geo": json.dumps(
             {
@@ -155,13 +142,7 @@ def test_the_funnels_stats_scan_drops_the_order_but_the_copy_keeps_it(
 def test_the_disk_rewrite_stats_scan_drops_the_order_but_the_copy_keeps_it(
     spatial_con, scrambled_points, tmp_path
 ):
-    """``disk-rewrite`` calls the type scan directly, so it needs the strip too.
-
-    The strategy hands the caller's ordered query to the stats owner
-    (``geometry_stats_of``) itself, so the owner must strip the order. The
-    type scan is a ``SELECT DISTINCT`` -- an answer no row order can change --
-    yet DuckDB still sorted the whole input to produce it (#1177).
-    """
+    """``disk-rewrite`` hands the ordered query to ``geometry_stats_of``, which strips the order."""
     from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
     recorder = _RecordingConnection(spatial_con)
@@ -227,11 +208,8 @@ def test_geometry_types_scan_keeps_an_order_that_a_limit_depends_on(spatial_con,
 
 
 def test_hilbert_output_row_order_is_unchanged(scrambled_points, tmp_path):
-    """The pin: a Hilbert convert's output rows stay in Hilbert order (#1177).
-
-    Losing the ordering would be a far worse regression than the double sort
-    this issue removes, so the order is asserted against DuckDB's own answer
-    for the same key rather than against a recorded constant.
+    """A Hilbert convert's output rows stay in Hilbert order.
+    Asserted against DuckDB's own answer for the same key, not a recorded constant.
     """
     from geoparquet_io.core.convert import convert_to_geoparquet
 

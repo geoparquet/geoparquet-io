@@ -9,9 +9,8 @@ from pathlib import Path
 
 import pytest
 
-# Repo tooling checks: these exercise the doc_sync script that the CI lint job
-# already runs via pre-commit, several of them through subprocesses, so they
-# live in the meta lane instead of the fast suite.
+# Repo tooling checks for the doc_sync script, several through subprocesses, so they run in the
+# meta lane.
 pytestmark = pytest.mark.meta
 
 # Project root for import resolution

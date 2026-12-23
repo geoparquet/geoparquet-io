@@ -1,31 +1,4 @@
-"""
-Shared HTTP request utilities with retry logic.
-
-This module is the one owner of gpio's remote-request retry policy (#1367).
-Every extractor (ArcGIS, WFS, Carto) retries through it and keeps no loop,
-status set or backoff of its own.
-
-The policy (deterministic, no jitter, so tests can assert the exact sleeps):
-
-* Retried: a transport failure (timeout, dropped connection, network error)
-  and an HTTP 408, 429 or any 5xx. Not retried: every other status (401, 403,
-  404 and the rest of the 4xx), which are the server's considered answer.
-* Backoff: ``retry_delay * 2 ** attempt`` (1s, 2s, 4s with the default delay)
-  between attempts; there is no sleep after the last attempt.
-* ``Retry-After`` (seconds or HTTP-date): the server's minimum. The wait is
-  ``max(backoff, Retry-After)``, because answering a 429 with more requests on
-  our own schedule is the wrong direction.
-* Maximum: no wait is longer than ``MAX_RETRY_AFTER`` (60s), whether it comes
-  from the server's header or from the backoff.
-* A dropped connection or network error resets the pooled client first.
-
-Also provides connection pooling via a shared httpx client, gzip support and
-error classification for ``make_request_with_retry``.
-
-Callers whose attempt is not a plain request (a streamed WFS page, a DuckDB
-read of a Carto URL) call ``run_with_retry`` with their own attempt function and,
-where the status is not on an httpx exception, their own ``classify``.
-"""
+"""Shared HTTP request utilities and gpio's one retry policy for remote requests."""
 
 from __future__ import annotations
 
@@ -72,11 +45,8 @@ def is_retryable_status(status: int) -> bool:
     return status in RETRYABLE_STATUSES or 500 <= status < 600
 
 
-# The HTTP statuses a server uses to refuse a page it could not produce: its
-# own 500 (ArcGIS Server's "Error performing query operation" HTML page) and a
-# proxy giving up on it (502, 504). Not 503 or 501, which say something specific
-# (unavailable, unsupported) and carry Retry-After, nor 429. Only a request that
-# asked for a page (``batch_size`` set) is refused in this sense (#1134).
+# The HTTP statuses by which a server or proxy refuses a page it could not produce. Not 501,
+# 503 or 429, which mean something specific. Applies only when ``batch_size`` is set.
 PAGE_REFUSAL_STATUSES = frozenset({500, 502, 504})
 
 # The longest a server's Retry-After is honoured for, so a hostile or confused
@@ -108,11 +78,8 @@ def _retry_after_date(value: str, now: datetime | None) -> float | None:
 
 
 def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
-    """A server's ``Retry-After`` in seconds, capped at ``MAX_RETRY_AFTER``.
-
-    Accepts delay-seconds (integer or decimal) and the HTTP-date form. Returns
-    None when the header is absent or unreadable, so the caller keeps its own
-    backoff. A value over the cap is clamped, with a warning.
+    """A server's ``Retry-After`` (seconds or HTTP-date) in seconds, capped at ``MAX_RETRY_AFTER``.
+    None when absent or unreadable, so the caller keeps its own backoff.
     """
     text = (value or "").strip()
     if not text:
@@ -150,22 +117,8 @@ def get_shared_http_client(
     http2: bool = False,
     max_connections: int = 50,
 ) -> httpx.Client:
-    """
-    Get or create a shared HTTP client for connection pooling.
-
-    Thread-safe: uses a lock to prevent race conditions when multiple
-    threads try to create or access the client simultaneously.
-
-    Reuses TCP connections across requests, saving ~100-200ms per request
-    on TLS handshakes.
-
-    Args:
-        timeout: Request timeout in seconds
-        http2: Enable HTTP/2 (disabled by default for ArcGIS compatibility)
-        max_connections: Maximum number of connections in pool
-
-    Returns:
-        Shared httpx.Client instance
+    """Get or create the shared, thread-safe HTTP client for connection pooling.
+    Only the call that creates it sets the options; later values are ignored.
     """
     global _shared_http_client
     import httpx
@@ -185,12 +138,7 @@ def get_shared_http_client(
 
 
 def reset_http_client() -> None:
-    """
-    Reset the shared HTTP client (for connection errors or cleanup).
-
-    Thread-safe: acquires lock before closing/clearing the client.
-    Closes the existing client and allows a new one to be created.
-    """
+    """Close the shared HTTP client so a new one can be created. Thread-safe."""
     global _shared_http_client
 
     with _http_client_lock:
@@ -202,9 +150,7 @@ def reset_http_client() -> None:
 
 def retry_wait(attempt: int, retry_delay: float, retry_after: float | None = None) -> float:
     """Seconds to wait after failed attempt number ``attempt`` (0-based).
-
-    ``retry_delay * 2 ** attempt``, raised to the server's ``Retry-After`` when it
-    sent one, and never more than ``MAX_RETRY_AFTER``.
+    Exponential, at least the server's ``Retry-After``, at most ``MAX_RETRY_AFTER``.
     """
     delay = float(retry_delay * (2**attempt))
     if retry_after is not None:
@@ -215,13 +161,7 @@ def retry_wait(attempt: int, retry_delay: float, retry_after: float | None = Non
 @dataclass(frozen=True)
 class RetryVerdict:
     """What a caller's ``classify`` decided about one failed attempt.
-
-    Attributes:
-        retryable: Whether another attempt is worth making.
-        retry_after: The server's capped ``Retry-After`` in seconds, if it sent one.
-        reset_client: Drop the pooled httpx client before the next attempt.
-        description: Words for the retry warning, e.g. ``"HTTP 503"``.
-        detail: Anything the caller wants back on exhaustion (its own status object).
+    ``retry_after`` is in seconds; ``detail`` is handed back to the caller on exhaustion.
     """
 
     retryable: bool
@@ -233,11 +173,7 @@ class RetryVerdict:
 
 class RetryExhaustedError(Exception):
     """Every attempt failed with a retryable error.
-
-    Attributes:
-        attempts: How many attempts were made.
-        last_exception: The failure of the last one (None when no attempt ran).
-        verdict: The classification of that failure.
+    ``last_exception`` is None when no attempt ran.
     """
 
     def __init__(
@@ -253,11 +189,7 @@ class RetryExhaustedError(Exception):
 
 
 def classify_httpx_error(exc: BaseException) -> RetryVerdict:
-    """The default ``classify``: transport failures and 408/429/5xx are retryable.
-
-    The failure kind is ``exceptions.classify_failure``'s; this only turns it into
-    a retry decision (and reads ``Retry-After`` off the response it came with).
-    """
+    """The default ``classify``: transport failures and 408/429/5xx are retryable."""
     verdict = classify_failure(exc)
     if verdict.kind is FailureKind.HTTP_STATUS and verdict.status is not None:
         response = getattr(exc, "response", None)
@@ -282,14 +214,8 @@ def run_with_retry(
     retry_delay: float = DEFAULT_RETRY_DELAY,
     classify: Callable[[BaseException], RetryVerdict] = classify_httpx_error,
 ) -> Any:
-    """Call ``attempt_fn`` until it returns, under the module's retry policy.
-
-    An exception from ``attempt_fn`` goes to ``classify``. A non-retryable
-    verdict re-raises the original exception untouched (``classify`` may itself
-    raise to translate it). A retryable one sleeps ``retry_wait(...)`` and tries
-    again; when the last attempt fails too, ``RetryExhaustedError`` is raised
-    with the last exception attached. Exceptions are the only signal, so an
-    attempt that wants no retry returns or raises something ``classify`` rejects.
+    """Call ``attempt_fn`` until it returns, raising ``RetryExhaustedError`` when every try fails.
+    A non-retryable verdict re-raises the original exception; ``classify`` may raise its own.
     """
     last_exception: Exception | None = None
     last_verdict: RetryVerdict | None = None
@@ -321,10 +247,7 @@ def status_error(
     url: str, response: Any, credentials: str, detail: str | None = None
 ) -> RemoteAccessError:
     """The user-facing error for an HTTP status that will not be retried further.
-
-    The one place a response's status becomes gpio's sentence: 401/403/404 through
-    ``exceptions.fatal_status_message``, anything else as ``HTTP error <n> <reason>``.
-    ``detail`` is the server's own explanation (an error body), appended when given.
+    ``detail`` is the server's own explanation, appended when given.
     """
     message = status_message(
         response.status_code,
@@ -350,36 +273,8 @@ def make_request_with_retry(
     batch_size: int | None = None,
     credentials: str = DEFAULT_CREDENTIALS_HINT,
 ) -> dict[str, Any] | bytes:
-    """
-    Make HTTP request with retry logic and proper error handling.
-
-    Args:
-        method: HTTP method ("GET" or "POST")
-        url: Request URL
-        params: Query parameters (for GET)
-        data: Form data (for POST)
-        headers: Additional headers (Accept-Encoding: gzip added automatically)
-        max_retries: Number of attempts
-        retry_delay: Base delay between retries (doubles per attempt)
-        timeout: Request timeout in seconds
-        parse_json: If True, parse response as JSON and raise BatchTooLargeError
-            on parse failure. If False, return raw bytes.
-        credentials: The remedy a 401/403 names; the caller knows which of its own
-            options (a flag, an environment variable) carry a credential.
-        batch_size: The page size of a paged request, or None for a request
-            that asked for no page (layer info, count, token). Decides whether
-            a refused response is the caller's batch-size ladder's business.
-
-    Returns:
-        Parsed JSON dict if parse_json=True, otherwise raw bytes
-
-    Raises:
-        RemoteAccessError: For fatal HTTP errors (401, 403, 404), or exhausted
-            retries on a request that asked for no page
-        BatchTooLargeError: On a paged request, when a 200 body is not JSON
-            (an HTML error or block page) or a 500/502/504 without a JSON error
-            envelope survived every retry. An HTTP 500 *with* an envelope is
-            returned as-is for the caller to classify.
+    """Make an HTTP request with retries, returning parsed JSON or raw bytes.
+    Raises RemoteAccessError, or BatchTooLargeError if a paged request (``batch_size``) is refused.
     """
     import httpx
 
@@ -391,9 +286,8 @@ def make_request_with_retry(
     def attempt() -> dict[str, Any] | bytes:
         client = get_shared_http_client(timeout=timeout)
 
-        # Pass timeout per-request as well: the shared client caches the
-        # timeout it was first created with, so a later call asking for a
-        # longer timeout would otherwise be silently capped at that value.
+        # Pass timeout per request too: the shared client keeps the timeout it was created with,
+        # which would silently cap a later, longer one.
         if method == "GET":
             response = client.get(url, params=params, headers=request_headers, timeout=timeout)
         else:
@@ -406,13 +300,8 @@ def make_request_with_retry(
                 if e.response.status_code == 500:
                     envelope = _json_error_envelope(e.response)
                     if envelope is not None:
-                        # Newer ArcGIS servers mirror their JSON error code into
-                        # the HTTP status - always their own 500, never a proxy's
-                        # 502/504, whose JSON bodies (if any) are the proxy's and
-                        # keep the retries. The envelope is the server's considered
-                        # answer, and the caller's classifier (not this loop)
-                        # decides whether it is a page-size problem or a specific,
-                        # fatal error.
+                        # ArcGIS servers mirror their JSON error code as an HTTP 500, never a
+                        # proxy's 502/504, so the caller's classifier decides what it means.
                         return envelope
             raise
 
@@ -421,11 +310,8 @@ def make_request_with_retry(
         try:
             return cast(dict[str, Any], response.json())
         except json.JSONDecodeError as e:
-            # Server returned non-JSON (likely HTML error page).
-            # Don't include response content in error - may contain
-            # sensitive tokens; the status code and Content-Type are
-            # safe and make a WAF/proxy block page distinguishable
-            # from a genuine payload-size truncation.
+            # Non-JSON, likely an HTML error page. Never put the body in the error, as it may hold
+            # tokens; the status code and Content-Type are safe.
             content_type = response.headers.get("content-type", "unknown")
             detail = (
                 f"Server returned non-JSON response "
@@ -433,8 +319,7 @@ def make_request_with_retry(
                 f"likely an HTML error or block page"
             )
             if batch_size is None:
-                # No batch was requested (e.g. a feature-count or
-                # layer-info query), so reducing the batch size cannot
+                # No batch was requested, so reducing the batch size cannot
                 # help and BatchTooLargeError would be misleading.
                 raise RemoteAccessError(url, detail) from e
             # This is NOT retryable with same params - batch is too large
@@ -468,10 +353,7 @@ def final_request_error(
     batch_size: int | None = None,
 ) -> tuple[RemoteAccessError | BatchTooLargeError, BaseException | None]:
     """The user-facing error (and its chained cause) for a ``run_with_retry`` failure.
-
-    ``failure`` is what ``run_with_retry`` raised: an ``HTTPStatusError`` that was
-    not retryable, or a ``RetryExhaustedError``. The one tail every caller shares;
-    a caller that needs its own exception type re-wraps ``error.message``.
+    ``failure`` is a non-retryable ``HTTPStatusError`` or a ``RetryExhaustedError``.
     """
     import httpx
 
@@ -481,12 +363,8 @@ def final_request_error(
     if isinstance(last, httpx.HTTPStatusError):
         status = last.response.status_code
         if _is_page_refusal(status, batch_size):
-            # A 500/502/504 without a JSON body that survived every same-size
-            # retry on a *paged* request: ArcGIS Server answers a page it cannot
-            # serialize with HTTP 500 + an HTML error page on the GeoJSON path,
-            # and a proxy in front of it gives up with 502/504 (#1134). The page
-            # size is the one lever left, and it belongs to the caller's
-            # batch-size ladder.
+            # ArcGIS Server answers a page it cannot serialize with 500 + HTML, and a proxy with
+            # 502/504. Only a smaller page can help, which is the caller's batch-size ladder.
             return (
                 BatchTooLargeError(
                     url=url,
