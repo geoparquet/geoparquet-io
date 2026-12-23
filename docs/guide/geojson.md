@@ -86,11 +86,20 @@ and gpio integration problems to gpio.
 
 The default layer name is the output filename without its extension. Attribution
 defaults to a link to geoparquet.io. A lon/lat file goes directly to tylertoo.
-Filters, column selection, an explicit `--src-crs`, or a declared CRS other than
-WGS84 lon/lat use gpio's reproject → extract chain into temporary GeoParquet,
-then tile it. This preserves DuckDB SQL support and PROJ's datum/grid shifts;
-tylertoo's own reprojection does not apply grid shifts. `--bbox` is lon/lat and
-is applied after reprojection. When selecting columns, gpio keeps the
+Filters, column selection, an explicit `--src-crs`, a declared CRS other than
+WGS84 lon/lat, or a directory, glob or `key=value` path go through gpio into
+temporary GeoParquet, which is then tiled. This preserves DuckDB SQL support,
+partition keys as properties, and PROJ's datum/grid shifts; tylertoo's own
+reprojection does not apply grid shifts.
+
+`--bbox` and `--where` apply in the file's own CRS, so a file in metres takes a
+bbox in metres; the result is reprojected afterwards. With an explicit
+`--src-crs` the file is reprojected first and both see lon/lat. Coordinates that
+are not reprojected must lie within lon/lat range, or the run is refused with a
+hint to name the CRS with `--src-crs`.
+
+The archive's `name` is the output filename without its extension; change it
+with `-- --name "My map"`. When selecting columns, gpio keeps the
 `--layer-by-column` column too; tylertoo uses it for routing and omits it from
 feature properties.
 
@@ -102,6 +111,8 @@ feature properties.
     gpio pmtiles create buildings.parquet detail.pmtiles --min-zoom 4 --max-zoom 14
     gpio pmtiles create data.parquet selected.pmtiles --where "name IS NOT NULL" --include-cols name
     gpio pmtiles create data.parquet layers.pmtiles --where "name = 'Diare'" --layer-by-column address
+    gpio pmtiles create buildings.parquet credited.pmtiles --attribution '&copy; OpenStreetMap contributors'
+    gpio pmtiles create buildings.parquet buildings.pmtiles --force
     gpio pmtiles create buildings.parquet native.pmtiles -- --verbatim --partition-wave=2
     ```
 
@@ -114,6 +125,8 @@ feature properties.
     ops.create_pmtiles("buildings.parquet", "buildings.pmtiles")
     ops.create_pmtiles("data.parquet", "selected.pmtiles",
                       where="name IS NOT NULL", include_cols="name")
+    ops.create_pmtiles("buildings.parquet", "buildings.pmtiles", force=True,
+                      attribution="&copy; OpenStreetMap contributors")
     ops.create_pmtiles("buildings.parquet", "native.pmtiles",
                       tylertoo_args=["--verbatim", "--partition-wave=2"])
     gpio.read("data.parquet").head(50).create_pmtiles("sample.pmtiles", max_zoom=10)
@@ -124,7 +137,10 @@ to a temporary GeoParquet first. File input is required: save stdin before tilin
 Levelled overview files are refused; use `tylertoo export-pmtiles` to respect
 their levels. Empty input is an error with tylertoo; tippecanoe writes an empty
 archive. A failed or interrupted run preserves the previous archive
-and removes staged files. Use `--force` / `force=True` to replace an existing output.
+and removes staged files; a killed run's stage is collected by a later run into
+the same directory once it is a day old. Use `--force` / `force=True` to replace
+an existing output. An output, or a native option's file, that is also an input
+is refused.
 
 #### Defaults and tuning
 
@@ -132,16 +148,37 @@ The backends produce different tiles. With no zoom or size options, tylertoo use
 max zoom **14**, a **500 KiB gzip-compressed tile cap** and a **2 MiB raw MVT
 backstop**. Its native defaults thin features by zoom and reduce dense tiles
 using its size valve, which can merge lines/polygons and drop features. These
-are targets: some tiles can remain over the caps with warnings. Native
+are targets: some tiles can remain over the caps with warnings. Dropped features
+are always reported, for example `113187 tile feature(s) dropped by the size
+valve`; pass `--no-tile-size-limit` to keep them all. Native
 `--verbatim` disables thinning, simplification and density reduction, and removes
 the default caps. See `python -m tylertoo tiles --help` for the native controls.
 
 `--maximum-tile-bytes` / `maximum_tile_bytes` sets the compressed cap in bytes.
+The 2 MiB raw cap still applies, so to raise the limit well above the default
+also pass `--no-tile-size-limit`.
 `--no-tile-size-limit` / `no_tile_size_limit=True` removes both caps (an explicit
 compressed cap takes precedence). `--tile-size-limit` keeps native limits.
 `--no-simplification-of-shared-nodes` preserves shared polygon borders;
 `--simplification-of-shared-nodes` matches tylertoo's default. GPIO options left
 as `None` in Python use the chosen backend's defaults.
+
+=== "CLI"
+
+    <!-- doctest: menu -->
+    ```bash
+    gpio pmtiles create dense.parquet tiles.pmtiles --no-tile-size-limit
+    gpio pmtiles create dense.parquet tiles.pmtiles --maximum-tile-bytes 1000000
+    ```
+
+=== "Python"
+
+    ```python
+    from geoparquet_io.api import ops
+
+    ops.create_pmtiles("dense.parquet", "whole.pmtiles", no_tile_size_limit=True)
+    ops.create_pmtiles("dense.parquet", "capped.pmtiles", maximum_tile_bytes=1_000_000)
+    ```
 
 Native options follow CLI `--`, or use `tylertoo_args=[...]` in Python. They are
 appended unchanged: duplicate flags and additional positional input/output paths
@@ -167,6 +204,9 @@ against; use `--tile-size-limit` or an explicit byte cap for dense data.
     ```bash
     gpio pmtiles create buildings.parquet buildings.pmtiles --backend tippecanoe
     gpio pmtiles create dense.parquet tiles.pmtiles --backend tippecanoe --tile-size-limit --max-zoom 14
+    # Each default has an opposite flag
+    gpio pmtiles create data.parquet tiles.pmtiles --backend tippecanoe \
+      --no-simplify-only-low-zooms --simplification-of-shared-nodes --no-drop-densest-as-needed
     ```
 
 === "Python"
