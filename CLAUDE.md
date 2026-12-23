@@ -521,15 +521,6 @@ bumped or tagged.
 
 ---
 
-## Claude Hooks
-
-**Permissions**: See `.claude/settings.local.json`
-**Global hooks**: See `~/.claude/CLAUDE.md` (approve-variants.py, rtk-rewrite.sh)
-
-Dangerous patterns (command substitution `$(...)`, backticks) always rejected.
-
----
-
 ## Debugging
 
 ```bash
