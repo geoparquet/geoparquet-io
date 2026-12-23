@@ -1,10 +1,4 @@
-"""Auto version mode must preserve a parquet input's GeoParquet version (gpio #587).
-
-The --geoparquet-version help promises: "preserves the version of input files,
-upgrades native geo types to 2.0, defaults to 1.1". Before the fix, convert
-silently downgraded 2.0 inputs to 1.1, stripping native logical types and the
-schema-level CRS.
-"""
+"""Auto version mode preserves a parquet input's GeoParquet version, so 2.0 stays 2.0."""
 
 import pytest
 
@@ -76,7 +70,7 @@ def test_explicit_version_still_wins(v2_input, tmp_path):
     assert not has_native_geo_types(str(out))
 
 
-# --- Reproject auto mode must match convert's contract (todo 040) ---
+# --- Reproject auto mode must match convert's contract ---
 
 
 def test_reproject_auto_upgrades_parquet_geo_only_to_v2(pgo_input, tmp_path):
@@ -107,7 +101,7 @@ def test_reproject_explicit_version_still_wins(pgo_input, tmp_path):
     assert not has_native_geo_types(str(out))
 
 
-# --- 2.x normalization must agree across detection paths (todo 047-C2) ---
+# --- 2.x normalization must agree across detection paths ---
 
 
 def test_streaming_metadata_path_flattens_future_2x_to_2_0():

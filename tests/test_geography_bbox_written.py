@@ -1,11 +1,5 @@
-"""gpio's GEOGRAPHY outputs carry a geodesic bounding box again (#1272).
-
-#1254 dropped the planar bounding box when it retyped a column GEOGRAPHY --
-safe, but it gave up row-group pruning on every GEOGRAPHY column gpio writes.
-These tests hold the write paths to the replacement: every row group of a
-retyped column carries a box that bounds the geodesic edges, the ``geo``
-block's file-level ``bbox`` says the same thing, and a planar output's
-statistics stay exactly what DuckDB wrote (control).
+"""gpio's GEOGRAPHY outputs carry a geodesic bounding box in every row group and the ``geo`` block.
+A planar output's statistics stay exactly what DuckDB wrote.
 """
 
 from __future__ import annotations
@@ -104,11 +98,7 @@ def test_an_antimeridian_crossing_geometry_wraps_the_box(tmp_path):
 
 def test_a_pole_enclosing_ring_reaches_the_pole(tmp_path):
     """The funnel's own patch bounds a pole ring to the pole.
-
-    Driven at `apply_nonplanar_edges`, the unit every write path ends in: a
-    ring that winds every longitude is *degenerate on the plane*, so gpio's
-    planar geometry repair rewrites it before any end-to-end write reaches
-    this code (pre-existing, independent of #1272).
+    Driven at `apply_nonplanar_edges`, because planar geometry repair rewrites such a ring earlier.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
     from geoparquet_io.core.write_funnels import apply_nonplanar_edges
@@ -173,7 +163,7 @@ def test_a_planar_output_keeps_duckdbs_statistics(tmp_path):
 
 
 def test_the_mzm_merged_patch_carries_the_geodesic_box(tmp_path):
-    """The #1270 single patch and the #1272 box land together."""
+    """The M/ZM patch and the geodesic box land together."""
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
     from geoparquet_io.core.parquet_footer import _patch_footer_file
 
@@ -209,7 +199,7 @@ def _declare(source: Path, **column_meta) -> None:
 
 
 def test_an_ellipsoidal_algorithm_gets_its_geodesic_box(tmp_path):
-    """The bound is the geodesic's own vertex, not a fixed pad (#1286 review)."""
+    """The bound is the geodesic's own vertex, not a fixed pad."""
     from pyproj import Geod
 
     source = _spherical_input(tmp_path, ["LINESTRING (-30 60, 30 60)"], ["LineString"])
@@ -344,7 +334,7 @@ def test_a_six_element_geo_bbox_keeps_its_z_bounds():
 
 
 def test_an_unboundable_column_still_drops_the_box(tmp_path, monkeypatch, caplog):
-    """When nothing can bound the edges, #1254's drop is the fallback -- with a warning."""
+    """When nothing can bound the edges, the box is dropped -- with a warning."""
     from geoparquet_io.core import write_funnels
 
     def boom(*args, **kwargs):

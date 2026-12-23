@@ -1,13 +1,6 @@
-"""EsriJSON pages convert regardless of top-level member order (issue #501).
+"""EsriJSON pages convert regardless of top-level member order.
 
-GDAL identifies an ESRIJSON file from the members near its start. With the GDAL
-bundled in DuckDB spatial when these tests were written (DuckDB 1.5.6), a page
-whose first member is ``features`` was read as GeoJSON at any size, and so was a
-page whose ``geometryType`` started beyond roughly the first 6 KB (a large
-``features`` array ahead of it). Either way the read failed. Other GDAL builds
-may draw the line elsewhere; the tests assert successful conversion, not the
-failure. They use real DuckDB/GDAL conversion of a recorded page, reordered in
-memory, and of constructed pages.
+GDAL identifies ESRIJSON from the members near the start of the file, so a late marker can hide.
 """
 
 import gzip
@@ -36,9 +29,8 @@ SHORELINE_SHA256 = "3c5adade08109e09059e30786fe241fcd1929b0d3926b5ab374f83aaedb9
 # the production rule, so a bad choice there shows up as a mismatch.
 REFERENCE_ORDER = ("geometryType", "spatialReference", "fields", "objectIdFieldName")
 
-# Top-level orders for the same page. The identifying members follow
-# `features` in both problematic orders; the second resembles the response
-# reported in #501, with other metadata ahead of `features`.
+# Top-level orders for the same page. The identifying members follow `features` in both
+# problematic orders.
 ORDERS = {
     "captured": (
         "objectIdFieldName",
@@ -117,9 +109,7 @@ def _assert_same_table(table, reference):
 def reference(shoreline_bytes, con):
     """Metadata-first page converted without the EsriJSON page converter.
 
-    Calling the shared converter directly keeps any preparation step inside
-    `_esrijson_page_to_table` out of the reference, so a bug there cannot
-    change both sides of the comparison.
+    Calling the shared converter directly keeps a converter bug out of the reference.
     """
     table = _reference_table(json.loads(shoreline_bytes), con)
 
@@ -190,13 +180,8 @@ def test_prepare_does_not_invent_a_features_member():
     assert prepared == page
 
 
-# ---------------------------------------------------------------------------
-# Conversion of other page shapes and member sets
-# ---------------------------------------------------------------------------
-
-# When `geometryType` follows `features`, 200 features put it well past the
-# ~6 KB identification window seen in the tested GDAL build, so both orders
-# below fail without the fix.
+# When `geometryType` follows `features`, 200 features put it well past the ~6 KB identification
+# window seen in the tested GDAL build.
 SHAPES = {
     "point_z": (
         "esriGeometryPoint",
@@ -263,12 +248,9 @@ _LONG_WKT_FEATURES = [{"attributes": {"id": 1}, "geometry": {"x": 1, "y": 2}}]
     ids=["fields_first", "field_aliases_first", "field_aliases_first_fields_last"],
 )
 def test_a_page_readable_as_sent_stays_readable(order, con):
-    """No `geometryType`; a recognized member first, a long WKT `spatialReference` later.
+    """A page GDAL reads as sent, with `fields` or `fieldAliases` near the start, is kept.
 
-    GDAL reads these pages as sent because `fields` or `fieldAliases` is near
-    the start. Moving the 10 KB `spatialReference` ahead of it would push that
-    marker out of GDAL's view, so the reference is the page converted exactly
-    as sent.
+    Moving its 10 KB `spatialReference` first would push that marker out of GDAL's view.
     """
     wkt = CRS.from_epsg(4326).to_wkt(version="WKT1_GDAL").replace("WGS 84", "X" * 10_000, 1)
     members = {
@@ -284,10 +266,6 @@ def test_a_page_readable_as_sent_stays_readable(order, con):
 
     _assert_same_table(_esrijson_page_to_table(page, con=con), as_sent)
 
-
-# ---------------------------------------------------------------------------
-# Complete offline extraction
-# ---------------------------------------------------------------------------
 
 SERVICE = (
     "https://services.example.com/arcgis/rest/services/ASIS_Shoreline_2005_2020/FeatureServer/1"
@@ -312,9 +290,7 @@ def _layer_json(page: dict) -> dict:
 def _extraction_pages(raw: bytes, wkid: int) -> tuple[dict, dict]:
     """A small page (OBJECTID 1) and the recorded page (OBJECTID 11), metadata-first.
 
-    The small feature is derived: the first three positions of the recorded
-    line, with its own ID. For UTM 18N both pages are derived by projecting the
-    recorded WGS84 coordinates, as a server honouring ``outSR`` would.
+    For UTM 18N both are projected from the recorded WGS84 coordinates, as ``outSR`` would do.
     """
     large = json.loads(raw)
     feature = large["features"][0]

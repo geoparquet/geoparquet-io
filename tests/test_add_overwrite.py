@@ -12,15 +12,7 @@ TEST_PARQUET = Path(__file__).parent / "data" / "fields_pgo_crs84_zstd.parquet"
 
 
 class TestAddCommandsOverwrite:
-    """Test --overwrite behavior for add commands.
-
-    These tests verify that:
-    1. Commands fail with helpful error when output exists (without --overwrite)
-    2. The --overwrite flag is accepted by the CLI
-
-    Note: We only test that --overwrite is accepted, not that the full operation
-    completes, to keep tests fast. Full operation tests are in other test files.
-    """
+    """Add commands refuse an existing output, and accept --overwrite."""
 
     def test_add_admin_divisions_fails_without_overwrite(self, tmp_path):
         """Test that add admin-divisions fails by default if output exists."""

@@ -1,11 +1,5 @@
-"""``--bbox``/``--geometry``/``--where`` on ``gpio convert`` geopackage/flatgeobuf/csv (#1308).
-
-The filter clause comes from extract's covering-aware builder
-(``core.extract.build_spatial_filter``); these tests pin the emitted SQL
-(golden), the equivalence with the extract-then-convert two-step, and the
-behaviors folded into ``write_gdal_format`` from portolan-registry-qgis's
-``parquet_query.py`` (Apache-2.0): the staged temp table, geometry-type
-promotion, ``fid`` collision handling, and table-only GeoPackage output.
+"""``--bbox``/``--geometry``/``--where`` on ``gpio convert`` geopackage/flatgeobuf/csv.
+Some GDAL-write behaviors come from portolan-registry-qgis's ``parquet_query.py`` (Apache-2.0).
 """
 
 import json
@@ -110,11 +104,6 @@ def plain_parquet(tmp_path):
     return str(path)
 
 
-# ---------------------------------------------------------------------------
-# Golden SQL: the statements a bbox-filtered conversion emits
-# ---------------------------------------------------------------------------
-
-
 class TestGoldenSQL:
     def test_bbox_prunes_with_covering_column(self, tmp_path, recorded_statements):
         out = tmp_path / "out.gpkg"
@@ -167,11 +156,6 @@ class TestGoldenSQL:
         assert "WHERE" not in copies[0].upper().replace("WKB_GEOMETRY", "")
 
 
-# ---------------------------------------------------------------------------
-# Equivalence with the extract-then-convert two-step
-# ---------------------------------------------------------------------------
-
-
 class TestEquivalence:
     def test_one_step_equals_extract_then_convert(self, tmp_path):
         runner = CliRunner()
@@ -195,11 +179,6 @@ class TestEquivalence:
         # Points: intersecting the box polygon selects the same features the
         # bbox overlap does.
         assert len(_gpkg_values(boxed)) == BBOX_ROWS
-
-
-# ---------------------------------------------------------------------------
-# Filter semantics across the three formats
-# ---------------------------------------------------------------------------
 
 
 class TestFilterSemantics:
@@ -250,9 +229,7 @@ class TestFilterSemantics:
             )
 
 
-# ---------------------------------------------------------------------------
-# Donor regressions (portolan-registry-qgis parquet_query.py, Apache-2.0)
-# ---------------------------------------------------------------------------
+# Behaviors ported from portolan-registry-qgis parquet_query.py, Apache-2.0.
 
 
 class TestDonorRegressions:
@@ -329,7 +306,7 @@ class TestDonorRegressions:
         out = tmp_path / "tags.gpkg"
         write_geopackage(str(source), str(out), bbox=BBOX)
         columns = _gpkg_columns(out)
-        assert "tags" in columns  # GDAL cannot hold it natively; JSON text since #1333
+        assert "tags" in columns  # JSON text, because GDAL cannot hold it natively
         assert "name" in columns  # the columns after it still arrive
         assert len(_gpkg_values(out)) == BBOX_ROWS
 
@@ -364,11 +341,6 @@ def _mixed_polygon_parquet(tmp_path):
     path = tmp_path / "mixed.parquet"
     pq.write_table(table, path)
     return str(path)
-
-
-# ---------------------------------------------------------------------------
-# CLI options
-# ---------------------------------------------------------------------------
 
 
 class TestCLI:
@@ -417,11 +389,6 @@ class TestCLI:
         )
         assert result.exit_code == 0, result.output
         assert len(_gpkg_values(out)) == BBOX_ROWS
-
-
-# ---------------------------------------------------------------------------
-# Python API twins
-# ---------------------------------------------------------------------------
 
 
 class TestPythonAPI:
@@ -514,11 +481,8 @@ _API_GEOMETRY_DOORS = {
 
 
 class TestAPIGeometryInputForms:
-    """``geometry=`` on the Python API takes text or ``@path`` only (#1321).
-
-    ``"-"`` (stdin) and a bare existing file path are shell conveniences; a
-    library caller passing an untrusted string must not be made to read stdin
-    or a local file. The CLI keeps every form.
+    """``geometry=`` on the Python API takes text or ``@path`` only.
+    An untrusted string must not make a library caller read stdin (``"-"``) or a local file.
     """
 
     @pytest.mark.parametrize("form", ["stdin", "bare_path"])
@@ -587,12 +551,7 @@ class TestAPIGeometryInputForms:
 
 
 class TestFiltersOnUnsupportedFormats:
-    """A filter the writer cannot honor must refuse, not silently write everything.
-
-    Same principle as #1176's geometry-name check: every format refuses a bad
-    parameter alike. Without the guard, ``write('all.parquet', bbox=...)``
-    delivered the complete dataset under the subset's filename.
-    """
+    """A filter the writer cannot honor must refuse, not silently write everything."""
 
     def test_parquet_write_with_a_filter_raises(self, tmp_path):
         import geoparquet_io as gpio
@@ -629,7 +588,7 @@ class TestWriteFormatRouter:
 
 class TestNonFiniteBbox:
     def test_a_nan_bbox_raises_instead_of_reaching_sql(self, tmp_path):
-        """float('nan') used to be interpolated as the bare SQL token ``nan``."""
+        """float('nan') raises instead of being interpolated as the bare SQL token ``nan``."""
         with pytest.raises(InvalidParameterError, match="finite"):
             write_csv(PLACES, str(tmp_path / "nan.csv"), bbox=(float("nan"), 0.0, 1.0, 2.0))
 

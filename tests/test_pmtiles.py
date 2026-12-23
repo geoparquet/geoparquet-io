@@ -219,7 +219,7 @@ class TestBuildTippecanoeCommand:
         ids=["explicit", "none"],
     )
     def test_temporary_directory_becomes_dash_t(self, explicit, expected):
-        """#1115: the resolved scratch directory is tippecanoe's ``-t``."""
+        """The resolved scratch directory is tippecanoe's ``-t``."""
         from geoparquet_io.core.pmtiles import _build_tippecanoe_command
 
         cmd = _build_tippecanoe_command(
@@ -374,9 +374,7 @@ class TestBuildTippecanoeCommand:
     def test_maximum_tile_bytes_sets_cap_and_suppresses_no_limit(self):
         """--maximum-tile-bytes takes precedence over --no-tile-size-limit.
 
-        The two are contradictory: passing an explicit cap while also
-        disabling the limit would defeat the cap. The byte cap wins so
-        that --drop-densest-as-needed has a limit to drop features against.
+        --drop-densest-as-needed needs the cap as a limit to drop features against.
         """
         from geoparquet_io.core.pmtiles import _build_tippecanoe_command
 
@@ -522,7 +520,7 @@ class TestPMTilesIntegration:
 
     @staticmethod
     def _check_archive_metadata(output):
-        """Check the published metadata on both real tiler paths (#637)."""
+        """Check the published metadata on both real tiler paths."""
         from pmtiles.reader import MemorySource, Reader
 
         metadata = Reader(MemorySource(output.read_bytes())).metadata()
@@ -643,9 +641,7 @@ class TestPMTilesIntegration:
         self._check_archive_metadata(output_file)
 
         with pytest.raises(ValueError):
-            # ensure that both a layer by column
-            # and a single layer name cannot be specified
-            # since these are mutually exclusive
+            # A layer by column and a single layer name are mutually exclusive.
             create_pmtiles_from_geoparquet(
                 input_path=str(input_file),
                 output_path=str(output_file),
@@ -656,7 +652,7 @@ class TestPMTilesIntegration:
 
 
 class TestScratchDirectory:
-    """#1115: one resolution rule for where a pmtiles run's scratch goes."""
+    """One resolution rule for where a pmtiles run's scratch goes."""
 
     def test_explicit_directory_is_made_absolute(self, tmp_path):
         """tippecanoe warns on a relative ``-t``; the resolved path never is."""
@@ -852,12 +848,7 @@ class TestPMTilesCreateCLIFlags:
 
 
 class TestRunPipelineErrorSurfacing:
-    """Pipeline errors must surface upstream stderr.
-
-    Regression for issue #421: a failing upstream gpio process had its stderr
-    captured to PIPE, drained, then discarded — the raised RuntimeError only
-    contained the exit code, leaving users debugging blind.
-    """
+    """Pipeline errors must surface upstream stderr, not only the exit code."""
 
     @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX shell")
     def test_pipeline_error_includes_upstream_stderr(self):
@@ -880,9 +871,7 @@ class TestRunPipelineErrorSurfacing:
     def test_tippecanoe_failure_still_surfaces_upstream_stderr(self):
         """When tippecanoe also exits non-zero, upstream stderr must still surface.
 
-        Real-world failure mode: upstream gpio crashes, tippecanoe sees a
-        truncated stream and also exits non-zero. The previous implementation
-        short-circuited on tippecanoe's exit code, hiding the real cause.
+        A crashed upstream truncates the stream, which makes tippecanoe fail too.
         """
         from geoparquet_io.core.pmtiles import _run_pipeline
 
@@ -905,10 +894,9 @@ class TestRunPipelineErrorSurfacing:
 
 
 class TestTablePMTilesFrontDoor:
-    """`Table.create_pmtiles` / `Table.create_pmtiles_pyramid` (#1108).
+    """`Table.create_pmtiles` and `Table.create_pmtiles_pyramid`, with core patched.
 
-    Core is patched, so tippecanoe never runs: these pin which file core is
-    handed and that a derived Table's scratch copy does not outlive the call.
+    Pins which file core is handed, and that a scratch copy does not outlive the call.
     """
 
     # (method, core module, core function, one option and the value to forward)

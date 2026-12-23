@@ -1,30 +1,5 @@
-"""Guard the honesty of the notebook CI signal.
-
-The ``notebooks`` job in ``.github/workflows/tests.yml`` runs every
-``examples/*.ipynb`` under nbmake and reports a green check. That check is only
-meaningful if the notebooks actually execute something. Before this guard,
-``05_cloud_workflows.ipynb`` had ten code cells of which ten were entirely
-commented out -- nbmake executed zero statements and reported success anyway
-(see issue #667).
-
-Two invariants keep that from recurring silently:
-
-1. A notebook that nbmake *runs* must execute at least one real call into the
-   ``gpio`` API. A notebook with nothing to execute must instead be listed in
-   ``examples/conftest.py::ILLUSTRATIVE_NOTEBOOKS`` so nbmake skips it and no
-   green check is claimed for it.
-2. A notebook whose code cells are mostly commented-out ("uncomment to run")
-   stubs must say so in its own prose, via an HTML-comment directive that is
-   invisible in the rendered notebook. Weak signal is allowed -- silent weak
-   signal is not.
-
-Directive convention (mirrors the docs-example directives in #667)::
-
-    <!-- nbsignal: illustrative reason="..." -->
-
-This is a static check: it parses notebook JSON and never executes a cell, so
-it belongs in the fast suite where it guards every PR, rather than in the
-``meta`` lane which only runs nightly.
+"""Every notebook nbmake runs must call ``gpio``, or be listed in ``ILLUSTRATIVE_NOTEBOOKS``.
+A mostly inert one declares itself: ``<!-- nbsignal: illustrative reason="..." -->``.
 """
 
 from __future__ import annotations
@@ -52,9 +27,8 @@ DIRECTIVE_RE = re.compile(
     r"<!--\s*nbsignal:\s*illustrative\s+reason=\"([^\"]+)\"\s*-->",
 )
 
-#: The repo's convention for an install cell, which ships commented out on
-#: purpose so nbmake does not pip-install anything. It is idiomatic rather than
-#: dead code, so it does not count towards a notebook's inert cells.
+#: A commented-out install cell is a convention that keeps nbmake from running pip, so it does
+#: not count towards a notebook's inert cells.
 INSTALL_CELL_RE = re.compile(r"^\s*#?\s*[!%]\s*pip\s+install\b", re.MULTILINE)
 
 
@@ -64,10 +38,7 @@ def _notebook_paths() -> list[Path]:
 
 def _load_excluded() -> dict[str, str]:
     """Read the nbmake exclusion map that ``examples/conftest.py`` declares.
-
-    Parsed with ``ast`` rather than imported: importing a conftest outside of
-    pytest's own collection machinery is fragile, and a static read keeps this
-    test honest about what the file literally says.
+    Parsed with ``ast``, because importing a conftest outside pytest is fragile.
     """
     conftest = EXAMPLES_DIR / "conftest.py"
     assert conftest.exists(), (
@@ -90,21 +61,14 @@ def _cells(path: Path, kind: str) -> list[str]:
 
 
 def _is_inert(source: str) -> bool:
-    """True when a code cell has nothing for the kernel to run.
-
-    Blank cells and cells that are entirely ``#`` comments (the "uncomment to
-    run" pattern) execute no statements, so nbmake passing them proves nothing.
-    """
+    """True when a code cell is blank or all ``#`` comments, so the kernel runs nothing."""
     lines = [line for line in source.splitlines() if line.strip()]
     return not lines or all(line.lstrip().startswith("#") for line in lines)
 
 
 def _is_install_cell(source: str) -> bool:
     """True for the commented-out ``!pip install`` cell notebooks conventionally open with.
-
-    The exemption is anchored to the whole-cell shape (a couple of comment
-    lines at most), so a long commented-out stub cell cannot dodge the inert
-    count by merely citing a pip-install line.
+    Anchored to a cell of a couple of lines, so a long stub cannot dodge the inert count.
     """
     lines = [line for line in source.splitlines() if line.strip()]
     return len(lines) <= 3 and bool(INSTALL_CELL_RE.search(source))
@@ -122,11 +86,7 @@ def _safe_parse(source: str) -> ast.Module | None:
 
 
 def _gpio_bound_names(sources: list[str]) -> set[str]:
-    """Names in this notebook that are bound to ``geoparquet_io``.
-
-    Covers both ``import geoparquet_io as gpio`` and
-    ``from geoparquet_io.api import Table, ops, pipe, read``.
-    """
+    """Names in this notebook that are bound to ``geoparquet_io`` by an import or a from-import."""
     bound: set[str] = set()
     for source in sources:
         tree = _safe_parse(source)
@@ -154,10 +114,7 @@ def _root_name(node: ast.expr) -> str | None:
 
 def _calls_gpio(source: str, bound: set[str]) -> bool:
     """True when this cell calls something bound to ``geoparquet_io``.
-
-    Resolved through the AST against the notebook's own imports rather than by
-    regex: a bare ``\\bread\\s*\\(`` pattern also matches ``f.read()``, which
-    would let a notebook with zero gpio usage satisfy the invariant.
+    Resolved through the AST, because a regex for ``read(`` also matches ``f.read()``.
     """
     tree = _safe_parse(source)
     if tree is None:
@@ -198,13 +155,8 @@ def test_every_exclusion_states_a_reason() -> None:
 
 
 def test_conftest_skips_via_a_hook_not_collect_ignore() -> None:
-    """The exclusion must survive the file-list invocation CI actually uses.
-
-    ``collect_ignore`` is only consulted when pytest walks a directory. The CI
-    job passes an expanded ``examples/*.ipynb`` file list, against which
-    ``collect_ignore`` is silently bypassed and every notebook runs anyway --
-    exactly the false positive this module exists to prevent. Requiring the
-    ``pytest_collection_modifyitems`` hook keeps the mechanism invocation-proof.
+    """The exclusion uses ``pytest_collection_modifyitems``, not ``collect_ignore``.
+    pytest ignores ``collect_ignore`` for an explicit file list, which is what CI passes.
     """
     source = (EXAMPLES_DIR / "conftest.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -231,11 +183,7 @@ def test_conftest_skips_via_a_hook_not_collect_ignore() -> None:
     "path", _notebook_paths(), ids=lambda p: p.name if isinstance(p, Path) else str(p)
 )
 def test_executed_notebook_runs_real_code(path: Path) -> None:
-    """A notebook nbmake executes must actually call the library.
-
-    This is the check that ``05_cloud_workflows.ipynb`` failed: nbmake reported
-    it green while executing nothing at all.
-    """
+    """A notebook nbmake executes must actually call the library."""
     if path.name in _load_excluded():
         pytest.skip(f"{path.name} is excluded from nbmake; covered by other tests here")
 
@@ -257,11 +205,7 @@ def test_executed_notebook_runs_real_code(path: Path) -> None:
 
 
 def test_bare_read_call_does_not_count_as_gpio_usage() -> None:
-    """``f.read()`` must not satisfy the "calls the library" invariant.
-
-    The first version of this guard matched a bare ``\\bread\\s*\\(``, which any
-    file handle satisfies -- a notebook with zero gpio usage would have passed.
-    """
+    """``f.read()`` must not satisfy the "calls the library" invariant."""
     cells = ["with open('x.txt') as f:\n    data = f.read()\n"]
     assert _gpio_bound_names(cells) == set()
     assert not _calls_gpio(cells[0], {"gpio"})
@@ -284,12 +228,7 @@ def test_gpio_usage_is_resolved_through_the_notebooks_own_imports() -> None:
 
 
 def test_commented_install_cell_is_not_counted_as_inert() -> None:
-    """A short notebook must not be forced to declare itself over the install cell.
-
-    The convention ships commented out on purpose so nbmake never pip-installs.
-    Counting it as inert made a 2-cell notebook (install + one real cell) read as
-    50% inert and demand an `nbsignal` directive it does not deserve.
-    """
+    """A short notebook must not be forced to declare itself over the install cell."""
     install = "# Uncomment to install\n# !pip install geoparquet-io"
     assert _is_inert(install), "still inert: nothing executes"
     assert _is_install_cell(install), "but exempt from the inert count"
@@ -322,12 +261,7 @@ def _load_examples_conftest():
 
 def test_skip_hook_actually_applies_the_skip_marker() -> None:
     """Drive the real hook body and assert it marks the illustrative notebook.
-
-    The nbmake end-to-end proof below is ``meta``-marked (post-merge slow lane),
-    so on its own it leaves a window in which a neutered hook body -- one that
-    matches the notebook but never calls ``add_marker`` -- passes every PR lane.
-    This test closes that window for a few microseconds, by importing the hook
-    and running it against stub items rather than asserting on its source shape.
+    The nbmake end-to-end test is ``meta``-marked, so this one covers the PR lanes.
     """
     conftest = _load_examples_conftest()
     excluded = sorted(conftest.ILLUSTRATIVE_NOTEBOOKS)
@@ -356,11 +290,8 @@ def test_skip_hook_actually_applies_the_skip_marker() -> None:
 
 @pytest.mark.meta
 def test_illustrative_notebook_is_actually_skipped_by_nbmake() -> None:
-    """Prove the skip fires under the real nbmake invocation, not just in theory.
-
-    The static checks above assert the *shape* of the mechanism; this one runs
-    it. Marked ``meta`` because it spawns a nested pytest, matching how the
-    other subprocess-based tooling checks in this repo are laned.
+    """The skip fires under the real nbmake invocation.
+    Marked ``meta`` because it spawns a nested pytest.
     """
     excluded = sorted(_load_excluded())
     assert excluded, "nothing to prove: no notebooks are excluded"
@@ -393,11 +324,7 @@ def test_illustrative_notebook_is_actually_skipped_by_nbmake() -> None:
     "path", _notebook_paths(), ids=lambda p: p.name if isinstance(p, Path) else str(p)
 )
 def test_mostly_inert_notebook_declares_itself(path: Path) -> None:
-    """Weak or absent execution signal has to be visible in the notebook's prose.
-
-    Applies to excluded notebooks (which run nothing) and to notebooks kept in
-    the nbmake job whose cells are mostly commented-out stubs.
-    """
+    """A notebook that runs nothing, or is mostly commented-out stubs, must say so in its prose."""
     code = _cells(path, "code")
     # The commented-out install cell is a deliberate convention, not dead code,
     # so it must not push a short but otherwise healthy notebook over the bar.

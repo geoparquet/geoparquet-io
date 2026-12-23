@@ -1,16 +1,6 @@
-"""A rewritten GeoParquet file must not carry the input's ``pandas`` block.
+"""A rewritten GeoParquet file does not carry the input's ``pandas`` block.
 
-#710 settled the policy: ``geo``, ``ARROW:schema``, ``pandas`` and
-``geo:overviews`` describe the *input's* schema and rows, so a write that
-rebuilds the rows regenerates them or drops them, and never copies them through.
-Every other key (fiboa, STAC, provenance) survives (#690).
-
-The DuckDB strategies kept that rule because ``extract_preserved_kv_metadata``
-builds their KV block. The Arrow strategies (``in-memory``, ``streaming``) and
-the Arrow-table funnel ``write_geoparquet_table`` copied ``table.schema.metadata``
-through verbatim, so ``gpio.read(path).sort_hilbert().write(out)`` wrote a
-``pandas`` block whose index no longer matched the rows (#1268 item 2). The fix
-filters once, in the write facade (``parquet_writer.output_schema_metadata``).
+Keys that describe the input's schema and rows are regenerated or dropped; other keys survive.
 """
 
 from __future__ import annotations
@@ -55,8 +45,7 @@ def _point_wkb(x: float, y: float) -> bytes:
 def _carried_table(df: pd.DataFrame | None = None) -> pa.Table:
     """A table built the way pandas builds one, so it carries a real ``pandas`` block.
 
-    The index is ``RangeIndex(0, 2N, 2)``, which pandas stores as metadata only.
-    Points run diagonally in reverse, so a Hilbert sort reorders the rows.
+    The index is metadata only, and the points run in reverse, so a Hilbert sort reorders the rows.
     """
     if df is None:
         df = pd.DataFrame({"id": range(N)}, index=pd.RangeIndex(0, 2 * N, 2))
@@ -119,7 +108,6 @@ def test_table_write_drops_carried_keys(entry, strategy, carried_source, tmp_pat
         str(out), geoparquet_version="1.1", write_strategy=strategy
     )
 
-    # convert() drops every non-geo key on main; #1280 makes it keep them.
     geo = _assert_no_carried_keys(out, keeps_provenance=entry != "convert(parquet).write")
     if entry == "read().add_bbox().write":
         assert "covering" in geo["columns"]["geometry"]
@@ -144,11 +132,6 @@ def test_write_geoparquet_table_parquet_geo_only_drops_geo_too(carried_source, t
     assert b"geo" not in footer
     assert b"pandas" not in footer
     assert footer[b"provenance"] == PROVENANCE
-
-
-# ---------------------------------------------------------------------------
-# The harm the stale block did, measured in #1268's investigation
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("strategy", ["in-memory", "streaming"])
@@ -185,11 +168,6 @@ def test_stale_timezone_does_not_shift_naive_values(strategy, tmp_path):
     assert first == pd.Timestamp("2024-01-01 12:00")
 
 
-# ---------------------------------------------------------------------------
-# Guard: every registered strategy goes through the one filter
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("version", ["1.1", "2.0", "parquet-geo-only"])
 @pytest.mark.parametrize("strategy", list(WriteStrategy))
 def test_every_registered_strategy_drops_carried_keys(strategy, version, tmp_path):
@@ -220,11 +198,6 @@ def test_every_registered_strategy_drops_carried_keys(strategy, version, tmp_pat
         assert b"geo" not in footer
     else:
         assert json.loads(footer[b"geo"])["version"] == f"{version}.0"
-
-
-# ---------------------------------------------------------------------------
-# Unit: output_schema_metadata / apply_output_kv_metadata
-# ---------------------------------------------------------------------------
 
 
 class TestOutputSchemaMetadata:
@@ -335,11 +308,7 @@ def test_generated_geo_wins_over_an_explicit_extra(tmp_path):
 
 @pytest.mark.parametrize("strategy", list(WriteStrategy))
 def test_caller_extras_named_like_carried_keys_survive(strategy, tmp_path):
-    """The drop is for keys carried from the input, never for the caller's extras.
-
-    The in-memory path applied the facade twice and the second pass, with no
-    extras, dropped a ``pandas`` extra the first pass had merged in.
-    """
+    """The drop is for keys carried from the input, never for the caller's extras."""
     out = tmp_path / "out.parquet"
     explicit_pandas = '{"note": "explicit"}'
 
@@ -367,10 +336,9 @@ def test_caller_extras_named_like_carried_keys_survive(strategy, tmp_path):
 
 
 def test_query_write_in_memory_keeps_a_caller_pandas_extra(tmp_path):
-    """The in-memory ``write_from_query`` must hand its extras to the final write too.
+    """The in-memory ``write_from_query`` hands its extras to the final write too.
 
-    ``parquet_writer.write_arrow_table`` applies the facade again just before
-    ``pq.write_table``. Without the extras there, it drops a ``pandas`` extra.
+    ``write_arrow_table`` applies the facade again and would drop a ``pandas`` extra without them.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from geoparquet_io.core.write_funnels import write_parquet_with_metadata

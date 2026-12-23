@@ -1,31 +1,5 @@
 """Drift guard: the CLI and the Python API must not grow new default mismatches.
-
-`gpio <group> <cmd>` and its `geoparquet_io.api` twin (`ops.<fn>` /
-`Table.<method>`) are advertised as the same operation through two front doors.
-When a Click option default and the matching Python parameter default disagree,
-the "same" call silently does two different things -- different boundary
-datasets, different row limits, different output schemas.
-
-Rather than pinning a handful of parameters by hand (which only ever proves
-that the parameters somebody already fixed are still fixed), this module walks
-*every* Click command, resolves its API twin, and diffs the two default sets.
-`collect_divergences()` returns the current mismatches; the test asserts they
-equal `KNOWN_DIVERGENCES` in `tests/parity_registry.py`, where every entry
-carries a justification. Any newly introduced mismatch fails the suite.
-
-Twin resolution, and the census of commands with no twin at all, live in that
-registry and in `tests/test_parity_registry.py`.
-
-This module compares *declared* defaults. Its sibling,
-`tests/test_cli_api_call_parity_scaffold.py`, compares the values each front end
-actually hands to core for a sample of commands, and catches what introspection
-cannot (a CLI deriving one option from another, or a parameter the API omits
-entirely so the core default silently applies). Several entries in
-`KNOWN_DIVERGENCES` have a counterpart in the registry's `KNOWN_PARITY_GAPS`;
-closing a gap means deleting from both.
-
-No network access is required -- this is pure introspection over Click command
-definitions and Python function signatures.
+Every Click default matches its API twin's, or has a `KNOWN_DIVERGENCES` entry.
 """
 
 from __future__ import annotations
@@ -40,22 +14,15 @@ from geoparquet_io.api.table import Table
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.wfs import DEFAULT_WFS_PAGE_SIZE
 
-# click >= 8.2 marks "no default given" with a sentinel object; the shim that
-# keeps this working on click 8.1 lives in conftest so both introspection
-# suites share one copy.
+# click >= 8.2 marks "no default given" with a sentinel object; the conftest shim keeps this
+# working on click 8.1.
 from tests.conftest import UNSET
 from tests.conftest import walk_cli_commands as _walk
 from tests.parity_registry import CLI_PLUMBING, KNOWN_DIVERGENCES, api_twins
 
 
 def _normalize(value):
-    """Collapse the many spellings of "not specified" to a single value.
-
-    click >= 8.4 stores ``UNSET`` for options declared without ``default=``; at
-    runtime those resolve to ``None`` (or ``()`` for ``multiple=True``). The API
-    spells the same thing as ``None``. Treat them all as ``"<unset>"`` so a
-    representation difference is never reported as a behaviour difference.
-    """
+    """Collapse the spellings of "not specified" (``UNSET``, ``None``, ``()``) to ``"<unset>"``."""
     if value is UNSET or value is None:
         return "<unset>"
     if isinstance(value, (tuple, list)) and not value:
@@ -65,11 +32,7 @@ def _normalize(value):
 
 def _same_default(cli_value, api_value) -> bool:
     """True when two normalized defaults mean the same thing at runtime.
-
-    Equality alone is too loose (``False == 0``) and identity of type too
-    strict (the CLI declares ``--timeout`` as an int while the API annotates
-    ``float``). So: equal values, and a bool on one side must be a bool on the
-    other.
+    Equal values, and a bool only equals a bool (``False == 0`` would otherwise pass).
     """
     if isinstance(cli_value, bool) != isinstance(api_value, bool):
         return False
@@ -78,11 +41,7 @@ def _same_default(cli_value, api_value) -> bool:
 
 def _click_default(param):
     """Return a Click parameter's default as it resolves at runtime.
-
-    A flag with no explicit ``default=`` resolves to ``False`` at runtime under
-    every click version, but click 8.5 ("Streamline Option flag handling")
-    introspects it as ``UNSET`` where 8.4 materialized ``False``. Resolve the
-    sentinel the way click's parser does so parity compares runtime meaning.
+    click 8.5 introspects a flag with no ``default=`` as ``UNSET``, which resolves to ``False``.
     """
     if param.default is UNSET and getattr(param, "is_flag", False):
         return False
@@ -111,12 +70,7 @@ def _api_defaults(fn) -> dict:
 
 def collect_divergences() -> list[tuple[str, str, str, str, str]]:
     """Diff every Click option default against its Python API twin's default.
-
-    Returns:
-        Sorted list of ``(command, api, param, cli_default, api_default)``
-        tuples, one per mismatch. Defaults are rendered with ``repr()`` after
-        normalization so the tuples are stable, comparable and readable in an
-        assertion message.
+    Returns sorted ``(command, api, param, cli_default, api_default)`` tuples of normalized reprs.
     """
     divergences = []
     for path, cmd in _walk(cli):
@@ -312,12 +266,7 @@ class TestWfsParity:
 
     @pytest.mark.parametrize("name", WFS_CORE_ENTRY_POINTS + WFS_CORE_PAGE_SIZE_HELPERS)
     def test_core_wfs_entry_points_use_the_constant(self, name):
-        """Every core WFS entry point must reference the shared constant.
-
-        The CLI calls ``convert_wfs_to_geoparquet``, not ``wfs_to_table``; a
-        literal left behind in any of them re-opens the drift the constant was
-        added to close.
-        """
+        """Every core WFS entry point must reference the shared constant, not a literal."""
         from geoparquet_io.core import wfs as wfs_module
 
         assert _param_default(getattr(wfs_module, name), "page_size") == DEFAULT_WFS_PAGE_SIZE, (

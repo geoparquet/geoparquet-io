@@ -1,9 +1,4 @@
-"""
-Comprehensive tests for the extract command.
-
-Tests column selection, spatial filtering (bbox, geometry),
-SQL filtering, and various input formats.
-"""
+"""Tests for the extract command: column selection, spatial and SQL filtering, input formats."""
 
 import json
 import os
@@ -201,8 +196,7 @@ class TestValidateWhereClause:
         assert "DELETE" in error_msg
 
     def test_unquoted_semicolon_blocked(self):
-        """A statement separator outside string literals is rejected even when no
-        blocklisted keyword appears (e.g. COPY-based injection, gpio #612)."""
+        """A statement separator outside string literals is rejected on its own."""
         with pytest.raises(GeoParquetError) as exc_info:
             validate_where_clause("1=1); COPY (SELECT 42 AS x) TO '/tmp/pwned.csv'; SELECT (1=1")
         assert ";" in str(exc_info.value)
@@ -587,11 +581,7 @@ class TestExtractIntegration:
 
     @pytest.fixture
     def output_file(self):
-        """Create a temporary output file path.
-
-        Uses a unique filename instead of NamedTemporaryFile to avoid
-        Windows file locking issues with DuckDB.
-        """
+        """A unique output path; NamedTemporaryFile would lock the file on Windows."""
         # Generate unique path without creating the file
         tmp_path = Path(tempfile.gettempdir()) / f"test_output_{uuid.uuid4()}.parquet"
         yield str(tmp_path)
@@ -877,11 +867,7 @@ class TestExtractCLI:
 
     @pytest.fixture
     def output_file(self):
-        """Create a temporary output file path.
-
-        Uses a unique filename instead of NamedTemporaryFile to avoid
-        Windows file locking issues with DuckDB.
-        """
+        """A unique output path; NamedTemporaryFile would lock the file on Windows."""
         # Generate unique path without creating the file
         tmp_path = Path(tempfile.gettempdir()) / f"test_cli_{uuid.uuid4()}.parquet"
         yield str(tmp_path)
@@ -1009,11 +995,7 @@ class TestExtractRemote:
 
     @pytest.fixture
     def output_file(self):
-        """Create a temporary output file path.
-
-        Uses a unique filename instead of NamedTemporaryFile to avoid
-        Windows file locking issues with DuckDB.
-        """
+        """A unique output path; NamedTemporaryFile would lock the file on Windows."""
         # Generate unique path without creating the file
         tmp_path = Path(tempfile.gettempdir()) / f"test_remote_{uuid.uuid4()}.parquet"
         yield str(tmp_path)
@@ -1055,12 +1037,7 @@ class TestExtractTable:
         assert "name" in str(exc_info.value)
 
     def test_table_without_geometry_extracts_without_geometry(self):
-        """A table with no geometry column is a legitimate input, not an error.
-
-        extract() on an attribute table (one produced by an earlier
-        ``exclude_columns=['geometry']``, say) used to default geom_col to
-        'geometry' and fail hard on any further call, even a limit-only one.
-        """
+        """A table with no geometry column is a legitimate input, not an error."""
         table = pa.table({"id": [1, 2, 3], "data": ["x", "y", "z"]})
 
         result = extract_table(table, limit=2)
@@ -1095,11 +1072,7 @@ class TestExtractTable:
         assert "geom" in str(exc_info.value)
 
     def test_column_in_both_include_and_exclude_raises(self):
-        """columns= and exclude_columns= naming the same column is a contradiction (#731).
-
-        The CLI rejects it via ``_validate_column_overlap``; the API used to
-        silently ignore the exclusion and keep the column.
-        """
+        """columns= and exclude_columns= naming one column is refused, as in the CLI."""
         table = pa.table({"id": [1, 2], "name": ["a", "b"], "geometry": [b"", b""]})
 
         with pytest.raises(InvalidParameterError) as exc_info:
@@ -1110,12 +1083,7 @@ class TestExtractTable:
         assert "columns/exclude_columns" in message
 
     def test_geometry_may_be_in_both_include_and_exclude(self):
-        """geometry and bbox are the exception the CLI already carves out.
-
-        Only *ordinary* columns are a contradiction; naming geometry in both
-        lists is how a caller says "these attributes, and decide geometry
-        separately", so it must not raise.
-        """
+        """geometry and bbox may be in both lists; only ordinary columns are a contradiction."""
         table = pa.table(
             {
                 "id": [1, 2],
@@ -1129,11 +1097,7 @@ class TestExtractTable:
         assert "id" in result.column_names
 
     def test_unknown_columns_raise_naming_the_missing_ones(self):
-        """extract_table validates columns= against the schema, like --include-cols.
-
-        Unknown names used to pass silently and surface much later as a
-        KeyError in the writer that named a column the file *does* have (#731).
-        """
+        """extract_table validates columns= against the schema, like --include-cols."""
         table = pa.table({"id": [1, 2], "name": ["a", "b"], "geometry": [b"", b""]})
 
         with pytest.raises(GeoParquetError) as exc_info:
@@ -1146,7 +1110,7 @@ class TestExtractTable:
         assert "name" in message
 
     def test_unknown_exclude_columns_raise(self):
-        """exclude_columns= is validated the same way as --exclude-cols (#731)."""
+        """exclude_columns= is validated the same way as --exclude-cols."""
         table = pa.table({"id": [1, 2], "name": ["a", "b"], "geometry": [b"", b""]})
 
         with pytest.raises(GeoParquetError) as exc_info:
@@ -1155,7 +1119,7 @@ class TestExtractTable:
         assert "nonexistent" in str(exc_info.value)
 
     def test_valid_columns_still_pass(self):
-        """Validation must not reject names that do exist (#731)."""
+        """Validation must not reject names that do exist."""
         import struct
 
         def _wkb_point(x, y):
@@ -1299,14 +1263,13 @@ class TestExtractTableGeoMetadata:
         assert _geo_of(result) == geo
 
 
-# A self-intersecting "bowtie" is invalid, and ST_MakeValid splits it into two
-# triangles: repairing it turns a Polygon into a MultiPolygon (issue #812).
+# A self-intersecting "bowtie" is invalid, and ST_MakeValid splits it into two triangles:
+# repairing it turns a Polygon into a MultiPolygon.
 _BOWTIE_WKT = "POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))"
 _SQUARE_WKT = "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"
 
-# Deliberately over-wide: the declared bbox of these fixtures does not describe
-# their row, so an output reporting it carried the input's stats over, and an
-# output reporting the tight [0, 0, 1, 1] recomputed them from the rows written.
+# Deliberately over-wide: an output reporting it carried the input's stats over, and one
+# reporting the tight [0, 0, 1, 1] recomputed them from the rows written.
 _WORLD_BBOX = [-180.0, -90.0, 180.0, 90.0]
 
 
@@ -1356,12 +1319,9 @@ def _geo_column_of_file(path: Path) -> dict:
 
 
 class TestRepairInvalidatesCarriedStats:
-    """A geometry repair rewrites rows, so carried stats must be recomputed (#812).
+    """A geometry repair rewrites rows, so carried stats must be recomputed.
 
-    ``--repair-geometry`` is on by default and ``ST_MakeValid`` can change a
-    geometry's type, so an unfiltered extract that carried the input's
-    ``geometry_types``/``bbox`` verbatim shipped an output declaring ``Polygon``
-    while holding a ``MultiPolygon`` — which ``gpio check spec`` then failed.
+    ``--repair-geometry`` is on by default, and ``ST_MakeValid`` can change a geometry's type.
     """
 
     @pytest.fixture
@@ -1387,7 +1347,7 @@ class TestRepairInvalidatesCarriedStats:
         assert result.is_valid, [c.message for c in result.checks if not c.passed]
 
     def test_no_repair_rebuilds_the_carried_stats(self, bowtie_file, tmp_path):
-        """Repair off still rebuilds an input bbox that overstates the rows (#1367)."""
+        """Repair off still rebuilds an input bbox that overstates the rows."""
         out = tmp_path / "out.parquet"
         extract(str(bowtie_file), str(out), repair_geometry=False)
 
@@ -1396,7 +1356,7 @@ class TestRepairInvalidatesCarriedStats:
         assert col["bbox"] == [0.0, 0.0, 1.0, 1.0]
 
     def test_nothing_to_repair_rebuilds_the_carried_stats(self, square_file, tmp_path):
-        """Valid geometry still needs fresh output stats instead of input claims (#1367)."""
+        """Valid geometry still needs fresh output stats instead of input claims."""
         out = tmp_path / "out.parquet"
         extract(str(square_file), str(out))
 
@@ -1448,14 +1408,9 @@ class TestRepairInvalidatesCarriedStats:
 
 
 class TestRepairDropsCarriedOrientation:
-    """A geometry repair can rewind rings, so a carried ``orientation`` must go.
+    """A repair that rewrites a row drops a carried ``orientation``, which is optional per spec.
 
-    ``ST_MakeValid`` gives the repaired bowtie clockwise exterior rings, so a
-    carried ``orientation: "counterclockwise"`` declaration would be factually
-    false in the output. Orientation is optional per spec and gpio does not
-    re-orient, so absence is the honest value — dropped only when the repair
-    actually rewrote a row, on the same condition that recomputes bbox and
-    geometry_types.
+    ``ST_MakeValid`` can rewind rings, and gpio does not re-orient them.
     """
 
     def test_repair_drops_the_carried_orientation(self, tmp_path):

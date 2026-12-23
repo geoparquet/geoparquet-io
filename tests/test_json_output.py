@@ -1,12 +1,5 @@
-"""Every ``--json`` report gpio prints must be valid JSON for any column type (#1226).
-
-``gpio inspect stats --json`` died with ``Object of type date is not JSON
-serializable`` on a DATE, TIMESTAMP or TIME column, because the min/max a
-DuckDB query hands back are Python ``date``/``datetime``/``time`` objects and
-the report was serialized with a bare ``json.dumps``. A DECIMAL or BLOB column
-failed the same way, and a NaN or infinite DOUBLE was printed as the bare
-``NaN``/``Infinity`` tokens, which no strict JSON parser accepts. The reports
-now share one encoder, ``core.json_output``.
+"""Every ``--json`` report gpio prints must be valid JSON for any column type.
+Dates, DECIMAL, BLOB, NaN and Infinity all go through one encoder, ``core.json_output``.
 """
 
 from __future__ import annotations
@@ -115,7 +108,7 @@ class TestToJsonable:
 
 
 class TestInspectStatsJson:
-    """`gpio inspect stats --json` on every awkward column type (#1226)."""
+    """`gpio inspect stats --json` on every awkward column type."""
 
     def test_cli_emits_strict_json(self, typed_parquet):
         result = CliRunner().invoke(cli, ["inspect", "stats", typed_parquet, "--json"])
@@ -168,11 +161,7 @@ class TestInspectStatsJson:
 
 
 def test_check_spec_json_is_strict(typed_parquet):
-    """`gpio check spec --json` still parses strictly after moving to the shared encoder.
-
-    A regression guard for the switch, not a #1226 reproduction. The check
-    report carries no raw column values, so it parsed on main too.
-    """
+    """`gpio check spec --json` parses strictly."""
     result = CliRunner().invoke(cli, ["check", "spec", typed_parquet, "--json"])
 
     assert result.exit_code in (0, 1), result.output
@@ -180,12 +169,7 @@ def test_check_spec_json_is_strict(typed_parquet):
 
 
 def test_meta_json_outputs_are_strict(typed_parquet):
-    """Every `gpio inspect meta --json` mode still parses strictly after the switch.
-
-    A regression guard, not a #1226 reproduction. The footer statistics these
-    modes print are already strings (an infinite max reads ``"None"``), so no
-    NaN or date reaches the encoder and every mode parsed on main too.
-    """
+    """Every `gpio inspect meta --json` mode parses strictly."""
     for flags in ([], ["--parquet"], ["--parquet-geo"], ["--geo"], ["--geo-stats"]):
         result = CliRunner().invoke(cli, ["inspect", "meta", typed_parquet, "--json", *flags])
         assert result.exit_code == 0, (flags, result.output)

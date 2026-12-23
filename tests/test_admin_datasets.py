@@ -40,9 +40,6 @@ def _write_divisions_fixture(con, tmp_path, rows, name="division_area.parquet"):
     """Write an Overture-divisions-shaped fixture and return its path.
 
     ``rows`` are ``(wkt, (xmin, xmax, ymin, ymax), country, subtype, is_land)``.
-    The geometry column is written as a real ``GEOMETRY`` (as Overture's own
-    files read back), so the emitted queries — ``ST_SimplifyPreserveTopology``
-    included — can be run verbatim instead of being rewritten by the test.
     """
     src = tmp_path / name
     selects = []
@@ -215,8 +212,8 @@ class TestOvertureAdminDataset:
 
     def test_get_subtype_filter(self):
         dataset = OvertureAdminDataset()
-        # The country level spans both of Overture's sovereign classes, so
-        # dependent territories are attributed rather than left NULL (#819).
+        # The country level spans both of Overture's sovereign classes, so dependent territories are
+        # attributed rather than left NULL.
         filter_country = dataset.get_subtype_filter(["country"])
         assert "subtype IN ('country', 'dependency')" in filter_country
 
@@ -228,13 +225,9 @@ class TestOvertureAdminDataset:
         assert "subtype IN" in filter_both
 
     def test_get_subtype_filter_carries_the_whole_level_predicate(self):
-        """``--no-cache`` must admit exactly the rows the cache holds (#819).
+        """``--no-cache`` reads the raw release, so its predicate carries the cache's filters.
 
-        The cache bakes ``is_land IS NOT FALSE`` and the country level's
-        placeholder/Antarctica filters into the file. A ``--no-cache`` run reads
-        the raw Overture release instead, so the same filters have to travel in
-        the subtype predicate or a feature matches both a territory's land
-        polygon and its maritime (EEZ) polygon and the LEFT JOIN emits it twice.
+        Without them a feature matches a land and a maritime (EEZ) polygon and is emitted twice.
         """
         dataset = OvertureAdminDataset()
         filter_country = dataset.get_subtype_filter(["country"])
@@ -248,11 +241,9 @@ class TestOvertureAdminDataset:
         assert "NOT LIKE 'X%'" not in filter_region
 
     def test_get_subtype_filter_drops_the_extras_for_a_prefiltered_source(self):
-        """A per-level cache already holds exactly those rows — and does not
-        project ``is_land`` at all — so only the subtype clause is emitted.
+        """A per-level cache or a user's ``--admin-source`` gets only the subtype clause.
 
-        Same for a user-supplied ``--admin-source``: gpio does not control its
-        schema, so it keeps the pre-#819 clause.
+        Neither is known to project ``is_land``.
         """
         dataset = OvertureAdminDataset()
         cached = dataset.get_subtype_filter(
@@ -266,12 +257,9 @@ class TestOvertureAdminDataset:
         )
 
     def test_get_subtype_filter_ors_levels_with_different_filters(self):
-        """A multi-level request keeps each level's own filters.
+        """A multi-level request ORs the levels, so one level's filters do not leak onto another.
 
-        The country level's placeholder/Antarctica filters must not leak onto
-        the region level, so the levels are OR'd rather than AND'd, and the
-        whole predicate is parenthesised because callers AND it with an extent
-        filter.
+        The whole predicate is parenthesised because callers AND it with an extent filter.
         """
         dataset = OvertureAdminDataset()
         filter_both = dataset.get_subtype_filter(["country", "region"])
@@ -286,14 +274,9 @@ class TestOvertureAdminDataset:
         )
 
     def test_get_subtype_filter_no_cache_matches_each_feature_once(self, tmp_path):
-        """Behavioral (#819): a dependency's feature matches ONE polygon on the
-        ``--no-cache`` path.
+        """A dependency's feature matches one polygon on the ``--no-cache`` path.
 
-        Overture stores a land polygon and a maritime (EEZ) polygon per
-        territory; the EEZ polygon covers the landmass too. Filtering on
-        ``subtype`` alone matched both, so the plain LEFT JOIN duplicated every
-        row in French Guiana (and in the 50+ other dependencies this level now
-        attributes).
+        Overture also stores a maritime (EEZ) polygon per territory, which covers the landmass.
         """
         duckdb = pytest.importorskip("duckdb")
         con = _spatial_connection(duckdb)
@@ -325,11 +308,9 @@ class TestOvertureAdminDataset:
         assert matches == [("GF",)], "no-cache predicate must match each feature exactly once"
 
     def test_placeholder_country_codes_map_to_their_iso_codes(self, tmp_path):
-        """Saba, Sint Eustatius and Jan Mayen carry Overture placeholder X*
-        codes but are not disputed: their ISO 3166-1 codes are BQ, BQ and SJ.
+        """Saba, Sint Eustatius and Jan Mayen map from Overture's X* codes to BQ, BQ and SJ.
 
-        Without the remap the disputed-territory filter dropped them to NULL ->
-        'ZZ' under ``--vecorel``. Genuinely disputed X* codes (XK) stay out.
+        Disputed X* codes (XK) stay out.
         """
         duckdb = pytest.importorskip("duckdb")
         con = _spatial_connection(duckdb)
@@ -380,21 +361,17 @@ class TestOvertureAdminDataset:
         dataset = OvertureAdminDataset()
         transform = dataset.get_column_transform("region")
 
-        # Should return transformation SQL to strip country prefix. Column refs
-        # are qualified with the admin alias `b.` (and quoted) so the transform
-        # is unambiguous when the input already has a `region` column (todo 015).
+        # Column refs are qualified with the admin alias `b.` and quoted, so the transform is
+        # unambiguous when the input already has a `region` column.
         assert transform is not None
         assert "CASE WHEN b.\"region\" LIKE '%-%'" in transform
         assert "split_part(b.\"region\", '-', 2)" in transform
         assert 'ELSE b."region" END' in transform
 
     def test_get_column_transform_country(self):
-        """The country level remaps Overture's placeholder X* codes to the ISO
-        codes those territories actually hold (XS/XE -> BQ, XJ -> SJ).
+        """The country level remaps Overture's X* codes to ISO codes (XS/XE -> BQ, XJ -> SJ).
 
-        Column refs are qualified with the admin alias ``b.`` (and quoted) so
-        the transform stays unambiguous when the input carries its own
-        ``country`` column.
+        Column refs carry the admin alias ``b.``, so an input ``country`` column is not ambiguous.
         """
         dataset = OvertureAdminDataset()
         transform = dataset.get_column_transform("country")
@@ -438,13 +415,7 @@ class TestOvertureAdminDataset:
         assert col_name == "overture_unknown_level"
 
     def test_per_level_cache_query_filters_to_land(self):
-        """Per-level cache keeps only land polygons (see _build_level_cache_query
-        for the maritime-EEZ-overlap rationale).
-
-        The predicate is ``IS NOT FALSE`` (not ``= true``) so land polygons with
-        a NULL flag are kept rather than silently dropped by SQL three-valued
-        logic.
-        """
+        """The per-level cache keeps land polygons; ``IS NOT FALSE`` also keeps a NULL flag."""
         dataset = OvertureAdminDataset()
         for level in ("country", "region"):
             query = dataset._build_level_cache_query(level, "s3://example/*")
@@ -467,12 +438,7 @@ class TestOvertureAdminDataset:
             dataset._build_level_cache_query("locality", "s3://example/*")
 
     def test_country_cache_query_includes_dependencies(self):
-        """Overture files dependent territories (French Guiana, Puerto Rico,
-        Reunion, Greenland, Hong Kong, ...) under ``subtype = 'dependency'``,
-        not ``'country'``. They carry ISO 3166-1 alpha-2 codes, so the country
-        level must take both classes or those territories get NULL -> 'ZZ'
-        (#819).
-        """
+        """The country level includes ``subtype = 'dependency'``, such as French Guiana."""
         dataset = OvertureAdminDataset()
         query = dataset._build_level_cache_query("country", "s3://example/*")
         assert "'dependency'" in query
@@ -489,11 +455,7 @@ class TestOvertureAdminDataset:
         assert "'region'" in query
 
     def test_cached_path_distinguishes_dependency_aware_country_cache(self):
-        """A country cache built before #819 holds no dependency polygons, so
-        the cache key must change or the fix is invisible to existing users.
-        The region cache is unaffected and must keep its key (no needless
-        ~1GB re-download).
-        """
+        """The country cache key names its dependency polygons; the region cache key does not."""
         dataset = OvertureAdminDataset()
         country = dataset.get_cached_path_for_level("country")
         region = dataset.get_cached_path_for_level("region")
@@ -503,23 +465,9 @@ class TestOvertureAdminDataset:
         assert region.name.endswith("-region-land.parquet")
 
     def test_dependency_territory_gets_its_own_country_code(self, tmp_path):
-        """Behavioral: a feature inside a dependency polygon is attributed to
-        that dependency's ISO code, exactly once.
+        """A feature inside a dependency polygon gets that dependency's ISO code, exactly once.
 
-        The fixture mirrors the real Overture shape around French Guiana: a
-        ``dependency`` polygon coded GF, and the neighbouring ``country``
-        polygon for Brazil that shares a border with it. Before #819 the GF
-        point matched nothing (-> NULL -> 'ZZ'); after, it matches GF only.
-        Matching *once* is the invariant the memory-safe plain LEFT JOIN
-        depends on, so the border-sharing BR polygon is here on purpose.
-
-        The probe sits a hair inside GF *at the shared border* (x=2), where a
-        double match would actually show up, and the cache query is run exactly
-        as emitted — simplification included. Simplification is why the
-        invariant is approximate rather than exact: two independently simplified
-        borders leave sub-hectare slivers, so an interior probe is the honest
-        assertion and the sliver caveat is documented on
-        ``_OVERTURE_LEVEL_CACHE_CONFIG``.
+        The probe sits just inside GF at its border with BR, where a double match would show.
         """
         duckdb = pytest.importorskip("duckdb")
         con = _spatial_connection(duckdb)
@@ -551,21 +499,13 @@ class TestOvertureAdminDataset:
         assert matches == [("GF",)], "dependency feature must match its own code, exactly once"
 
     def test_cached_path_rejects_unknown_level(self):
-        """An unconfigured level must fail the same way the cache producer does,
-        instead of inventing a plausible-looking filename for a cache that
-        ``_build_level_cache_query`` will refuse to build."""
+        """An unconfigured level fails as the cache producer does; it yields no filename."""
         dataset = OvertureAdminDataset()
         with pytest.raises(ValueError, match="cache config"):
             dataset.get_cached_path_for_level("locality")
 
     def test_stale_level_caches_are_removed(self, tmp_path):
-        """Every superseded cache for this level/version is unlinked, not just
-        the legacy unsuffixed one.
-
-        The country cache key gained a "-dependency" segment in #819, so the
-        ~40MB ``-country-land.parquet`` file it supersedes would otherwise sit
-        in the cache dir forever.
-        """
+        """Every superseded cache for this level and version is unlinked, suffixed or not."""
         from geoparquet_io.core.admin_datasets import _remove_stale_level_caches
 
         version = "2026-07-22.0"
@@ -586,25 +526,14 @@ class TestOvertureAdminDataset:
         assert not legacy.exists()
 
     def test_cached_path_distinguishes_land_only_caches(self):
-        """Cache filename encodes the land-only filter so stale (maritime-
-        contaminated) caches are not silently reused after the fix.
-
-        The segment between the level and the "-land" marker records the extra
-        subtypes the level draws on (#819), so this pins the level and the
-        marker rather than their adjacency.
-        """
+        """The cache filename encodes the level and the land-only filter."""
         dataset = OvertureAdminDataset()
         path = dataset.get_cached_path_for_level("country")
         assert "-country" in path.name
         assert path.name.endswith("-land.parquet")
 
     def test_land_filter_removes_maritime_double_match(self, tmp_path):
-        """Behavioral: the land-only filter makes a feature match exactly one
-        polygon per level instead of two (land + maritime EEZ) — the root cause
-        of the ~2.6x row multiplication (PR #474).
-
-        Runs the ``_build_level_cache_query`` output verbatim.
-        """
+        """The land-only filter makes a feature match one polygon per level, not two."""
         duckdb = pytest.importorskip("duckdb")
         con = _spatial_connection(duckdb)
         # US: a land polygon AND a maritime (EEZ) polygon spanning the whole
@@ -887,11 +816,6 @@ class TestAdminDatasetPrefixFunctionality:
         assert prefix1_col != prefix2_col
 
 
-# =============================================================================
-# CACHING TESTS - Issue #43
-# =============================================================================
-
-
 class TestAdminDatasetVersion:
     """Test VERSION attribute and get_version() method on datasets."""
 
@@ -899,14 +823,14 @@ class TestAdminDatasetVersion:
         """Test that GAUL dataset has a VERSION class attribute."""
         assert hasattr(GAULAdminDataset, "VERSION")
         assert isinstance(GAULAdminDataset.VERSION, str)
-        # Version should be in date format like "2024-12-19"
+        # Version is in YYYY-MM-DD format.
         assert len(GAULAdminDataset.VERSION.split("-")) >= 2
 
     def test_overture_dataset_has_version(self):
         """Test that Overture dataset has a VERSION class attribute."""
         assert hasattr(OvertureAdminDataset, "VERSION")
         assert isinstance(OvertureAdminDataset.VERSION, str)
-        # VERSION is the fallback release; should match date format like "2026-05-20.0"
+        # VERSION is the fallback release, in YYYY-MM-DD.N format.
         assert "." in OvertureAdminDataset.VERSION and "-" in OvertureAdminDataset.VERSION
 
     def test_gaul_get_version(self):
@@ -1168,12 +1092,9 @@ class TestClearCache:
                 assert (cache_dir / ".gitkeep").exists()
 
     def test_clear_cache_removes_orphaned_spill_directories(self, dead_pid):
-        """The worst orphan lands here, in ``$HOME``, where no tmp-reaper runs.
+        """Clearing the cache removes orphaned ``gpio-spill-*`` directories, not only ``*.parquet``.
 
-        ``gpio add admin-divisions`` spills onto the admin cache volume, so an
-        interrupted Overture run leaves a multi-GB ``gpio-spill-*`` directory in
-        ``~/.geoparquet-io/cache/admin/``. Globbing ``*.parquet`` reported it as
-        nothing and deleted nothing.
+        They land in ``~/.geoparquet-io/cache/admin/``, where no tmp-reaper runs.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             cache_dir = Path(tmpdir)
@@ -1446,11 +1367,9 @@ class TestCacheEdgeCases:
 
 
 class TestDownloadToCache:
-    """Test AdminDataset._download_to_cache() -- the default DuckDB download path.
+    """Test AdminDataset._download_to_cache(), the default DuckDB download path.
 
-    ``get_default_source`` is monkeypatched to a local test fixture, so this
-    exercises the read_parquet/COPY SQL (built via sql_path (#802)) without any
-    network access.
+    ``get_default_source`` points at a local fixture, so no network is needed.
     """
 
     def test_download_to_cache_no_read_options(self, tmp_path):
@@ -1514,7 +1433,7 @@ class TestDownloadToCache:
 
 
 class TestTableReference:
-    """AdminDataset.table_reference() -- the one admin relation builder (#802, #1367)."""
+    """AdminDataset.table_reference(), the one admin relation builder."""
 
     def test_remote_source_returns_sql_path_literal(self):
         """A remote (s3://) source is quoted/escaped via sql_path, not verified on disk."""
@@ -1539,8 +1458,7 @@ class TestTableReference:
             dataset.table_reference()
 
     def test_read_options_go_on_every_source(self, tmp_path):
-        """Overture's hive_partitioning goes on a per-level cache read too, which
-        aggregate admin used to read without it."""
+        """Overture's hive_partitioning goes on a per-level cache read too."""
         cache = str(tmp_path / "o'brien-country.parquet")
         dataset = OvertureAdminDataset(source_path=cache)
 
@@ -1581,11 +1499,9 @@ def _write_points_fixture(con, tmp_path, points, name="input.parquet"):
 
 
 class TestPerLevelJoinKeepsEveryFeatureOnce:
-    """``add admin-divisions`` on the real per-level join path
-    (``run_admin_join``) emits each input feature exactly once.
+    """``add admin-divisions`` on the per-level join path emits each input feature exactly once.
 
-    Uses a local, offline ``--admin-source`` (Overture-shaped, per #819) so no
-    network access or real cache is involved.
+    Uses a local, Overture-shaped ``--admin-source``, so no network or real cache is involved.
     """
 
     def test_row_count_preserved(self, tmp_path, monkeypatch):
@@ -1685,10 +1601,7 @@ class TestPerLevelJoinKeepsEveryFeatureOnce:
             con.close()
 
     def test_overlapping_admin_polygons_keep_each_feature_once(self, tmp_path):
-        """Two overlapping country polygons both cover one input point. The join
-        keeps one match per feature (#543), the smaller code, so the row count
-        is preserved.
-        """
+        """When two country polygons cover one point, the join keeps one match: the smaller code."""
         import duckdb
 
         from geoparquet_io.core.add.admin_divisions import add_admin_divisions_multi
@@ -1724,9 +1637,7 @@ class TestPerLevelJoinKeepsEveryFeatureOnce:
 
 
 class TestOvertureLevelPredicates:
-    """The predicate helpers' "unconfigured level" branches return None, so the
-    ``--no-cache`` SQL builders fall back cleanly instead of emitting a bogus
-    ``WHERE``."""
+    """Predicate helpers return None for an unconfigured level, so no bogus ``WHERE`` is emitted."""
 
     def test_level_predicate_is_none_for_an_unconfigured_level(self):
         from geoparquet_io.core.admin_datasets import _overture_level_predicate
@@ -1770,9 +1681,10 @@ class TestStaleCacheCleanupResilience:
 
 
 class TestDownloadPerLevelCachesHousekeeping:
-    """``_download_per_level_caches`` prunes superseded caches for every level
-    before checking freshness, and skips the download when each level's cache
-    is already present — fully offline via a mocked connection."""
+    """``_download_per_level_caches`` prunes superseded caches, then checks freshness.
+
+    It skips the download when each level's cache is present.
+    """
 
     def test_prunes_stale_caches_and_skips_fresh_levels(self, tmp_path, monkeypatch):
         from unittest.mock import MagicMock
@@ -1796,7 +1708,7 @@ class TestDownloadPerLevelCachesHousekeeping:
         }
         for path in fresh.values():
             path.write_bytes(b"stub")
-        # Superseded by the "-dependency" cache key (#819); must be pruned.
+        # Superseded by the "-dependency" cache key; must be pruned.
         stale = tmp_path / f"overture-{version}-country-land.parquet"
         stale.write_bytes(b"stale")
 

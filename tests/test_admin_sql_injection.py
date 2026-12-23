@@ -1,19 +1,6 @@
-"""SQL identifier quoting in the admin spatial joins (one threat model).
+"""SQL identifier quoting in the admin spatial joins.
 
-Geometry and bbox column names are read verbatim from an input file's own
-GeoParquet metadata (`geo.primary_column`, the bbox covering), so the attacker
-is whoever wrote the file, not the person running the command. Interpolated
-without quoting, a hostile name injects SQL into the user's DuckDB session, and
-a legitimate name with a space or quote crashes with a ParserException.
-
-- PR #461 regression (todo 008): `add admin-divisions`
-  with a hostile primary geometry column name.
-- #926: `partition admin` with a hostile or space-containing bbox column name.
-  The struct-field subtlety: only the column segment is quoted
-  (``a."col".xmin``); the ``a.`` alias and the ``.xmin`` accessor stay bare.
-
-Merged from test_partition_admin_bbox_quoting.py (#942): both joins are built by
-``duckdb_utils.build_spatial_join_condition`` now.
+Geometry and bbox column names come from the input file's metadata, so its author is the attacker.
 """
 
 import json
@@ -35,11 +22,7 @@ MALICIOUS_GEOM_NAME = 'geom") AS pwn, (SELECT 1) AS x, ST_GeomFromText("'
 
 @pytest.fixture
 def malicious_geom_column_file(buildings_test_file, tmp_path):
-    """A valid GeoParquet whose primary geometry column has a dangerous name.
-
-    Built from buildings_test.parquet (WKB geometry, no bbox column) by renaming
-    the geometry column and rewriting the `geo` metadata to point at the new name.
-    """
+    """A valid GeoParquet whose primary geometry column has a dangerous name."""
     table = pq.read_table(buildings_test_file)
     new_names = [MALICIOUS_GEOM_NAME if n == "geometry" else n for n in table.column_names]
     table = table.rename_columns(new_names)
@@ -84,22 +67,15 @@ def test_admin_divisions_quotes_malicious_geom_column(malicious_geom_column_file
     assert 'geom"") AS pwn' in result.output
 
 
-# --------------------------------------------------------------------------- #
-# partition admin: the input bbox column (#926)
-# --------------------------------------------------------------------------- #
-
-# A bbox column name that breaks out of an unquoted struct-field access. Doubling
-# the embedded double-quote (quote_identifier) neutralises it; leaving it bare
-# lets the `AS pwn` and the scalar subquery execute.
+# A bbox column name that breaks out of an unquoted struct-field access. quote_identifier
+# neutralises it; left bare, the `AS pwn` and the scalar subquery execute.
 MALICIOUS_BBOX_NAME = 'bb") AS pwn, (SELECT 1) AS injected, struct_pack(xmin := 0.0'
 
 
 def _write_bbox_input(con, path, bbox_name):
     """Write a 2-point GeoParquet whose bbox struct column is named ``bbox_name``.
 
-    The covering metadata points at that column so ``check_bbox_structure``
-    returns it as ``bbox_column_name`` -- exactly the value that reaches the
-    bare interpolation sites.
+    The covering points at it, so ``check_bbox_structure`` returns it as ``bbox_column_name``.
     """
     con.execute(
         f"""
@@ -172,11 +148,6 @@ def _patch_dataset(monkeypatch, admin_path):
     )
 
 
-# --------------------------------------------------------------------------- #
-# Unit: query builder must quote the bbox column segment only
-# --------------------------------------------------------------------------- #
-
-
 def test_enrichment_query_quotes_hostile_bbox_column():
     """The admin join quotes the input bbox column in the pre-filter."""
     query = build_admin_join_query(
@@ -196,11 +167,6 @@ def test_enrichment_query_quotes_hostile_bbox_column():
     # Struct-field subtlety: the alias and accessor stay bare around the quoted
     # column segment.
     assert 'a."' + MALICIOUS_BBOX_NAME.replace('"', '""') + '".xmin' in query
-
-
-# --------------------------------------------------------------------------- #
-# End-to-end: a legitimate name round-trips; a hostile name cannot inject
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.integration
@@ -229,12 +195,7 @@ def test_partition_admin_bbox_name_with_space_round_trips(tmp_path, monkeypatch,
 def test_partition_admin_hostile_bbox_name_does_not_inject(tmp_path, monkeypatch, _covering_admin):
     """A hostile bbox column name is treated as a literal identifier, not SQL.
 
-    The attacker names their (real, numeric) bbox struct column with a
-    ``struct_pack(...)`` payload whose first field is an ``error()`` over a file
-    the user never named. Before the fix the bare interpolation re-parses the
-    name as SQL and the payload runs; after the fix the name is a quoted
-    identifier referencing the real (benign) struct, so the partition just
-    succeeds.
+    Left unquoted, its ``struct_pack(...)`` payload would run an ``error()`` over an unnamed file.
     """
     secret = tmp_path / "victim_secret.txt"
     secret.write_text("aws_secret_access_key=hunter2\n")

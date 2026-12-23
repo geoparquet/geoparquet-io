@@ -1,10 +1,6 @@
-"""ArcGIS extraction over a stubbed transport.
+"""ArcGIS extraction over a stubbed transport, offline through ``tests/http_transport.py``.
 
-Everything here runs offline through ``tests/http_transport.py``. The oracle is
-the request the extractor actually issued (the merged query string, the page
-offsets, the retry count, the value handed to ``time.sleep``) and the file it
-wrote (``gpio check spec`` clean, both CRS carriers read separately) — never
-"the mock was called".
+The oracle is the request the extractor issued and the file it wrote.
 """
 
 from __future__ import annotations
@@ -113,11 +109,7 @@ def _offset_aware(total: int):
 def _refuses_pages_larger_than(limit: int, total: int):
     """A server that blocks any page wider than ``limit`` and serves the rest.
 
-    Keyed on the *request*, not on its position in a reply sequence: the
-    parallel path submits ``max_workers`` windows and cancels the survivors as
-    soon as one is refused, so how many reach the transport, and in what order,
-    is the scheduler's choice (#1053). A server that answers by request shape
-    is the same server whoever won that race.
+    Keyed on the request, not its position: the parallel path's request order is not deterministic.
     """
     serve = _offset_aware(total)
 
@@ -132,9 +124,7 @@ def _refuses_pages_larger_than(limit: int, total: int):
 def stub_service(http, *, total, page_replies=None, layer=None):
     """Route a whole FeatureServer layer: metadata, count, then feature pages.
 
-    ``page_replies`` overrides the feature-page answers (a sequence, so a test
-    can fail the first page and succeed on the second). By default every page
-    is served from the total, honouring ``resultOffset``/``resultRecordCount``.
+    ``page_replies`` overrides the page answers; otherwise pages come from the total.
     """
     http.respond(
         lambda r: r.path.endswith("/0") and not r.path.endswith("query"),
@@ -147,11 +137,6 @@ def stub_service(http, *, total, page_replies=None, layer=None):
 
     http.respond(_is_query, *page_replies)
     return http
-
-
-# ---------------------------------------------------------------------------
-# URL validation (pure - no transport needed)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -175,11 +160,6 @@ def test_validate_arcgis_url_returns_layer_id():
 @pytest.mark.parametrize(("current", "expected"), [(2000, 1000), (1000, 500), (2, 1), (1, None)])
 def test_batch_ladder_only_ever_descends(current, expected):
     assert _get_reduced_batch_size(current) == expected
-
-
-# ---------------------------------------------------------------------------
-# Token generation - the module's only POST
-# ---------------------------------------------------------------------------
 
 
 def test_generate_token_posts_credentials_as_a_form(monkeypatch):
@@ -285,11 +265,6 @@ def test_a_resolved_token_rides_on_every_query(monkeypatch):
     assert [request.params.get("token") for request in http.requests] == ["tok-9", "tok-9"]
 
 
-# ---------------------------------------------------------------------------
-# What the metadata and count requests actually send
-# ---------------------------------------------------------------------------
-
-
 def test_layer_info_reads_the_metadata_the_server_returned(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=17, layer=_layer_json(max_record_count=250, wkid=3857))
@@ -339,7 +314,7 @@ def test_a_layer_without_max_record_count_defaults_to_1000(monkeypatch):
 def test_an_unusable_max_record_count_falls_back_to_the_default_page(
     monkeypatch, caplog, advertised
 ):
-    """A 0, -1, null or non-integer maxRecordCount must not reach the paging math (#1053)."""
+    """A 0, -1, null or non-integer maxRecordCount must not reach the paging math."""
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=1, layer=_layer_json(max_record_count=advertised))
 
@@ -406,11 +381,6 @@ def test_feature_count_without_a_bbox_sends_no_spatial_params(monkeypatch):
     assert http.last.path.endswith("/FeatureServer/0/query")
 
 
-# ---------------------------------------------------------------------------
-# What a feature page request actually sends
-# ---------------------------------------------------------------------------
-
-
 def test_a_geojson_page_request_carries_offset_and_record_count(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_query, json_reply(_page(40, 20)))
@@ -467,11 +437,6 @@ def test_a_page_surfaces_an_esri_error_envelope(monkeypatch):
         fetch_features_page(SERVICE, offset=0, limit=10)
 
 
-# ---------------------------------------------------------------------------
-# Retry behaviour, asserted by request count and sleep value
-# ---------------------------------------------------------------------------
-
-
 def test_a_503_is_retried_with_exponential_backoff(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_count, error_reply(503), error_reply(503), json_reply({"count": 3}))
@@ -498,7 +463,7 @@ def test_a_429_honours_a_decimal_retry_after(monkeypatch):
 
 
 def test_a_429_with_a_huge_retry_after_is_capped(monkeypatch, caplog):
-    """A day-long Retry-After must not park ``gpio extract`` for a day (#1052)."""
+    """A day-long Retry-After must not park ``gpio extract`` for a day."""
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_count, error_reply(429, retry_after=86400), json_reply({"count": 1}))
 
@@ -596,11 +561,6 @@ def test_an_html_block_page_on_a_countless_request_is_not_a_batch_problem(monkey
         get_feature_count(SERVICE)
     assert "Content-Type: text/html" in str(excinfo.value)
     assert len(http.requests) == 1
-
-
-# ---------------------------------------------------------------------------
-# Paging
-# ---------------------------------------------------------------------------
 
 
 def _layer_info(total, max_record_count=1000):
@@ -728,11 +688,6 @@ def test_zero_workers_is_rejected(monkeypatch):
         list(fetch_all_features(SERVICE, _layer_info(5), max_workers=0))
 
 
-# ---------------------------------------------------------------------------
-# The batch-size fallback ladder
-# ---------------------------------------------------------------------------
-
-
 def test_an_oversized_batch_is_retried_at_the_same_offset_smaller(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     stub_service(
@@ -771,19 +726,16 @@ def test_the_parallel_path_retries_the_whole_window_smaller(monkeypatch):
 
 
 def _assert_ladder_walked_the_layer(http, pages) -> None:
-    """The ladder descends 100 -> 50 -> 10 and re-walks the whole window at each rung.
+    """The ladder descends 100 -> 50 -> 10 and fetches every window at each rung exactly once.
 
-    Which refused requests reached the transport, and in what order the two
-    workers' requests arrived, is the scheduler's; every window at each rung
-    being fetched exactly once is not.
+    Request order is the scheduler's, so it is not asserted.
     """
     windows = [
         (int(request.params["resultOffset"]), int(request.params["resultRecordCount"]))
         for request in http.matching(_is_query)
     ]
-    # The ladder starts at the size that was asked for. The offset-0 window is
-    # always issued (the collect loop waits on it first), but whether it reaches
-    # the transport before its sibling is the scheduler's.
+    # The offset-0 window is always issued, but whether it reaches the transport before its sibling
+    # is the scheduler's choice.
     assert (0, 100) in windows
     # Each refused rung is restarted from offset 0; how many of its siblings
     # were issued before the cancel is the scheduler's.
@@ -798,11 +750,7 @@ def _assert_ladder_walked_the_layer(http, pages) -> None:
 
 
 def test_the_parallel_ladder_is_indifferent_to_which_sibling_won_the_race(monkeypatch):
-    """The other scheduling of the same download: both siblings reach the server.
-
-    The scheduling that broke Windows/3.12 (#1053), forced on every platform:
-    the offset-0 refusal is held until the sibling window has been issued.
-    """
+    """The ladder gives the same result when the sibling window goes out first."""
     http = FakeTransport.install(monkeypatch)
     server = _refuses_pages_larger_than(10, 200)
     probe_arrived = threading.Event()
@@ -840,15 +788,8 @@ def test_the_parallel_ladder_gives_up_at_batch_size_one(monkeypatch):
         list(fetch_all_features(SERVICE, _layer_info(2), batch_size=1, max_workers=2))
 
 
-# ---------------------------------------------------------------------------
-# The ladder recognises how ArcGIS Server actually reports a failed page (#1134)
-#
-# Probed live against geoservices.wallonie.be on 2026-09-21: the same failure,
-# "Error performing query operation", arrives as HTTP 200 + a JSON error
-# envelope with code 500 on the EsriJSON (f=json) path, and as HTTP 500 + an
-# HTML error page on the GeoJSON (f=geojson) path. The layer serves fine at a
-# smaller page. Before this fix neither response reached the ladder.
-# ---------------------------------------------------------------------------
+# ArcGIS Server reports the same failed page as HTTP 200 + a JSON error envelope (code 500) for
+# f=json, and as HTTP 500 + an HTML page for f=geojson.
 
 _QUERY_FAILED = {
     "error": {"code": 500, "message": "Error performing query operation.", "details": []}
@@ -946,12 +887,7 @@ def test_the_descent_warning_says_what_the_server_said_and_that_the_size_sticks(
 
 @pytest.mark.parametrize("status", [500, 502, 504])
 def test_a_persistent_http_500_on_a_page_descends_the_ladder_after_the_retries(monkeypatch, status):
-    """The default (GeoJSON) path: ArcGIS answers HTTP 500 + HTML, not JSON; a
-    proxy in front of it gives up with 502/504.
-
-    The transport's same-size retries still run first (a 5xx can be a blip);
-    only when they are exhausted does the page size become the lever.
-    """
+    """A persistent 5xx on a page descends the ladder once same-size retries run out."""
     http = FakeTransport.install(monkeypatch)
     arcgis_error_page = error_reply(
         status, body=b"<html><title>Error: Error performing query operation</title></html>"
@@ -993,12 +929,9 @@ def test_a_persistent_http_502_on_a_parallel_window_descends_the_ladder(monkeypa
 def test_the_parallel_ladder_does_not_care_which_window_reached_the_server_first(
     monkeypatch, refusal
 ):
-    """The sibling window's request lands before the offset-0 one.
+    """The ladder gives the same result when the sibling's request lands before the offset-0 one.
 
-    Both windows are submitted together, so the transport can record them in
-    either order. This scheduling failed the ubuntu/3.11 job on PR #1240 at
-    random; here it is forced: the offset-0 page is held until the sibling has
-    been recorded.
+    The offset-0 page is held until the sibling is recorded, which forces that order.
     """
     import geoparquet_io.core.arcgis as arcgis_module
 
@@ -1173,7 +1106,7 @@ def test_an_exhausted_http_error_never_echoes_the_request_url(monkeypatch):
 
 
 def test_the_ladder_keeps_the_esrijson_request_shape_across_a_rung(monkeypatch):
-    """The literal #1134 scenario: --output-crs sends f=json, and the retry must too."""
+    """--output-crs sends f=json, and the smaller-page retry must too."""
     http = FakeTransport.install(monkeypatch)
     stub_service(
         http,
@@ -1190,7 +1123,7 @@ def test_the_ladder_keeps_the_esrijson_request_shape_across_a_rung(monkeypatch):
 
 
 def test_a_persistent_http_500_on_a_countless_request_is_still_fatal(monkeypatch):
-    """No page was requested, so the ladder has nothing to shrink (#606)."""
+    """No page was requested, so the ladder has nothing to shrink."""
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_count, error_reply(500))
 
@@ -1299,13 +1232,8 @@ def test_the_page_pressure_classifier_wants_exactly_code_500(code):
     assert _is_page_pressure_error(envelope) is False
 
 
-# ---------------------------------------------------------------------------
-# arcgis_to_table - the table that comes back
-# ---------------------------------------------------------------------------
-
-
 def test_an_empty_filtered_layer_returns_the_layers_schema(monkeypatch, caplog):
-    """Zero features keep the columns and geo block a non-empty fetch has (#966)."""
+    """Zero features keep the columns and geo block a non-empty fetch has."""
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=0)
 
@@ -1324,7 +1252,7 @@ def test_an_empty_filtered_layer_returns_the_layers_schema(monkeypatch, caplog):
 
 
 def test_an_empty_layer_honours_include_and_exclude_cols(monkeypatch):
-    """A filter matching nothing must not undo the column selection (#966)."""
+    """A filter matching nothing must not undo the column selection."""
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=0)
 
@@ -1475,7 +1403,7 @@ def test_a_native_crs_request_warns_when_the_server_returns_another(monkeypatch,
 
 
 def test_an_attribute_table_is_not_tagged_or_warned_about_a_crs(monkeypatch, caplog):
-    """With geometry excluded there is no CRS to tag, so no CRS mismatch to report (#966)."""
+    """With geometry excluded there is no CRS to tag, so no CRS mismatch to report."""
     http = FakeTransport.install(monkeypatch)
     http.respond(
         lambda r: r.path.endswith("/0") and not r.path.endswith("query"), json_reply(_layer_json())
@@ -1507,17 +1435,10 @@ def test_an_attribute_table_is_not_tagged_or_warned_about_a_crs(monkeypatch, cap
     assert "geometry column was excluded" in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# convert_arcgis_to_geoparquet - the file that gets written
-# ---------------------------------------------------------------------------
-
-
 def test_the_written_file_is_spec_clean_and_carries_crs84(monkeypatch, tmp_path):
-    """The default path never consults the layer's SR: f=geojson is WGS84 (RFC 7946).
+    """The default path never consults the layer's SR, because f=geojson is WGS84 (RFC 7946).
 
-    The layer advertises a WKID nothing resolves -- the one the refusal tests
-    below use -- so the absent `crs` key here is a true statement and stays
-    reachable.
+    The layer advertises a WKID nothing resolves, so the absent `crs` key is a true statement.
     """
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=12, layer=_layer_json(wkid=999999))
@@ -1528,10 +1449,8 @@ def test_the_written_file_is_spec_clean_and_carries_crs84(monkeypatch, tmp_path)
     assert spec_problems(out) == []
     assert pq.read_metadata(out).num_rows == 12
     assert geo_block(out)["primary_column"] == "geometry"
-    # Both CRS carriers, read separately - never merged through
-    # source_crs_string, which is what hid #997.
-    # GeoParquet 1.1 spells the CRS84 default as an absent `crs` key, so the
-    # marker the probe returns for that is the correct reading here.
+    # Read both CRS carriers separately; source_crs_string would merge them. GeoParquet 1.1 spells
+    # the CRS84 default as an absent `crs` key.
     assert geo_block_crs_id(out) == "<no crs key -- resolves as OGC:CRS84>"
     assert logical_crs_id(out) == "<no native geo type>"
     assert "bbox" in pq.read_schema(out).names
@@ -1614,13 +1533,7 @@ def test_an_unknown_esri_field_type_falls_back_to_string(monkeypatch, caplog):
 
 
 def test_excluding_the_geometry_column_drops_the_geo_block(monkeypatch, caplog):
-    """``--exclude-cols geometry`` returns an attribute table, not GeoParquet (#966).
-
-    The block used to survive with ``primary_column: "geometry"`` naming a
-    column the table does not contain, which gpio's own validator rejects.
-    ``extract geoparquet`` documents the correct behaviour: no geometry column,
-    no ``geo`` metadata at all.
-    """
+    """``--exclude-cols geometry`` returns an attribute table with no ``geo`` metadata."""
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=3)
 
@@ -1633,12 +1546,7 @@ def test_excluding_the_geometry_column_drops_the_geo_block(monkeypatch, caplog):
 
 
 def test_excluding_the_geometry_column_writes_plain_parquet(monkeypatch, tmp_path):
-    """The written file carries no ``geo`` key; validate sees plain Parquet (#966).
-
-    ``gpio extract arcgis ... --exclude-cols geometry`` used to write a ``geo``
-    block whose ``primary_column`` named the excluded column, so
-    ``validate_geoparquet`` failed the file gpio had just written.
-    """
+    """Excluding the geometry column writes a file with no ``geo`` key."""
     from geoparquet_io.core.validate import validate_geoparquet
 
     http = FakeTransport.install(monkeypatch)
@@ -1653,11 +1561,8 @@ def test_excluding_the_geometry_column_writes_plain_parquet(monkeypatch, tmp_pat
     assert written.column_names == ["OBJECTID", "name", "pop"]
     assert written.num_rows == 3
 
-    # The bug's signature was schema failures against the written file's own
-    # metadata ('geometry column "geometry" not found in schema', plus binder
-    # errors). Those must be gone. What remains is validate's file-type verdict
-    # that a plain Parquet file is not GeoParquet -- true of this output by
-    # design, exactly as it is of `extract geoparquet --exclude-cols geometry`.
+    # The one remaining failure is validate's file-type verdict: a plain Parquet file is not
+    # GeoParquet.
     failures = [c for c in validate_geoparquet(str(out)).checks if c.status.value == "failed"]
     assert [c.name for c in failures] == ["file_type"]
     assert "No GeoParquet metadata" in failures[0].message
@@ -1667,12 +1572,7 @@ def test_excluding_the_geometry_column_writes_plain_parquet(monkeypatch, tmp_pat
 def test_the_api_extract_with_geometry_excluded_writes_plain_parquet(
     monkeypatch, tmp_path, write_strategy
 ):
-    """``gpio.extract_arcgis(..., exclude_cols="geometry").write()`` matches the CLI (#966).
-
-    The Table used to keep ``geometry_column="geometry"`` for a table without that
-    column, so the default write raised KeyError and ``streaming`` wrote the very
-    geo block #966 is about.
-    """
+    """``gpio.extract_arcgis(..., exclude_cols="geometry").write()`` matches the CLI."""
     from geoparquet_io.api.table import extract_arcgis
 
     http = FakeTransport.install(monkeypatch)
@@ -1713,10 +1613,6 @@ def test_native_output_crs_requires_an_advertised_spatial_reference(monkeypatch)
     with pytest.raises(GeoParquetError, match="advertises no spatial reference"):
         arcgis_to_table(SERVICE, output_crs="native")
 
-
-# ---------------------------------------------------------------------------
-# A CRS gpio cannot write down is refused, never written as lon/lat (#1039)
-# ---------------------------------------------------------------------------
 
 #: A projection no authority registers: UTM 18N with its meridian moved half a degree.
 CUSTOM_WKT = (
@@ -1780,10 +1676,9 @@ def test_an_unresolvable_layer_wkid_is_refused_under_native_before_any_page(monk
 def test_a_server_returning_an_unresolvable_sr_is_refused_after_the_first_page(
     monkeypatch, tmp_path
 ):
-    """The requested code resolves; the SR the server actually returned does not.
+    """The requested code resolves, but the SR the server returned does not.
 
-    The only #1039 path a download can reach. It stops after the first page --
-    the rest would only be thrown away -- and blames the service, not the flag.
+    The download stops after the first page and blames the service, not the flag.
     """
     http = FakeTransport.install(monkeypatch)
     stub_service(
@@ -1885,13 +1780,7 @@ def test_a_custom_projection_wkt_is_written_as_full_projjson(monkeypatch, tmp_pa
 
 
 class TestExcludeColsThatLeavesNothing:
-    """``--exclude-cols`` that names every column was a silent no-op (#1176).
-
-    ``_exclude_columns`` returned the table unchanged when nothing would be left,
-    so ``--exclude-cols geometry`` on a geometry-only layer wrote full GeoParquet
-    including the column the user asked to drop. An empty table is not what was
-    asked for either: this is a typo, and the only useful answer is to say so.
-    """
+    """``--exclude-cols`` that names every column is an error, not a no-op or an empty table."""
 
     def test_excluding_every_column_is_refused(self, monkeypatch):
         http = FakeTransport.install(monkeypatch)

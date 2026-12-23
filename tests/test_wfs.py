@@ -1,9 +1,4 @@
-"""
-Tests for WFS (Web Feature Service) extraction.
-
-Tests use mocked HTTP responses to avoid network dependencies.
-Network tests are marked separately for optional integration testing.
-"""
+"""Tests for WFS extraction on mocked HTTP responses; the network tests are marked."""
 
 import contextlib
 import logging
@@ -45,34 +40,9 @@ from tests.wfs_documents import MOCK_CAPABILITIES_XML
 
 @pytest.fixture
 def offline_wfs_probes():
-    """Complete the mock for the WFS entry points so they stop reaching the network.
+    """Stub both WFS probes, and fail on teardown if ``make_request_with_retry`` was called.
 
-    Mocking ``negotiate_wfs_version`` / ``get_layer_info`` /
-    ``fetch_all_features_duckdb`` is *not* enough to take ``wfs_to_table``
-    offline. Before it reaches the mocked fetch, its auto-tiling logic calls
-    ``_get_feature_count`` twice (once for WFS 2.0.0, then for the requested
-    version), and those calls are unmocked. Against a fake host they resolve to
-    real DNS lookups that fail, and ``_get_feature_count`` swallows every
-    exception -- so the tests still passed while quietly burning the 1s+2s
-    retry backoff twice, ~6s per test.
-
-    ``_probe_startindex_limit`` is the same trap one level down, and it is
-    load-bearing for a different caller: ``fetch_all_features_duckdb`` probes
-    the server's startIndex support before paging, so tests that call it
-    directly (``TestAutoPageSingleWorker``) leak even though they mock the page
-    fetcher. It swallows ``httpx.HTTPError`` the same way.
-
-    Stubbing both probes to ``None`` reproduces exactly what the failed requests
-    already returned, so no assertion changes meaning. ``make_request_with_retry`` is
-    additionally replaced with a tripwire, and the recorded calls are asserted
-    on teardown so a *future* unmocked network path fails loudly instead of
-    silently sleeping.
-
-    Scope note: the tripwire covers only ``make_request_with_retry``-mediated traffic.
-    ``_fetch_wfs_page`` and ``_probe_startindex_limit`` drive httpx directly and
-    bypass it; they are covered by the explicit stubs above, not by the
-    tripwire. A new httpx-driven helper would therefore escape silently -- add
-    it to this fixture rather than assuming the tripwire caught it.
+    A helper that drives httpx directly bypasses that tripwire, so add its stub here.
     """
     escaped_requests: list[str] = []
 
@@ -92,10 +62,6 @@ def offline_wfs_probes():
         "Extend the offline_wfs_probes fixture to cover the new call."
     )
 
-
-# =============================================================================
-# Mock WFS Response Data
-# =============================================================================
 
 # GeoJSON FeatureCollection with 3 point features
 MOCK_GEOJSON_RESPONSE = {
@@ -179,10 +145,8 @@ MOCK_GML_RESPONSE = """<?xml version="1.0" encoding="UTF-8"?>
 </wfs:FeatureCollection>
 """
 
-# Zero-feature GML responses. A WFS 2.0 server answers an empty bbox with a
-# self-closing FeatureCollection; a WFS 1.x server (GeoServer) sends one whose
-# only child is a null boundedBy. GDAL can open neither ("contains no layers"),
-# so the GML path must recognize them as legitimately empty, not as error pages.
+# Zero-feature GML: WFS 2.0 answers with a self-closing FeatureCollection, WFS 1.x with one whose
+# only child is a null boundedBy. GDAL can open neither, so the GML path must recognize them.
 MOCK_EMPTY_GML_WFS20 = """<?xml version="1.0" encoding="UTF-8"?>
 <wfs:FeatureCollection
     xmlns:wfs="http://www.opengis.net/wfs/2.0"
@@ -215,9 +179,8 @@ MOCK_EMPTY_GML_FEATUREMEMBERS = """<?xml version="1.0" encoding="UTF-8"?>
 </wfs:FeatureCollection>
 """
 
-# GML response whose features carry no gml:id at all. GDAL synthesizes
-# gml_id = '' (empty string, not NULL) for these, which must not become a
-# shared dedup key.
+# GML features with no gml:id. GDAL synthesizes gml_id = '' for them, not NULL, which must not
+# become a shared dedup key.
 MOCK_GML_IDLESS_RESPONSE = """<?xml version="1.0" encoding="UTF-8"?>
 <wfs:FeatureCollection
     xmlns:wfs="http://www.opengis.net/wfs"
@@ -323,66 +286,33 @@ MOCK_EMPTY_RESPONSE = {
 }
 
 
-# =============================================================================
-# Pytest Fixtures
-# =============================================================================
-
-
 @pytest.fixture
 def mock_capabilities_xml():
-    """Return WFS 1.1.0 GetCapabilities XML response.
-
-    Contains 2 feature types:
-    - test:cities (Point geometry, global extent)
-    - test:roads (LineString geometry, USA extent)
-
-    Supports GML 3.1.1 and JSON output formats.
-    """
+    """Return WFS 1.1.0 GetCapabilities XML with test:cities and test:roads."""
     return MOCK_CAPABILITIES_XML
 
 
 @pytest.fixture
 def mock_geojson_response():
-    """Return GeoJSON FeatureCollection with 3 point features.
-
-    Features represent cities:
-    - San Francisco (population: 884363)
-    - New York (population: 8336817)
-    - London (population: 8982000)
-
-    CRS is EPSG:4326 (WGS84).
-    """
+    """Return a GeoJSON FeatureCollection with 3 city points in EPSG:4326."""
     return MOCK_GEOJSON_RESPONSE
 
 
 @pytest.fixture
 def mock_gml_response():
-    """Return GML3 response with 1 feature.
-
-    Contains a single city (San Francisco) in GML 3.1.1 format.
-    This is the default WFS 1.1.0 GetFeature response format.
-    """
+    """Return a GML 3.1.1 response with 1 feature, the default WFS 1.1.0 GetFeature format."""
     return MOCK_GML_RESPONSE
 
 
 @pytest.fixture
 def mock_describe_feature_type():
-    """Return XSD schema response for DescribeFeatureType.
-
-    Describes 2 feature types:
-    - cities: Point geometry with name, population, country fields
-    - roads: MultiLineString geometry with name, highway_type, lanes fields
-    """
+    """Return the DescribeFeatureType XSD for cities and roads."""
     return MOCK_DESCRIBE_FEATURE_TYPE
 
 
 @pytest.fixture
 def mock_empty_response():
-    """Return empty GeoJSON FeatureCollection.
-
-    Represents a WFS GetFeature response with no matching features.
-    totalFeatures, numberMatched, and numberReturned are all 0.
-    """
+    """Return an empty GeoJSON FeatureCollection, with every count 0."""
     return MOCK_EMPTY_RESPONSE
 
 
@@ -414,10 +344,6 @@ def mock_wfs_responses(
         "empty": mock_empty_response,
     }
 
-
-# =============================================================================
-# Additional Mock Data for Pagination Tests
-# =============================================================================
 
 # First page of 2 features (offset 0)
 MOCK_GEOJSON_PAGE_1 = {
@@ -514,11 +440,6 @@ def mock_geojson_page_3():
 def mock_minimal_capabilities_xml():
     """Minimal capabilities XML with missing optional fields."""
     return MOCK_MINIMAL_CAPABILITIES_XML
-
-
-# =============================================================================
-# Mock-Based Test Classes
-# =============================================================================
 
 
 class TestCapabilityParsing:
@@ -701,18 +622,8 @@ class TestWFSExceptionHierarchy:
 # =============================================================================
 
 
-# =============================================================================
-# Unit Tests - Bbox Strategy
-# =============================================================================
-
-
 class TestBboxStrategy:
-    """Test _determine_bbox_strategy() pure logic.
-
-    This function decides whether to use server-side or local bbox filtering.
-    Unlike BigQuery, WFS doesn't expose row counts easily, so auto mode
-    defaults to server-side filtering (conservative for remote services).
-    """
+    """_determine_bbox_strategy() chooses server-side or local bbox filtering."""
 
     def _create_mock_layer_info(self):
         """Create a mock WFSLayerInfo for testing."""
@@ -739,12 +650,7 @@ class TestBboxStrategy:
         assert result is expected
 
     def test_auto_mode_defaults_server_for_wfs(self):
-        """Auto mode defaults to server-side for WFS (conservative choice).
-
-        Unlike BigQuery, WFS servers don't easily expose row counts.
-        Server-side filtering is safer for remote services to avoid
-        downloading large datasets unnecessarily.
-        """
+        """Auto mode defaults to server-side; WFS servers do not easily expose row counts."""
         layer_info = self._create_mock_layer_info()
         result = _determine_bbox_strategy("auto", layer_info)
         assert result is True  # WFS auto mode defaults to server-side
@@ -764,18 +670,8 @@ class TestBboxStrategy:
         assert result is True  # Still defaults to server-side
 
 
-# =============================================================================
-# Unit Tests - Bbox Filter Construction
-# =============================================================================
-
-
 class TestBboxFilters:
-    """Test bbox filter construction functions.
-
-    Tests both:
-    - WFS bbox parameter string for server-side filtering (_build_bbox_param)
-    - DuckDB SQL expression for local filtering (_build_local_bbox_filter)
-    """
+    """The WFS bbox parameter string and the DuckDB expression for local filtering."""
 
     @pytest.mark.parametrize(
         "bbox,crs,version,expected_param",
@@ -829,12 +725,9 @@ class TestBboxFilters:
         assert sql.count("-122.5 37.5") == 2
 
     def test_bbox_with_crs_suffix(self):
-        """A 4326 request sends lon,lat labelled CRS84 (#397, #640).
+        """A 4326 request sends lon,lat labelled CRS84, which every server reads the same way.
 
-        GeoServer reads a URN 4326 bbox as lat,lon (#397), and MapServer reads
-        the short EPSG:4326 form as lat,lon in WFS 1.1.0 (seen live on
-        demo.mapserver.org, PDOK, wfs.nrw.de, USGS mrdata, geo.weather.gc.ca).
-        CRS84 is lon,lat on all of them.
+        GeoServer reads a URN 4326 bbox as lat,lon, and MapServer the short form in WFS 1.1.0.
         """
         bbox = (-122.5, 37.5, -122.0, 38.0)
         result = _build_bbox_param(bbox, "urn:ogc:def:crs:EPSG::4326", "1.1.0")
@@ -851,15 +744,16 @@ class TestBboxFilters:
         ],
     )
     def test_bbox_is_labelled_with_the_request_crs(self, crs, suffix):
-        """#640: the bbox names the CRS its coordinates are in, never a hardcoded 4326."""
+        """The bbox names the CRS its coordinates are in, never a hardcoded 4326."""
         bbox = (185357.315, 133208.941, 213794.05, 174347.488)
         result = _build_bbox_param(bbox, crs, "2.0.0")
         assert result == f"185357.315,133208.941,213794.05,174347.488,{suffix}"
 
     def test_a_northing_first_projected_crs_goes_in_authority_order_with_the_urn(self):
-        """The Moldova cadastre layer from #640 is projected with YX authority
-        axes. The short label is read x,y by GeoServer and y,x by MapServer, so
-        the bbox goes y,x with the URN, which both read the same way."""
+        """A projected CRS with YX authority axes sends the bbox y,x with the URN.
+
+        GeoServer reads the short label as x,y and MapServer as y,x; both read the URN the same way.
+        """
         bbox = (185357.315, 133208.941, 213794.05, 174347.488)
         result = _build_bbox_param(bbox, "urn:ogc:def:crs:EPSG::4026", "2.0.0")
         assert result == "133208.941,185357.315,174347.488,213794.05,urn:ogc:def:crs:EPSG::4026"
@@ -869,11 +763,6 @@ class TestBboxFilters:
         bbox = (-122.5, 37.5, -122.0, 38.0)
         with pytest.raises(WFSError, match="Invalid geometry column name"):
             _build_local_bbox_filter(bbox, 'geom"; DROP TABLE --')
-
-
-# =============================================================================
-# Unit Tests - Sort By Parameter (Issue #488)
-# =============================================================================
 
 
 class TestSortByParameter:
@@ -959,18 +848,10 @@ class TestSortByParameter:
         assert result is None
 
 
-# =============================================================================
-# Unit Tests - DescribeFeatureType names the layer per WFS version (Issue #1144)
-# =============================================================================
-
-
 def _lgl_like_get_schema(url, typename, version="1.0.0", timeout=30, headers=None, **kw):
     """OWSLib's get_schema against a 2.0.0 server that only reads ``typeNames``.
 
-    OWSLib appends ``typeName=<typename>`` (the WFS 1.x spelling) to whatever
-    URL it is given. owsproxy.lgl-bw.de ignores that parameter, describes every
-    feature type, and OWSLib returns the first one's schema; only a URL that
-    already carries ``typeNames`` gets the requested layer (2026-09-22).
+    OWSLib appends the 1.x ``typeName``, which owsproxy.lgl-bw.de ignores, describing every type.
     """
     from urllib.parse import parse_qs, urlparse
 
@@ -993,13 +874,9 @@ def _lgl_like_get_schema(url, typename, version="1.0.0", timeout=30, headers=Non
 
 
 class TestDescribeSchemaNamesTheLayerPerVersion:
-    """A WFS 2.0.0 DescribeFeatureType must say ``typeNames``, not ``typeName``.
+    """A WFS 2.0.0 DescribeFeatureType says ``typeNames``, not ``typeName``.
 
-    Otherwise a server that only knows the 2.0.0 parameter answers with all of
-    its feature types and every layer looks like the first: gpio then sends
-    ``sortBy=land_id`` for a layer whose columns are gemarkung_id/flurnummer and
-    the server rejects every page with HTTP 400 ``Illegal property name``
-    (LGL Baden-Württemberg ALKIS service, portolan-pipeline run 35704483737).
+    Otherwise a server may describe every type, and gpio sorts by a column the layer lacks.
     """
 
     def _wfs(self, version: str) -> MagicMock:
@@ -1033,10 +910,9 @@ class TestDescribeSchemaNamesTheLayerPerVersion:
         assert list(schema["properties"]) == ["gemarkung_id", "flurnummer"]
 
     def test_2_0_0_schema_request_overrides_stale_control_parameters(self, monkeypatch):
-        """OWSLib keeps service/request/version already in the URL; we must not.
+        """The schema request overrides service/request/version already in the URL.
 
-        A URL still carrying ``request=GetCapabilities`` or another version
-        would make the DescribeFeatureType request ask for something else.
+        OWSLib keeps them, so a stale ``request=GetCapabilities`` would ask for something else.
         """
         seen = {}
 
@@ -1072,11 +948,6 @@ class TestDescribeSchemaNamesTheLayerPerVersion:
         wfs.get_schema.assert_called_once_with("nora:v_al_flur")
 
 
-# =============================================================================
-# Unit Tests - Output Format Detection
-# =============================================================================
-
-
 class TestFormatDetection:
     """Test _detect_best_output_format() format preference logic.
 
@@ -1100,8 +971,8 @@ class TestFormatDetection:
             # GML2 as last resort
             (["text/xml; subtype=gml/2.1.2"], "text/xml; subtype=gml/2.1.2"),
             (["gml2"], "gml2"),
-            # Media-type GML variants that differ only in spacing/version from
-            # the canonical spellings (NextGIS, deegree). Issue #818.
+            # Media-type GML variants that differ from the canonical spellings only in spacing or
+            # version (NextGIS, deegree).
             (
                 ["application/gml+xml;version=3.2"],
                 "application/gml+xml;version=3.2",
@@ -1135,21 +1006,14 @@ class TestFormatDetection:
     def test_unparseable_formats_request_nothing(self):
         """Advertising only formats gpio cannot read means asking for nothing.
 
-        Inventing "GML3", or taking the first advertised format, made gpio name
-        an outputFormat the server never offered. Returning None lets
-        _build_wfs_url omit the parameter so the server answers in its own
-        default format (issue #818).
+        _build_wfs_url then omits outputFormat, and the server answers in its own default format.
         """
         assert _detect_best_output_format(["SHAPE-ZIP", "csv"]) is None
 
     def test_empty_formats_keep_the_historical_json_request(self):
         """A server that advertises nothing is still asked for GeoJSON.
 
-        There is no advertisement to honor here, so gpio keeps sending what it
-        sent before issue #818 rather than giving up the fast path for every
-        service whose capabilities it cannot parse. A server that ignores the
-        parameter and answers with GML is parsed on the response content type,
-        so a wrong guess is no longer fatal.
+        If it answers with GML, the response is parsed on its content type.
         """
         assert _detect_best_output_format([]) == "application/json"
 
@@ -1188,15 +1052,10 @@ class TestFormatDetection:
 
 
 class TestOutputFormatNegotiation:
-    """_build_wfs_url requests the format the caller negotiated (issue #818).
+    """_build_wfs_url requests the format the caller negotiated."""
 
-    Before this, the builder hardcoded ``outputFormat=application/json`` and the
-    format detected from GetCapabilities was computed and thrown away, so a
-    GML-only server was always asked for GeoJSON.
-    """
-
-    # The exact URL gpio sent before issue #818, kept literal so a refactor of
-    # the parameter order cannot silently change what servers receive.
+    # The exact GeoJSON request URL, kept literal so a refactor of the parameter order cannot
+    # silently change what servers receive.
     _LEGACY_JSON_URL = (
         "http://example.com/wfs?service=WFS&version=1.1.0&request=GetFeature"
         "&typeName=layer&outputFormat=application%2Fjson&maxFeatures=10"
@@ -1224,7 +1083,7 @@ class TestOutputFormatNegotiation:
         assert "outputFormat" not in url
 
     def test_application_json_reproduces_the_legacy_url(self):
-        """Passing the old hardcoded value rebuilds the pre-#818 URL byte for byte."""
+        """Passing ``application/json`` rebuilds the literal URL byte for byte."""
         url = _build_wfs_url(
             "http://example.com/wfs",
             "layer",
@@ -1235,16 +1094,8 @@ class TestOutputFormatNegotiation:
         assert url == self._LEGACY_JSON_URL
 
 
-# WFS 2.0 GetCapabilities that spells the parameter "OutputFormat" (capital O),
-# as NextGIS and deegree do. The WFS 2.0 spec spells it "outputFormat", but
-# OWSLib keys op.parameters by whatever the XML said. Issue #818.
-#
-# The advertised version must match the one _nextgis_wfs requests exactly.
-# owslib 0.36 raises CapabilitiesError on a mismatch where 0.35 did not, and
-# uv.lock resolves 0.36 only on Python >= 3.12 -- so declaring a realistic
-# NextGIS "2.0.2" against a "2.0.0" request passes on 3.10/3.11 and fails on
-# 3.12/3.13. The capitalization is what this fixture is for; the version string
-# is incidental, so it is pinned to the requested one.
+# WFS 2.0 capabilities that spell the parameter "OutputFormat", as NextGIS and deegree do. The
+# version must equal the one _nextgis_wfs requests: owslib 0.36 raises on a mismatch.
 MOCK_CAPABILITIES_UPPERCASE_FORMAT_XML = """<?xml version="1.0"?>
 <WFS_Capabilities xmlns="http://www.opengis.net/wfs/2.0"
     xmlns:ows="http://www.opengis.net/ows/1.1"
@@ -1287,12 +1138,7 @@ MOCK_CAPABILITIES_UPPERCASE_FORMAT_XML = """<?xml version="1.0"?>
 
 
 class TestCapabilityOutputFormatCase:
-    """get_layer_info must find outputFormat however the server capitalizes it.
-
-    This is the root cause of issue #818: the lookup was case-sensitive, so a
-    server advertising ``OutputFormat`` reported *no* formats at all, and gpio
-    then fell back to demanding GeoJSON from a GML-only service.
-    """
+    """get_layer_info finds outputFormat however the server capitalizes it."""
 
     def _nextgis_wfs(self):
         from owslib.wfs import WebFeatureService
@@ -1329,19 +1175,8 @@ class TestCapabilityOutputFormatCase:
         )
 
 
-# =============================================================================
-# Unit Tests - CRS Negotiation
-# =============================================================================
-
-
 class TestCRSNegotiation:
-    """Test _negotiate_crs() CRS selection logic.
-
-    Strategy:
-    1. If --output-crs specified and supported → use it
-    2. Try EPSG:4326 variants (most universal)
-    3. Fall back to server default
-    """
+    """_negotiate_crs() prefers a supported --output-crs, then EPSG:4326, then the default."""
 
     def _create_layer_info(self, crs_list, default_crs=None):
         """Helper to create WFSLayerInfo with CRS settings."""
@@ -1401,12 +1236,12 @@ class TestCRSNegotiation:
             ("EPSG:3857", "EPSG:3857"),
             ("urn:ogc:def:crs:EPSG::3857", "EPSG:3857"),
             ("epsg:25830", "EPSG:25830"),
-            # #1046: a versioned URN carries the EPSG database version, not the code
+            # a versioned URN carries the EPSG database version, not the code
             ("urn:x-ogc:def:crs:EPSG:6.11:31287", "EPSG:31287"),
             ("urn:ogc:def:crs:EPSG:6.9:4326", "EPSG:4326"),
-            # #1046: the GML srs URL form
+            # the GML srs URL form
             ("http://www.opengis.net/gml/srs/epsg.xml#31287", "EPSG:31287"),
-            # #1046: the legacy URN and the form OWSLib re-emits it as
+            # the legacy URN and the form OWSLib re-emits it as
             ("urn:EPSG:geographicCRS:25830", "EPSG:25830"),
             ("urn:EPSG:def:crs:::25830", "EPSG:25830"),
             ("urn:ogc:def:crs:OGC:1.3:CRS84", "EPSG:4326"),
@@ -1441,11 +1276,6 @@ class TestCRSNegotiation:
         assert result == "EPSG:4326"
 
 
-# =============================================================================
-# Unit Tests - Namespace Resolution
-# =============================================================================
-
-
 class TestNamespaceResolution:
     """Test typename namespace matching and sanitization logic."""
 
@@ -1469,11 +1299,6 @@ class TestNamespaceResolution:
         else:
             with pytest.raises(WFSError, match="Invalid geometry column name"):
                 _validate_identifier(column_name)
-
-
-# =============================================================================
-# Integration Tests (require network)
-# =============================================================================
 
 
 @pytest.mark.network
@@ -1564,11 +1389,6 @@ class TestWFSIntegration:
         assert table.num_rows <= 5
 
 
-# =============================================================================
-# CLI Ergonomics Tests
-# =============================================================================
-
-
 class TestWFSCLIErgonomics:
     """Test CLI option naming consistency with ArcGIS."""
 
@@ -1599,11 +1419,6 @@ class TestWFSCLIErgonomics:
         assert "--workers" in result.output
         # Click displays IntRange as [1<=x<=10]
         assert "[1<=x<=10]" in result.output
-
-
-# =============================================================================
-# DuckDB-Native WFS Fetch Tests
-# =============================================================================
 
 
 @pytest.mark.network
@@ -1656,11 +1471,9 @@ class TestDuckDBNativeWFS:
 @pytest.mark.network
 @pytest.mark.slow
 class TestGMLOnlyServerEndToEnd:
-    """End-to-end extraction from a real GML-only WFS (issue #818).
+    """End-to-end extraction from a real GML-only WFS.
 
-    NextGIS advertises only ``application/gml+xml;version=3.2`` and spells the
-    capabilities parameter ``OutputFormat``. Before the fix gpio saw no formats,
-    demanded GeoJSON, and rejected the GML the server returned.
+    NextGIS advertises only GML and spells the capabilities parameter ``OutputFormat``.
     """
 
     WFS_URL = "https://demo.nextgis.com/api/resource/9748/wfs"
@@ -1694,16 +1507,9 @@ def _mock_wfs_http_response(
     status_code: int = 200,
     sent_headers: dict | None = None,
 ):
-    """Patch httpx.Client.stream to return a canned response.
+    """Patch httpx.Client.stream with a canned response, for ``read()`` and ``iter_bytes()``.
 
-    Shared factory for the content-type and properties-handling tests, which
-    previously each carried a near-identical inline mock class (issue #666
-    item 7). The response supports both ``read()`` (error-page validation path)
-    and ``iter_bytes()`` (streaming JSON path).
-
-    Pass ``sent_headers`` to have the request headers gpio would have put on the
-    wire copied into it, for tests that assert on what was requested rather than
-    on what came back.
+    Pass ``sent_headers`` to have the outgoing request headers copied into it.
     """
     import httpx
 
@@ -1745,9 +1551,7 @@ _EMPTY_FEATURE_COLLECTION = b'{"type": "FeatureCollection", "features": []}'
 def _billion_laughs_gml(levels: int = 10) -> bytes:
     """A FeatureCollection whose internal DTD expands to ``10**levels`` entities.
 
-    The classic entity-expansion bomb: about a kilobyte of markup that a parser
-    with no expansion limit turns into gigabytes. It wears a FeatureCollection
-    root on purpose, so nothing but the DTD guard itself can turn it away.
+    The FeatureCollection root means only the DTD guard can turn it away.
     """
     entities = ['<!ENTITY lol0 "lol">']
     entities += [f'<!ENTITY lol{i} "{f"&lol{i - 1};" * 10}">' for i in range(1, levels + 1)]
@@ -1803,9 +1607,8 @@ class TestContentTypeValidation:
                 None,
                 id="accepts-text-javascript",
             ),
-            # A GML FeatureCollection at 200 is a valid answer, not an error
-            # page: WFS 1.x servers (and NextGIS at any version) return it under
-            # an XML content type. Issue #818.
+            # A GML FeatureCollection at 200 is a valid answer, not an error page: WFS 1.x servers,
+            # and NextGIS at any version, return it under an XML content type.
             pytest.param(
                 "text/xml; charset=utf-8",
                 MOCK_GML_RESPONSE.encode(),
@@ -1834,11 +1637,9 @@ class TestContentTypeValidation:
 
 
 class TestGMLResponseParsing:
-    """_fetch_wfs_page parses GML bodies, not just GeoJSON (issue #818).
+    """_fetch_wfs_page parses GML bodies, not just GeoJSON.
 
-    NextGIS answers every GetFeature with GML at HTTP 200 regardless of the
-    requested outputFormat, so dispatching on the *response* content type is
-    what makes those servers usable at all.
+    It dispatches on the response content type, since NextGIS sends GML whatever was requested.
     """
 
     def _fetch_gml(self, content_type="text/xml; charset=utf-8"):
@@ -1885,19 +1686,9 @@ class TestGMLResponseParsing:
 
     @pytest.mark.parametrize("closing_handle", [False, True])
     def test_leaves_no_temp_files_behind(self, tmp_path, monkeypatch, closing_handle):
-        """GDAL writes a .gfs sidecar for schema-less GML; nothing may survive.
+        """The ``gpio-wfs-*`` directory is removed with every file GDAL creates in it.
 
-        The GeoJSON path used a NamedTemporaryFile and unlinked exactly that one
-        path, which would strand the sidecar. The GML path must use a temporary
-        *directory* so every file GDAL creates is removed.
-
-        The assertion is on the ``gpio-wfs-*`` *directory*, not on file suffixes
-        directly under the temp root: the response body and its sidecar live one
-        level down, so a suffix filter over ``gettempdir()`` sees nothing either
-        way and stays green even when the directory is stranded (issue #838).
-
-        Redirecting ``tempfile.tempdir`` at a per-test directory keeps this from
-        reading other xdist workers' in-flight fetches as leaks.
+        ``tempfile.tempdir`` is redirected per test, so other xdist workers' fetches are not seen.
         """
         import tempfile
 
@@ -1951,12 +1742,9 @@ class TestGMLResponseParsing:
         ],
     )
     def test_empty_collection_returns_empty_table(self, body, content_type):
-        """A zero-feature GML FeatureCollection is a valid answer, not an error.
+        """A zero-feature GML FeatureCollection returns the same empty table as the JSON path.
 
-        GDAL cannot open one at all, but it is what a server sends for an empty
-        bbox, so the GML path must return the same empty geometry-only table
-        the JSON path returns for zero features -- pagination and tiled fetches
-        rely on that to stop cleanly.
+        GDAL cannot open one, and pagination and tiled fetches rely on it to stop cleanly.
         """
         import pyarrow as pa
 
@@ -1978,12 +1766,9 @@ class TestGMLResponseParsing:
         ],
     )
     def test_empty_collection_never_reaches_gdal(self, body):
-        """An empty collection must be answered without ever calling ST_Read.
+        """An empty collection is answered without ever calling ST_Read.
 
-        On Linux builds of DuckDB spatial, ST_Read *segfaults* on a zero-layer
-        GML dataset instead of raising IOException, so mapping the exception is
-        not enough -- the body has to be recognized as empty before GDAL sees
-        it.
+        On Linux, ST_Read segfaults on a zero-layer GML dataset instead of raising.
         """
         from geoparquet_io.core import wfs as wfs_module
 
@@ -2013,11 +1798,8 @@ class TestGMLResponseParsing:
             ),
             pytest.param(b"<html><body>Error</body></html>", False, id="html-error-page"),
             pytest.param(b"not xml at all", False, id="not-xml"),
-            # A WFS FeatureCollection never carries a DTD, so any body that
-            # declares one is refused before it reaches the parser (issue
-            # #840). The fetch path raises a WFSError for these instead of
-            # calling this sniff at all; False here keeps the sniff itself
-            # safe for any caller.
+            # A WFS FeatureCollection never carries a DTD, so a body that declares one never reaches
+            # the parser. The fetch path raises first; False keeps the sniff safe for any caller.
             pytest.param(
                 b'<!DOCTYPE wfs:FeatureCollection [<!ENTITY x "y">]>'
                 b'<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0"/>',
@@ -2052,14 +1834,9 @@ class TestGMLResponseParsing:
         assert _is_empty_gml_collection(body) is expected
 
     def test_entity_expansion_bomb_is_refused_immediately(self):
-        """A billion-laughs body is rejected on the DTD, not parsed (issue #840).
+        """A billion-laughs body is rejected on the DTD, not parsed.
 
-        Without the guard this hands ~1KB of markup to expat and asks it to
-        build 10**10 entity expansions. A libexpat with amplification protection
-        (>= 2.4) raises quickly, so the guard is what makes the outcome the same
-        on a build that has the protection compiled out: refused in constant
-        time instead of hanging or exhausting memory. The 1MB body cap does not
-        help here -- expansion is what is unbounded, not size.
+        Not every libexpat limits amplification, and a body size cap does not bound expansion.
         """
         from geoparquet_io.core.wfs import _is_empty_gml_collection
 
@@ -2068,16 +1845,9 @@ class TestGMLResponseParsing:
         assert time.perf_counter() - start < 1.0, "the DTD was handed to the parser"
 
     def test_utf16_bomb_never_reaches_the_parser(self):
-        """A UTF-16 body must be refused before the ASCII DTD scan can miss it.
+        """A UTF-16 body is refused before the ASCII DTD scan can miss it.
 
-        expat auto-detects UTF-16, so an entity bomb encoded that way carries no
-        ASCII ``<!doctype``/``<!entity`` bytes for the marker scan to find: it
-        sailed past the guard, was parsed, had its entities expanded, and --
-        with only text content inside the root -- was even reported as an empty
-        collection. The small expansion here stays under libexpat's
-        amplification threshold on purpose: on an unfixed build it parses
-        cleanly and returns True, so this asserts the refusal, not a parser
-        error.
+        The expansion stays under libexpat's threshold, so the refusal is not a parser error.
         """
         from geoparquet_io.core.wfs import _is_empty_gml_collection
 
@@ -2134,16 +1904,9 @@ class TestGMLResponseParsing:
         ],
     )
     def test_refused_xml_raises_wfs_error_without_reaching_gdal(self, body):
-        """A DTD or UTF-16 body gets the clean error-page WFSError, never GDAL.
+        """A DTD or UTF-16 body gets the error-page WFSError, and ST_Read is never invoked.
 
-        Two crash routes are closed at once. Falling through to GDAL is not a
-        safe default: a DOCTYPE'd *empty* FeatureCollection is a zero-layer GML
-        dataset, exactly the shape Linux ST_Read segfaults on instead of
-        raising. And a UTF-16 body used to slip past the ASCII DTD scan into
-        the sniffer's XML parse, entities and all. No legitimate WFS GetFeature
-        response has either shape (GML uses XML Schema, servers send UTF-8), so
-        both are refused with the standard error-page WFSError and its body
-        preview -- the tripwire proves ST_Read is never invoked.
+        A DOCTYPE'd empty FeatureCollection is the zero-layer shape Linux ST_Read segfaults on.
         """
         from geoparquet_io.core import wfs as wfs_module
 
@@ -2158,13 +1921,9 @@ class TestGMLResponseParsing:
             wfs_module._fetch_wfs_page("http://mock.wfs/wfs?service=WFS")
 
     def test_idless_features_get_null_fid(self):
-        """Features without gml:id must get a NULL _wfs_fid, not GDAL's ''.
+        """Features without gml:id get a NULL _wfs_fid, not the '' GDAL synthesizes.
 
-        GDAL synthesizes gml_id = '' (empty string) when a feature has no
-        gml:id/fid. Passed through as-is, every id-less feature shares the
-        dedup key '' and tile deduplication keeps exactly one of them. NULL
-        routes them to the geometry-bytes fallback instead, like the GeoJSON
-        path's missing feature.id.
+        Tile deduplication would keep one row per ''; NULL uses the geometry-bytes fallback.
         """
         from geoparquet_io.core.wfs import _fetch_wfs_page
 
@@ -2187,12 +1946,9 @@ class TestGMLResponseParsing:
         assert sorted(result.column("name").to_pylist()) == ["London", "New York", "San Francisco"]
 
     def test_xml_without_features_reads_as_an_error_page(self):
-        """An ows:ExceptionReport is XML but has no geometry, so it is an error.
+        """An ows:ExceptionReport has no geometry, so it gives the error-page message.
 
-        The content type alone cannot tell a FeatureCollection from an exception
-        report -- servers send both as text/xml -- so the GML parser decides,
-        and must produce the same message (with a body preview) the JSON path
-        gives for an error page.
+        Servers send both it and a FeatureCollection as text/xml, so the GML parser decides.
         """
         from geoparquet_io.core.wfs import WFSError, _fetch_wfs_page
 
@@ -2207,7 +1963,7 @@ class TestGMLResponseParsing:
 
 
 class TestResponseDispatchHelpers:
-    """The small decisions that route a WFS response to a parser (issue #818)."""
+    """The small decisions that route a WFS response to a parser."""
 
     @pytest.mark.parametrize(
         ("content_type", "expected"),
@@ -2218,9 +1974,8 @@ class TestResponseDispatchHelpers:
             ("text/plain", "error"),
             ("text/xml; subtype=gml/3.1.1", "gml"),
             ("application/gml+xml; version=3.2", "gml"),
-            # No content type at all, and a type gpio has no opinion about:
-            # both stay on the JSON path, which is what servers that send
-            # application/octet-stream for GeoJSON have always relied on.
+            # No content type, and a type gpio has no opinion about, stay on the JSON path: some
+            # servers send GeoJSON as application/octet-stream.
             ("", "json"),
             ("application/octet-stream", "json"),
         ],
@@ -2237,9 +1992,8 @@ class TestResponseDispatchHelpers:
             # the request, so Accept must not name a format either.
             (None, "*/*"),
             ("application/gml+xml; version=3.2", "application/gml+xml; version=3.2"),
-            # "GML2" and "gml32" are WFS format tokens, not media types. Echoing
-            # one into Accept would earn a 406 from a strict server, so ask for
-            # anything instead.
+            # "GML2" and "gml32" are WFS format tokens, not media types; a strict server would
+            # answer 406 to one in Accept.
             ("GML2", "*/*"),
             ("gml32", "*/*"),
         ],
@@ -2311,9 +2065,8 @@ class TestFormatPrefixMatching:
     @pytest.mark.parametrize(
         "advertised",
         [
-            # RFC 7464 JSON text sequences: a stream of records, not one
-            # FeatureCollection, so reading it as GeoJSON would fail or -- worse
-            # -- silently return one record.
+            # RFC 7464 JSON text sequences: a stream of records, not one FeatureCollection, so
+            # reading it as GeoJSON could silently return one record.
             "application/json-seq",
             "application/geo+json-seq",
             "gml3-alternate",
@@ -2326,13 +2079,12 @@ class TestFormatPrefixMatching:
         assert _detect_best_output_format([advertised]) is None
 
 
-# h11 refuses to put any of these on the wire, so a format carrying one turns
-# into three retries and an opaque "Illegal header value" (issue #838).
+# h11 refuses to send any of these, so a format carrying one becomes three retries and an opaque
+# "Illegal header value".
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
-# A capabilities document is server-controlled text. This value matches
-# ``application/json`` once normalized -- whitespace is dropped for the
-# comparison -- so without sanitizing it would be echoed back verbatim.
+# Capabilities are server-controlled text. This value matches ``application/json`` once whitespace
+# is dropped, so unsanitized it would be echoed back verbatim.
 _HOSTILE_FORMAT = "application/json;\r\nX-Evil: 1"
 
 
@@ -2369,11 +2121,9 @@ class TestHostileAdvertisedFormat:
         assert not _CONTROL_CHARS.search(sent["Accept"])
 
     def test_sanitizing_covers_the_output_format_parameter_too(self):
-        """The negotiated value is also the ``outputFormat=`` query parameter.
+        """The negotiated value is sanitized for the ``outputFormat=`` query parameter as well.
 
-        Sanitizing at ``_detect_best_output_format`` -- rather than inside
-        ``_accept_header_for`` -- is what keeps the control bytes out of the URL
-        as well as out of the header.
+        ``_detect_best_output_format`` sanitizes it, which covers the Accept header too.
         """
         from geoparquet_io.core.wfs import _build_wfs_url, _detect_best_output_format
 
@@ -2394,8 +2144,7 @@ _OMIT_PROPERTIES = object()
 def _wfs_point_features(props_list, fids=None):
     """Build GeoJSON point features with the given per-feature properties.
 
-    ``_OMIT_PROPERTIES`` omits the 'properties' member entirely (malformed per
-    RFC 7946); any other value (including ``None`` and ``{}``) is used as-is.
+    ``_OMIT_PROPERTIES`` omits the 'properties' member; any other value is used as-is.
     """
     features = []
     for i, props in enumerate(props_list):
@@ -2412,14 +2161,9 @@ def _wfs_point_features(props_list, fids=None):
 
 
 class TestEmptyProperties:
-    """Test handling of empty/null properties in GeoJSON features.
+    """Features with empty or null properties give geometry-only tables.
 
-    When WFS features have empty properties ({}) or null properties,
-    DuckDB infers MAP(VARCHAR, JSON) or JSON types instead of STRUCT.
-    The unnest() function doesn't support these types, so we fall back
-    to returning geometry-only tables.
-
-    See: https://github.com/geoparquet/geoparquet-io/issues/441
+    DuckDB infers MAP or JSON for them instead of STRUCT, and unnest() supports neither.
     """
 
     @pytest.mark.parametrize(
@@ -2493,14 +2237,9 @@ class TestEmptyProperties:
 
 @pytest.mark.usefixtures("offline_wfs_probes")
 class TestAutoPageSingleWorker:
-    """Test that single-worker mode auto-paginates for large datasets.
+    """Single-worker mode auto-paginates for large datasets.
 
-    These call ``fetch_all_features_duckdb`` directly, which probes the server's
-    startIndex support before paging. That probe drives httpx itself, so mocking
-    the page fetcher does not cover it -- the three tests here reached
-    ``mock.wfs:443`` on every run. Stubbing the probe to ``None`` reproduces what
-    the failed request already returned (``_probe_startindex_limit`` swallows
-    ``httpx.HTTPError``), so no assertion changes meaning.
+    The startIndex probe drives httpx itself, so it is stubbed as well as the page fetcher.
     """
 
     def test_single_worker_paginates_when_count_exceeds_page_size(self):
@@ -2714,18 +2453,10 @@ class TestAutoPageSingleWorker:
         assert result.num_rows > 0
 
 
-# =============================================================================
-# Axis Order Tests (Issue #397)
-# =============================================================================
-
-
 class TestAxisOrder:
-    """Test axis order detection and bbox parameter building.
+    """The bbox order and label come from the request CRS axes (pyproj).
 
-    The bbox order and label come from the request CRS axes (pyproj). WGS84
-    lon/lat goes x,y as CRS84, another north-first CRS goes in authority order
-    with the EPSG URN, an east-first CRS goes x,y with its short label, and
-    WFS 1.0.0 always goes x,y with no label.
+    WGS84 goes x,y as CRS84, other north-first CRSs y,x with the URN, and WFS 1.0.0 x,y unlabelled.
     """
 
     def test_is_geographic_crs_detects_geographic_systems(self):
@@ -2740,10 +2471,9 @@ class TestAxisOrder:
         assert _is_geographic_crs("EPSG:3035") is False  # LAEA (projected)
 
     def test_is_geographic_crs_handles_codes_outside_allowlist(self):
-        """Geographic CRSs beyond the small allowlist must not be called projected.
+        """Geographic CRSs outside the small allowlist are not called projected.
 
-        pyproj-backed detection identifies any geographic CRS; a hardcoded list
-        would misclassify these and trigger a false coordinate mismatch.
+        That would trigger a false coordinate mismatch.
         """
         from geoparquet_io.core.crs_utils import is_geographic as _is_geographic_crs
 
@@ -2766,7 +2496,7 @@ class TestAxisOrder:
                 "auto",
                 "-122.5,37.5,-122.0,38.0,urn:ogc:def:crs:OGC:1.3:CRS84",
             ),
-            # A URN 4326 request CRS is labelled CRS84 too (#397)
+            # A URN 4326 request CRS is labelled CRS84 too
             (
                 (-122.5, 37.5, -122.0, 38.0),
                 "urn:ogc:def:crs:EPSG::4326",
@@ -2782,7 +2512,7 @@ class TestAxisOrder:
                 "auto",
                 "4.82,50.44,4.92,50.48,urn:ogc:def:crs:OGC:1.3:CRS84",
             ),
-            # A projected request CRS labels the bbox with that CRS (#640)
+            # A projected request CRS labels the bbox with that CRS
             (
                 (-13636000.0, 4500000.0, -13580000.0, 4580000.0),
                 "EPSG:3857",
@@ -2790,9 +2520,8 @@ class TestAxisOrder:
                 "auto",
                 "-13636000.0,4500000.0,-13580000.0,4580000.0,EPSG:3857",
             ),
-            # --axis-order latlon sends a geographic bbox lat,lon with the
-            # lat,lon URN. ArcGIS WFS reads every 4326 bbox lat,lon, whatever
-            # the label says.
+            # --axis-order latlon sends a geographic bbox lat,lon with the lat,lon URN. ArcGIS WFS
+            # reads every 4326 bbox lat,lon, whatever the label says.
             (
                 (-122.5, 37.5, -122.0, 38.0),
                 "EPSG:4326",
@@ -2810,10 +2539,8 @@ class TestAxisOrder:
                 "-122.5,37.5,-122.0,38.0",
             ),
             ((0.0, 40.0, 20.0, 60.0), "EPSG:4258", "1.0.0", "auto", "0.0,40.0,20.0,60.0"),
-            # A geographic CRS whose authority order is lat,lon and that is not
-            # WGS84 has no lon,lat twin. The short EPSG:4258 label is read
-            # lat,lon by MapServer and lon,lat by GeoServer and deegree, so the
-            # bbox goes out lat,lon with the URN every server reads that way.
+            # MapServer reads the short EPSG:4258 label lat,lon; GeoServer and deegree read it
+            # lon,lat. The bbox goes lat,lon with the URN, which every server reads that way.
             (
                 (0.0, 40.0, 20.0, 60.0),
                 "EPSG:4258",
@@ -2892,11 +2619,6 @@ class TestAxisOrder:
         assert result == expected
 
 
-# =============================================================================
-# Version Negotiation Tests (Issue #312)
-# =============================================================================
-
-
 class TestVersionNegotiation:
     """Test WFS version negotiation and WFS 2.0 support."""
 
@@ -2969,7 +2691,7 @@ class TestVersionNegotiation:
         assert "typeNames=" not in url
 
     def test_build_wfs_url_includes_srsname_without_bbox(self):
-        """srsName should be included even without bbox filter (Issue #405)."""
+        """srsName is included even without a bbox filter."""
         from geoparquet_io.core.wfs import _build_wfs_url
 
         url = _build_wfs_url(
@@ -3032,11 +2754,6 @@ class TestVersionNegotiation:
             # No crs provided
         )
         assert "srsName=" not in url
-
-
-# =============================================================================
-# Query Param Merging Tests (Issue #828)
-# =============================================================================
 
 
 class TestBuildWfsUrlQueryParamMerging:
@@ -3104,9 +2821,7 @@ class TestBuildWfsUrlQueryParamMerging:
         assert params["typeName"] == ["test:layer"]
 
     def test_build_wfs_url_strips_wfs_specific_params_before_merging(self):
-        """A service_url that already carries GetCapabilities-style WFS
-        params (service/request/version) must not end up with duplicate or
-        conflicting keys after merging."""
+        """WFS params already in service_url leave no duplicate keys after merging."""
         from urllib.parse import parse_qs, urlparse
 
         from geoparquet_io.core.wfs import _build_wfs_url
@@ -3125,10 +2840,10 @@ class TestBuildWfsUrlQueryParamMerging:
         assert params["apikey"] == ["mykey"]
 
     def test_build_wfs_url_strips_mixed_case_wfs_params(self):
-        """WFS KVP keys are case-insensitive per the OGC spec, so the strip
-        must be too: ``typeName`` (canonical WFS 1.1 casing users copy from a
-        browser URL) surviving next to the ``typeNames`` we set would leave the
-        server to pick a layer from conflicting duplicate keys."""
+        """WFS params are stripped whatever their case, because KVP keys are case-insensitive.
+
+        A surviving ``typeName`` beside our ``typeNames`` would let the server pick either layer.
+        """
         from urllib.parse import parse_qs, urlparse
 
         from geoparquet_io.core.wfs import _build_wfs_url
@@ -3154,10 +2869,10 @@ class TestBuildWfsUrlQueryParamMerging:
         assert lowered.count("request") == 1
 
     def test_build_wfs_url_strips_stale_control_params_case_insensitively(self):
-        """A GetFeature URL copied from a browser carries request-control keys
-        (outputFormat, count, startIndex, resultType, srsName) that must not
-        leak into the request gpio builds — a stale ``resultType=hits`` would
-        turn every data request into a count response."""
+        """Request-control keys copied from a browser URL do not leak into the request gpio builds.
+
+        A stale ``resultType=hits`` would turn every data request into a count response.
+        """
         from urllib.parse import parse_qs, urlparse
 
         from geoparquet_io.core.wfs import _build_wfs_url
@@ -3176,11 +2891,6 @@ class TestBuildWfsUrlQueryParamMerging:
         for stale in ("resulttype", "outputformat", "startindex", "maxfeatures", "srsname"):
             assert stale not in lowered
         assert "count" not in lowered  # no max_features requested → no count param
-
-
-# =============================================================================
-# CRS Validation Tests (Issue #398)
-# =============================================================================
 
 
 class TestCRSValidation:
@@ -3251,12 +2961,9 @@ class TestCRSValidation:
         assert detected == "EPSG:3035"
 
     def test_validate_crs_coordinates_does_not_override_projected_crs(self):
-        """Should NOT override a server-honored projected CRS on a bbox guess (issue #499).
+        """A server-honored projected CRS is not overridden on a bbox guess.
 
-        EPSG:22174 (POSGAR 98 / Argentina 4) and EPSG:3857 both use large metric
-        coordinates that the bbox heuristic cannot distinguish. When the server
-        honored the requested projected CRS, we must trust it rather than relabel
-        it as the heuristic's guess, which silently corrupts downstream reprojection.
+        EPSG:22174 and EPSG:3857 both use large metric coordinates the heuristic cannot separate.
         """
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
         from geoparquet_io.core.wfs import _validate_crs_coordinates
@@ -3349,7 +3056,7 @@ class TestCRSValidation:
         assert detected is None
 
     def test_reproject_on_crs_mismatch(self):
-        """Should reproject data when CRS mismatch detected (issue #407)."""
+        """Data is reprojected when a CRS mismatch is detected."""
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
         from geoparquet_io.core.reproject import reproject_table
         from geoparquet_io.core.wfs import _validate_crs_coordinates
@@ -3499,11 +3206,9 @@ class TestCRSValidation:
 
 
 class TestServerDeclaredCRS:
-    """The server's GeoJSON ``crs`` member is authoritative (issue #499).
+    """The server's GeoJSON ``crs`` member is authoritative.
 
-    When a WFS server echoes the CRS it actually used in the FeatureCollection
-    ``crs`` member, we must read and trust it rather than guessing from the
-    bounding box — the bbox heuristic cannot tell two projected CRSs apart.
+    The bbox heuristic cannot tell two projected CRSs apart.
     """
 
     def _make_mock_stream(self, geojson_bytes: bytes):
@@ -3591,8 +3296,7 @@ class TestServerDeclaredCRS:
     def test_fetch_wfs_page_unrecognized_crs_shape(self):
         """A ``crs`` member without a name (e.g. a link CRS) yields no metadata.
 
-        ``json_extract_string`` returns NULL rather than raising on an
-        unexpected shape, so extraction falls back to the bbox heuristic.
+        ``json_extract_string`` returns NULL for it, so extraction falls back to the bbox heuristic.
         """
         import json
 
@@ -3672,7 +3376,7 @@ class TestResolveCRSForOutput:
             con.close()
 
     def test_trusts_matching_server_crs_without_guessing(self):
-        """Issue #499: server honored EPSG:22174 → keep it, never guess EPSG:3857."""
+        """A server that honored EPSG:22174 keeps it; gpio never guesses EPSG:3857."""
         from unittest.mock import patch
 
         from geoparquet_io.core.wfs import _resolve_crs_for_output, _with_server_crs
@@ -3746,7 +3450,7 @@ class TestResolveCRSForOutput:
 
     @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_trusts_server_crs_end_to_end(self):
-        """End-to-end #499 regression: declared EPSG:22174 stays EPSG:22174."""
+        """End to end, a declared EPSG:22174 stays EPSG:22174."""
         import json
         from unittest.mock import MagicMock, patch
 
@@ -3785,12 +3489,9 @@ class TestResolveCRSForOutput:
 
     @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_preserves_server_crs_through_local_bbox_filter(self):
-        """Issue #499: local bbox filtering must not drop the server CRS.
+        """Local bbox filtering keeps the server CRS, so the heuristic validator is never consulted.
 
-        The local-filter path round-trips the table through DuckDB, which
-        strips Arrow schema metadata. If the server-declared CRS is lost there,
-        resolution silently falls back to the bbox heuristic — the exact bug
-        #499 fixes — so we assert the heuristic validator is never consulted.
+        The local filter round-trips through DuckDB, which strips Arrow schema metadata.
         """
         import json
         from unittest.mock import MagicMock, patch
@@ -3831,12 +3532,9 @@ class TestResolveCRSForOutput:
 
     @pytest.mark.usefixtures("offline_wfs_probes")
     def test_local_bbox_filter_reprojects_bbox_to_server_crs(self):
-        """Issue #499: a bbox in the requested CRS must be aligned to the CRS the
-        server actually returned, or local filtering drops valid rows.
+        """A bbox in the requested CRS is reprojected to the CRS the server returned.
 
-        Requested EPSG:4326 (bbox in degrees), but the server returns EPSG:22174
-        geometry. The degree bbox would not intersect the metric point unless it
-        is reprojected into EPSG:22174 first.
+        Unprojected, the degree bbox would not intersect the metric point and valid rows would drop.
         """
         from unittest.mock import MagicMock, patch
 
@@ -3912,7 +3610,7 @@ class TestResolveCRSForOutput:
         ["urn:EPSG:geographicCRS:25830", "urn:EPSG:def:crs:::25830"],
     )
     def test_wfs_to_table_resolves_legacy_urns(self, server_crs):
-        """#1046: both legacy URN forms are EPSG:25830, not a CRS84 default."""
+        """Both legacy URN forms are EPSG:25830, not a CRS84 default."""
         import json
 
         result = self._wfs_to_table_with_server_crs(server_crs, 440000.0, 4470000.0)
@@ -3938,7 +3636,7 @@ class TestResolveCRSForOutput:
         ],
     )
     def test_wfs_to_table_refuses_a_crs_it_cannot_resolve(self, server_crs):
-        """#1046: an unresolvable server CRS is refused, never written as CRS84."""
+        """An unresolvable server CRS is refused, never written as CRS84."""
         with pytest.raises(WFSError, match="could not resolve") as excinfo:
             self._wfs_to_table_with_server_crs(server_crs, 4527586.01, 6386852.32)
         assert len(str(excinfo.value)) < 600
@@ -3971,7 +3669,7 @@ class TestOutputCrsProjjson:
 
 
 class TestBboxCrsContract:
-    """#640: --bbox is read in the request CRS, and tiling follows suit."""
+    """--bbox is read in the request CRS, and tiling follows suit."""
 
     LAYER_WGS84 = (-3.8, 40.3, -3.6, 40.5)
 
@@ -4090,7 +3788,7 @@ class TestBboxCrsContract:
     CHISINAU = (28.8, 47.0, 28.85, 47.03)
 
     def test_the_lon_lat_warning_names_the_crs_and_gives_a_hint(self, caplog):
-        """Option A on #1278: --bbox stays in the layer CRS, gpio prints a hint."""
+        """--bbox stays in the layer CRS, and gpio prints a hint for lon/lat values."""
         from pyproj import Transformer
 
         from geoparquet_io.core.wfs import _warn_if_bbox_looks_lon_lat
@@ -4178,7 +3876,7 @@ class TestBboxCrsContract:
         return caplog.text
 
     def test_an_empty_lon_lat_bbox_result_prints_the_hint_once(self, monkeypatch, caplog):
-        """Round 4 on #1278: the early warning already gave the hint."""
+        """An empty result does not repeat the hint the early warning gave."""
         text = self._run_empty_moldova(monkeypatch, caplog, self.CHISINAU)
 
         assert "No features found in bbox" in text
@@ -4223,13 +3921,13 @@ class TestBboxCrsContract:
         ],
     )
     def test_the_crs_line_names_the_first_axis_gpio_holds(self, crs, order):
-        """Round 4 on #1278: Krovak 5513 is held westing first, not easting first."""
+        """The CRS line names the axis gpio holds first: Krovak 5513 is held westing first."""
         from geoparquet_io.core.wfs import _bbox_crs_line
 
         assert f"x,y ({order})" in _bbox_crs_line(crs)
 
     def test_small_metres_inside_the_layer_extent_are_quiet(self, caplog):
-        """Round 4 on #1278: 3857 metres near 0,0 are not lon/lat degrees."""
+        """3857 metres near 0,0 are not taken for lon/lat degrees."""
         from geoparquet_io.core.wfs import _warn_if_bbox_looks_lon_lat
 
         with caplog.at_level(logging.WARNING):
@@ -4268,7 +3966,7 @@ class TestBboxCrsContract:
 
 
 class TestBboxAxisRuleByCrs:
-    """Second review of #1278: the bbox order comes from the first axis name."""
+    """The bbox order comes from the first axis name."""
 
     BOX = (1.0, 2.0, 3.0, 4.0)
 
@@ -4436,7 +4134,7 @@ class TestBboxAxisRuleByCrs:
         ],
     )
     def test_the_tiling_bbox_goes_out_in_the_authority_order(self, crs):
-        """Fourth review of #1278: a tile bbox is swapped exactly once, at send time."""
+        """A tile bbox is swapped exactly once, at send time."""
         from pyproj import CRS, Transformer
 
         from geoparquet_io.core.wfs import _build_bbox_param, _get_tiling_bbox
@@ -4460,10 +4158,9 @@ class TestBboxAxisRuleByCrs:
         assert sent[1] <= a1 <= sent[3]
 
     def test_a_user_bbox_across_the_antimeridian_is_refused_before_tiling(self):
-        """Fourth review of #1278, now one rule: a WFS BBOX has no wrapped form.
+        """wfs_to_table refuses an antimeridian-crossing bbox by name before any request.
 
-        wfs_to_table refuses it by name (bbox_parse.refuse_wrap) before any
-        request, so the tiler never sees one.
+        A WFS BBOX has no wrapped form, so the tiler never sees one.
         """
         from geoparquet_io.core.bbox_parse import AntimeridianBBoxError
         from geoparquet_io.core.wfs import wfs_to_table
@@ -4474,11 +4171,6 @@ class TestBboxAxisRuleByCrs:
         ):
             wfs_to_table("https://gpio.invalid/wfs", "t:l", bbox=(170.0, 50.0, -130.0, 72.0))
         dns.assert_not_called()
-
-
-# =============================================================================
-# Integration Tests for WFS 2.0 (Issue #312)
-# =============================================================================
 
 
 @pytest.mark.integration
@@ -4517,17 +4209,10 @@ class TestWFS20Integration:
         assert "geometry" in table.column_names
 
 
-# =============================================================================
-# Type Inference Tests (Issue #400)
-# =============================================================================
-
-
 class TestInferColumnTypes:
-    """Tests for string column type inference.
+    """_infer_column_types detects and casts numeric, boolean and other typed string columns.
 
-    WFS servers often return all values as quoted strings in JSON, causing
-    DuckDB to infer them as VARCHAR. These tests verify that _infer_column_types
-    correctly detects and casts numeric, boolean, and other typed columns.
+    WFS servers often return every value as a quoted string, which DuckDB reads as VARCHAR.
     """
 
     def test_infer_types_integer(self):
@@ -4706,10 +4391,6 @@ class TestInferColumnTypes:
         assert result.schema.field("name").type in (pa.string(), pa.large_string())
         assert result.schema.field("active").type == pa.bool_()
 
-    # =========================================================================
-    # Edge Case Tests (adversarial review findings)
-    # =========================================================================
-
     def test_infer_types_scientific_notation(self):
         """Scientific notation should cast to float, not int."""
         import pyarrow as pa
@@ -4791,11 +4472,6 @@ class TestInferColumnTypes:
             assert result.schema.field("x").type == pa.int64()
 
 
-# =============================================================================
-# Type Inference Integration Test (Issue #400)
-# =============================================================================
-
-
 @pytest.mark.network
 @pytest.mark.slow
 class TestTypeInferenceIntegration:
@@ -4840,20 +4516,11 @@ class TestTypeInferenceIntegration:
             pytest.skip("No numeric columns found in WFS response")
 
 
-# =============================================================================
-# srsName Without Bbox Tests (Issue #405)
-# =============================================================================
-
-
 @pytest.mark.integration
 @pytest.mark.network
 @pytest.mark.slow
 class TestSrsNameWithoutBbox:
-    """Integration tests for srsName parameter without bbox filter.
-
-    Issue #405: srsName was only sent when bbox was provided, causing servers
-    to return data in their native CRS instead of the requested CRS.
-    """
+    """srsName is sent without a bbox filter, so the server returns the requested CRS."""
 
     # Wallonia INSPIRE server - returns EPSG:3035 natively, supports WGS84
     WALLONIA_WFS = "https://geoservices.wallonie.be/geoserver/inspire_bu/ows"
@@ -4865,11 +4532,9 @@ class TestSrsNameWithoutBbox:
         raises=(Exception,),  # Only xfail on connection/service errors
     )
     def test_wfs_without_bbox_returns_wgs84_coordinates(self):
-        """Without bbox, server should still return WGS84 when requested.
+        """Without a bbox, the server still returns WGS84 when requested.
 
-        The Wallonia server's native CRS is EPSG:3035 (ETRS89-LAEA).
-        If srsName is properly sent, we should get WGS84 coords (~4.3, ~50.7).
-        If srsName is missing, we'd get EPSG:3035 coords (~3923264, ~3080361).
+        Its native CRS is EPSG:3035, so a missing srsName gives metres instead of ~4.3, ~50.7.
         """
         import shapely
 
@@ -4880,7 +4545,7 @@ class TestSrsNameWithoutBbox:
             self.WALLONIA_LAYER,
             version="1.1.0",
             limit=5,
-            # No bbox - this is the key condition for #405
+            # No bbox: the condition under test
         )
 
         assert table.num_rows > 0
@@ -4906,13 +4571,9 @@ class TestSrsNameWithoutBbox:
 @pytest.mark.network
 @pytest.mark.slow
 class TestProjectedCRSPreservedIntegration:
-    """Live regression for #499: a server-honored projected CRS must be kept.
+    """A live server-honored projected CRS (IDECOR, EPSG:22174) is kept.
 
-    IDECOR (Córdoba, Argentina) serves all layers in EPSG:22174 (an Argentine
-    Gauss-Krüger zone). The old bbox heuristic saw the large metric coordinates
-    (~4.5M, ~6.4M) and relabeled the output EPSG:3857, silently corrupting any
-    downstream reprojection. The geometry was correct, so this can only be
-    caught by asserting on the stored CRS metadata, not coordinate ranges.
+    The coordinates are right either way, so only the stored CRS metadata can show a mislabel.
     """
 
     IDECOR_WFS = "https://idecor-ws.mapascordoba.gob.ar/geoserver/idecor/wfs"
@@ -4945,11 +4606,6 @@ class TestProjectedCRSPreservedIntegration:
         assert int(crs["id"]["code"]) == 22174, (
             f"Output mislabeled as {crs['id']}; expected EPSG:22174 (issue #499)"
         )
-
-
-# =============================================================================
-# Spatial Tiling Tests (startIndex limit workaround)
-# =============================================================================
 
 
 class TestGenerateTileGrid:
@@ -5092,11 +4748,9 @@ class TestRefineTilesAdaptive:
 
 
 class TestGetFeatureCountPreservesQueryParams:
-    """The resultType=hits probe must keep the service URL's own query params.
+    """The resultType=hits probe keeps the service URL's own query params.
 
-    On the issue #828 scenario a server that 403s without its apikey made the
-    probe fail, the failure was swallowed into count=None, and pagination /
-    auto-tiling silently disengaged — the #678 truncation failure mode.
+    Without its apikey a server may answer 403, which disables pagination and auto-tiling.
     """
 
     def test_hits_probe_url_carries_apikey_and_resulttype(self, monkeypatch):
@@ -5120,7 +4774,7 @@ class TestGetFeatureCountPreservesQueryParams:
 
 
 class TestGetFeatureCountErrorVisibility:
-    """A failed count probe must be visible, not silently degrade auto-tiling (#678)."""
+    """A failed count probe is visible, not a silent loss of auto-tiling."""
 
     def test_wfs_error_returns_none_and_warns(self, caplog):
         """A WFSError from the probe returns None but logs a warning naming the cause."""
@@ -5214,8 +4868,8 @@ class TestGetFeatureCountErrorVisibility:
         def fake_request(method, url, params=None, **kwargs):
             from urllib.parse import parse_qs, urlparse
 
-            # Root tile is over the limit; every quadrant is under it. The
-            # probe pre-merges its params into the URL (issue #828).
+            # Root tile is over the limit; every quadrant is under it. The probe pre-merges its
+            # params into the URL.
             query = parse_qs(urlparse(url).query)
             seen.append(query.get("bbox", [""])[0])
             n = 500 if len(seen) == 1 else 10
@@ -5264,9 +4918,10 @@ def _mock_layer_info():
 
 
 class TestSpeculativeCountProbeIsQuiet:
-    """wfs_to_table probes at 2.0.0 first and falls back to the negotiated
-    version by construction. A 1.1.0-only server rejecting the 2.0.0 probe is a
-    healthy extraction, not a degradation — it must not warn (#678 review)."""
+    """A 1.1.0-only server rejecting the 2.0.0 count probe causes no warning.
+
+    wfs_to_table probes at 2.0.0 first and falls back to the negotiated version.
+    """
 
     def _run_wfs_to_table(self, fake_request, caplog):
         import pyarrow as pa
@@ -5304,7 +4959,7 @@ class TestSpeculativeCountProbeIsQuiet:
         def fake_request(method, url, params=None, **kwargs):
             from urllib.parse import parse_qs, urlparse
 
-            # The probe pre-merges its params into the URL (issue #828).
+            # The probe pre-merges its params into the URL.
             query = parse_qs(urlparse(url).query)
             if query.get("version") == ["2.0.0"]:
                 raise WFSError("HTTP error 400: version 2.0.0 not supported")
@@ -5551,12 +5206,9 @@ class TestFetchWithSpatialTiles:
 
 
 class TestServerCapDetection:
-    """Cap detection must tolerate slight count drift (issue #503).
+    """Cap detection tolerates slight count drift, so reactive auto-tiling fires.
 
-    Parallel workers retry pages on transient errors, which can nudge the total
-    a few features past an exact server cap (e.g. 1,000,002 instead of
-    1,000,000). The detector must still recognise these as caps so reactive
-    auto-tiling fires.
+    Parallel workers retry pages, which can put the total a few features past an exact server cap.
     """
 
     def test_exact_common_caps_detected(self):
@@ -5566,7 +5218,7 @@ class TestServerCapDetection:
             assert _looks_like_server_cap(cap) is True
 
     def test_slight_drift_above_cap_detected(self):
-        """The core #503 bug: parallel-worker drift past a round cap."""
+        """A count slightly past a round cap is detected as the cap."""
         from geoparquet_io.core.wfs import _looks_like_server_cap
 
         assert _looks_like_server_cap(1000002) is True
@@ -5599,8 +5251,7 @@ class TestServerCapDetection:
         assert _looks_like_server_cap(-5) is False
 
     def test_reactive_tiling_triggers_on_drifted_cap(self):
-        """End-to-end: a capped response of 10,005 (drifted from 10,000) with a
-        higher 2.0.0 count must trigger reactive spatial tiling (issue #503)."""
+        """A capped 10,005 response with a higher 2.0.0 count triggers reactive tiling."""
         import pyarrow as pa
 
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
@@ -5651,11 +5302,9 @@ class TestServerCapDetection:
 
 
 class TestCountThreadedToFetch:
-    """The trusted 2.0.0 count must be threaded into the fetch (issue #503).
+    """The trusted 2.0.0 count is threaded into the fetch.
 
-    Previously ``fetch_all_features_duckdb`` re-queried the count at the
-    requested version (e.g. 1.1.0), which on some GeoServer instances returns a
-    DIFFERENT (capped) number than 2.0.0 — so pagination stopped early.
+    Some GeoServer instances report a different, capped count at 1.1.0, which ends paging early.
     """
 
     def test_fetch_uses_provided_total_count(self, monkeypatch):
@@ -5883,13 +5532,9 @@ class TestMultiLayerExtraction:
 
 
 class TestStartIndexProbeErrorVisibility:
-    """The sibling probe swallowed failures the same way `_get_feature_count` did.
+    """A failed `_probe_startindex_limit` is visible, not a silent `None`.
 
-    `_probe_startindex_limit` detects servers that reject a `startIndex` above
-    some cap. Returning a silent `None` on a failed probe means "no cap known",
-    which re-enables unbounded pagination against a server that will reject or
-    truncate the later pages — the same silently-wrong-output failure mode as a
-    lost feature count (#678), reached by a different route.
+    `None` means "no cap known", which allows unbounded paging against a server that truncates it.
     """
 
     def test_transport_error_returns_none_and_warns(self, caplog):

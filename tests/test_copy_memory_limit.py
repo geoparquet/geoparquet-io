@@ -1,22 +1,6 @@
-"""The plain-COPY write path is memory-bounded like the duckdb-kv strategy (#1153).
+"""The plain-COPY write path is memory-bounded like the duckdb-kv strategy.
 
-`gpio convert geoparquet big.parquet out.parquet --geoparquet-version 2.0` on a
-91 GB input was OOM-killed at a 120 GiB Slurm cgroup cap. A 2.0 write takes the
-funnel's plain-COPY fast path, which never set a memory limit: `--write-memory`
-was silently dropped there, and DuckDB ran with its own default of 80% of the
-cap. DuckDB also allocates outside that limit (measured 30-40% on a Hilbert
-sort), so the cap was reached before DuckDB ever spilled or raised.
-
-These tests pin the pieces of the fix: the fast path honours `--write-memory`,
-every write defaults to a limit that leaves headroom under the machine's memory
-ceiling (never a share of "free" memory, which in a job cgroup counts page
-cache), that ceiling follows the process's own cgroup (Slurm puts a job in a
-nested cgroup; the root cgroup has no limit), threads shrink with the limit so
-DuckDB spills instead of raising, a session limit read back through DuckDB's
-truncated display of it is still recognised as that default rather than as a
-stricter limit the caller chose, the caller's own session settings survive the
-write, and convert sorts the input once, inside that limit, instead of also
-sorting it to count invalid geometries.
+The default is a share of the cgroup ceiling, not of free memory, which counts page cache.
 """
 
 from __future__ import annotations
@@ -101,13 +85,8 @@ class TestFastPathMemoryLimit:
         self, tmp_path, monkeypatch, caplog
     ):
         monkeypatch.setattr(memory_limits, "memory_ceiling", lambda: 10 * GIB)
-        # Opened under the same stub, so the session limit *is* the 5.0GB default
-        # the write then applies -- which is the case DuckDB's truncated display
-        # of a size used to hide (it read "5.0GB" back as "4.6 GiB", a stricter
-        # limit gpio must not loosen, so nothing was ever set and nothing logged).
-        # A connection opened before the stub would carry the host's own share
-        # instead, and on a small host that really is stricter than 5.0GB, so the
-        # default would not bind and the assertion would read as a regression.
+        # Opened under the same stub, so the session limit is the 5.0GB default the write applies.
+        # One opened earlier carries the host's share, which on a small host is stricter than 5.0GB.
         connection = get_duckdb_connection()
         try:
             query = _points_parquet(connection, str(tmp_path / "src.parquet"))
@@ -200,11 +179,7 @@ class TestFastPathMemoryLimit:
 
 
 class TestEveryStrategyHonoursTheLimit:
-    """``memory_limit`` caps the DuckDB work of every strategy, not only duckdb-kv (#761).
-
-    It used to reach duckdb-kv alone: the funnel refused it for the other three
-    (exit 2) or warned and dropped it when it had routed the write itself.
-    """
+    """``memory_limit`` caps the DuckDB work of every strategy, not only duckdb-kv."""
 
     @pytest.mark.parametrize("strategy", ["duckdb-kv", "in-memory", "streaming", "disk-rewrite"])
     def test_query_write_is_bounded(self, tmp_path, con, strategy):
@@ -311,11 +286,9 @@ class TestEveryStrategyHonoursTheLimit:
     def test_streaming_closes_its_reader_before_restoring_settings(
         self, tmp_path, con, monkeypatch
     ):
-        """A mid-stream failure restored the settings over an open reader.
+        """A mid-stream failure closes the reader before the settings are restored.
 
-        DuckDB 2.0 refuses any statement on a connection whose reader is open
-        (ResourceInUseException), and the restore swallows it: the write's
-        limit and thread cap would outlive the write.
+        DuckDB 2.0 refuses any statement on a connection whose reader is open.
         """
         import itertools
 
@@ -361,15 +334,9 @@ class TestEveryStrategyHonoursTheLimit:
 
 @pytest.mark.fresh_duckdb
 class TestResolveLimitReadsTheSessionThroughTheDisplay:
-    """``current_setting`` truncates a size, so the session reads back smaller.
+    """``current_setting`` truncates a size, so "5.0GB" reads back as "4.6 GiB".
 
-    gpio SETs "5.0GB" when it opens the connection and reads it back as
-    "4.6 GiB" -- 4.94e9 bytes against the 5e9 it asked for. Compared against the
-    bottom of that display step, gpio's own default looked like a stricter limit
-    the caller had chosen: no write ever re-SET it, and the ``--verbose``
-    "DuckDB memory limit:" line never fired on a gpio-opened connection. The
-    comparison has to allow the step the display rounds away, while still
-    leaving a genuinely stricter limit alone.
+    The comparison allows that display step, but leaves a genuinely stricter limit alone.
     """
 
     @pytest.fixture
@@ -520,8 +487,7 @@ class TestCgroupMemory:
         assert memory_limits._cgroup_limit(proc, root) is None
 
     def _point_at(self, monkeypatch, proc, root, ram):
-        # memory_limits defers `import psutil` to call time (#1307), so patch
-        # psutil at source rather than as a module attribute it no longer has.
+        # memory_limits defers `import psutil` to call time, so patch psutil at its source.
         import psutil
 
         monkeypatch.setattr(memory_limits, "_PROC_SELF_CGROUP", proc)
@@ -539,11 +505,7 @@ class TestCgroupMemory:
         assert memory_limits.memory_ceiling() == 8 * GIB
 
     def test_busy_job_cgroup_still_gets_half_its_cap(self, tmp_path, monkeypatch):
-        """A Slurm job that has read its input shows usage at the cap (page cache).
-
-        The duckdb-kv and partition default used to be half of limit - usage,
-        which collapsed to the 128MB floor and failed a 1.x convert (#1153).
-        """
+        """A job whose cgroup usage is at the cap (page cache) still gets half the cap."""
         proc, root = _fake_cgroups(
             tmp_path,
             ["0::/slurm/job_1/step_batch"],
@@ -557,11 +519,9 @@ class TestCgroupMemory:
 
 
 class TestCeilingWithoutPsutil:
-    """A host that vendors the embeddable surface may not ship psutil (QGIS).
+    """A host that vendors the embeddable surface may not ship psutil, so it must stay optional.
 
-    psutil is only the physical-RAM half of the ceiling; without it the first
-    connection raised ``ModuleNotFoundError: psutil``. ``sys.modules["psutil"]
-    = None`` makes ``import psutil`` raise ImportError, as it does there.
+    ``sys.modules["psutil"] = None`` makes ``import psutil`` raise ImportError.
     """
 
     @pytest.fixture(autouse=True)
@@ -595,11 +555,7 @@ class TestCeilingWithoutPsutil:
             con.close()
 
     def test_spill_sweep_keeps_everything(self, tmp_path):
-        """Without psutil, liveness is unknowable, so the sweep must not delete.
-
-        The sweep runs on every connection open; this is the other call-time
-        psutil import on that path, and it must stay optional too.
-        """
+        """Without psutil, liveness is unknowable, so the sweep must not delete."""
         from geoparquet_io.core.duckdb_utils import sweep_orphaned_spill_dirs
 
         leftover = tmp_path / "gpio-spill-999999999-0123456789ab"
@@ -609,11 +565,9 @@ class TestCeilingWithoutPsutil:
 
 
 class TestConvertSortsOnce:
-    """The invalid-geometry count ran over the Hilbert-ordered query (#1153).
+    """Convert sorts the input once: the invalid-geometry count does not run over the ordered query.
 
-    DuckDB keeps an ORDER BY inside a COUNT subquery, so convert sorted the
-    whole input once to count invalid geometries -- outside any memory limit --
-    and again to write it.
+    DuckDB keeps an ORDER BY inside a COUNT subquery, so counting there would sort everything.
     """
 
     @pytest.mark.parametrize(
@@ -639,23 +593,16 @@ class TestConvertSortsOnce:
 
 
 class TestDirectCopyMemoryLimit:
-    """Direct ``COPY ... TO`` sites run inside ``scoped_write_memory_limit`` (#1156).
+    """Direct ``COPY ... TO`` sites run inside ``scoped_write_memory_limit``.
 
-    The admin dataset cache downloads, the bbox-metadata rewrite fallback and
-    duckdb-kv's no-geometry write bypassed every limit -- DuckDB's own default,
-    80% of RAM and blind to a Slurm job cgroup (#1153). The single-pass
-    PARTITION_BY staging COPY (partition string/index drivers, admin
-    hierarchical, pmtiles chunking) already set the ceiling-based limit, but
-    left it -- with ``threads = 1`` -- on the caller's connection and loosened a
-    stricter limit the caller had set; it now restores both.
+    The scope restores the caller's limit and threads, and never loosens a stricter limit.
     """
 
     @staticmethod
     def _spy_scoped_limit(monkeypatch, module, record):
         """Route ``module``'s scoped_write_memory_limit through a recorder.
 
-        Records ``(memory_limit_arg, displayed_limit, threads)`` as they stand
-        right after the wrapped COPY ran, before the scope restores anything.
+        Records ``(memory_limit_arg, displayed_limit, threads)`` right after the wrapped COPY ran.
         """
         from contextlib import contextmanager
 
@@ -764,11 +711,9 @@ class TestDirectCopyMemoryLimit:
         assert limit_bytes is not None and limit_bytes <= 5 * GIB
 
     def test_admin_per_level_cache_copy_is_memory_bounded(self, tmp_path, monkeypatch):
-        """The Overture per-level cache COPY runs inside the scoped limit too.
+        """Each level's Overture cache COPY runs inside one scoped limit, with no explicit limit.
 
-        Fully offline: the connection is a mock, so this pins that each level's
-        COPY happens inside one ``scoped_write_memory_limit`` scope with no
-        explicit limit (the ceiling-based default), not what DuckDB does with it.
+        The connection is a mock, so this does not show what DuckDB does with it.
         """
         from contextlib import contextmanager
         from unittest.mock import MagicMock
@@ -801,12 +746,9 @@ class TestDirectCopyMemoryLimit:
         assert scopes == [None] * len(dataset.get_available_levels())
 
     def test_bbox_metadata_rewrite_fallback_is_memory_bounded(self, monkeypatch, places_v11_file):
-        """The full-file rewrite behind an unpatchable footer is bounded too.
+        """The full-file rewrite behind an unpatchable footer streams one row group at a time.
 
-        It is the funnel's one footer rewrite (``write_funnels.rewrite_footer_kv``),
-        which streams one row group at a time through pyarrow and opens no
-        DuckDB connection: never a whole-file read (#1155). Its peak memory is
-        measured in tests/test_v2_zm_geo_metadata.py.
+        ``write_funnels.rewrite_footer_kv`` uses pyarrow and opens no DuckDB connection.
         """
         import pyarrow.parquet as pq
 
@@ -833,7 +775,7 @@ class TestDirectCopyMemoryLimit:
 
 
 class TestDirectCopyRegressions:
-    """What #1156's restore exposed, and what it must keep doing."""
+    """What the scoped limit's restore must keep doing."""
 
     def test_a_stricter_caller_limit_survives_the_staging_copy(self, tmp_path, con):
         """The split must not loosen a limit the caller set (main set the default)."""
@@ -868,11 +810,7 @@ class TestDirectCopyRegressions:
         assert _setting(con, "memory_limit") == before
 
     def test_the_no_geometry_duckdb_kv_write_honours_write_memory(self, tmp_path, monkeypatch):
-        """Partitioning a table with no geometry: the finalize writes are bounded.
-
-        They used to inherit the staging COPY's leaked settings; once those are
-        restored, duckdb-kv's no-geometry branch must bound its own COPY.
-        """
+        """duckdb-kv's no-geometry branch bounds its own COPY when partitioning."""
         from geoparquet_io.core.partition.common import partition_by_column
         from geoparquet_io.core.write_strategies import duckdb_kv
 

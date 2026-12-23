@@ -1,8 +1,4 @@
-"""Tests for CLAUDE.md validation script.
-
-Tests for scripts/validate_claude_md.py which validates that CLAUDE.md
-stays in sync with the actual codebase.
-"""
+"""Tests for scripts/validate_claude_md.py, which checks CLAUDE.md against the codebase."""
 
 import ast
 import subprocess
@@ -10,10 +6,6 @@ import textwrap
 from pathlib import Path
 
 import pytest
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 # Repo tooling checks: this suite validates a maintenance script rather than
 # library behaviour, so it runs in the meta lane instead of the fast suite.
@@ -25,11 +17,7 @@ SCRIPT_PATH = PROJECT_ROOT / "scripts" / "validate_claude_md.py"
 
 def _run_validator(*extra_args: str) -> subprocess.CompletedProcess:
     """Run the validation script as a subprocess and return the CompletedProcess.
-
-    Only the happy path and one end-to-end failure still go through a
-    subprocess -- enough to prove the script is executable and wires argv,
-    stdout and exit codes together. Every other case calls ``main()`` in
-    process, which is the same code path without the ~1s `uv run` spawn.
+    For proving argv, stdout and exit codes; other tests call ``main()``, which is faster.
     """
     return subprocess.run(
         ["uv", "run", "python", str(SCRIPT_PATH), *extra_args],
@@ -39,18 +27,8 @@ def _run_validator(*extra_args: str) -> subprocess.CompletedProcess:
     )
 
 
-# ---------------------------------------------------------------------------
-# Integration tests
-# ---------------------------------------------------------------------------
-
-
 class TestValidateClaudeMdIntegration:
-    """End-to-end tests that run the full validation flow.
-
-    Two of these spawn the script as a subprocess (happy path and one
-    detected-error path); the rest drive the same ``main()`` entry point
-    in process to avoid a `uv run` spawn per test.
-    """
+    """End-to-end tests that run the full validation flow."""
 
     def test_script_exists(self):
         """Verify validation script exists."""
@@ -149,11 +127,6 @@ class TestValidateClaudeMdIntegration:
         assert "nonexistent" in capsys.readouterr().out
 
 
-# ---------------------------------------------------------------------------
-# Unit tests: CLI command extraction
-# ---------------------------------------------------------------------------
-
-
 class TestCliCommandValidation:
     """Unit tests for CLI command extraction and validation."""
 
@@ -234,11 +207,6 @@ class TestCliCommandValidation:
         assert "frobnicate" in errors[0]
 
 
-# ---------------------------------------------------------------------------
-# Unit tests: file path extraction
-# ---------------------------------------------------------------------------
-
-
 class TestFilePathValidation:
     """Unit tests for file path extraction and validation."""
 
@@ -317,11 +285,6 @@ class TestFilePathValidation:
         assert "does_not_exist" in errors[0]
 
 
-# ---------------------------------------------------------------------------
-# Unit tests: test marker extraction
-# ---------------------------------------------------------------------------
-
-
 class TestTestMarkerValidation:
     """Unit tests for pytest marker extraction and validation."""
 
@@ -392,11 +355,6 @@ class TestTestMarkerValidation:
         errors = validate_test_markers(content, tmp_path / "nonexistent.toml")
         assert len(errors) == 1
         assert "pyproject.toml" in errors[0]
-
-
-# ---------------------------------------------------------------------------
-# Unit tests: import validation
-# ---------------------------------------------------------------------------
 
 
 class TestImportValidation:
@@ -488,11 +446,6 @@ class TestImportValidation:
         assert not any("does not exist" in e and "api" in e for e in errors)
 
 
-# ---------------------------------------------------------------------------
-# Unit tests: _parse_import_names
-# ---------------------------------------------------------------------------
-
-
 class TestParseImportNames:
     """Unit tests for the _parse_import_names helper."""
 
@@ -533,11 +486,6 @@ class TestParseImportNames:
         content = "\n    get_duckdb_connection,\n    needs_httpfs,\n"
         names = _parse_import_names(content)
         assert names == ["get_duckdb_connection", "needs_httpfs"]
-
-
-# ---------------------------------------------------------------------------
-# Unit tests: _get_module_exports / _collect_names
-# ---------------------------------------------------------------------------
 
 
 class TestGetModuleExports:
@@ -621,11 +569,6 @@ class TestGetModuleExports:
         assert "numpy" not in exports
 
 
-# ---------------------------------------------------------------------------
-# Unit tests: required sections
-# ---------------------------------------------------------------------------
-
-
 class TestRequiredSections:
     """Unit tests for required section validation."""
 
@@ -697,11 +640,6 @@ class TestRequiredSections:
         assert errors == []
 
 
-# ---------------------------------------------------------------------------
-# Unit tests: main() function
-# ---------------------------------------------------------------------------
-
-
 class TestMainFunction:
     """Unit tests for the main() entry point."""
 
@@ -747,11 +685,6 @@ class TestMainFunction:
         rc = main(["--claude-md", str(fake), "--project-root", str(tmp_path)])
         # Should not crash -- should return 1 (errors found)
         assert rc == 1
-
-
-# ---------------------------------------------------------------------------
-# Unit tests: _BUILTIN_PYTEST_MARKERS
-# ---------------------------------------------------------------------------
 
 
 class TestBuiltinMarkers:

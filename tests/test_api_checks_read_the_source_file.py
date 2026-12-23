@@ -1,13 +1,6 @@
 """``Table.check_*`` and ``validate()`` measure the file ``gpio.read()`` opened.
 
-A Table with no file behind it (built in memory, read with ``columns=`` or
-``filters=``, derived by an operation, or whose file changed since it was
-read) answers prospectively: the verdict describes what ``write()`` would
-produce, and says so. What the two answers *are* on the same bytes is pinned
-against the CLI in ``tests/test_api_cli_behaviour_parity.py``.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1060,
-https://github.com/geoparquet/geoparquet-io/issues/1061
+A Table with no unchanged file behind it answers for what ``write()`` would produce, and says so.
 """
 
 from __future__ import annotations
@@ -52,7 +45,7 @@ def test_a_read_table_is_checked_on_its_file_without_a_temp_write(
 
 
 def test_a_file_check_reports_the_files_own_layout(unsorted_test_file):
-    """The fact behind #1060: 15 SNAPPY row groups, not one ZSTD re-write."""
+    """A file check reports the file's own 15 SNAPPY row groups, not one ZSTD re-write."""
     table = gpio.read(unsorted_test_file)
     parquet = pq.ParquetFile(unsorted_test_file)
     geometry_index = parquet.schema_arrow.get_field_index("geometry")
@@ -97,8 +90,7 @@ def test_a_table_with_no_file_behind_it_answers_prospectively(places_test_file, 
     ids=["head_all", "tail_more", "extract_unfiltered"],
 )
 def test_a_no_op_returns_the_same_table_still_measured(places_test_file, noop):
-    """#1090: an operation that cannot change the rows returns ``self``, so the
-    Table is still a view of its file and its checks are measured."""
+    """An operation that cannot change the rows returns ``self``, so checks still measure."""
     table = gpio.read(places_test_file)
     derived = noop(table)
     assert derived is table

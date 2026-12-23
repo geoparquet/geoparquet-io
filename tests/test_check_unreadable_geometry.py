@@ -1,13 +1,6 @@
-"""``gpio check`` on geometry it cannot read, or values that hold nothing (#624, #1082).
+"""``gpio check`` on geometry it cannot read, or values that hold nothing.
 
-A front-door command must never end in a raw traceback and must never pass a
-value it did not read. These files are the shapes the issues report:
-
-* a ``geoarrow.point`` struct column with no ``geo`` key (R ``sf`` + geoarrow);
-* a ``geo.primary_column`` that names a column the file does not have;
-* a ``geo`` value that is not JSON;
-* a zero-length WKB value, which is not WKB at all;
-* a NULL geometry, which the spec allows and no check may trip over.
+No command ends in a raw traceback or passes a value it did not read.
 """
 
 from __future__ import annotations
@@ -88,7 +81,7 @@ def missing_column_file(tmp_path) -> str:
 
 @pytest.fixture
 def stale_primary_file(tmp_path) -> str:
-    """The block names ``nope``; the schema's ``geometry`` is the column (#1367)."""
+    """The block names ``nope``; the schema's ``geometry`` is the column."""
     geo = json.loads(json.dumps(_GEO_V11))
     geo["primary_column"] = "nope"
     points = [_wkb_point(i, i) for i in range(3)]
@@ -128,11 +121,6 @@ def _checks_by_prefix(report, prefix):
     return [c for c in report.checks if c.name.startswith(prefix)]
 
 
-# =============================================================================
-# The shared resolver: one answer to "how is this column read?"
-# =============================================================================
-
-
 class TestResolveGeometryRead:
     def _resolve(self, path, column):
         con = duckdb.connect()
@@ -147,9 +135,8 @@ class TestResolveGeometryRead:
         read = self._resolve(null_geometry_file, "geometry")
         assert read.kind == "wkb"
         assert read.readable
-        # A zero-length or unparsable value maps to NULL instead of failing the decode.
-        # The THEN branch reads a flat vector too. A bare ST_GeomFromWKB there is
-        # evaluated over a whole dictionary and raises on its bad entry.
+        # The THEN branch reads a flat vector too: a bare ST_GeomFromWKB there is evaluated over a
+        # whole dictionary and raises on its bad entry.
         assert read.expr == (
             f"(CASE WHEN {read.parseable_sql} "
             'THEN ST_GeomFromWKB(list_extract(["geometry"], 1)) END)'
@@ -216,17 +203,12 @@ class TestResolveGeometryRead:
         assert (presence.unparsable, presence.first_unparsable_row) == (1, 1)
 
 
-# =============================================================================
-# #624: geoarrow struct, missing column, non-JSON geo
-# =============================================================================
-
-
 class TestGeoarrowStructFile:
     def test_not_classified_as_native_parquet_geometry(self, geoarrow_point_file):
         info = detect_geoparquet_file_type(geoarrow_point_file)
-        # The struct still counts as geometry with prunable stats (#461) ...
+        # The struct still counts as geometry with prunable stats ...
         assert info["has_native_geo_types"] is True
-        # ... but it is not the Parquet GEOMETRY logical type (#624).
+        # ... but it is not the Parquet GEOMETRY logical type.
         assert info["file_type"] != "parquet_geo_only"
 
     def test_spatial_order_reads_the_struct(self, geoarrow_point_file):
@@ -263,8 +245,7 @@ class TestMissingPrimaryColumn:
 
 
 def test_a_stale_primary_column_is_checked_on_the_schemas_geometry(stale_primary_file):
-    """A block naming a column the file lacks is not the answer when the schema
-    has a geometry column: the check reads ``geometry`` (#1367 one rule)."""
+    """A block naming a column the file lacks is not the answer: the check reads ``geometry``."""
     result = check_spatial_order(stale_primary_file, 10, 1000, False, return_results=True)
     assert result.get("error") is None
     assert result["ratio"] is not None
@@ -280,11 +261,6 @@ class TestNonJsonGeo:
     def test_cli_does_not_crash(self, non_json_geo_file, subcommand):
         result = _invoke("check", subcommand, non_json_geo_file)
         _assert_no_traceback(result)
-
-
-# =============================================================================
-# #1082: zero-length WKB and NULL geometry
-# =============================================================================
 
 
 class TestZeroLengthWkb:
@@ -332,11 +308,6 @@ class TestNullGeometry:
         assert result.exit_code == 0
 
 
-# =============================================================================
-# check all keeps going past a check that errors
-# =============================================================================
-
-
 def test_check_all_runs_spec_after_spatial_order_raises(null_geometry_file, monkeypatch):
     from geoparquet_io.cli.commands import check as cli_check
 
@@ -351,9 +322,7 @@ def test_check_all_runs_spec_after_spatial_order_raises(null_geometry_file, monk
     assert result.exit_code == 1
 
 
-# =============================================================================
-# A dictionary-encoded column with one bad value, at a size DuckDB vectorizes
-# =============================================================================
+# A dictionary-encoded column with one bad value, at a size DuckDB vectorizes.
 
 
 @pytest.fixture

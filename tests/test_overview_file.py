@@ -1,8 +1,6 @@
-"""#1117: emit a levelled overview GeoParquet so a DGGS pyramid tiles in one pass.
+"""A levelled overview GeoParquet follows tylertoo's OVERVIEWS_SPEC.
 
-The contract is tylertoo's OVERVIEWS_SPEC: levels are additional *rows* tagged
-by a `level` column (2.1), written coarse to fine with each level ending on a
-row-group boundary (4.2), and described by a `geo:overviews` footer key (3.2).
+Levels are rows tagged by `level`, coarse to fine, each ending on a row-group boundary.
 """
 
 import json
@@ -131,9 +129,10 @@ class TestOverviewFile:
         assert [lv["zoom"] for lv in meta["levels"]] == [0, 4, 7]
 
     def test_zoom_is_left_out_when_two_levels_round_to_one(self, tmp_path):
-        """3.3 makes zoom OPTIONAL and strictly increasing; tylertoo serves a
-        level at exactly its zoom when present, so a nudged tie would put a
-        level at a zoom its gsd does not denote. Ties drop the field."""
+        """Two levels that round to one zoom drop the field.
+
+        Spec 3.3 makes zoom optional and strictly increasing, and a nudged tie would be wrong.
+        """
         out = tmp_path / "ov.parquet"
         close = [
             LevelInput(path=lv.path, gsd=g)
@@ -229,9 +228,10 @@ class TestGeoLevels:
         _assert_footer_matches_column(out)
 
     def test_a_2_0_input_and_1_1_siblings_become_one_2_0_file(self, tmp_path, cells):
-        """The base is the user's file, the siblings the funnel's; when they
-        disagree on the geometry encoding every level is cast to the version
-        the facade resolves from the base."""
+        """Every level is cast to the version the facade resolves from the base.
+
+        This applies when base and siblings disagree on the geometry encoding.
+        """
         native = tmp_path / "cells20.parquet"
         read(str(cells)).write(str(native), geoparquet_version="2.0")
         levels = self._ladder(tmp_path, native)
@@ -244,7 +244,7 @@ class TestGeoLevels:
         )
 
     def test_a_base_with_a_bbox_column_keeps_it_on_every_level(self, tmp_path, cells):
-        """#1121: the rollup rebuilds the base's bbox column, and the block declares it."""
+        """The rollup rebuilds the base's bbox column, and the block declares it."""
         with_bbox = tmp_path / "cells_bbox.parquet"
         read(str(cells)).add_bbox().write(str(with_bbox))
         out = tmp_path / "ov.parquet"
@@ -391,10 +391,10 @@ class TestCli:
 
 
 class TestRewritesDropTheFooter:
-    """The footer describes the file's own row-group layout, so a rewrite
-    that regroups or filters rows must not carry it along (it would then
-    describe a layout the file no longer has, and the spec calls the key
-    authoritative)."""
+    """A rewrite that regroups or filters rows drops the overviews footer key.
+
+    The key describes the file's own row-group layout, and the spec calls it authoritative.
+    """
 
     def test_sort_and_extract_leave_a_plain_file(self, tmp_path, cells):
         pyramid = tmp_path / "pyr.parquet"

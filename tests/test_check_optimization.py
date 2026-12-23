@@ -35,9 +35,7 @@ class TestCheckOptimization:
     def test_spatial_sorting_is_not_a_failure_on_a_one_row_group_file(self):
         """The spatial-order check withholds its verdict below eight row groups.
 
-        A withheld verdict is not a failure: this sub-check reads only
-        ``passed`` from it and must not tell every small file to re-sort. It
-        did once, when the verdict was carried as ``None`` (review of #774).
+        A withheld verdict is not a failure, so a small file must not be told to re-sort.
         """
         from geoparquet_io.core.check_optimization import check_optimization
 

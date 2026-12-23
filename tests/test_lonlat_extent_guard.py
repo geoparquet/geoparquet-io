@@ -1,13 +1,6 @@
-"""#1263: coordinates that are not lon/lat fail loudly instead of shipping an empty map.
+"""Coordinates that are not lon/lat fail loudly instead of shipping an empty map.
 
-Two defences behind the CRS fix of #1258:
-
-* ``convert geojson`` that does not reproject checks the input extent and
-  refuses one outside lon/lat range, suggesting ``--src-crs`` on ``convert
-  reproject``; ``--keep-crs`` skips the check because that output is not
-  RFC 7946 by request.
-* ``pmtiles create`` reads the header of the archive it just wrote and fails,
-  removing the archive, when it addresses no tiles although the input had rows.
+``convert geojson`` checks the input extent; ``pmtiles create`` refuses an archive with no tiles.
 """
 
 from __future__ import annotations
@@ -50,11 +43,6 @@ def _lonlat_points(tmp_path):
         }
     )
     return write_with_geo(tmp_path / "lonlat.parquet", table, geo_block())
-
-
-# ---------------------------------------------------------------------------
-# convert geojson
-# ---------------------------------------------------------------------------
 
 
 def test_geojson_refuses_an_extent_outside_lon_lat_when_the_crs_is_unknown(tmp_path):
@@ -148,11 +136,6 @@ def test_table_to_geojson_refuses_it_too(tmp_path):
     with pytest.raises(GeoParquetError, match="--src-crs"):
         table.to_geojson(str(tmp_path / "t.geojson"))
     assert not (tmp_path / "t.geojson").exists()
-
-
-# ---------------------------------------------------------------------------
-# pmtiles create
-# ---------------------------------------------------------------------------
 
 
 def _write_archive(path, tiles: int) -> None:

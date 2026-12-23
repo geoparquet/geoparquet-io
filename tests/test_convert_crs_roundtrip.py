@@ -1,11 +1,4 @@
-"""
-Tests for CRS preservation in format conversions.
-
-These tests verify that:
-1. EPSG:4326 CRS is explicitly written to legacy formats (fixes #189, #190)
-2. Round-trip conversions preserve CRS
-3. Converted GeoParquet files pass check_all validation
-"""
+"""CRS survives format conversions: EPSG:4326 is written explicitly and round trips keep it."""
 
 import json
 import sqlite3
@@ -25,7 +18,7 @@ def _check_all_passed(results: dict) -> bool:
 
 
 class TestShapefileCRSExport:
-    """Tests for Shapefile CRS export (fixes #190)."""
+    """Tests for Shapefile CRS export."""
 
     def test_shapefile_exports_prj_for_epsg_4326(self, places_test_file, tmp_path):
         """Shapefile export should create .prj file even for EPSG:4326."""
@@ -60,15 +53,14 @@ class TestShapefileCRSExport:
         )
 
     def test_shapefile_roundtrip_succeeds(self, places_test_file, tmp_path):
-        """Round-trip GeoParquet -> Shapefile -> GeoParquet succeeds (fixes #190)."""
+        """Round-trip GeoParquet -> Shapefile -> GeoParquet succeeds."""
         shp_file = tmp_path / "intermediate.shp"
         output_parquet = tmp_path / "roundtrip.parquet"
 
         # Export to shapefile
         write_gdal_format(places_test_file, str(shp_file), "shapefile")
 
-        # Import back to GeoParquet - this is the key test for #190
-        # Before the fix, this would fail with "No CRS found in input file"
+        # The import must find the CRS in the exported file.
         convert_to_geoparquet(str(shp_file), str(output_parquet))
 
         # Verify output exists and has valid GeoParquet metadata
@@ -83,18 +75,17 @@ class TestShapefileCRSExport:
 
 
 class TestFlatGeobufCRSExport:
-    """Tests for FlatGeobuf CRS export (fixes #189)."""
+    """Tests for FlatGeobuf CRS export."""
 
     def test_flatgeobuf_roundtrip_succeeds(self, places_test_file, tmp_path):
-        """Round-trip GeoParquet -> FlatGeobuf -> GeoParquet succeeds (fixes #189)."""
+        """Round-trip GeoParquet -> FlatGeobuf -> GeoParquet succeeds."""
         fgb_file = tmp_path / "intermediate.fgb"
         output_parquet = tmp_path / "roundtrip.parquet"
 
         # Export to FlatGeobuf
         write_gdal_format(places_test_file, str(fgb_file), "flatgeobuf")
 
-        # Import back to GeoParquet - this is the key test for #189
-        # Before the fix, this would fail with "No CRS found in input file"
+        # The import must find the CRS in the exported file.
         convert_to_geoparquet(str(fgb_file), str(output_parquet))
 
         # Verify output exists and has valid GeoParquet metadata
@@ -274,7 +265,7 @@ class TestCLICRSRoundtrip:
     """Tests for CLI convert commands with CRS preservation."""
 
     def test_cli_convert_shapefile_roundtrip(self, places_test_file, tmp_path):
-        """CLI convert to shapefile and back succeeds (fixes #190)."""
+        """CLI convert to shapefile and back succeeds."""
         runner = CliRunner()
         shp_file = tmp_path / "test.shp"
         output_parquet = tmp_path / "roundtrip.parquet"
@@ -283,10 +274,8 @@ class TestCLICRSRoundtrip:
         result = runner.invoke(cli, ["convert", "shapefile", places_test_file, str(shp_file)])
         assert result.exit_code == 0, f"Export failed: {result.output}"
 
-        # Verify .prj exists (key fix for #190)
         assert shp_file.with_suffix(".prj").exists(), ".prj file missing"
 
-        # Import back via CLI - this is the key test for #190
         result = runner.invoke(cli, ["convert", str(shp_file), str(output_parquet)])
         assert result.exit_code == 0, f"Import failed: {result.output}"
 

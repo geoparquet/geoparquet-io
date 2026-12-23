@@ -1,8 +1,5 @@
-"""``inspect``'s geometry flag compares resolved names exactly (audit pass 5).
-
-DuckDB renames a case twin on read (physical ``geom`` and ``GEOM`` are described
-as ``geom`` and ``GEOM_1``), so folding a resolved primary column name against
-the described names would mark the wrong column.
+"""``inspect``'s geometry flag compares resolved names exactly.
+DuckDB describes case twins ``geom`` and ``GEOM`` as ``geom`` and ``GEOM_1``, so folding misleads.
 """
 
 from geoparquet_io.core.inspect import _build_columns_info

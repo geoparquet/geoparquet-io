@@ -1,33 +1,6 @@
-"""``gpio check --fix`` must not leave the file worse than it found it.
+"""``gpio check --fix`` keeps the version, CRS and covering of a native-geo file.
 
-``check --fix`` is remedial: whatever it writes is the file gpio itself will
-check next. Three of its rewrites called ``write_parquet_with_metadata`` without
-``input_file=``, so the write facade (#990) had no witness for the two questions
-a rewrite has to answer about a *native-geo-only* input -- which version, and
-which CRS -- and one of them also withheld the input's own ``geo`` block from a
-2.0 rewrite. Two symptoms, one deferral:
-
-* **#1001.** ``gpio check compression --fix`` and ``gpio check row-group --fix``
-  on a native-geo-only EPSG:5070 file wrote 1.1 WKB and dropped the CRS with the
-  logical type it lived in. The output then failed ``check spec`` with
-  ``coordinates outside valid range for CRS`` -- projected metres read as
-  degrees, because an absent ``crs`` means ``OGC:CRS84``.
-* **#1003.** ``gpio add bbox`` writes native 2.0 with a ``covering`` since #997.
-  ``check all --fix`` over that output discarded the covering and then complained
-  about the file it had just written::
-
-      ⚠️  Some issues remain after fixes:
-         - Bbox column 'bbox' is not declared in the 'covering' metadata
-
-Every end-to-end assertion below reads the ``geo`` block and the Parquet logical
-type **separately** and then asks ``gpio check spec`` whether they agree.
-``crs_utils.source_crs_string`` reads the first, falls back to the second and
-returns whichever answered, so it is structurally incapable of seeing the two
-disagree -- which is how #993 first shipped green with the bug still in it.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1001
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1003
-Refs: https://github.com/geoparquet/geoparquet-io/issues/997
+The ``geo`` block and the Parquet logical type are read separately, so a disagreement shows.
 """
 
 from __future__ import annotations
@@ -53,20 +26,12 @@ from tests.native_geo_probes import (
     write_native_geo_only,
 )
 
-#: The 200 CONUS polygons every fixture here is built from. A fix never changes
-#: the row count, and until WP-1 (#1018) nothing in this file checked that.
+#: The 200 CONUS polygons every fixture here is built from. A fix never changes the row count.
 CONUS_ROWS = 200
 
 
 def assert_conus_output_is_sound(path, *, version, covering=False):
-    """The shared ``--fix`` oracle, with this file's constants.
-
-    Adds to what each test already asserts: the rows survived, and every
-    ``covering`` path resolves against the real schema. The CRS halves and the
-    ``check spec`` verdict it re-checks are the point of this file, so they are
-    deliberately asserted twice -- once here as the shared contract, once above
-    in the terms of the issue the test is about.
-    """
+    """The shared ``--fix`` oracle with this file's constants: rows, version, CRS and covering."""
     assert_fix_output_is_sound(
         path,
         expected_rows=CONUS_ROWS,
@@ -116,11 +81,8 @@ def _geometry_compression(path) -> str:
     return metadata.row_group(0).column(index).compression
 
 
-# ---------------------------------------------------------------------------
-# Fixtures. `projected_conus` (conftest) is the clean native-geo-only EPSG:5070
-# input; these are the same 200 polygons written so that `check --fix` has
-# something to repair, because a fix that never runs proves nothing.
-# ---------------------------------------------------------------------------
+# The polygons of `projected_conus` (conftest), written so that `check --fix` has something to
+# repair.
 
 
 @pytest.fixture(scope="module")
@@ -154,11 +116,6 @@ def native_geo_tiny_row_groups(tmp_path, _conus_5070_rows) -> Path:
     )
 
 
-# ---------------------------------------------------------------------------
-# #1001: the version and the CRS both survive a --fix rewrite
-# ---------------------------------------------------------------------------
-
-
 def test_the_fixtures_are_clean_native_geo_only_epsg_5070_files(
     native_geo_snappy, native_geo_tiny_row_groups
 ):
@@ -170,7 +127,7 @@ def test_the_fixtures_are_clean_native_geo_only_epsg_5070_files(
 
 
 def test_check_compression_fix_keeps_the_native_type_and_the_crs(native_geo_snappy):
-    """#1001, through the compression fix (``check_fixes.fix_compression``)."""
+    """The compression fix (``check_fixes.fix_compression``) keeps the native type and the CRS."""
     _run_cli("check", "compression", native_geo_snappy, "--fix")
 
     assert _geometry_compression(native_geo_snappy) == "ZSTD", "the fix did not run"
@@ -181,7 +138,7 @@ def test_check_compression_fix_keeps_the_native_type_and_the_crs(native_geo_snap
 
 
 def test_check_row_group_fix_keeps_the_native_type_and_the_crs(native_geo_tiny_row_groups):
-    """#1001, through the row-group fix (``check_fixes.fix_row_groups``)."""
+    """The row-group fix (``check_fixes.fix_row_groups``) keeps the native type and the CRS."""
     before = pq.ParquetFile(str(native_geo_tiny_row_groups)).metadata.num_row_groups
     assert before > 1, "fixture does not have row groups to merge"
 
@@ -196,11 +153,9 @@ def test_check_row_group_fix_keeps_the_native_type_and_the_crs(native_geo_tiny_r
 
 
 def test_an_explicit_version_still_wins_and_still_states_the_crs(native_geo_snappy, tmp_path):
-    """The witness informs auto mode; it does not override a caller who asked.
+    """The witness informs auto mode; it does not override a caller who names a version.
 
-    1.1 has nowhere but the ``geo`` block to record a CRS, so this is also the
-    case where the witness is the only thing standing between EPSG:5070 and a
-    file that declares no CRS at all -- the quieter half of #993, one command on.
+    1.1 records a CRS only in the ``geo`` block, so the witness must still supply it.
     """
     from geoparquet_io.core.check_fixes import fix_compression
 
@@ -215,12 +170,9 @@ def test_an_explicit_version_still_wins_and_still_states_the_crs(native_geo_snap
 
 
 def test_check_all_fix_leaves_a_native_geo_only_file_native_geo_only(native_geo_snappy):
-    """The control for ``check all``, which names the version from its own checks.
+    """``check all`` names ``parquet-geo-only`` explicitly, so the output keeps no ``geo`` key.
 
-    ``resolve_output_geoparquet_version(..., preserve_input=True)`` answers ``parquet-geo-only``
-    here, and an explicit answer wins, so the output keeps no ``geo`` key at all
-    -- with its CRS still in the logical type, which is the only place that file
-    shape has to put one.
+    Its CRS stays in the logical type, the only place that shape has for one.
     """
     _run_cli("check", "all", native_geo_snappy, "--fix")
 
@@ -231,16 +183,9 @@ def test_check_all_fix_leaves_a_native_geo_only_file_native_geo_only(native_geo_
 
 
 def test_removing_a_bbox_column_keeps_the_crs_it_is_removed_from(projected_conus, tmp_path):
-    """The third rewrite, ``check_fixes.fix_bbox_removal``.
+    """``check_fixes.fix_bbox_removal`` keeps the CRS when it removes an undeclared bbox column.
 
-    ``add bbox`` writes native 2.0 -- a ``geo`` block *and* a Parquet logical
-    type, both naming EPSG:5070 -- and declares the column in a ``covering``,
-    which ``check bbox`` calls optimal and leaves alone. Strip the covering and
-    the column is *undeclared*, which is the 2.0 shape ``--fix`` removes it from.
-
-    A guard rather than a reproduction: it passes with or without the witness,
-    because DuckDB reads the CRS off the logical type and restates it in both
-    places. The test below is the one the witness is load-bearing for.
+    This passes without the witness too: DuckDB reads the CRS off the logical type.
     """
     with_bbox = tmp_path / "v2_with_bbox.parquet"
     _run_cli("add", "bbox", projected_conus, with_bbox)
@@ -252,9 +197,8 @@ def test_removing_a_bbox_column_keeps_the_crs_it_is_removed_from(projected_conus
 
     _run_cli("check", "bbox", with_bbox, "--fix", "--fix-output", fixed)
 
-    # `read_schema` and not `ParquetFile.schema`: the latter lists Parquet
-    # *leaves*, so a bbox struct shows up as xmin/ymin/xmax/ymax and the column
-    # name this asserts on never appears at all.
+    # `read_schema`, not `ParquetFile.schema`: the latter lists Parquet leaves, so a bbox struct
+    # shows up as xmin/ymin/xmax/ymax.
     assert "bbox" not in pq.read_schema(str(fixed)).names, "the fix did not run"
     assert (geo_version(fixed) or "").startswith("2.0")
     assert logical_geo_types(fixed)["geometry"] == ("Geometry", EPSG_5070)
@@ -263,16 +207,9 @@ def test_removing_a_bbox_column_keeps_the_crs_it_is_removed_from(projected_conus
 
 
 def test_removing_a_bbox_column_keeps_a_crs_only_the_geo_block_states(tmp_path, _conus_5070_rows):
-    """The input the witness at ``fix_bbox_removal`` exists for.
+    """A CRS stated only in the ``geo`` block survives the bbox removal.
 
-    A 2.0 file whose ``geo`` block says EPSG:5070 while its Parquet logical type
-    carries no CRS at all. ``check spec`` fails it on ``v2_crs_consistency`` --
-    but it is a file people have, and the rewrite that removes its undeclared
-    bbox column does not carry the block (``original_metadata=None``), so the
-    output's ``crs`` has exactly one source: the witness. Measured with the
-    ``input_file=`` removed, the output said **nothing** in both places -- 5070
-    metres labelled OGC:CRS84, ``coordinates outside valid range for CRS`` --
-    the #945 shape, a fix that mislabels the data it was asked to repair.
+    The rewrite does not carry the block, so the witness is the output's only source for the CRS.
     """
     import geoarrow.pyarrow as ga
 
@@ -297,19 +234,8 @@ def test_removing_a_bbox_column_keeps_a_crs_only_the_geo_block_states(tmp_path, 
     assert_conus_output_is_sound(fixed, version="2.0")
 
 
-# ---------------------------------------------------------------------------
-# #1003: the composition `add bbox` -> `check all --fix`
-# ---------------------------------------------------------------------------
-
-
 def test_add_bbox_then_check_all_fix_keeps_thecovering_of(projected_conus, tmp_path):
-    """The composition #1003 asks for, end to end.
-
-    ``add bbox`` writes native 2.0 with a ``covering``; ``check all --fix`` then
-    rewrites the file for compression. Before this it wrote a 2.0 block built
-    from nothing -- no covering -- and its own bbox check then failed the file:
-    ``Bbox column 'bbox' is not declared in the 'covering' metadata``.
-    """
+    """``add bbox`` then ``check all --fix`` keeps the native 2.0 file's ``covering``."""
     with_bbox = tmp_path / "with_bbox.parquet"
     _run_cli("add", "bbox", projected_conus, with_bbox, "--compression", "snappy")
 
@@ -329,11 +255,7 @@ def test_add_bbox_then_check_all_fix_keeps_thecovering_of(projected_conus, tmp_p
 
 
 def test_the_bbox_column_the_fix_leaves_behind_is_still_declared(projected_conus, tmp_path):
-    """The symptom as the user meets it: gpio's own bbox check, run again.
-
-    ``check spec`` is not the only oracle #1003 named -- ``check bbox`` is the
-    check that printed the complaint, so it gets asked directly.
-    """
+    """gpio's own ``check bbox`` finds the bbox column declared after the fix."""
     with_bbox = tmp_path / "with_bbox.parquet"
     _run_cli("add", "bbox", projected_conus, with_bbox, "--compression", "snappy")
     _run_cli("check", "all", with_bbox, "--fix")
@@ -346,11 +268,7 @@ def test_the_bbox_column_the_fix_leaves_behind_is_still_declared(projected_conus
 
 
 def test_a_1_1_input_keeps_its_version_and_itscovering_of(projected_conus, tmp_path):
-    """The control: a 1.x file is repaired as 1.1, not upgraded behind the user.
-
-    A fix that quietly upgrades the file a user asked gpio to *repair* is a
-    defect of the same family as losing its CRS.
-    """
+    """A 1.x file is repaired as 1.1, not upgraded behind the user."""
     one_one = tmp_path / "v1_1.parquet"
     _run_cli(
         "convert",

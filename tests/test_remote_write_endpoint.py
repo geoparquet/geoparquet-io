@@ -1,11 +1,5 @@
-"""A remote write goes to the configured S3 endpoint (HANDOFFS row 43).
-
-``--s3-endpoint``/``--s3-no-ssl`` configured the reads (DuckDB's secret) but
-not the upload: every remote output was handed to obstore without them, so a
-MinIO or loopback destination was written to ``s3.<region>.amazonaws.com``
-instead. One rule now: the upload's store is built from the active S3 config
-unless the caller names an endpoint itself. The endpoint here is a loopback
-server; nothing reaches the network.
+"""A remote write goes to the configured S3 endpoint, unless the caller names one itself.
+The endpoint here is a loopback server; nothing reaches the network.
 """
 
 from __future__ import annotations

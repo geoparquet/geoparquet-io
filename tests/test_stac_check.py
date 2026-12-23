@@ -145,7 +145,7 @@ def test_validate_missing_required_fields(temp_output_dir):
 def test_validate_bbox_ordering(temp_output_dir):
     """Test validation catches invalid bbox ordering."""
     # Create Item with invalid bbox (ymin > ymax). xmin > xmax alone is the
-    # antimeridian wrap RFC 7946 5.2 allows, no longer an ordering error.
+    # antimeridian wrap RFC 7946 5.2 allows.
     invalid_bbox_item = {
         "type": "Feature",
         "stac_version": "1.1.0",
@@ -253,7 +253,7 @@ def test_check_stac_invalid_is_a_failure(temp_output_dir):
     with open(output_path, "w") as f:
         json.dump(invalid_item, f)
 
-    # One signal: the verdict, which the CLI turns into exit 1 (#1252).
+    # One signal: the verdict, which the CLI turns into exit 1.
     assert check_stac(output_path, verbose=False) is Verdict.FAILURE
 
 
@@ -277,10 +277,7 @@ def test_validate_parquet_file_says_it_wants_stac_json(places_test_file):
 
 def test_validate_parquet_extension_beats_file_not_found(temp_output_dir):
     """A .parquet path is called out before the file is opened at all.
-
-    Precedence is pinned deliberately: someone who passed a .parquet path used
-    the wrong argument, so "File not found" would send them hunting for a file
-    instead of telling them the command wants the STAC JSON.
+    The caller used the wrong argument, so "File not found" would mislead.
     """
     missing = os.path.join(temp_output_dir, "does_not_exist.parquet")
     results = validate_stac_file(missing, verbose=False)

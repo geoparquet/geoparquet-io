@@ -1,4 +1,4 @@
-"""``gpio pmtiles create --chunks`` (#1116): split, tile per chunk, join, resume."""
+"""``gpio pmtiles create --chunks``: split, tile per chunk, join, resume."""
 
 import json
 import os
@@ -126,9 +126,7 @@ class TestLevelledInputMarker:
 
 @pytest.fixture
 def fake_tools(monkeypatch, tmp_path):
-    """Everything below the orchestrator is faked: the split writes one chunk
-    file per requested cell name, tiling writes bytes, tile-join writes its
-    ``-o``. ``calls`` records what ran."""
+    """Fake the split, the tiling and tile-join, each writing files; ``calls`` records them."""
     calls = {"split": [], "tiles": [], "joins": []}
     cells = ["chunk_0_0", "chunk_0_1"]
 
@@ -493,9 +491,9 @@ class TestEndToEnd:
     def test_chunked_equals_single_pass_and_resumes_after_a_failed_join(
         self, tmp_path, monkeypatch, caplog
     ):
-        """Chunking is an optimisation, not a change in output: every source
-        feature survives exactly once. A failed join keeps the parts and the
-        re-run tiles nothing."""
+        """Every source feature survives chunking exactly once.
+        A failed join keeps the parts, and the re-run tiles nothing.
+        """
         import logging
 
         from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
@@ -526,8 +524,7 @@ class TestEndToEnd:
         assert _feature_ids(chunked) == whole_ids
 
     def test_float32_bbox_covering_loses_no_edge_feature(self, tmp_path):
-        """GDAL writes float32 bbox coverings; the footer bounds then exclude
-        the extreme centroids, which used to fall outside every cell."""
+        """Extreme centroids stay in a cell even when a float32 bbox covering rounds them out."""
         from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
         src = tmp_path / "pts.parquet"

@@ -15,7 +15,7 @@ class TestBoundsOfAFile:
     """``bounds_of`` on a RAW path -- the owner's extent via the spatial extension."""
 
     def test_calculates_bounds_for_local_file(self, buildings_test_file):
-        """A RAW local path resolves through resolve_file_url and sql_path (#802)."""
+        """A RAW local path resolves through resolve_file_url and sql_path."""
         bounds = bounds_of(buildings_test_file, None)
 
         assert bounds is not None

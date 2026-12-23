@@ -1,14 +1,5 @@
 """Catalog-free Apache Iceberg v3 output (DuckDB >= 2.0 gate).
-
-DuckDB's ``COPY ... (FORMAT iceberg, "format-version" 3)`` is the only writer
-gpio has verified produces a conformant v3 table with a native
-``geometry(<crs>)`` schema field (plan: docs/superpowers/plans/
-2026-12-02-iceberg-output.md). DuckDB 1.5.x accepts the same COPY and
-"succeeds" -- but silently drops the ``"format-version"`` option and writes a
-corrupt format-version-2 table, with no result to inspect that proves it
-happened. So the gate has to fire from version detection
-(``duckdb_capabilities()``) before any write is attempted, never from trying
-the COPY and inspecting what came out.
+DuckDB 1.5.x ignores ``"format-version"`` and writes a corrupt table, so the gate checks first.
 """
 
 from __future__ import annotations
@@ -63,13 +54,7 @@ requires_iceberg_v3 = pytest.mark.skipif(
 
 
 def test_refuses_duckdb_1_5(tmp_path):
-    """The gate fires from capability detection alone, before any write.
-
-    Faking the installed version to 1.5.6 (whatever DuckDB is actually
-    installed here) must raise a clear error naming the >= 2.0 floor, and the
-    output directory must stay empty: nothing was written, so no COPY ever
-    reached DuckDB's corrupt-but-"successful" 1.5.x path.
-    """
+    """On DuckDB 1.5.6 the gate names the >= 2.0 floor and writes nothing."""
     output_dir = tmp_path / "table"
     with pretend_duckdb_version("1.5.6"):
         con = get_duckdb_connection()
@@ -87,19 +72,7 @@ def test_refuses_duckdb_1_5(tmp_path):
 
 def test_overwrite_preserves_existing_output_on_refusal(tmp_path):
     """``overwrite=True`` must not delete an existing table before a refusal fires.
-
-    ``replacing_output_dir`` (``core/file_utils.py``) is only entered after every cheaper refusal (the
-    version gate, the geometry-column check, the planar-edges check) has
-    already passed. Deleting first and refusing second would silently
-    destroy a working table and write nothing in its place -- the exact
-    contract ``handle_output_overwrite`` documents ("Existing outputs remain
-    in place until the writer replaces them on success"). The version gate
-    is the cheapest refusal to force deterministically, so it stands in here
-    for "any pre-write refusal".
-
-    The directory is shaped like a real prior table (a
-    ``metadata/*.metadata.json`` inside), so the refusal under test is the
-    version gate and not the non-Iceberg-table guard, which has its own test.
+    The directory holds a ``metadata.json``, so the refusal is the version gate's.
     """
     output_dir = tmp_path / "table"
     (output_dir / "metadata").mkdir(parents=True)
@@ -133,9 +106,7 @@ def test_writes_v3_table_locally(tmp_path):
     assert len(data_files) >= 1
 
 
-# ---------------------------------------------------------------------------
-# Manifest-reading helpers (test-only: production code never decodes Avro)
-# ---------------------------------------------------------------------------
+# Manifest-reading helpers, test-only.
 
 
 def _current_schema_fields(output_dir) -> list[dict]:
@@ -157,12 +128,7 @@ def _geometry_field_ids(output_dir) -> dict[str, int]:
 
 def _manifest_bounds_for_field(output_dir, field_id: int) -> list[float]:
     """The ``[xmin, ymin, xmax, ymax]`` the manifest's data-file entry declares for ``field_id``.
-
-    Decodes the manifest's ``*-m0.avro`` (not the manifest list, ``snap-*.avro``)
-    with fastavro, then the 16 raw bytes DuckDB wrote for that field's
-    ``lower_bounds``/``upper_bounds`` entry as two little-endian float64:
-    lower = (xmin, ymin), upper = (xmax, ymax) (verified empirically
-    2026-12-02 against this writer's own output).
+    Each bound is two little-endian float64: lower = (xmin, ymin), upper = (xmax, ymax).
     """
     fastavro = pytest.importorskip("fastavro")
 
@@ -182,13 +148,8 @@ def _manifest_bounds_for_field(output_dir, field_id: int) -> list[float]:
 
 @requires_iceberg_v3
 def test_manifest_bounds_match_bbox(tmp_path):
-    """The manifest's geometry bounds must equal the input's own computed bbox.
-
-    ``bounds_of`` (the bbox owner, ``core/geo_metadata.py``) is the oracle: no
-    hard-coded expected numbers. The manifest encodes lower=(xmin, ymin),
-    upper=(xmax, ymax) as raw float64 pairs -- not a GeoParquet bbox struct --
-    so a wrong byte order or axis order here would silently mis-describe the
-    file to any Iceberg reader that prunes on it.
+    """The manifest's geometry bounds must equal the input's bbox, as ``bounds_of`` computes it.
+    A wrong byte or axis order would mislead any Iceberg reader that prunes on them.
     """
     pytest.importorskip("fastavro")
     output_dir = tmp_path / "table"
@@ -209,10 +170,7 @@ def test_manifest_bounds_match_bbox(tmp_path):
 @requires_iceberg_v3
 def test_projected_crs_carried(tmp_path):
     """A projected input CRS (EPSG:5070) must survive as an exact schema type string.
-
-    The fixture's own data sits geographically in Europe despite its CONUS-ish
-    CRS label (fields-5070 fixture quirk) -- this test asserts only the CRS
-    string, never a US bounding box.
+    The fixture's coordinates are in Europe despite that label, so no bounding box is asserted.
     """
     output_dir = tmp_path / "table"
 
@@ -226,13 +184,7 @@ def test_projected_crs_carried(tmp_path):
 @requires_iceberg_v3
 def test_data_file_passes_check_spec(tmp_path):
     """The written data file must carry the Parquet GEOMETRY logical type and geo stats.
-
-    Driven through gpio's own spec-check oracle (``core/validate.py``) rather
-    than shelling out to the CLI: a written Iceberg data file is an ordinary
-    Parquet file with no ``geo`` key, so it is judged against the
-    ``parquet-geo-only`` target -- the same oracle
-    ``test_pgo_validates_against_target_version_oracle`` uses for a gpio-
-    written parquet-geo-only file.
+    It has no ``geo`` key, so it is judged against the ``parquet-geo-only`` target.
     """
     output_dir = tmp_path / "table"
 
@@ -250,15 +202,8 @@ def test_data_file_passes_check_spec(tmp_path):
     assert any(name.startswith("native_geo_stats") for name in passed)
 
 
-# ---------------------------------------------------------------------------
-# Refusals: these must hold on DuckDB 1.5 as well as 2.0, so each wraps the
-# version-gate check in ``pretend_duckdb_version("2.0.0")`` -- the gate itself
-# is already pinned by ``test_refuses_duckdb_1_5``, and faking it past here
-# isolates the refusal actually under test (geometry/edges detection, or the
-# pre-write overwrite check) from whichever DuckDB happens to be installed.
-# Neither refusal below reaches the ``iceberg`` extension or a real COPY, so
-# the fake capability never has to survive contact with the real engine.
-# ---------------------------------------------------------------------------
+# The refusals below must hold on every DuckDB, so each fakes 2.0.0 to get past the version
+# gate. None of them reaches the ``iceberg`` extension or a real COPY.
 
 
 def _write_crs84_points(path) -> None:
@@ -288,14 +233,7 @@ def _set_edges(path, edges: str) -> None:
 
 
 def test_refuses_spherical_edges(tmp_path):
-    """Non-planar ``edges`` must be refused before any write -- on any DuckDB version.
-
-    Iceberg's ``geometry`` type is planar-only, the same contract GeoJSON and
-    the other planar-only export targets share, so this is the same
-    ``require_planar_export_file`` gate already proven for those targets
-    (``test_reproject_spherical_edges.py``), pinned here for the Iceberg
-    target name.
-    """
+    """Non-planar ``edges`` are refused before a write: Iceberg's ``geometry`` is planar-only."""
     input_path = tmp_path / "spherical.parquet"
     _write_crs84_points(input_path)
     _set_edges(input_path, "spherical")
@@ -325,13 +263,7 @@ def test_refuses_no_geometry_input(tmp_path):
 
 def test_refuses_existing_table_without_overwrite(tmp_path):
     """A second write to an existing output directory refuses and leaves it intact.
-
-    This is the overwrite-policy half of the contract that
-    ``test_overwrite_preserves_existing_output_on_refusal`` exercises through
-    the version gate: here the refusal is ``handle_output_overwrite`` itself,
-    firing on plain pre-existence, before ``write_iceberg_table`` even opens a
-    DuckDB connection -- so, unlike the two refusals above, this needs no
-    version fake at all.
+    The refusal comes before any DuckDB connection, so no version fake is needed.
     """
     output_dir = tmp_path / "table"
     output_dir.mkdir()
@@ -352,26 +284,14 @@ def test_refuses_existing_table_without_overwrite(tmp_path):
 )
 def test_refuses_a_remote_output_dir(location):
     """A remote OUTPUT_DIR is refused outright, with or without ``location``.
-
-    gpio writes an Iceberg table through DuckDB's directory-shaped COPY and
-    then rewrites the paths inside it with fastavro -- neither of which gpio
-    has verified against object storage, and the relocation step reads and
-    atomically replaces local files. So rather than half-support it, this
-    refuses and names the supported route: write locally, ``--location`` the
-    paths, upload. The refusal is the FIRST thing ``write_iceberg_table``
-    does, so it needs no DuckDB version fake and touches nothing.
+    It is the first check in ``write_iceberg_table``, so it needs no DuckDB version fake.
     """
     with pytest.raises(GeoParquetError, match=r"(?i)local"):
         write_iceberg_table(str(PLACES_PARQUET), "s3://bucket/table", location=location)
 
 
 def test_refuses_stdin_input(tmp_path):
-    """``-`` is refused with the same actionable message every non-streaming writer gives.
-
-    DuckDB's COPY has no stdin-consuming path here, so without this guard
-    ``-`` reached the engine as an ordinary relative path and came back as a
-    confusing catalog error naming a table called ``-``.
-    """
+    """``-`` is refused with the same actionable message every non-streaming writer gives."""
     output_dir = tmp_path / "table"
 
     with pytest.raises(GeoParquetError, match=r"stdin \('-'\) is not supported"):
@@ -381,15 +301,8 @@ def test_refuses_stdin_input(tmp_path):
 
 
 def test_refuses_a_non_iceberg_output_dir_even_with_overwrite(tmp_path):
-    """``overwrite=True`` must not ``rmtree`` a directory that is not an Iceberg table.
-
-    ``replacing_output_dir`` (the replacement owner) is deliberately
-    generic: it moves aside whatever tree it is pointed at and deletes it on
-    success. A mistyped OUTPUT_DIR
-    plus ``--overwrite`` would therefore destroy an unrelated directory, so
-    the recognisability check belongs here, at the one caller that knows what
-    its own output is supposed to look like: a non-empty directory with no
-    ``metadata/*.metadata.json`` inside is not this command's to delete.
+    """``overwrite=True`` must not delete a non-empty directory that is not an Iceberg table.
+    A table is recognised by ``metadata/*.metadata.json``.
     """
     output_dir = tmp_path / "my_photos"
     output_dir.mkdir()
@@ -404,11 +317,7 @@ def test_refuses_a_non_iceberg_output_dir_even_with_overwrite(tmp_path):
 
 
 def test_refuses_a_file_at_the_output_path(tmp_path):
-    """An existing FILE at OUTPUT_DIR refuses cleanly, not with a NotADirectoryError.
-
-    ``shutil.rmtree`` on a file raises ``NotADirectoryError``, which the CLI
-    boundary cannot turn into anything useful.
-    """
+    """An existing FILE at OUTPUT_DIR refuses cleanly, not with a NotADirectoryError."""
     output_path = tmp_path / "table"
     output_path.write_text("I am a file, not a table", encoding="utf-8")
 
@@ -420,18 +329,7 @@ def test_refuses_a_file_at_the_output_path(tmp_path):
 
 def test_location_requires_fastavro_before_any_side_effect(tmp_path, monkeypatch):
     """``location`` needs fastavro, and that is checked BEFORE anything is written or deleted.
-
-    ``relocate_iceberg_table`` calls ``require_fastavro`` as its own first
-    line -- but it only runs *after* the COPY, and after an ``overwrite=True``
-    run has already deleted the prior table. Discovering the missing extra
-    there leaves the user with a freshly written table whose paths still name
-    the local directory and, worse, with their previous table gone. So
-    ``write_iceberg_table`` re-checks the same prerequisite up front.
-
-    ``require_fastavro`` imports on every call, so a poisoned ``sys.modules``
-    entry decides what it sees regardless of what is installed -- the same
-    technique ``tests/test_optional_deps.py`` uses. The gate runs before the
-    DuckDB >= 2.0 check too, so this needs no real Iceberg write.
+    A poisoned ``sys.modules`` entry hides it, because ``require_fastavro`` imports on every call.
     """
     monkeypatch.setitem(sys.modules, "fastavro", None)
 
@@ -456,12 +354,7 @@ def test_location_requires_fastavro_before_any_side_effect(tmp_path, monkeypatch
 
 @requires_iceberg_v3
 def test_allows_an_empty_existing_output_dir_with_overwrite(tmp_path):
-    """An empty pre-existing directory is harmless: ``overwrite=True`` replaces it.
-
-    The non-Iceberg-table guard keys on *non-empty* contents, so the common
-    ``mkdir table_dir && gpio convert iceberg ... table_dir --overwrite`` is
-    not collateral damage from it.
-    """
+    """An empty pre-existing directory is harmless: ``overwrite=True`` replaces it."""
     output_dir = tmp_path / "table"
     output_dir.mkdir()
 
@@ -472,14 +365,7 @@ def test_allows_an_empty_existing_output_dir_with_overwrite(tmp_path):
 
 @requires_iceberg_v3
 def test_overwrite_replaces_existing_table(tmp_path):
-    """``overwrite=True`` on a real, already-written table replaces it with a fresh one.
-
-    The positive half of the overwrite contract: unlike
-    ``test_refuses_existing_table_without_overwrite`` (a bare sentinel
-    directory, so it needs no real write), proving the *replacement* table is
-    valid requires an actual conformant v3 write on both sides, hence the
-    version gate here.
-    """
+    """``overwrite=True`` on a real, already-written table replaces it with a fresh one."""
     output_dir = tmp_path / "table"
 
     write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
@@ -499,13 +385,7 @@ def test_overwrite_replaces_existing_table(tmp_path):
 
 @requires_iceberg_v3
 def test_multiple_geometry_columns_all_typed(tmp_path):
-    """Every geometry column of a multi-geometry input must become ``geometry(...)``.
-
-    Built from the shared multi-geometry fixture (``tests/fixtures/
-    multi_geometry.py``, the same builder ``tests/test_multi_geometry.py``
-    uses): a primary ``geometry`` (Point) column and a secondary ``boundary``
-    (Polygon) column, both WGS84.
-    """
+    """Every geometry column of a multi-geometry input must become ``geometry(...)``."""
     input_path = tmp_path / "multi_geom.parquet"
     create_multi_geometry_geoparquet(str(input_path))
 
@@ -517,19 +397,8 @@ def test_multiple_geometry_columns_all_typed(tmp_path):
     assert types_by_name.get("boundary") == "geometry(EPSG:4326)"
 
 
-# ---------------------------------------------------------------------------
-# relocate_iceberg_table: making a locally written table servable elsewhere.
-# ---------------------------------------------------------------------------
-
-
 def _iceberg_scan_summary(metadata_path) -> tuple[int, str]:
-    """``(row count, the geometry column's DuckDB type string)`` via a fresh ``iceberg_scan``.
-
-    Opens its own connection (cursor on the shared database;
-    ``get_duckdb_connection`` loads spatial once per process either way) and
-    installs/loads the ``iceberg`` extension, matching what
-    ``write_iceberg_table`` does for the write side.
-    """
+    """``(row count, the geometry column's DuckDB type string)`` via a fresh ``iceberg_scan``."""
     con = get_duckdb_connection(load_spatial=True)
     try:
         con.execute("INSTALL iceberg; LOAD iceberg;")
@@ -548,14 +417,7 @@ def _iceberg_scan_summary(metadata_path) -> tuple[int, str]:
 
 @requires_iceberg_v3
 def test_relocate_then_read_from_new_path(tmp_path):
-    """A relocated table reads back correctly from its new root after the old one is gone.
-
-    Writes locally, copies the table to a second directory, relocates that
-    *copy's* paths to point at itself, then deletes the original -- the
-    actual "write locally, publish elsewhere" scenario ``--location`` exists
-    for. ``iceberg_scan`` over the new metadata.json must return every row,
-    with the geometry column still typed ``GEOMETRY``.
-    """
+    """A relocated copy reads back from its new root after the original is deleted."""
     pytest.importorskip("fastavro")
     source_dir = tmp_path / "source"
     moved_dir = tmp_path / "moved"
@@ -604,13 +466,8 @@ def test_relocate_rewrites_all_path_carriers(tmp_path):
 
 
 def _assert_manifest_lengths_match_disk(fastavro, table_dir) -> int:
-    """Every manifest-list entry's ``manifest_length`` equals the manifest's real size.
-
-    A reader is entitled to ranged-read a manifest using the byte count the
-    manifest list declares for it (that is what the field is for), so a stale
-    length -- the pre-relocation size of a file the relocation re-emitted at a
-    different size -- truncates the read. Returns the number of entries
-    checked, so a caller can assert it checked anything at all.
+    """Assert every manifest-list entry's ``manifest_length`` equals the manifest's real size.
+    A stale length truncates a ranged read. Returns the number of entries checked.
     """
     metadata_dir = Path(table_dir) / "metadata"
     checked = 0
@@ -631,13 +488,7 @@ def _assert_manifest_lengths_match_disk(fastavro, table_dir) -> int:
 @requires_iceberg_v3
 def test_relocate_patches_manifest_length(tmp_path):
     """Relocation re-emits the manifests at a NEW size, so the manifest list must be repatched.
-
-    The manifest's own records carry the data file's absolute path, so
-    rewriting them to a longer (or shorter) root changes the re-emitted
-    Avro's byte count -- while the manifest *list* still declared the
-    pre-relocation count. The new root here is deliberately much longer than
-    the ``tmp_path`` it replaces, so the size genuinely moves: the assertion
-    bites rather than passing by coincidence.
+    The new root is much longer than the old one, so the size really changes.
     """
     fastavro = pytest.importorskip("fastavro")
     table_dir = tmp_path / "table"
@@ -695,12 +546,7 @@ def test_relocate_preserves_avro_metadata_and_codec(tmp_path):
 
 def test_relocate_prefix_substring_safety(tmp_path):
     """A URI that merely *contains* the old root as a substring must not be rewritten.
-
-    Guards the exact-prefix, segment-aware match: relocating
-    ``file:///tmp/x`` must not touch ``file:///tmp/xyz/...`` just because the
-    former is a string-prefix of the latter. Builds its own metadata.json
-    rather than a real Iceberg write, so this runs on every DuckDB version --
-    no ``requires_iceberg_v3`` skip needed.
+    Relocating ``file:///tmp/x`` must not touch ``file:///tmp/xyz/...``.
     """
     pytest.importorskip("fastavro")
     old_root = "file:///tmp/x"
@@ -731,12 +577,7 @@ def test_relocate_prefix_substring_safety(tmp_path):
 
 @requires_iceberg_v3
 def test_relocate_twice(tmp_path):
-    """Relocating twice to the same destination is a no-op, not a corrupting double-rewrite.
-
-    Covers both the identical-string rerun and a rerun whose ``new_root``
-    merely spells the same destination with a trailing slash -- both must
-    leave the table's metadata.json byte-for-byte unchanged.
-    """
+    """Relocating twice to the same destination, trailing slash or not, is a no-op."""
     pytest.importorskip("fastavro")
     table_dir = tmp_path / "table"
     write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
@@ -759,16 +600,7 @@ def test_relocate_twice(tmp_path):
 @requires_iceberg_v3
 def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monkeypatch):
     """A crash partway through the Avro loop must not leave a half-relocated table.
-
-    ``metadata.json`` is rewritten LAST, after every Avro file has already
-    been atomically replaced -- so when the Avro loop raises partway through,
-    ``metadata.json`` still names the old root. An identical retry of
-    ``relocate_iceberg_table`` must therefore see ``old_root != new_root``
-    and finish the job, rather than short-circuiting into the no-op check
-    over a table where one Avro file still carries the old root. Without the
-    reorder (metadata.json written first, as an earlier version of this
-    function did), the retry would have hit exactly that no-op and silently
-    left the table permanently broken.
+    ``metadata.json`` is rewritten LAST, so a retry still sees the old root and finishes the job.
     """
     fastavro_module = pytest.importorskip("fastavro")
     table_dir = tmp_path / "table"
@@ -803,14 +635,12 @@ def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monke
     metadata = json.loads(metadata_files[0].read_text(encoding="utf-8"))
     assert metadata["location"] == new_root
 
-    # The crash landed between the manifest rewrite and the manifest-list
-    # patch, the one window in which a length can go stale: the retry must
-    # have re-stat'd the manifests and repatched the list.
+    # The crash landed between the manifest rewrite and the manifest-list patch, so the retry must
+    # re-stat the manifests and repatch the list.
     assert _assert_manifest_lengths_match_disk(fastavro_module, table_dir) >= 1
 
-    # Physically publish to where the retried relocation now claims the
-    # table lives, then delete the original -- proves the retry finished the
-    # whole job (every Avro file too), not just metadata.json.
+    # Publish to the relocated path and delete the original, which proves the retry rewrote every
+    # Avro file, not just metadata.json.
     shutil.copytree(table_dir, moved_dir)
     shutil.rmtree(table_dir)
 
@@ -822,20 +652,7 @@ def test_relocate_retries_cleanly_after_a_mid_relocation_failure(tmp_path, monke
 
 @requires_iceberg_v3
 def test_write_iceberg_table_location_relocates_at_write_time(tmp_path):
-    """``write_iceberg_table(..., location=...)`` bakes the eventual URL in at write time.
-
-    The relocation mechanics themselves (prefix safety, Avro re-emission,
-    retry-safety) are pinned by the ``relocate_iceberg_table`` tests above;
-    this is the one core-level proof that the ``location`` keyword actually
-    reaches it in a single ``write_iceberg_table`` call, and that the result
-    reads back correctly once physically published there -- mirroring
-    ``test_relocate_then_read_from_new_path``'s file-move proof, but through
-    this keyword rather than a separate ``relocate_iceberg_table`` call. The
-    CLI test (``test_convert_iceberg_cli.py::
-    test_location_relocates_the_written_table``) only proves ``--location``
-    reaches this same keyword, so this also covers
-    ``ops.convert_to_iceberg``'s thin pass-through without a separate test.
-    """
+    """``write_iceberg_table(..., location=...)`` bakes the eventual URL in at write time."""
     output_dir = tmp_path / "written"
     published_dir = tmp_path / "published"
     new_root = f"file://{published_dir.as_posix()}"
@@ -846,9 +663,7 @@ def test_write_iceberg_table_location_relocates_at_write_time(tmp_path):
     assert len(metadata_files) == 1
     assert json.loads(metadata_files[0].read_text(encoding="utf-8"))["location"] == new_root
 
-    # Physically publish: copy the written directory's bytes to where its own
-    # metadata now claims to live, then delete the original -- the actual
-    # "write locally, then upload" workflow `location`/`--location` exists for.
+    # Publish to the location the metadata names, then delete the original.
     shutil.copytree(output_dir, published_dir)
     shutil.rmtree(output_dir)
 
@@ -859,24 +674,9 @@ def test_write_iceberg_table_location_relocates_at_write_time(tmp_path):
     assert "GEOMETRY" in geometry_type.upper()
 
 
-# ---------------------------------------------------------------------------
-# Data-loss refusals: an input the output would destroy, and an output the
-# write must not destroy before it has succeeded.
-# ---------------------------------------------------------------------------
-
-
 @requires_iceberg_v3
 def test_refuses_an_input_inside_the_output_dir(tmp_path):
-    """An input living inside OUTPUT_DIR is refused instead of being deleted with it.
-
-    ``handle_output_overwrite``'s equality check only catches an input that
-    *is* the output. An input *inside* it passed, and the whole tree was then
-    replaced -- taking the COPY's own source with it, so the write failed
-    with a "no files found" IO error and the user was left with neither the
-    input nor a table. Re-converting a table's own data file
-    (``gpio convert iceberg tbl/data/part.parquet tbl/ --overwrite``) is all
-    it took.
-    """
+    """An input living inside OUTPUT_DIR is refused instead of being deleted with it."""
     table_dir = tmp_path / "tbl"
     write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
     data_file = next((table_dir / "data").glob("*.parquet"))
@@ -889,13 +689,7 @@ def test_refuses_an_input_inside_the_output_dir(tmp_path):
 
 
 def test_refuses_a_glob_input_inside_the_output_dir(tmp_path):
-    """The same refusal for a glob, checked from the pattern rather than its matches.
-
-    A quoted glob is read as one relation, so its matches are as destroyable
-    as a single file -- and the guard must fire even when the pattern matches
-    nothing yet, because what makes the run destructive is where the pattern
-    points, not what is there now. Needs no real write.
-    """
+    """The same refusal for a glob, checked from the pattern rather than its matches."""
     table_dir = tmp_path / "tbl"
     (table_dir / "data").mkdir(parents=True)
 
@@ -905,14 +699,7 @@ def test_refuses_a_glob_input_inside_the_output_dir(tmp_path):
 
 @requires_iceberg_v3
 def test_a_failed_copy_leaves_the_previous_table_in_place(tmp_path, monkeypatch):
-    """When the COPY fails, ``overwrite=True`` must restore the table it was replacing.
-
-    Deleting first and writing second made any COPY failure -- a full disk, a
-    cancelled run, an unsupported type -- destroy a working table and leave
-    nothing behind, the exact contract ``handle_output_overwrite`` documents
-    against. The COPY now runs inside ``replacing_output_dir``, which renames
-    the previous tree aside and renames it back on failure.
-    """
+    """When the COPY fails, ``overwrite=True`` must restore the table it was replacing."""
     table_dir = tmp_path / "tbl"
     write_iceberg_table(str(PLACES_PARQUET), str(table_dir))
     before = {
@@ -959,13 +746,7 @@ def test_a_failed_copy_leaves_the_previous_table_in_place(tmp_path, monkeypatch)
 
 def test_relocate_refuses_a_new_root_inside_the_old_one(tmp_path):
     """A ``new_root`` under ``old_root/`` is refused: no rewrite rule is safe for it.
-
-    Rewritten paths would still start with ``old_root/``, so a retry after a
-    partial failure prefixes them a second time
-    (``.../published/published/data/...``) and then commits that, because
-    ``metadata.json``'s ``location`` matches ``new_root`` from then on and
-    every later call short-circuits into the no-op. Builds its own
-    metadata.json, so it runs on every DuckDB version.
+    Rewritten paths would still start with ``old_root/``, so a retry would prefix them twice.
     """
     pytest.importorskip("fastavro")
     old_root = "file:///tmp/table"
@@ -982,10 +763,7 @@ def test_relocate_refuses_a_new_root_inside_the_old_one(tmp_path):
     assert metadata_path.read_text(encoding="utf-8") == original
 
 
-# ---------------------------------------------------------------------------
-# What the data files look like: the write options DuckDB's Iceberg COPY only
-# accepts as Iceberg table properties.
-# ---------------------------------------------------------------------------
+# Write options that DuckDB's Iceberg COPY accepts only as Iceberg table properties.
 
 
 def _data_file_facts(output_dir) -> tuple[list[Path], int, set[str]]:
@@ -1013,14 +791,8 @@ def _table_properties(output_dir) -> dict:
 
 @requires_iceberg_v3
 def test_default_compression_is_gpios_zstd_not_duckdbs_snappy(tmp_path):
-    """An unset ``compression`` writes gpio's default codec, not the writer's.
-
-    DuckDB's Iceberg COPY defaults to SNAPPY, so a table came out 1.5-2x the
-    size of the zstd GeoParquet it was converted from (measured on real data:
-    22.7 MB of parcels -> 33.9 MB). ``resolve_codec`` is the codec owner, so
-    this write resolves through it like every other gpio write and lands on
-    ZSTD at this command's own level -- and records both in the table's own
-    properties, where an Iceberg writer appending later will read them.
+    """An unset ``compression`` writes gpio's ZSTD default, not DuckDB's SNAPPY.
+    The codec and level are recorded in the table's properties, for later appending writers.
     """
     output_dir = tmp_path / "table"
 
@@ -1030,9 +802,7 @@ def test_default_compression_is_gpios_zstd_not_duckdbs_snappy(tmp_path):
     assert codecs == {"ZSTD"}
     properties = _table_properties(output_dir)
     assert properties["write.parquet.compression-codec"] == "zstd"
-    # The level is the compression owner's own for this context, not the
-    # global 15: this command's wall clock is entirely its write, and 15 cost
-    # 3.2x the time for 1.2% fewer bytes on a 552 MB table (measured).
+    # This command has its own level, not the global 15, which is far slower for ~1% fewer bytes.
     assert properties["write.parquet.compression-level"] == str(ICEBERG_ZSTD_LEVEL)
 
 
@@ -1043,13 +813,7 @@ def test_default_compression_is_gpios_zstd_not_duckdbs_snappy(tmp_path):
 )
 def test_compression_is_honoured(tmp_path, compression, expected):
     """Every spelling gpio accepts reaches the data file as that codec.
-
-    ``none`` is gpio's alias for UNCOMPRESSED, so this also pins that the
-    alias is canonicalised before it becomes an Iceberg property value --
-    DuckDB rejects a codec name it does not know, so a stale alias would be a
-    hard failure rather than a silent one. GZIP covers the levelled codec
-    whose level DuckDB's Iceberg writer refuses: gpio resolves one (6) and
-    must not pass it on, or this write is a BinderException.
+    DuckDB's Iceberg writer refuses a GZIP level, so the resolved one must not be passed on.
     """
     output_dir = tmp_path / "table"
 
@@ -1061,12 +825,7 @@ def test_compression_is_honoured(tmp_path, compression, expected):
 
 @requires_iceberg_v3
 def test_row_group_size_splits_row_groups(tmp_path):
-    """``row_group_size_mb`` cuts the one all-encompassing row group into many.
-
-    Without it the default write is a single row group holding every row --
-    measured on real data as one 39 MB group -- so a reader's row-group
-    statistics select everything or nothing.
-    """
+    """``row_group_size_mb`` cuts the default single row group into many."""
     output_dir = tmp_path / "unsplit"
     write_iceberg_table(str(UNSORTED_PARQUET), str(output_dir))
     _, default_groups, _ = _data_file_facts(output_dir)
@@ -1084,13 +843,7 @@ def test_row_group_size_splits_row_groups(tmp_path):
 @requires_iceberg_v3
 def test_target_file_size_splits_files_and_keeps_the_input_order(tmp_path):
     """``target_file_size_mb`` makes several data files, each with its own tight bounds.
-
-    This is what makes a spatially sorted input pay off: one data file means
-    one manifest bounds entry covering the whole table, which no reader can
-    prune. The input here is already ordered along x, so if the COPY keeps
-    that order (it is parallel by default), every file's x-range is disjoint
-    from every other's -- the file-level pruning the docs' "sort first" tip
-    promises. An interleaved write would give each file the full extent.
+    Input ordered along x must give disjoint x-ranges, so the parallel COPY has to keep the order.
     """
     pytest.importorskip("fastavro")
     input_path = tmp_path / "ordered.parquet"
@@ -1154,14 +907,7 @@ def _per_file_x_ranges(output_dir, field_id: int) -> list[tuple[float, float]]:
     ids=["bad-codec", "bad-level", "zero-row-group", "negative-file-size"],
 )
 def test_refuses_bad_write_options_before_touching_the_output(tmp_path, kwargs, match):
-    """A bad codec, level or size is refused up front, with the output untouched.
-
-    These resolve with the other refusals rather than beside the COPY, so an
-    ``overwrite=True`` run cannot move the previous table aside and only then
-    discover the typo. The directory here is shaped like a real prior table,
-    so what is asserted is that it survives. Version-independent: none of
-    this reaches DuckDB.
-    """
+    """A bad codec, level or size is refused up front, with the previous table untouched."""
     output_dir = tmp_path / "table"
     (output_dir / "metadata").mkdir(parents=True)
     (output_dir / "metadata" / "v1.metadata.json").write_text("{}", encoding="utf-8")
@@ -1175,13 +921,7 @@ def test_refuses_bad_write_options_before_touching_the_output(tmp_path, kwargs, 
 
 @requires_iceberg_v3
 def test_an_input_with_no_rows_warns_that_the_table_is_empty(tmp_path, caplog):
-    """A zero-row input writes no data file and no snapshot at all.
-
-    The write "succeeds" and the table reads back with zero rows, so nothing
-    else would tell the user they published an empty table. (It does *not*
-    lose its geometry typing, as this once claimed: duckdb 2.0.1 still
-    declares ``geometry(...)`` in the schema. The emptiness is the finding.)
-    """
+    """A zero-row input writes no data file and no snapshot, so gpio warns of an empty table."""
     input_path = tmp_path / "empty.parquet"
     con = get_duckdb_connection(load_spatial=True)
     try:
@@ -1201,11 +941,7 @@ def test_an_input_with_no_rows_warns_that_the_table_is_empty(tmp_path, caplog):
     assert "? rows" not in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# The parts that are pure file and string work: covered without a real
-# Iceberg write, so they hold on the duckdb 1.5.x CI leg too -- where every
-# test above that writes a table is runtime-skipped.
-# ---------------------------------------------------------------------------
+# Pure file and string work: no real Iceberg write, so these run on DuckDB 1.5.x too.
 
 
 @pytest.mark.parametrize(
@@ -1238,14 +974,8 @@ def test_an_input_with_no_rows_warns_that_the_table_is_empty(tmp_path, caplog):
     ids=["default", "uncompressed", "gzip-level-dropped", "sizes"],
 )
 def test_write_properties_map_options_to_iceberg_properties(kwargs, expected):
-    """The option-to-property mapping, asserted directly.
-
-    This is the layer where a mistake is invisible: DuckDB applies a property
-    it knows and silently records one it does not, so a misspelled key writes
-    a table that merely ignores the request. GZIP is here because
-    ``resolve_codec`` resolves a level (6) for it that DuckDB's Iceberg
-    writer refuses outright -- the level must be dropped for every codec but
-    ZSTD.
+    """Each write option maps to its Iceberg property; DuckDB silently records an unknown key.
+    The level is dropped for every codec but ZSTD, because DuckDB's Iceberg writer refuses it.
     """
     defaults = {
         "compression": None,
@@ -1302,12 +1032,7 @@ def test_report_reads_the_facts_from_the_tables_own_metadata(tmp_path, caplog):
 
 
 def test_report_names_no_geometry_type_when_the_schema_declares_none(tmp_path, caplog):
-    """A field typed plain ``binary`` contributes no geometry fact to the line.
-
-    The facts are whatever the schema actually declares, so a table with a
-    snapshot but no ``geometry(...)`` field reports its counts and simply
-    says nothing about a CRS -- rather than inventing one or failing.
-    """
+    """A field typed plain ``binary`` contributes no geometry fact to the report line."""
     table_dir = tmp_path / "table"
     _write_metadata_json(
         table_dir,
@@ -1350,11 +1075,7 @@ def test_an_unloadable_iceberg_extension_is_a_clear_error(monkeypatch):
 
 def test_an_empty_existing_output_dir_passes_the_replaceable_guard(tmp_path):
     """An empty directory is replaceable, so the refusal that fires is a later one.
-
-    ``mkdir table_dir && gpio convert iceberg ... table_dir --overwrite`` is
-    ordinary, and the non-Iceberg-table guard keys on *non-empty* contents.
-    Proving that version-independently means letting a cheaper refusal fire
-    after it: the input here has no geometry column.
+    The input has no geometry column, which makes this independent of the DuckDB version.
     """
     input_path = tmp_path / "no_geometry.parquet"
     pq.write_table(pa.table({"id": pa.array([1], type=pa.int32())}), str(input_path))
@@ -1368,12 +1089,8 @@ def test_an_empty_existing_output_dir_passes_the_replaceable_guard(tmp_path):
     assert output_dir.exists()
 
 
-#: The two Avro record shapes relocation cares about, reduced to the fields it
-#: reads: a manifest entry carries ``data_file.file_path``, a manifest-list
-#: entry carries ``manifest_path`` + ``manifest_length`` (which is also how
-#: ``_is_manifest_list`` tells them apart). The real DuckDB-written schemas
-#: have a hundred more fields; the tests above relocate those for real on a
-#: DuckDB 2.0 leg, and these keep the same code honest everywhere else.
+#: The two Avro record shapes relocation reads: a manifest entry has ``data_file.file_path``, a
+#: manifest-list entry has ``manifest_path`` + ``manifest_length``.
 _MANIFEST_SCHEMA = {
     "type": "record",
     "name": "manifest_entry",
@@ -1453,12 +1170,8 @@ def _build_table_without_duckdb(table_dir, old_root: str) -> dict[str, Path]:
 
 
 def test_relocation_rewrites_a_hand_built_table_end_to_end(tmp_path):
-    """Every path carrier rewritten, every length repatched, every Avro identity kept.
-
-    The same assertions the DuckDB-written tests make, against a table built
-    with fastavro alone -- so the Avro re-emission, the manifest-vs-list
-    discrimination and the ``manifest_length`` repatch are covered on a
-    DuckDB 1.5.x leg too, where a real Iceberg v3 write cannot happen.
+    """Relocation rewrites every path, repatches every length and keeps every Avro identity.
+    The table is built with fastavro alone, so this also runs on DuckDB 1.5.x.
     """
     fastavro = pytest.importorskip("fastavro")
     old_root = "file:///old/table"
@@ -1533,19 +1246,7 @@ def test_relocation_refuses_a_metadata_json_with_no_location(tmp_path):
 )
 def test_refuses_when_duckdb_could_not_carry_the_input_crs(tmp_path, fixture, refuses):
     """A table declaring OGC:CRS84 over projected data is refused, not warned about.
-
-    DuckDB resolves an inline PROJJSON geometry CRS to its authority code,
-    but a Parquet geometry CRS written as ``srid:<n>`` or ``projjson:<key>``
-    falls back to Iceberg's ``OGC:CRS84`` default with no error -- so the
-    coordinates stay in EPSG:5070 metres while the table claims lon/lat
-    WGS84. gpio reads all three forms as EPSG:5070 (``crs_of``), so it can
-    see the disagreement; a table that wrong is not something to hand back
-    with a warning on stderr, so the write is refused and the half-written
-    table removed. The error has to name the workaround, because the input
-    is not wrong -- only unreadable to DuckDB's Iceberg writer.
-
-    The last two cases are the control: the same CRS written inline is
-    carried through, and an ordinary CRS84 file is written untouched.
+    DuckDB's Iceberg writer silently falls back to it for ``srid:<n>`` and ``projjson:<key>``.
     """
     output_dir = tmp_path / "table"
 
@@ -1568,12 +1269,7 @@ def test_refuses_when_duckdb_could_not_carry_the_input_crs(tmp_path, fixture, re
 
 @requires_iceberg_v3
 def test_crs_refusal_leaves_an_overwritten_table_exactly_as_it_was(tmp_path):
-    """The refusal costs an ``--overwrite`` caller nothing.
-
-    The check runs inside ``replacing_output_dir``, so the previous table is
-    still staged aside when it fires: raising puts it back. A caller who
-    re-ran a publish with a bad-CRS input keeps the table they had.
-    """
+    """A CRS refusal under ``--overwrite`` puts the previous table back."""
     output_dir = tmp_path / "table"
     write_iceberg_table(str(PLACES_PARQUET), str(output_dir))
     before = sorted(p.relative_to(output_dir).as_posix() for p in output_dir.rglob("*"))
@@ -1595,12 +1291,7 @@ def test_crs_refusal_leaves_an_overwritten_table_exactly_as_it_was(tmp_path):
 
 
 def test_require_iceberg_write_support_checks_the_version_then_the_extension(monkeypatch):
-    """The combined gate runs both halves, in that order.
-
-    ``test_refuses_duckdb_1_5`` pins the version half by never reaching the
-    second. The extension load is stubbed here rather than really installed,
-    so this needs neither DuckDB 2.0 nor the network.
-    """
+    """The combined gate checks the version first, then loads the extension."""
     loaded = []
     monkeypatch.setattr(
         iceberg_module, "_install_and_load_extension", lambda con, name: loaded.append(name)
@@ -1632,12 +1323,7 @@ def test_report_handles_metadata_with_no_schemas_at_all(tmp_path, caplog):
 
 
 def test_relocating_a_hand_built_table_twice_is_a_no_op(tmp_path):
-    """The rerun short-circuit, without needing a real written table.
-
-    ``metadata.json``'s ``location`` is what the check reads, so once it
-    equals the (trailing-slash normalized) new root every later call returns
-    untouched -- which is also what makes a partial failure retry-safe.
-    """
+    """Relocating again is a no-op once ``metadata.json``'s ``location`` equals the new root."""
     pytest.importorskip("fastavro")
     table_dir = tmp_path / "table"
     paths = _build_table_without_duckdb(table_dir, "file:///old/table")
@@ -1660,11 +1346,7 @@ def test_relocating_a_hand_built_table_twice_is_a_no_op(tmp_path):
     ids=["not-a-dict", "no-manifest-path", "manifest-path-is-not-a-string"],
 )
 def test_manifest_length_patch_leaves_a_record_it_cannot_key_on(record):
-    """A record the patch cannot read is returned unchanged, not guessed at.
-
-    A wrong length is worse than a stale one: a reader ranged-reading a
-    manifest by it would truncate the read.
-    """
+    """A record the patch cannot read is returned unchanged, not guessed at."""
     assert iceberg_module._with_manifest_length(record, {"abc-m0.avro": 42}) == record
 
 
@@ -1673,13 +1355,7 @@ def test_manifest_length_patch_leaves_a_record_it_cannot_key_on(record):
 
 def test_refuses_a_partitioned_or_directory_input(tmp_path):
     """A directory input is refused by name, not left to DuckDB's CatalogException.
-
-    ``COPY (SELECT * FROM '<dir>')`` is a Catalog Error DuckDB raises with a
-    "Did you mean pg_am?" suggestion, which reached the user as a 40-frame
-    traceback: ``cli_error_for`` does not claim ``CatalogException``, so the
-    error boundary re-raised it. Every sibling single-file command refuses a
-    partition up front through ``require_single_file``; this one now does too,
-    before the version gate so the message is the same on DuckDB 1.5.x.
+    The check runs before the version gate, so the message is the same on DuckDB 1.5.x.
     """
     partition_dir = tmp_path / "country_partition"
     (partition_dir / "country=US").mkdir(parents=True)
@@ -1695,14 +1371,7 @@ def test_refuses_a_partitioned_or_directory_input(tmp_path):
     ids=["bare-relative", "empty", "blank", "dot-relative", "nested-relative"],
 )
 def test_refuses_a_location_that_is_not_an_absolute_url_or_path(tmp_path, location):
-    """A relative ``--location`` wrote a table no reader can open, and said "Created".
-
-    The rewritten ``metadata.json`` carried ``"location": "table_dir"`` and a
-    relative ``manifest-list``, so ``iceberg_scan`` failed with "Cannot open
-    file" while the command had already exited 0 -- echoing the bad value back
-    as confirmation. ``--location`` exists to produce paths a *remote* reader
-    resolves, so only an absolute URL or an absolute path can be one.
-    """
+    """A relative ``--location`` is refused, because no reader could open the resulting table."""
     with pytest.raises(GeoParquetError, match=r"(?i)absolute URL or"):
         relocate_iceberg_table(str(tmp_path / "table"), location)
 
@@ -1731,24 +1400,14 @@ def test_a_bad_location_is_refused_before_anything_is_written(tmp_path):
 )
 def test_an_absolute_location_passes_the_shape_check(tmp_path, location):
     """The control: the forms a reader can resolve are not refused for their shape.
-
-    They fail later, on the missing metadata.json, which is what proves the
-    shape check let them through.
+    They fail later, on the missing metadata.json.
     """
     with pytest.raises(GeoParquetError, match=r"(?i)expected exactly one metadata"):
         relocate_iceberg_table(str(tmp_path / "table"), location)
 
 
 def test_the_crs_check_reads_the_primary_columns_own_declared_type(tmp_path):
-    """The guard asks about the primary geometry column, not "every column".
-
-    It used to return as soon as *any* ``geometry(...)`` field differed from
-    ``geometry(OGC:CRS84)``, while the CRS it compares against is the
-    primary's. On a multi-geometry input whose primary CRS is in an indirect
-    form (so DuckDB writes it as OGC:CRS84) and whose secondary column
-    resolves to some other authority code, that disagreement made the whole
-    refusal return quietly -- publishing exactly the table it exists to stop.
-    """
+    """The CRS guard asks about the primary geometry column, not "any column"."""
     table_dir = tmp_path / "table"
     _write_metadata_json(
         table_dir,
@@ -1773,11 +1432,7 @@ def test_the_crs_check_reads_the_primary_columns_own_declared_type(tmp_path):
 
 
 def test_the_crs_check_passes_when_the_primary_carried_its_crs(tmp_path):
-    """And the mirror case: the primary carried EPSG:5070, so there is nothing wrong.
-
-    A secondary column left on the OGC:CRS84 default is not this check's
-    business -- the primary is the one whose CRS was compared.
-    """
+    """The mirror case: the primary carried EPSG:5070, so a secondary's CRS does not matter."""
     table_dir = tmp_path / "table"
     _write_metadata_json(
         table_dir,
@@ -1802,14 +1457,8 @@ def test_the_crs_check_passes_when_the_primary_carried_its_crs(tmp_path):
 
 
 def test_report_says_plainly_that_a_table_has_no_rows(tmp_path, caplog):
-    """A zero-row write reported "? rows, ? data files"; it now says what happened.
-
-    DuckDB writes no snapshot at all for an empty input -- ``"snapshots": []``
-    and no ``current-snapshot-id`` -- so the summary the facts come from is
-    missing, not zero. The old warning here claimed DuckDB types geometry as
-    plain ``binary`` in that case; verified against duckdb 2.0.1, it does not
-    (the schema still declares ``geometry(...)``), so that guard could never
-    fire. The empty table is what is worth saying.
+    """A zero-row write says plainly that the table has no rows.
+    DuckDB writes no snapshot for an empty input, so the summary is missing, not zero.
     """
     table_dir = tmp_path / "table"
     _write_metadata_json(
@@ -1836,14 +1485,7 @@ def test_report_says_plainly_that_a_table_has_no_rows(tmp_path, caplog):
     ids=["posix-rooted", "windows-drive-slash", "windows-drive-backslash"],
 )
 def test_an_absolute_location_is_absolute_on_every_platform(location):
-    """Both flavours' rules, not the running platform's.
-
-    ``--location`` is not a path gpio opens: it is baked into the table's
-    metadata for another machine's reader to resolve, so ``/srv/data/table``
-    is a fine location to publish from Windows (where the table may be served
-    from Linux) and a drive path is fine from POSIX. ``Path.is_absolute()``
-    follows whichever platform is running and called the first of those
-    relative -- which failed all three Windows legs when this refusal first
-    shipped.
+    """A location that is absolute on any platform is accepted on every platform.
+    Another machine's reader resolves it, so ``Path.is_absolute()`` is the wrong test.
     """
     assert iceberg_module._is_absolute_anywhere(location)

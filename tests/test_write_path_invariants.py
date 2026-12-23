@@ -1,28 +1,5 @@
-"""G7: every write path gives one fixture the same output policy (#1367).
-
-One input -- 60,000 points in ITRF2014 (EPSG:9000) with an undeclared ``bbox`` column, ``collection`` and
-``fiboa`` sidecar keys, and a 1.1 ``geo`` block carrying ``epoch`` and
-``edges: spherical`` -- written SNAPPY in 10,000-row groups, so a path that
-passes the input's layout through is visible against the facade's ZSTD and
-49,152-row groups. It goes through every write path the consolidation touches:
-``convert geoparquet``, ``sort hilbert``, ``extract``, ``check bbox --fix``,
-``add bbox-metadata``, ``process aggregate h3 --out-geometry none``,
-``partition h3`` (first output file) and ``Table.write`` with each of the four
-strategies. Only real CLI calls and the public API; nothing is mocked.
-
-Each invariant is its own parametrized assert, so a strict xfail names exactly
-the (path, invariant) cell that fails today and the issue that owns it. Cells
-keyed to #1367 have no open issue of their own: the fix lands in T2/T3 of the
-consolidation.
-
-Compression *level* is not stored in a Parquet file. It is read off the
-geometry column chunk instead: the output's own geometry values are re-encoded
-at ZSTD level 3 and level 15, once by pyarrow and once by DuckDB (the two
-encoders gpio writes with), with the output's row-group sizes, and the level of
-the nearest reference is the level the path wrote. The Arrow strategies land
-exactly on pyarrow's level-15 size and ``duckdb-kv`` exactly on DuckDB's level
-15 (it landed on DuckDB's 3 before #1335); paths that stream through batches land within a few hundred bytes of a
-reference and thousands away from the other level.
+"""Every write path gives one fixture the same output policy: codec, level, row groups, metadata.
+Level is not stored, so it is inferred by re-encoding the geometry at ZSTD 3 and 15.
 """
 
 from __future__ import annotations
@@ -55,12 +32,8 @@ from tests._defrag_fixtures import (
 )
 from tests.native_geo_probes import projjson
 
-#: The facade's default row-group count, lowered for this module only (see the
-#: ``outputs`` fixture): every path that takes the owner's default lands on it,
-#: and a path that hard-codes 49,152 or a writer's own default (DuckDB's
-#: 122,880, pyarrow's 1,048,576) does not. DuckDB ``COPY`` writes whole
-#: writer vectors and may overshoot 4,096; the cell compares group counts,
-#: not exact group sizes (COPY can write [5000, 5000, 2000] here).
+#: The facade's default row-group count, lowered for this module only, so a path that hard-codes
+#: a size shows. COPY may overshoot it, so cells compare group counts, not exact sizes.
 G7_DEFAULT_ROW_GROUP_ROWS = 4_096
 N_ROWS = 12_000
 #: The input's own groups: neither one group nor the facade's.
@@ -84,35 +57,17 @@ PATHS = CLI_PATHS + tuple(f"table_write_{s}" for s in STRATEGIES)
 
 #: Paths whose output has no geometry by request: no ``geo`` block to compare.
 GEOMETRY_FREE = {"aggregate_h3_none"}
-#: An aggregate is a derived table, not a rewrite of its input, so it carries
-#: the same file-level keys whichever geometry it is asked for (the lead's
-#: policy for #1367 T2c): the geometry-free output is held to the geometry
-#: branch's keys, not to the input's sidecar keys.
-#:
-#: A divergence guard, not a repro: this cell passes on the source before T2c
-#: too, because both branches already wrote the same keys. It pins that the
-#: geometry-free door (``write_plain_parquet_table``) keeps agreeing with the
-#: geometry branch from here on; it does not show the T2c change.
+#: An aggregate is a derived table, so its geometry-free output is held to the geometry
+#: branch's file-level keys, not to the input's sidecar keys.
 SIDECAR_REFERENCE = {"aggregate_h3_none": "aggregate_h3_polygon"}
 
-#: Metadata-only commands: a footer patch, not a write. Their pages are the
-#: input's, byte for byte, so on the codec, row-group and level axes they are
-#: held to the input, not to the facade (the lead's policy for #1367 T2d: only a
-#: footer that cannot be patched is rewritten, and that rewrite goes through the
-#: funnel and takes the facade's policy). This matrix runs the patchable cell
-#: only. The unpatchable cell -- the facade's codec and row groups, every
-#: metadata-only command -- is owned by tests/test_patch_or_rewrite.py's table
-#: (``test_an_unpatchable_footer_rewrites_through_the_funnel_keeping_the_same_keys``),
-#: so it is not repeated here.
+#: Metadata-only commands patch the footer, so their pages are the input's byte for byte: codec,
+#: row groups and level are held to the input, not to the facade.
 METADATA_ONLY = {"check_bbox_fix", "add_bbox_metadata"}
 #: The invariants a footer patch answers by passing the input's pages through.
 LAYOUT_INVARIANTS = {"codec", "row_groups", "level"}
 
 XFAIL: dict[tuple[str, str], str] = {}
-
-# ---------------------------------------------------------------------------
-# Running every path once
-# ---------------------------------------------------------------------------
 
 
 def _invoke(*args) -> None:
@@ -212,10 +167,7 @@ def _write_source(path: Path) -> Path:
 
 def _write_outputs(source: Path, out_dir: Path) -> dict[str, Path]:
     """Every path's output, written with the owner's default lowered.
-
-    The owner reads ``DEFAULT_ROW_GROUP_ROWS`` at call time, so lowering it
-    here moves every path that asks the owner, and only those. That keeps the
-    fixture at 12,000 rows instead of the 60,000 the real default needs.
+    The owner reads ``DEFAULT_ROW_GROUP_ROWS`` at call time, so only paths that ask it move.
     """
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(parquet_writer, "DEFAULT_ROW_GROUP_ROWS", G7_DEFAULT_ROW_GROUP_ROWS)
@@ -246,12 +198,7 @@ def _session_lock(path: Path):
 
 @pytest.fixture(scope="module")
 def _g7(tmp_path_factory) -> tuple[Path, dict[str, Path]]:
-    """The source and every output, written once per test session.
-
-    Each xdist worker that runs a cell used to write all thirteen outputs
-    itself; the first one to get here now writes them into the session's shared
-    temporary directory and the others read them.
-    """
+    """The source and every output, written once per test session and shared by xdist workers."""
     if not os.environ.get("PYTEST_XDIST_WORKER"):
         root = tmp_path_factory.mktemp("g7")
         (root / "out").mkdir()
@@ -279,11 +226,6 @@ def source(_g7) -> Path:
 @pytest.fixture(scope="module")
 def outputs(_g7) -> dict[str, Path]:
     return _g7[1]
-
-
-# ---------------------------------------------------------------------------
-# Reading what a path wrote
-# ---------------------------------------------------------------------------
 
 
 def _columns(path: Path) -> list[pq.ColumnChunkMetaData]:
@@ -358,11 +300,6 @@ def _reference_sizes(path: Path, tmp: Path) -> dict[tuple[str, int], int]:
             con.close()
         sizes[("duckdb", level)] = _geometry_chunk_bytes(duck_ref)
     return sizes
-
-
-# ---------------------------------------------------------------------------
-# The invariants
-# ---------------------------------------------------------------------------
 
 
 def _data_section(path: Path) -> bytes:
@@ -445,9 +382,8 @@ INVARIANTS = {
     "geometry_types": _check_geometry_types,
     "level": _check_level,
 }
-#: Invariants about the geo block, the geometry column or the spec, which a
-#: geometry-free output cannot have. For those paths the facade rule is that
-#: no ``geo`` key is written at all, asserted instead.
+#: Invariants a geometry-free output cannot have. Those paths assert instead that no ``geo``
+#: key is written at all.
 GEO_INVARIANTS = {"epoch", "edges", "primary_column", "check_spec", "level", "geometry_types"}
 
 

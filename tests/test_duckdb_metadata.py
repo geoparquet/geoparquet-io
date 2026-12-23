@@ -142,12 +142,7 @@ class TestDetectGeometryColumns:
 
 
 class TestTheBboxColumnName:
-    """`bbox_structure.check_bbox_structure` names the bbox column.
-
-    It replaced `duckdb_metadata.has_bbox_column`, whose conventional-name
-    match (any name ending in bbox/bounds/extent) could name a SECONDARY
-    geometry column's envelope (#1171).
-    """
+    """`check_bbox_structure` names the bbox column, never a SECONDARY geometry's envelope."""
 
     def test_places_has_bbox(self, places_test_file):
         """Test that places file has bbox column."""

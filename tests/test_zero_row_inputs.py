@@ -1,8 +1,5 @@
-"""Zero-row inputs must stop with a clean message, not a traceback (issue #823).
-
-A zero-row GeoParquet is an ordinary outcome of a spatial filter
-(``gpio extract --bbox ...`` over an area with nothing in it), so every consumer
-downstream has to cope with a valid file that has no rows and no row groups.
+"""Zero-row inputs must stop with a clean message, not a traceback.
+A spatial filter over an empty area writes such a file: valid, with no row groups.
 """
 
 from __future__ import annotations
@@ -124,9 +121,7 @@ class TestPartitionZeroRows:
     )
     def test_auto_resolution_stops_cleanly(self, empty_geoparquet, tmp_path, args):
         """``--auto`` sizes the index off the row count, so it meets the empty input first.
-
-        h3/a5/quadkey stop in ``calculate_auto_resolution`` with its own wording;
-        s2/kdtree reach the shared guard. Either way: exit 1, no traceback.
+        h3/a5/quadkey and s2/kdtree word it differently, but all exit 1 with no traceback.
         """
         skip_if_grid_unavailable(args[0])
         out = tmp_path / "out"
@@ -138,7 +133,7 @@ class TestPartitionZeroRows:
         assert not out.exists()
 
     def test_admin_stops_before_fetching_boundaries(self, empty_geoparquet, tmp_path):
-        """``partition admin`` used to reach the network before finding nothing."""
+        """``partition admin`` finds an empty input before it reaches the network."""
         result = CliRunner().invoke(
             partition,
             [
@@ -184,11 +179,7 @@ class TestPartitionCoreZeroRows:
         assert not out.exists()
 
     def test_analyze_all_null_column_reports_no_values(self, places_test_file, tmp_path):
-        """Rows exist but the partition column is entirely NULL.
-
-        The same aggregate comes back all-NULL, so this must be reported the way
-        ``preview_partition`` already reports it, not crash on ``None > 0``.
-        """
+        """A partition column that is entirely NULL is reported, not a crash on ``None > 0``."""
         table = pq.read_table(places_test_file).slice(0, 50)
         table = table.append_column("all_null", pa.nulls(table.num_rows, pa.string()))
         path = tmp_path / "all_null.parquet"
@@ -229,7 +220,7 @@ class TestCheckZeroRows:
 
 @pytest.mark.integration
 def test_piped_empty_extract_into_partition_stops_cleanly(places_test_file, tmp_path):
-    """The #804 pipeline: an empty producer result reaches a consumer that exits cleanly."""
+    """An empty producer result reaches a consumer that exits cleanly."""
     out = tmp_path / "out"
     pipeline = (
         f"gpio extract --bbox={EMPTY_BBOX} {places_test_file} - | "

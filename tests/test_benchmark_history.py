@@ -6,9 +6,8 @@ from pathlib import Path
 
 import pytest
 
-# Import via the scripts package (not a sys.path hack): a relative sys.path
-# insertion resolves against the CWD, not this file, and breaks when the suite
-# runs from anywhere but the repo root.
+# Import via the scripts package: a relative sys.path insertion resolves against the CWD and
+# breaks when the suite runs from outside the repo root.
 from scripts.benchmark_history import analyze_trends
 
 

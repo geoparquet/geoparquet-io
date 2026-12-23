@@ -18,11 +18,6 @@ from geoparquet_io.core.geometry_detection import (
 # duckdb_connection is available from conftest.py via pytest discovery
 
 
-# =============================================================================
-# Tests for STANDARD_GEOMETRY_NAMES constant
-# =============================================================================
-
-
 class TestStandardGeometryNames:
     """Test the standard geometry names constant."""
 
@@ -47,11 +42,6 @@ class TestStandardGeometryNames:
     def test_priority_order(self):
         """'geometry' is first (highest priority for fallback)."""
         assert STANDARD_GEOMETRY_NAMES[0] == "geometry"
-
-
-# =============================================================================
-# Tests for primary_geometry_column()
-# =============================================================================
 
 
 class TestDetectParquetGeometryColumn:
@@ -89,11 +79,6 @@ class TestDetectParquetGeometryColumn:
         assert result is None
 
 
-# =============================================================================
-# Tests for primary_geometry_column()
-# =============================================================================
-
-
 class TestFindPrimaryGeometryColumn:
     """Test primary geometry column lookup."""
 
@@ -104,7 +89,7 @@ class TestFindPrimaryGeometryColumn:
         assert isinstance(result, str)
 
     def test_no_literal_fallback(self, tmp_path):
-        """No detection possible: None, never a guessed 'geometry' (#1367)."""
+        """No detection possible: None, never a guessed 'geometry'."""
         # Create a parquet file without geo metadata
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -130,11 +115,6 @@ class TestFindPrimaryGeometryColumn:
         """Verbose mode works without error."""
         result = primary_geometry_column(places_test_file, verbose=True)
         assert result == "geometry"
-
-
-# =============================================================================
-# Tests for _detect_geometry_from_query()
-# =============================================================================
 
 
 class TestDetectGeometryFromQuery:
@@ -244,11 +224,6 @@ class TestDetectGeometryFromQuery:
         assert result == "geometry"
 
 
-# =============================================================================
-# Integration Tests
-# =============================================================================
-
-
 class TestGeometryDetectionIntegration:
     """Integration tests with real GeoParquet files."""
 
@@ -282,11 +257,6 @@ class TestGeometryDetectionIntegration:
 
         # Parquet Geo Only
         assert primary_geometry_column(fields_geom_type_only_file) == "geometry"
-
-
-# =============================================================================
-# Edge Cases
-# =============================================================================
 
 
 class TestGeometryDetectionEdgeCases:

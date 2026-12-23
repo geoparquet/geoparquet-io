@@ -1,4 +1,4 @@
-"""Regressions for the final #1367 correctness review."""
+"""Regressions in CRS, metadata and output handling."""
 
 import json
 
@@ -23,9 +23,7 @@ from geoparquet_io.core.write_funnels import write_geoparquet_table
 def test_table_write_preserves_resolved_column_crs(
     tmp_path, strategy, version, secondary, declaration
 ):
-    """``Table.write`` half of #1400; ``write_geoparquet_table`` is A4's
-    ``{orientation,epoch}_{projected,unknown}_secondary`` shapes
-    (tests/test_write_contract_two_geometry.py)."""
+    """``Table.write`` preserves each column's resolved CRS."""
     columns = {
         "geometry": {"encoding": "WKB", "geometry_types": ["Point"], "crs": None, **declaration},
         "other": {"encoding": "WKB", "geometry_types": ["Point"], "crs": secondary},
@@ -100,14 +98,8 @@ def _wkb_field(name: str, crs: object = ...) -> pa.Field:
 
 
 EPSG_3857 = CRS.from_epsg(3857).to_json_dict()
-#: The output ``crs`` for each spelling a field's metadata can give it. The
-#: 3857 and default rows are what main's ``_build_geo_block`` probe wrote in its
-#: two cells (2.0 in-memory and the default strategy); every cell now agrees.
-#: Deliberately not main: ``srid:3857`` crashed it (pyproj cannot read the
-#: text) and is the Parquet spelling of EPSG:3857; ``""`` came out as the
-#: default, and is unknown, so null (#1267).
-#: An ``init=`` text is never read (main wrote it through verbatim): unknown.
-#: ``srid:0`` was null on main too.
+#: The output ``crs`` for each spelling a field's metadata can give it. ``""``, ``init=`` text
+#: and ``srid:0`` are unknown, so null.
 _ABSENT = object()
 FIELD_CRS_FORMS = {
     "projjson": (EPSG_3857, EPSG_3857),
@@ -131,11 +123,10 @@ def _written_secondary_crs(out) -> object:
 @pytest.mark.parametrize("strategy", ["in-memory", "streaming", "duckdb-kv", "disk-rewrite", None])
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_table_write_keeps_a_field_metadata_only_secondary_crs(tmp_path, version, strategy):
-    """A secondary whose CRS is only in raw ``ARROW:extension:metadata``, in every
-    spelling that metadata carries. Reading just ``field.type.crs`` wrote no crs
-    (OGC:CRS84) on every strategy but #1400's two probe cells, and reading only a
-    PROJJSON dict there dropped the string forms. One test per cell, the forms
-    looped inside, keeps the fast suite's collected count down."""
+    """A secondary CRS held only in raw ``ARROW:extension:metadata`` survives, in every spelling.
+
+    The forms are looped inside one test per cell, to keep the collected count down.
+    """
     init = tmp_path / "defs"
     init.write_text("<x> +proj=utm +zone=31 +datum=WGS84 +units=m +no_defs <>\n")
     wrong = {}
@@ -172,11 +163,10 @@ def test_table_write_keeps_a_field_metadata_only_secondary_crs(tmp_path, version
 
 
 def test_a_native_srid_secondary_keeps_its_epsg_crs(tmp_path):
-    """A native Parquet GEOMETRY secondary typed ``srid:3857`` reaches the writer
-    as the text ``srid:3857`` once geoarrow.pyarrow is loaded (geoarrow_compat).
-    The label owner refuses SRID references, so it was written as unknown; main
-    raised CRSError on every strategy. The strategies x versions loop inside
-    keeps the fast suite's collected count down."""
+    """A native Parquet GEOMETRY secondary typed ``srid:3857`` keeps EPSG:3857 on every strategy.
+
+    Once geoarrow.pyarrow is loaded, it reaches the writer as the text ``srid:3857``.
+    """
     import duckdb
     import geoarrow.pyarrow  # noqa: F401 - registers the type the readers see
 

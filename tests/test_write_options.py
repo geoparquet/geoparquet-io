@@ -1,13 +1,4 @@
-"""The write-options object (#1367, T5c; reshaped by #761): one value carries the write facts.
-
-Every write path used to forward the same seven keywords (``compression``,
-``compression_level``, ``row_group_size_mb``, ``row_group_rows``, ``profile``,
-``geoparquet_version``, ``memory_limit``) from its public entry point through
-each private driver to the funnel; pylint's duplicate-code check reported those
-lists as 18 copies. ``parquet_writer.WriteOptions`` is the one value they travel
-in now: built once at the entry point, expanded once at the funnel. #761 made it
-public (``gpio.WriteOptions``) and added ``write_strategy``.
-"""
+"""``WriteOptions`` carries the write settings, unchanged, from the entry point to the funnel."""
 
 from __future__ import annotations
 
@@ -34,17 +25,12 @@ FIELDS = (*FUNNEL_FIELDS, "write_strategy", "remote")
 
 
 def test_the_fields_are_the_funnel_keywords_the_strategy_and_the_remote_concern():
-    """``remote`` joined them in #1436; ``profile`` stays as its deprecated mirror."""
+    """``profile`` is the deprecated mirror of ``remote``."""
     assert tuple(f.name for f in dataclasses.fields(WriteOptions)) == FIELDS
 
 
 def test_every_field_defaults_to_not_asked():
-    """None is "not asked" -- ZSTD and auto at the write step -- so asking is visible.
-
-    A ZSTD default made ``WriteOptions()`` indistinguishable from an explicit
-    ``compression="ZSTD"``: a `.csv` "written with ZSTD" was not refused, and the
-    same codec set in the options and as a keyword raised no conflict.
-    """
+    """None means "not asked", so an explicit ``compression="ZSTD"`` stays distinguishable."""
     unset = WriteOptions()
     assert all(getattr(unset, name) is None for name in FIELDS if name != "remote")
     # `remote` is an empty RemoteOptions, not None: its own fields are the asks.
@@ -124,7 +110,7 @@ def _points_table(rows=3000):
 
 
 def test_auto_is_the_query_funnels_duckdb_kv(tmp_path):
-    """Each entry point resolves "auto" to the strategy it used to default to."""
+    """Each entry point resolves "auto" to its own default strategy."""
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
     con = get_duckdb_connection()
@@ -146,10 +132,6 @@ def test_auto_is_the_table_funnels_arrow_writer(tmp_path):
     write_geoparquet_table(table, str(tmp_path / "none.parquet"))
     assert (tmp_path / "auto.parquet").read_bytes() == (tmp_path / "none.parquet").read_bytes()
 
-
-# ---------------------------------------------------------------------------
-# End to end: the options a user types land in the footer, per driver family.
-# ---------------------------------------------------------------------------
 
 ROWS = 5000
 GROUP = 2048
@@ -235,7 +217,7 @@ def test_the_write_flags_reach_every_partition_file(points_file, tmp_path):
 
 
 def test_piped_reproject_honours_the_write_flags(points_file, tmp_path):
-    """The stdin path of `convert reproject` used to drop the row-group flags."""
+    """The stdin path of `convert reproject` honours the row-group flags."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     from click.testing import CliRunner
@@ -329,11 +311,6 @@ def test_the_sample_resolver_owns_the_bound():
     assert resolve_row_group_rows_for_sample(small, None, 1, final=False) is None
     # An explicit row count wins, exactly as the facade resolves it.
     assert resolve_row_group_rows_for_sample(mixed, 4096, None) == 4096
-
-
-# ---------------------------------------------------------------------------
-# Table.write(path, options=None, *, ...) (#761)
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -455,11 +432,6 @@ def test_table_write_honours_memory_limit(places, tmp_path, caplog):
     assert "DuckDB memory limit: 517MB" in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# The CLI builds one WriteOptions per write command (#761)
-# ---------------------------------------------------------------------------
-
-
 def test_from_cli_maps_the_cli_spellings():
     built = WriteOptions.from_cli(
         compression="GZIP",
@@ -549,8 +521,7 @@ def _write_leaves():
 def test_no_write_leaf_takes_raw_write_flags():
     """Structural: each write command's body gets one `write`, never the flags.
 
-    A body that takes the flags can drop one on the way to core (#627, #663);
-    a body that takes only `write` passes it whole.
+    A body that takes the flags can drop one on the way to core.
     """
     offenders = {}
     for leaf, cmd in _write_leaves().items():
@@ -597,8 +568,7 @@ def _write_cases():
 def test_every_write_flag_reaches_core(leaf, places_test_file, geojson_input, tmp_path):
     """Behavioural: each flag a write leaf declares arrives at its core call.
 
-    The leaf's `ParityCase` names the core boundary; the run adds a non-default
-    value for every write flag the leaf has.
+    The leaf's `ParityCase` names the core boundary; the run sets each flag to a non-default value.
     """
     from tests.test_cli_api_call_parity_scaffold import (
         CASES_BY_ID,

@@ -1,10 +1,6 @@
-"""``core/column_selection``: one folding rule, one suffixer, one exclusion guard (#1367, #1109).
+"""``core/column_selection``: one folding rule, one suffixer, one exclusion guard.
 
-Three tables pin the owner's three questions -- does this name mean that column,
-what may a computed column be called, which columns survive an exclusion -- and
-the cross-command tests pin that the names a user sees in an output file are the
-ones every path produced before the copies were deleted (column names are output
-bytes). The #1109 tests drive the real CLI.
+The cross-command tests pin the output column names, which are output bytes.
 """
 
 from __future__ import annotations
@@ -20,10 +16,6 @@ from click.testing import CliRunner
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core import column_selection as cs
 from geoparquet_io.core.exceptions import InvalidParameterError
-
-# ---------------------------------------------------------------------------
-# fold / matching_columns / find_column / has_column / same_column
-# ---------------------------------------------------------------------------
 
 FOLD_CASES = [
     ("height", "height"),
@@ -106,10 +98,6 @@ def test_geometry_name_match_folds_like_the_owner():
     assert _name_match(["É"], extra_names=["é"]) is None
 
 
-# ---------------------------------------------------------------------------
-# unique_name
-# ---------------------------------------------------------------------------
-
 UNIQUE_CASES = [
     # (base, taken, start, expected)
     ("bbox", ["id", "geometry"], 1, "bbox"),
@@ -155,10 +143,6 @@ def test_unique_name_accepts_any_iterable_once():
     assert cs.unique_name("a", iter(["a"])) == "a_1"
 
 
-# ---------------------------------------------------------------------------
-# exclude_columns
-# ---------------------------------------------------------------------------
-
 COLS = ["id", "name", "geometry"]
 
 
@@ -199,11 +183,6 @@ def test_exclude_columns_protected_alone_keeps_everything():
 
 def test_exclude_columns_unprotected_may_drop_the_geometry():
     assert cs.exclude_columns(COLS, ["geometry"]) == ["id", "name"]
-
-
-# ---------------------------------------------------------------------------
-# Cross-command: the names a user sees are the names every path produced before
-# ---------------------------------------------------------------------------
 
 
 def _names(path):
@@ -253,11 +232,6 @@ def test_aggregate_breakdown_numbers_colliding_values_from_two(collision_file, t
         "count_a_b_3",
         "geometry",
     ]
-
-
-# ---------------------------------------------------------------------------
-# #1109: every spelling of a column name is resolved by the one rule
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -318,9 +292,7 @@ def test_1109_reserved_internal_names_are_reserved_in_any_case(tmp_path):
     assert build_exclude_clause(con, "t", ("__pt",)) == ' EXCLUDE ("__PT")'
 
 
-# ---------------------------------------------------------------------------
-# #963: a column a query can name is a column, whether or not a file carries it
-# ---------------------------------------------------------------------------
+# A column a query can name is a column, whether or not a file carries it.
 
 
 @pytest.fixture
@@ -353,17 +325,10 @@ def test_963_the_reader_names_a_hive_column(hive_dataset):
     assert "yr" in get_usable_column_names(hive_dataset)
 
 
-# ---------------------------------------------------------------------------
-# unique_name folds where three old suffixers compared exactly (PR record)
-# ---------------------------------------------------------------------------
-
-
 def test_breakdown_names_that_differ_only_in_case_from_a_metric_column_are_suffixed():
-    """The one output-name move: two columns that differed only in case used to be written.
+    """A breakdown name that differs from a metric column only in case is suffixed.
 
-    Before, the breakdown's ``sum_height_a`` and a metric's ``sum_Height_a`` were
-    distinct strings and both landed in the file, where DuckDB's binder reads
-    them as one name. Every other collision gives the same names as before.
+    DuckDB's binder reads ``sum_height_a`` and ``sum_Height_a`` as one name.
     """
     from geoparquet_io.core.process.aggregate.common import build_breakdown_column_names
 

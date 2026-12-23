@@ -7,11 +7,8 @@ from pathlib import Path
 
 import pytest
 
-# Repo tooling checks: these spawn `uv run cz` subprocesses, the fast suite's
-# main source of contention flakes, so they run in the meta lane instead.
-# Unlike most of the lane they are NOT redundant with the lint job: the
-# commitizen hook is `stages: [commit-msg]`, which `pre-commit run --all-files`
-# never invokes, so the meta lane is the only place this is checked.
+# These spawn `uv run cz`, so they run in the meta lane. The commitizen hook is a commit-msg
+# stage hook that `pre-commit run --all-files` never invokes, so only this lane checks it.
 pytestmark = pytest.mark.meta
 
 # Root of the repository - resolve once, use everywhere.
@@ -35,11 +32,6 @@ def _cz_check(message: str) -> subprocess.CompletedProcess:
         timeout=30,
         cwd=_REPO_ROOT,
     )
-
-
-# ---------------------------------------------------------------------------
-# Configuration tests
-# ---------------------------------------------------------------------------
 
 
 class TestCommitizenConfig:
@@ -74,9 +66,8 @@ class TestCommitizenConfig:
         cz_config = _load_pyproject()["tool"]["commitizen"]
         assert cz_config.get("tag_format") == "v$version"
         assert cz_config.get("changelog_file") == "CHANGELOG.md"
-        # False on purpose: scripts/release_notes.py writes the changelog from
-        # merged pull requests, and cz regenerating it from commit subjects
-        # would overwrite that reviewed section with a second, unreviewed one.
+        # False on purpose: scripts/release_notes.py writes the changelog, and cz would overwrite
+        # that reviewed section.
         assert cz_config.get("update_changelog_on_bump") is False
         assert cz_config.get("major_version_zero") is True
         assert "version" in cz_config
@@ -99,11 +90,6 @@ class TestCommitizenConfig:
         assert any("commitizen" in dep for dep in dev_deps), (
             "commitizen not found in [project.optional-dependencies] dev"
         )
-
-
-# ---------------------------------------------------------------------------
-# Commit message validation -- valid messages
-# ---------------------------------------------------------------------------
 
 
 class TestValidCommitMessages:
@@ -169,11 +155,6 @@ class TestValidCommitMessages:
         )
 
 
-# ---------------------------------------------------------------------------
-# Commit message validation -- invalid messages
-# ---------------------------------------------------------------------------
-
-
 class TestInvalidCommitMessages:
     """Verify commitizen rejects non-conventional commit messages."""
 
@@ -200,11 +181,6 @@ class TestInvalidCommitMessages:
         """Non-conventional messages should be rejected by cz check."""
         result = _cz_check(message)
         assert result.returncode != 0, f"cz check incorrectly accepted invalid message: {message!r}"
-
-
-# ---------------------------------------------------------------------------
-# Pre-commit hook configuration
-# ---------------------------------------------------------------------------
 
 
 class TestPreCommitConfig:
@@ -255,11 +231,6 @@ class TestPreCommitConfig:
         )
 
 
-# ---------------------------------------------------------------------------
-# Changelog dry-run
-# ---------------------------------------------------------------------------
-
-
 class TestChangelogGeneration:
     """Test changelog generation capability."""
 
@@ -272,9 +243,8 @@ class TestChangelogGeneration:
             timeout=60,
             cwd=_REPO_ROOT,
         )
-        # If the command succeeds, great.  If it fails, it may be because
-        # there are no conventional commits yet -- that is acceptable.
-        # What is NOT acceptable is a crash from bad configuration.
+        # A failure is acceptable when there are no conventional commits yet; a crash from bad
+        # configuration is not.
         if result.returncode != 0:
             stderr_lower = result.stderr.lower()
             # These indicate real configuration problems:

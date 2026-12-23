@@ -1,8 +1,6 @@
-"""GeoJSON datetimes keep their UTC offset through convert (#1152).
+"""GeoJSON datetimes keep their UTC offset through convert.
 
-DuckDB spatial 1.5 bundles GDAL 3.8.5, which stores the local clock time of a
-GeoJSON datetime as UTC whenever a column has one offset throughout. These
-tests assert epochs, never wall clock, and run under two session time zones.
+DuckDB spatial 1.5's GDAL 3.8.5 can store local time as UTC, so assert epochs, not wall clock.
 """
 
 import json

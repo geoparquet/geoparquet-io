@@ -161,11 +161,7 @@ class TestTable:
         assert result.num_rows == 10
 
     def test_extract_excluding_geometry_is_writable(self, sample_table):
-        """Dropping geometry yields an attribute table that write() can emit.
-
-        extract() used to keep pointing at the excluded geometry column, so
-        write() failed deep in the writer with a KeyError naming it (#731).
-        """
+        """Dropping geometry yields an attribute table that write() can emit."""
         result = sample_table.extract(columns=["name", "address"], exclude_columns=["geometry"])
         assert "geometry" not in result.column_names
 
@@ -180,12 +176,7 @@ class TestTable:
             assert b"geo" not in (pq.ParquetFile(out).schema_arrow.metadata or {})
 
     def test_extract_repoints_at_a_surviving_geometry_column(self):
-        """Excluding the primary geometry keeps the file GeoParquet if another remains.
-
-        The result used to report ``geometry_column=None`` whenever the primary
-        was dropped, which silently threw away the geo metadata of a secondary
-        geometry column that was still there.
-        """
+        """Excluding the primary geometry repoints the file at a remaining geometry column."""
         import json
 
         table = pa.table(
@@ -207,7 +198,7 @@ class TestTable:
         assert result.geometry_column == "geom_b"
 
     def test_extract_unknown_column_names_the_missing_one(self, sample_table):
-        """Unknown names fail early and name themselves, not another column (#731)."""
+        """Unknown names fail early and name themselves, not another column."""
         from geoparquet_io.core.exceptions import GeoParquetError
 
         with pytest.raises(GeoParquetError) as exc_info:
@@ -282,39 +273,14 @@ class TestTable:
         assert result.num_rows == 766
 
 
-# ---------------------------------------------------------------------------
-# Front-door delegation
-#
-# `Table.add_h3(resolution=5)` and `ops.add_h3(table, resolution=5)` are two
-# doors onto one core function, `add_h3_table`. Neither door has behaviour of
-# its own: all either can get wrong is *which arguments it hands down*. Running
-# the real operation once per door per option costs a DuckDB round trip and
-# still only proves the option was not dropped, so the plumbing is asserted here
-# on the call itself and the operation once per family by `TestOpsEndToEnd`.
-#
-# Division of labour with the two existing parity harnesses:
-# `test_cli_api_default_parity.py` diffs *declared signature defaults* by
-# introspection; `test_cli_api_call_parity_scaffold.py` invokes all three front
-# ends **with nothing but defaults** and diffs what core receives. This table
-# drives that comparison with **every option set to a non-default value** --
-# the half neither of the others can see, since a door that ignores its
-# `resolution` argument entirely still passes a defaults-only comparison.
-# ---------------------------------------------------------------------------
+# `Table.<op>` and `ops.<op>` are two doors onto one core function. These cases set every option
+# to a non-default value and compare what core receives; `TestOpsEndToEnd` runs core for real.
 
 
 class _CallRecorder:
-    """Stand-in for a core ``*_table`` function that records what it was handed.
+    """Stand-in for a core ``*_table`` function that records its effective arguments.
 
-    Calls are normalized through ``reference``'s signature with
-    ``apply_defaults()``, so what is compared is the *effective* value core sees:
-    a value passed positionally by one door and by keyword (or left to core's
-    default) by the other still compares equal.
-
-    Returns its first positional argument -- the real core functions return a
-    table that both doors immediately re-wrap, so returning ``None`` would blow
-    up before anything could be inspected. That return doubles as a sentinel:
-    the delegation test asserts each door hands it back, so a wrapper that
-    calls core but drops the result cannot pass.
+    Returns its first positional argument, a sentinel for a wrapper that drops core's result.
     """
 
     def __init__(self, reference: Callable):
@@ -339,25 +305,9 @@ class _CallRecorder:
 
 @dataclass(frozen=True)
 class FrontDoorCase:
-    """One operation reachable through both `ops` and `Table`.
+    """One operation reachable through both `ops` and `Table`, with where each binds core.
 
-    ``core_name`` is the attribute name of the core function on ``core_module``
-    (where the `Table` method imports it from inside the method body) and on
-    ``ops_patch_module`` -- `ops` itself for the operations it binds at module
-    import time, or ``core_module`` again for the ones it imports inside the
-    function body. The two doors are recorded one at a time, under separate
-    patches, so a shared patch site still records each independently.
-
-    ``expected`` names the knobs under core's own parameter spelling. It is
-    asserted as a subset, and the two doors' full calls are asserted equal to
-    each other, so a knob one door quietly renames or drops is caught either way.
-
-    ``ops_only_expected`` names knobs the `ops` function exposes and the `Table`
-    method has no way to set (``geometry_column`` on the index adders, which the
-    method leaves to core's auto-detection). They are asserted against the `ops`
-    door alone and then dropped from both sides before the doors are compared --
-    without them, an `ops` wrapper that forgets to forward its own argument looks
-    identical to the `Table` method that never had one.
+    ``expected`` is a subset both deliver; ``ops_only_expected`` holds knobs only `ops` exposes.
     """
 
     id: str
@@ -379,14 +329,8 @@ class FrontDoorCase:
         return ops if self.ops_module is None else self.ops_module
 
 
-#: Every table-in/table-out operation that both front doors expose.
-#:
-#: Where a call passes ``geometry_column`` on the `ops` side and the `Table`
-#: method forwards the column it detected at ``read()`` time, the knob goes in
-#: ``expected`` and is compared across both doors. Where only `ops` exposes it,
-#: it goes in ``ops_only_expected`` instead: still asserted, but on the `ops`
-#: door alone. Otherwise the comparison is of the values the two doors deliver,
-#: so the calls are written to be the same request.
+#: Every table-in/table-out operation that both front doors expose, written as the same request.
+#: A knob only `ops` exposes goes in ``ops_only_expected``.
 FRONT_DOOR_CASES: list[FrontDoorCase] = [
     FrontDoorCase(
         id="add_bbox",
@@ -456,10 +400,8 @@ FRONT_DOOR_CASES: list[FrontDoorCase] = [
         id="add_kdtree",
         core_module=core_kdtree,
         core_name="add_kdtree_table",
-        # `iterations` and `auto` are mutually exclusive in core, but core is
-        # mocked out here, so one call can exercise both knobs. `auto=True` (not
-        # the default False, which would forward nothing) proves the wrappers
-        # translate `auto`/`target_rows` into core's `auto_target_rows` pair.
+        # Core refuses `iterations` with `auto`, but it is mocked here. `auto=True` proves that the
+        # wrappers translate `auto`/`target_rows` into core's `auto_target_rows` pair.
         ops_call=lambda t: ops.add_kdtree(
             t,
             column_name="my_kd",
@@ -480,10 +422,8 @@ FRONT_DOOR_CASES: list[FrontDoorCase] = [
         },
         ops_only_expected={"geometry_column": "geometry"},
     ),
-    # The two aggregators whose doors both import core inside the function body,
-    # so `ops` has no module-level binding to patch and both are recorded at the
-    # core module instead (`aggregate_admin` is not here: `Table` delegates to
-    # `ops`, so there is only one door -- see NOT_TABLE_IN_TABLE_OUT).
+    # Both doors import core inside the function body, so `ops` has no module-level binding to
+    # patch and both are recorded at the core module.
     FrontDoorCase(
         id="aggregate_h3",
         core_module=core_aggregate_h3,
@@ -600,9 +540,8 @@ FRONT_DOOR_CASES: list[FrontDoorCase] = [
         id="sort_column",
         core_module=core_sort_column,
         core_name="sort_by_column_table",
-        # The one knob the two doors spell differently: `ops.sort_column(column=)`
-        # against `Table.sort_column(column_name=)`. Both must still land on
-        # core's `columns`.
+        # The doors spell this knob differently (`column=` against `column_name=`); both must land
+        # on core's `columns`.
         ops_call=lambda t: ops.sort_column(t, column="name", descending=True),
         table_call=lambda t: t.sort_column(column_name="name", descending=True),
         expected={"columns": "name", "descending": True},
@@ -719,11 +658,8 @@ FRONT_DOOR_CASES: list[FrontDoorCase] = [
 
 FRONT_DOOR_IDS = [case.id for case in FRONT_DOOR_CASES]
 
-#: The rest of the `ops`/`Table` surface, and why each entry is not a case above.
-#: `FRONT_DOOR_CASES` compares one *table-in/table-out* core call per operation;
-#: these have no such call to compare, so each names where it is covered instead.
-#: `test_every_shared_operation_has_a_case` asserts this list plus the case ids
-#: is exactly the shared surface, so a new twin lands in one place or the other.
+#: The rest of the `ops`/`Table` surface: operations with no table-in/table-out core call to
+#: compare, each with where it is covered instead.
 NOT_TABLE_IN_TABLE_OUT: dict[str, str] = {
     # Core is file-in/file-out: both doors write the table to a temp parquet and
     # read the result back, so there is no in-memory core call to record.
@@ -731,9 +667,8 @@ NOT_TABLE_IN_TABLE_OUT: dict[str, str] = {
     "add_geometry_metrics": "file round trip onto add_geometry_metrics",
     "aggregate_admin": "Table.aggregate_admin calls ops.aggregate_admin -- one door, "
     "and that one round-trips through a file",
-    # File in, nothing out: `ops.add_stac_metadata` patches an already-written
-    # file's footer, where `Table.add_stac_metadata` sets the same key on a
-    # schema in memory. Same key, same validation, no shared in-memory call.
+    # `ops.add_stac_metadata` patches a written file's footer; the `Table` method sets the same
+    # key on a schema in memory.
     "add_stac_metadata": "file in, nothing out: the ops door patches a footer on "
     "disk, the Table door sets the key on a schema; compared in "
     "tests/test_add_stac_metadata.py",
@@ -753,13 +688,11 @@ NOT_TABLE_IN_TABLE_OUT: dict[str, str] = {
     "partition_by_quadkey": "writes a partition tree; covered by TestOpsPartition",
     "partition_by_s2": "writes a partition tree; covered by TestOpsPartition",
     "partition_by_string": "writes a partition tree; covered by TestOpsPartition",
-    # Table/file in, PMTiles out: no table comes back to compare. The Table door
-    # hands ops the source file or a scratch copy; both doors are pinned against
-    # the CLI by the call-parity scaffold's `pmtiles create`/`pmtiles pyramid`.
+    # Table or file in, PMTiles out: no table comes back to compare. The call-parity scaffold pins
+    # both doors against the CLI.
     "create_pmtiles": "PMTiles out through tippecanoe; call parity in the scaffold",
     "create_pmtiles_pyramid": "banded PMTiles out; call parity in the scaffold",
-    # The two names #1436 collapsed onto one canonical spelling each. Both legs
-    # now enter the shared surface, and neither is a table-in/table-out core call.
+    # Neither of these is a table-in/table-out core call.
     "from_bigquery": "reader: fetches a BigQuery table or query, so there is no input "
     "table; call parity in the scaffold's `extract bigquery` case",
     "create_overviews": "the ops door writes one GeoParquet sibling per coarser level "
@@ -769,14 +702,8 @@ NOT_TABLE_IN_TABLE_OUT: dict[str, str] = {
 }
 
 
-#: Every public callable `dir(ops)` shows that `ops` did not itself define: the
-#: ``core.*_table`` functions it imports at module scope as delegation patch
-#: sites. Pinned because `_ops_public_surface` filters them out on
-#: ``__module__`` -- a filter that would just as silently swallow a *deliberate*
-#: public re-export (``from core.x import y as add_foo``), hiding it from every
-#: surface guard in this file. `test_core_leaks_through_ops_are_pinned` asserts
-#: the filtered-out set is exactly this list, so a new foreign-``__module__``
-#: public callable in `ops` must be classified here or given a real wrapper.
+#: Every public callable `dir(ops)` shows that `ops` did not define: core functions imported as
+#: patch sites. Pinned, because the ``__module__`` filter would also hide a public re-export.
 OPS_CORE_PATCH_SITE_LEAKS: frozenset[str] = frozenset(
     {
         "add_a5_table",
@@ -803,11 +730,8 @@ def _ops_dir_public_surface() -> set[str]:
 
 
 def _ops_public_surface() -> set[str]:
-    """Every public callable `ops` itself defines.
+    """Every public callable `ops` itself defines, filtered on ``__module__``.
 
-    Filtered on ``__module__``: `ops` also imports a dozen ``core.*_table``
-    functions at module scope so the delegation tests have a patch site, and
-    those are core's surface leaking through ``dir()``, not the front door's.
     The filtered-out remainder is pinned as `OPS_CORE_PATCH_SITE_LEAKS`.
     """
     return {
@@ -829,13 +753,8 @@ def _shared_front_door_surface() -> set[str]:
     return _ops_public_surface() & _table_public_surface()
 
 
-#: The public `ops` functions with no same-named `Table` method, and why each is
-#: one-sided. Pinned rather than derived: the same-named intersection above sees
-#: neither a new `ops` function that nobody gave a `Table` twin nor a twin the
-#: two doors spell differently, so both classes of drift would land here silent.
-#: A new entry is a decision to be made, not a line to be added reflexively --
-#: if the operation has a counterpart, it belongs in `FRONT_DOOR_CASES` or
-#: `NOT_TABLE_IN_TABLE_OUT` under a shared name instead.
+#: Public `ops` functions with no same-named `Table` method, and why each is one-sided. An
+#: operation with a counterpart belongs in `FRONT_DOOR_CASES` or `NOT_TABLE_IN_TABLE_OUT`.
 OPS_ONLY_SURFACE: dict[str, str] = {
     "compression_stats": "inspection helper: per-column ratios off a path, where "
     "`Table.check_compression` returns the verdict rather than the numbers",
@@ -862,9 +781,7 @@ OPS_ONLY_SURFACE: dict[str, str] = {
     "row-group statistics before anything is read; there is no table on either end",
     "read_bigquery": "deprecated alias of `ops.from_bigquery` (#1436), kept importable for "
     "one minor release; `Table` never carried the old spelling",
-    # Directory sub-partitioning (#853) is deliberately `Table`-twin-less: the
-    # unit of work is a directory of files on disk, splitting each oversized one
-    # into a sibling tree -- there is no in-memory table on either end to wrap.
+    # The unit of work is a directory of files on disk, so there is no table on either end to wrap.
     "sub_partition_by_a5": "acts on a directory on disk, not a table",
     "sub_partition_by_h3": "acts on a directory on disk, not a table",
     "sub_partition_by_quadkey": "acts on a directory on disk, not a table",
@@ -904,11 +821,7 @@ def _wrapper_knobs(wrapper: Callable) -> set[str]:
 
 
 def _recording(wrapper: Callable, supplied: dict[str, Any]) -> Callable:
-    """``wrapper``, recording into ``supplied`` what a call names, and to what.
-
-    Bound without ``apply_defaults()``: only the parameters the call actually
-    names are recorded, with the values it passed for them.
-    """
+    """``wrapper``, recording into ``supplied`` the parameters a call names, with values."""
     signature = inspect.signature(wrapper)
 
     @functools.wraps(wrapper)
@@ -924,10 +837,7 @@ def _assert_nothing_supplied_at_its_default(
 ) -> None:
     """Each value a case supplies must differ from the wrapper's own default.
 
-    Naming a knob is not exercising it: a case that passes ``auto=False`` when
-    ``auto`` defaults to False satisfies the completeness check below while the
-    delegation comparison sees exactly what a dropped knob would produce -- so
-    both doors could ignore the knob and stay green.
+    A knob set to its default looks the same to the delegation comparison as a dropped knob.
     """
     parameters = inspect.signature(wrapper).parameters
     at_default = sorted(
@@ -945,11 +855,7 @@ def _assert_nothing_supplied_at_its_default(
 
 
 class TestFrontDoorDelegation:
-    """`ops.<op>` and `Table.<op>` must hand core the same call (#666, item 6).
-
-    Replaces the per-function `TestOps` mirrors of `TestTable`, which asserted
-    the same delegation by running the real operation a second time.
-    """
+    """`ops.<op>` and `Table.<op>` must hand core the same call."""
 
     @pytest.fixture
     def arrow_table(self):
@@ -976,11 +882,8 @@ class TestFrontDoorDelegation:
         assert via_ops.delivered is not None, f"ops.{case.id} never called core"
         assert via_table.delivered is not None, f"Table.{case.id} never called core"
 
-        # Each door must also *return* core's result, not just make the call.
-        # The recorder hands back its input table as a sentinel: the `ops`
-        # wrapper returns core's table as-is, and the `Table` method wraps it
-        # in a new Table -- so a wrapper that computes but drops the result
-        # (the classic missing-`return` refactor bug) fails here.
+        # Each door must also return core's result: `ops` returns the sentinel as-is, and `Table`
+        # wraps it in a new Table.
         assert ops_result is arrow_table, f"ops.{case.id} did not return core's result"
         assert isinstance(table_result, Table), f"Table.{case.id} did not return a Table"
         assert table_result is not gpio_table, f"Table.{case.id} returned self, not a new Table"
@@ -1006,16 +909,7 @@ class TestFrontDoorDelegation:
     def test_every_wrapper_option_is_exercised(self, case, arrow_table, gpio_table):
         """Each case must set every option both of its wrappers expose.
 
-        The comparison above is of what *core* receives, so an option both doors
-        take and both doors drop is invisible to it: neither door forwards it,
-        the two calls still match, and nothing goes red. Requiring the case to
-        name every parameter closes that -- a wrapper that grows a knob the case
-        does not set fails here until the case is extended, and once it is set,
-        a door that drops it fails the comparison above.
-
-        The wrappers are recorded around the real call (core is still mocked out
-        by ``_CallRecorder``), so this asserts what the case *actually* passes,
-        not what its lambda appears to.
+        An option both doors take and both drop is invisible to a comparison of what core receives.
         """
         ops_wrapper = getattr(ops, case.id)
         ops_supplied: dict[str, Any] = {}
@@ -1048,16 +942,7 @@ class TestFrontDoorDelegation:
         _assert_nothing_supplied_at_its_default(table_wrapper, table_supplied, f"Table.{case.id}")
 
     def test_core_leaks_through_ops_are_pinned(self):
-        """The ``__module__`` filter may hide only the known patch-site imports.
-
-        `_ops_public_surface` drops every public callable whose ``__module__``
-        is not `ops` -- which hides the ``core.*_table`` patch sites, but would
-        also hide a public *re-export* (``from core.x import y as add_foo``)
-        from every guard in this file: not a shared name, not a one-sided name,
-        just invisible. Pinning the filtered-out set makes any new
-        foreign-``__module__`` public callable a decision: wrap it in a real
-        `ops` function, or classify it here as a patch-site leak.
-        """
+        """The ``__module__`` filter hides only known patch-site imports, no public re-export."""
         leaked = _ops_dir_public_surface() - _ops_public_surface()
         assert leaked == OPS_CORE_PATCH_SITE_LEAKS, (
             "`ops` exposes public callables defined elsewhere that the surface guards "
@@ -1070,14 +955,7 @@ class TestFrontDoorDelegation:
     def test_one_sided_public_names_are_acknowledged(self):
         """A public name on one door only must be listed, with its reason.
 
-        `_shared_front_door_surface` is an *intersection*, so the guard above
-        cannot see a one-sided name: a new `ops.add_foo` with no `Table` twin
-        never enters it, and neither does a twin the two doors spell differently
-        (`Table.to_geojson`/`ops.convert_to_geojson`, the one such pair left once
-        #1436 collapsed the other two). Pinning both one-sided sets makes every
-        such name an explicit decision -- and in the parity census,
-        `test_table_and_ops_twins_share_one_name` fails a *new* differently
-        spelled pair unless its reason is recorded in `TWIN_NAMES`.
+        The shared surface is an intersection, so it cannot see a one-sided or misspelled name.
         """
         ops_public = _ops_public_surface()
         table_public = _table_public_surface()
@@ -1098,14 +976,7 @@ class TestFrontDoorDelegation:
         )
 
     def test_every_shared_operation_has_a_case(self):
-        """A new `ops`/`Table` twin must be added here, not left uncompared.
-
-        The shared surface is enumerated, not assumed: every public callable both
-        `ops` and `Table` expose under the same name must be either a case above
-        or an entry in `NOT_TABLE_IN_TABLE_OUT` saying where it is covered
-        instead. Iterating the cases alone would let a new twin be added with no
-        comparison at all and still leave this green.
-        """
+        """Every callable `ops` and `Table` share has a case or a `NOT_TABLE_IN_TABLE_OUT` entry."""
         for case in FRONT_DOOR_CASES:
             assert hasattr(case.ops_patch_module, case.core_name), (
                 f"{case.id}: {case.ops_patch_module.__name__} no longer binds "
@@ -1129,13 +1000,8 @@ class TestFrontDoorDelegation:
         )
 
 
-# ---------------------------------------------------------------------------
-# G6 of #1367: the public-API snapshot
-# ---------------------------------------------------------------------------
-
-#: The front doors and every owner module of the #1367 concept table. A change
-#: to any of their public names is a diff to tests/data/snapshots/public_api.json,
-#: so nothing moves silently.
+#: The front doors and every concept owner module. A change to any of their public names is a
+#: diff to tests/data/snapshots/public_api.json.
 PUBLIC_API_MODULES = (
     "geoparquet_io.benchmarks",
     "geoparquet_io.api",
@@ -1201,10 +1067,7 @@ def _module_level_assignments(module) -> set[str]:
 
 
 def public_names(module) -> list[str]:
-    """A module's public surface: ``__all__`` for a package that declares it;
-    otherwise every public function and class the module defines (by
-    ``__module__``, so an import is not counted) and every public constant its
-    own source assigns."""
+    """A module's public surface: ``__all__``, or else every public name the module defines."""
     if hasattr(module, "__path__") and hasattr(module, "__all__"):
         return sorted(module.__all__)
     constants = _module_level_assignments(module)
@@ -1250,13 +1113,10 @@ def _check_public_api(snapshot: Path = PUBLIC_API_SNAPSHOT) -> list[str]:
 
 
 def test_public_api_matches_the_snapshot():
-    """G6: the public names of the front doors and the owner modules match the
-    committed snapshot. A rename, move or deletion during #1367 shows up here as a
-    diff to review, never silently. To accept an intentional change::
+    """The public names of the front doors and owner modules match the committed snapshot.
 
-        GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_api.py -k public_api_matches
-
-    (refused when ``CI`` is set, as in tests/test_cli_surface.py)."""
+    To accept a change: GPIO_UPDATE_SNAPSHOT=1 pytest tests/test_api.py -k public_api_matches
+    """
     from tests.test_cli_surface import UPDATE_ENV_VAR, _env_flag
 
     if _env_flag(UPDATE_ENV_VAR):
@@ -1302,14 +1162,7 @@ def test_g12_an_empty_snapshot_fails(tmp_path):
 
 
 class TestOpsEndToEnd:
-    """One real run per `ops` family, so the wrappers are covered unmocked.
-
-    `TestFrontDoorDelegation` patches core away, which proves the plumbing but
-    would leave a wrapper that raises before it delegates -- or mangles what
-    core returns -- undetected. One run per family: add, sort, extract and
-    reproject. Partitioning's end-to-end runs live in `TestOpsPartition`;
-    conversion's in `TestOpsConversionFunctions`.
-    """
+    """One real, unmocked run per `ops` family (add, sort, extract, reproject)."""
 
     @pytest.fixture
     def arrow_table(self):
@@ -1479,11 +1332,7 @@ class TestTableUpload:
             assert call_args.kwargs["destination"] == "s3://test-bucket/test.parquet"
 
     def test_upload_with_s3_endpoint(self, sample_table):
-        """Test upload() with custom S3 endpoint.
-
-        The endpoint travels as one ``RemoteOptions`` since #1436; the
-        deprecated per-keyword spelling still reaches it.
-        """
+        """upload() accepts a custom S3 endpoint through the deprecated per-keyword spelling."""
         import geoparquet_io as gpio
 
         with patch("geoparquet_io.core.upload.upload") as mock_upload:
@@ -1780,13 +1629,9 @@ class TestTablePartitionByA5:
 
 
 class TestPartitionKeepColumn:
-    """The index column gpio generates must survive a non-Hive partition run.
+    """The index column gpio generates survives a non-Hive partition run when the caller asks.
 
-    Without ``--hive`` / ``hive=True`` the partition value is encoded only in
-    the file name, and the generating column is excluded from the output. The
-    CLI offers ``--keep-<scheme>-column`` to override that; the Python API must
-    offer the same escape hatch or an API caller cannot produce the column at
-    all.
+    Without ``hive=True`` the value is only in the file name and the column is excluded by default.
     """
 
     @pytest.fixture
@@ -1836,10 +1681,9 @@ class TestPartitionKeepColumn:
 
 
 class TestPartitionCompressionLevel:
-    """Partition methods must let each codec resolve its own default level.
+    """Partition methods let each codec resolve its own default level.
 
-    A pinned ``compression_level=15`` is out of range for every codec but ZSTD
-    (GZIP accepts 1-9), so it turned a valid CLI invocation into an API error.
+    ZSTD's level 15 is out of range for every other codec (GZIP accepts 1-9).
     """
 
     @pytest.fixture
@@ -1869,10 +1713,7 @@ class TestPartitionCompressionLevel:
 class TestPartitionAutoResolution:
     """``auto=True`` sizes the resolution from the data, exactly as ``--auto`` does.
 
-    Before #762 the API applied a hardcoded resolution (H3 9, quadkey 13/6, S2 13,
-    A5 15) where the CLI refuses to guess at all, so the same operation through the
-    two front doors produced different partitions from the same bytes. The API now
-    mirrors the CLI: name a resolution, or ask for ``auto=True``.
+    Like the CLI, the API refuses to guess: name a resolution, or ask for ``auto=True``.
     """
 
     @pytest.fixture
@@ -1935,10 +1776,9 @@ class TestPartitionAutoResolution:
         assert written == {expected}
 
     def test_quadkey_auto_matches_the_cli(self, sample_table, tmp_path):
-        """A target small enough to split the 766-row sample into several partitions.
+        """A small target splits the 766-row sample as the CLI does.
 
-        At the default target_rows the sample collapses to a single resolution-0
-        partition, which two different implementations would agree on by accident.
+        The default target_rows gives one partition, where any two implementations agree.
         """
         self._run_cli(
             [
@@ -1971,10 +1811,7 @@ class TestPartitionAutoResolution:
         assert small_target["file_count"] > default_target["file_count"]
 
     def test_s2_forwards_auto_to_core(self, sample_table, tmp_path):
-        """`gpio partition s2` cannot run without the 'geography' extension (#737).
-
-        The wiring is still checked: patch core and assert the arguments arrive.
-        """
+        """The arguments reach core, which is patched because S2 needs the 'geography' extension."""
         from geoparquet_io.core.partition import by_s2 as core_by_s2
 
         with patch.object(core_by_s2, "partition_by_s2") as fake:
@@ -2042,12 +1879,7 @@ class TestPartitionAutoResolution:
     def test_an_invalid_call_never_serializes_the_table(
         self, sample_table, tmp_path, method, kwargs
     ):
-        """The gate belongs in front of the temp-file write, not behind it.
-
-        Every auto method routes through a temp parquet; letting core raise means
-        paying a full serialization of the table for a call that was never going
-        to run.
-        """
+        """An invalid call is refused before the table is serialized to a temp file."""
         from geoparquet_io.api import table as table_module
         from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -2061,13 +1893,7 @@ class TestPartitionAutoResolution:
 class TestKdtreeAutoMode:
     """``auto=True`` sizes the KD-tree from the row count, exactly as the CLI does.
 
-    ``gpio add kdtree`` and ``gpio partition kdtree`` with no flags select auto
-    mode (``iterations=None``, ``auto_target_rows=('rows', 120000)``) and let core
-    size the tree from the row count. The API pinned ``iterations=9`` -- 512
-    partitions whatever the input -- so the same file through the two front doors
-    produced different output (#813). The API now mirrors what #800 did for the
-    resolution-bearing indices: name ``iterations``, or ask for ``auto=True``, and
-    a call that gives neither is refused rather than guessed at.
+    A call that names neither ``iterations`` nor ``auto`` is refused rather than guessed at.
     """
 
     #: What `gpio {add,partition} kdtree` fall back to when neither --partitions
@@ -2212,7 +2038,7 @@ class TestKdtreeAutoMode:
     def test_an_invalid_partition_call_never_serializes_the_table(
         self, sample_table, tmp_path, kwargs
     ):
-        """The gate belongs in front of the temp-file write, not behind it (#800)."""
+        """An invalid partition call is refused before the table is serialized to a temp file."""
         from geoparquet_io.api import table as table_module
         from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -2234,12 +2060,7 @@ class TestKdtreeAutoMode:
     def test_partition_by_kdtree_uses_an_existing_column_without_sizing(
         self, sample_table, tmp_path
     ):
-        """`add_kdtree(...).partition_by_kdtree(dir)` worked on main; keep it working.
-
-        When the kdtree column is already on the table the add step is skipped
-        and the existing cells drive the partition, so there is no tree to size
-        and nothing for the iterations/auto gate to guard.
-        """
+        """An existing kdtree column drives the partition without iterations or auto."""
         enriched = sample_table.add_kdtree(iterations=2)
 
         enriched.partition_by_kdtree(tmp_path / "api")
@@ -2285,11 +2106,7 @@ class TestKdtreeAutoMode:
         ],
     )
     def test_a_non_positive_target_rows_is_refused(self, sample_table, tmp_path, call):
-        """The CLI clamps ``--auto 0`` to the default; the API refuses it by name.
-
-        Without the guard, ``target_rows=0`` drove `_find_optimal_iterations` to
-        its 20-iteration ceiling -- 1,048,576 partitions from any input.
-        """
+        """The API refuses a non-positive target_rows; the CLI clamps ``--auto 0``."""
         from geoparquet_io.core.exceptions import InvalidParameterError
 
         with pytest.raises(InvalidParameterError, match="positive"):
@@ -2297,12 +2114,7 @@ class TestKdtreeAutoMode:
 
 
 class TestPublicExceptionExports:
-    """The errors the docs tell users to catch must be importable from the package.
-
-    ``docs/api/python-api.md`` tells callers a partition method with neither a
-    resolution nor ``auto`` raises ``InvalidParameterError``; that is only
-    actionable if the name is reachable without reaching into ``core``.
-    """
+    """The errors the docs tell users to catch are importable from the package."""
 
     def test_invalid_parameter_error_is_importable_from_the_package(self):
         import geoparquet_io
@@ -2574,11 +2386,7 @@ class TestTableToGeojson:
         assert data["type"] == "FeatureCollection"
 
     def test_metadata_preserved_in_format_conversion(self, sample_table, output_file):
-        """Test that GeoParquet metadata is preserved when converting to GeoJSON.
-
-        This verifies that _table_to_temp_parquet() preserves CRS and geometry
-        metadata needed for format conversions like GeoJSON reprojection.
-        """
+        """CRS and geometry metadata survive _table_to_temp_parquet() when converting to GeoJSON."""
         # Convert to GeoJSON (requires CRS metadata for WGS84 reprojection)
         # If metadata was lost, reprojection would fail
         sample_table.to_geojson(output_file)
@@ -2636,7 +2444,7 @@ class TestCheckResult:
         assert len(failures) == 2
         assert "Issue 1" in failures
 
-        # A miss that states no severity is advice: a warning, not a failure (#1252).
+        # A miss that states no severity is advice: a warning, not a failure.
         advice = CheckResult({"passed": False, "issues": ["Issue 1"]}, check_type="test")
         assert advice.failures() == []
         assert advice.warnings() == ["Issue 1"]
@@ -2916,7 +2724,7 @@ class TestTableAddBboxMetadata:
         assert self._covering_column(ops.add_bbox_metadata(arrow, bbox_column="my_box")) == "my_box"
 
     def test_explicit_bbox_column_of_another_geometry_is_refused(self, austria_bbox_covering_file):
-        """`geometry_bbox` bounds the primary; declaring it on `boundary` would lie (#953)."""
+        """`geometry_bbox` bounds the primary geometry, so declaring it on `boundary` is refused."""
         arrow = self._two_geometries(austria_bbox_covering_file, boundary_covering=False)
         with pytest.raises(ValueError, match="covering of 'geometry'"):
             ops.add_bbox_metadata(arrow, bbox_column="geometry_bbox", geometry_column="boundary")
@@ -2940,8 +2748,8 @@ class TestTableAddBboxMetadata:
 
     def test_add_bbox_metadata_with_bbox_column(self, sample_table, tmp_path):
         """Test add_bbox_metadata() works with bbox column."""
-        # The places fixture declares GeoParquet 1.0.0, which cannot carry the
-        # 1.1-only covering key (gpio #686) — restate it at 1.1 first.
+        # The places fixture declares GeoParquet 1.0.0, which cannot carry the 1.1-only covering
+        # key, so restate it at 1.1 first.
         v11_path = tmp_path / "places_v11.parquet"
         sample_table.write(str(v11_path), geoparquet_version="1.1")
         table_v11 = read(str(v11_path))
@@ -3083,13 +2891,8 @@ class TestTableWriteFormats:
             safe_unlink(output_path)
 
 
-#: ``ops.convert_to_<format>`` against the writer it must reach -- the module is
-#: named alongside the function because GeoJSON is written by
-#: ``core.geojson_stream``, not by ``core.format_writers`` like the other four --
-#: and the format-specific options that must survive the trip.
-#: The writers themselves are exercised for real by `TestTableWriteFormats`
-#: (the `Table.write` door) and by `TestOpsConversionFunctions` below, which
-#: keeps one unmocked run.
+#: ``ops.convert_to_<format>`` against the writer it must reach, and the format-specific options
+#: that must survive the trip. GeoJSON is written by ``core.geojson_stream``.
 CONVERSION_CASES = [
     (
         "geopackage",
@@ -3151,9 +2954,7 @@ CONVERSION_CASES = [
 class TestOpsConversionFunctions:
     """`ops.convert_to_*()` writes a temp parquet and hands it to a format writer.
 
-    The five functions differ only in which writer they name and which options
-    they forward, so the options are asserted on the call (#666, item 6) and one
-    format is run unmocked to prove the temp-file round trip itself works.
+    Options are asserted on the call; one format runs unmocked to prove the round trip.
     """
 
     @pytest.fixture
@@ -3227,15 +3028,7 @@ class TestReadPartitionS3:
 
 
 class TestOpsPartition:
-    """`ops.partition_by_*` is the function-style twin of every partition subcommand.
-
-    Partitioning used to be reachable from Python only as a ``Table`` method
-    (#799), which made it the one command group without the ``ops`` front door
-    that ``add``, ``sort``, ``convert``, ``extract`` and ``process`` all have.
-    These functions take a plain ``pa.Table`` plus an output directory and must
-    behave exactly like the method they mirror -- including the refusal to guess
-    a resolution that #762 gave the four spatial-index methods.
-    """
+    """`ops.partition_by_*` on a ``pa.Table`` behaves like the ``Table`` method it mirrors."""
 
     @pytest.fixture
     def arrow_table(self):
@@ -3250,10 +3043,8 @@ class TestOpsPartition:
         assert files, f"no parquet files written to {output_dir}"
         return sorted(f.name for f in files)
 
-    # -- each function writes partitions from a bare pa.Table ---------------
-    # h3, a5 and quadkey writing partitions from a bare table (with the same
-    # arguments) are ``test_every_partitioner_returns_the_same_stats_dict``'s
-    # cells, which also hold the ``Table`` method to the same count.
+    # h3, a5 and quadkey from a bare table are covered by
+    # ``test_every_partitioner_returns_the_same_stats_dict``.
 
     def test_partition_by_kdtree(self, arrow_table, tmp_path):
         result = ops.partition_by_kdtree(arrow_table, tmp_path / "out", iterations=2)
@@ -3273,10 +3064,7 @@ class TestOpsPartition:
         assert len(self._partition_names(tmp_path / "out")) == 2
 
     def test_partition_by_s2_forwards_to_core(self, arrow_table, tmp_path):
-        """`gpio partition s2` cannot run without the 'geography' extension (#737).
-
-        The wiring is still checked: patch core and assert the arguments arrive.
-        """
+        """The arguments reach core, which is patched because S2 needs the 'geography' extension."""
         from geoparquet_io.core.partition import by_s2 as core_by_s2
 
         with patch.object(core_by_s2, "partition_by_s2") as fake:
@@ -3291,14 +3079,7 @@ class TestOpsPartition:
         assert kwargs["max_partitions"] == 50
 
     def test_partition_by_s2_fails_like_the_table_method(self, arrow_table, tmp_path):
-        """S2's unavailability (#737) must read the same through `ops` and `Table`.
-
-        The forwarding test above patches core away, so it says nothing about
-        what a real caller sees. This one runs the whole path unpatched: an
-        ``ops`` twin that swallowed the error, or re-raised it as something
-        else, would leave a caller unable to tell why S2 failed -- and would do
-        it differently from the method it is supposed to mirror.
-        """
+        """S2's unavailability reads the same through `ops` and `Table`, with core unpatched."""
         skip_if_geography_available()
         from geoparquet_io.core.exceptions import ExtensionUnavailableError
 
@@ -3337,18 +3118,11 @@ class TestOpsPartition:
         assert kwargs["levels"] == ["country", "region"]
         assert kwargs["vecorel"] is True
 
-    # -- every partitioner returns the same stats dict (#822) ---------------
-
     PARTITION_STATS_KEYS = frozenset({"output_dir", "file_count", "hive"})
 
     @staticmethod
     def _use_local_admin_dataset(monkeypatch, tmp_path):
-        """Point the admin join at one local CRS84 polygon covering the places sample.
-
-        The same shape as `local_admin_dataset` in test_crs_aware_operations:
-        a ``current``-style file with a ``country`` column, so the boundaries
-        dataset is never downloaded and the test needs no network.
-        """
+        """Point the admin join at one local CRS84 polygon that covers the places sample."""
         import duckdb
 
         from geoparquet_io.core.admin_datasets import CurrentAdminDataset
@@ -3379,13 +3153,7 @@ class TestOpsPartition:
     def test_partition_by_admin_returns_the_shared_stats_dict(
         self, arrow_table, tmp_path, monkeypatch
     ):
-        """Both front doors return the cell-index partitioners' dict, not the core int (#822).
-
-        `partition_by_admin_hierarchical` is annotated ``-> int`` and returns a
-        partition count. The API passed that straight through, so a run that
-        wrote partitions returned an ``int`` from two functions annotated
-        ``-> dict``.
-        """
+        """Both front doors return the cell-index dict, not core's partition count."""
         self._use_local_admin_dataset(monkeypatch, tmp_path)
 
         via_ops = ops.partition_by_admin(
@@ -3420,10 +3188,7 @@ class TestOpsPartition:
     ):
         """One return contract across all seven schemes, through `ops` and `Table` alike.
 
-        Pinned rather than left true by accident: the shape comes from
-        `_run_partition_with_temp_file`, and the core functions underneath it
-        return an ``int`` (admin), ``None`` (kdtree, string) or nothing the
-        caller can use.
+        The core functions underneath return an ``int`` (admin) or ``None`` (kdtree, string).
         """
         if method == "partition_by_s2":
             skip_if_geography_unavailable()
@@ -3506,7 +3271,7 @@ class TestTableExtractRepairsStats:
     """``Table.extract`` repairs geometry by default, so it must not carry stale stats."""
 
     def test_repaired_geometry_types_reach_the_written_file(self, tmp_path):
-        """A repaired bowtie is a MultiPolygon all the way to the written file (#812)."""
+        """A repaired bowtie is a MultiPolygon all the way to the written file."""
         import json
 
         from tests.test_extract import _polygon_fixture_table

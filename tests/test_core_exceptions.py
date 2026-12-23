@@ -55,7 +55,7 @@ class TestCoreExceptions:
         assert "test.parquet" in str(exc_info.value)
 
     def test_extension_unavailable_error(self):
-        """ExtensionUnavailableError names the extension and DuckDB version (issue #491)."""
+        """ExtensionUnavailableError names the extension and DuckDB version."""
         exc = ExtensionUnavailableError("geography", "1.5.5")
         assert isinstance(exc, GeoParquetError)
         assert exc.name == "geography"
@@ -69,21 +69,13 @@ class TestCoreExceptions:
         assert "HTTP 404" in str(exc)
 
     def test_extension_unavailable_error_names_the_feature(self):
-        """The failing command is named so users know what stopped working (#737)."""
+        """The failing command is named so users know what stopped working."""
         exc = ExtensionUnavailableError("geography", "1.5.5", feature="gpio add s2")
         assert "gpio add s2" in str(exc)
 
     def test_geography_hint_offers_a5_and_never_a_forbidden_downgrade(self):
-        """The 404 branch must be actionable without violating the pin (#778).
-
-        The floor is duckdb>=1.5.6, a release 'geography' is published for
-        on mainstream platforms, so a 404 now points at a platform the
-        registry has no builds for (Windows ARM, musl, source builds) or an
-        intercepting proxy — not at the version, and not primarily at this
-        machine's network. Either way the hint must not tell a user to
-        install duckdb 1.5.1: that is below the floor, so it leaves
-        `uv pip check` failing and any `uv sync` silently reverting it.
-        `gpio add a5` is the substitute without S2.
+        """The 404 hint offers `gpio add a5` and never says to install duckdb below the floor.
+        A 404 means a platform with no builds (Windows ARM, musl) or an intercepting proxy.
         """
         message = str(ExtensionUnavailableError("geography", "1.5.5", _NOT_PUBLISHED))
 
@@ -100,11 +92,8 @@ class TestCoreExceptions:
         assert "pending" not in message.lower()
 
     def test_geography_hint_is_absent_when_the_download_merely_failed(self):
-        """An offline user must not be told to wait for an upstream release (#778).
-
-        Both DuckDB errors say "Failed to download extension"; only the 404 says
-        the registry answered and lacks this build. Diagnosing on the shared
-        phrase told users behind a proxy that S2 was unpublished.
+        """An offline user must not be told that the extension is unpublished.
+        Both DuckDB errors say "Failed to download extension"; only a 404 means no such build.
         """
         message = str(ExtensionUnavailableError("geography", "1.5.5", _OFFLINE))
 
@@ -146,12 +135,7 @@ class TestCoreExceptions:
         assert not is_unpublished_extension_error(None)
 
     def test_a5_moved_off_the_community_repository_counts_as_unpublished(self):
-        """On DuckDB 2.0 the community a5 is a stub: not a network problem.
-
-        gpio itself installs a5 from Query.Farm on 2.0 (#1347), so the stub
-        text only arrives when the community build was installed outside gpio.
-        The hint explains where gpio installs from, not "use DuckDB 1.5".
-        """
+        """On DuckDB 2.0 the community a5 is a stub: the hint names Query.Farm, not the network."""
         exc = ExtensionUnavailableError("a5", "2.0.0", _A5_MOVED, feature="gpio add a5")
 
         assert exc.unpublished
@@ -162,7 +146,7 @@ class TestCoreExceptions:
         assert "Use DuckDB 1.5" not in message
 
     def test_a5_query_farm_404_says_the_query_farm_install_failed(self):
-        """A 404 from the Query.Farm registry itself names what failed (#1347)."""
+        """A 404 from the Query.Farm registry itself names what failed."""
         detail = (
             "installing 'a5' from the Query.Farm repository "
             "(https://duckdb-extensions.query.farm) failed: HTTP Error: Failed to "
@@ -178,13 +162,7 @@ class TestCoreExceptions:
         assert "https://duckdb-extensions.query.farm" in message
 
     def test_query_farm_offline_failure_points_at_the_query_farm_host(self):
-        """A non-404 Query.Farm failure must not send users to the community host.
-
-        DuckDB 2.0 offline with nothing cached fails reading the repository's
-        metadata file -- a reachability problem with
-        duckdb-extensions.query.farm, which checking
-        community-extensions.duckdb.org says nothing about.
-        """
+        """A non-404 failure of Query.Farm points at duckdb-extensions.query.farm, not community."""
         detail = (
             "installing 'a5' from the Query.Farm repository "
             "(https://duckdb-extensions.query.farm) failed: IO Error: "
@@ -299,11 +277,7 @@ class TestCoreExceptions:
         assert PartitionError("Invalid partition scheme").result is None
 
     def test_partition_error_can_carry_the_run_that_failed(self):
-        """A directory sub-partition run fails *partly*: the survivors still matter.
-
-        `ops.sub_partition_by_*` raises once the run finishes, so the caller needs
-        what succeeded as well as what did not (#811).
-        """
+        """A partly failed sub-partition run carries what succeeded as well as what did not."""
         run = {"processed": 2, "skipped": 0, "errors": [{"file": "a.parquet", "error": "boom"}]}
 
         exc = PartitionError("1 of 3 file(s) failed to sub-partition", result=run)

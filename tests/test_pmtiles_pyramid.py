@@ -135,7 +135,7 @@ class TestTileJoinCommand:
         assert "--force" not in cmd
 
     def test_no_scratch_flag_because_tile_join_rejects_one(self):
-        """#1115: tile-join exits 101 on ``-t``/``--temporary-directory``."""
+        """tile-join exits 101 on ``-t``/``--temporary-directory``."""
         cmd = _build_tile_join_command("out.pmtiles", ["a.pmtiles"], name="out")
         assert "-t" not in cmd
         assert not any(c.startswith("--temporary-directory") for c in cmd)
@@ -171,11 +171,6 @@ class TestParamValidation:
 
         with pytest.raises(ValueError, match="dangerous character"):
             create_pmtiles_pyramid("in.parquet", "out.pmtiles | cat")
-
-
-# ---------------------------------------------------------------------------
-# Orchestration (fast: tippecanoe/tile-join/metadata rewrite all faked)
-# ---------------------------------------------------------------------------
 
 
 def _write_admin_region_aggregate(path):
@@ -255,10 +250,8 @@ def fake_tools(monkeypatch):
     return calls
 
 
-# With bytes_per_cell=200000 and the 500 KB budget: 2 country cells fit at z0
-# (400 KB) but 3 region cells do not (600 KB); at z1 the worst region tile
-# holds the 2 US regions (400 KB) so the base fits => country [0,0], region
-# [1, None]. Deterministic for the fixture's geography.
+# With the 500 KB budget, 2 country cells fit at z0 (400 KB) but 3 region cells do not (600 KB);
+# at z1 the worst region tile holds 2 (400 KB). So country is [0,0] and region [1, None].
 _BAND_FORCING = {"bytes_per_cell": 200000.0, "max_zoom": 6}
 
 
@@ -306,8 +299,7 @@ class TestOrchestration:
     def test_temporary_directory_parents_bands_and_reaches_every_tiling_run(
         self, tmp_path, fake_tools
     ):
-        """#1115: the resolved scratch is the band-archive parent and is
-        forwarded to each per-band tippecanoe run."""
+        """The resolved scratch holds the band archives and reaches each tippecanoe run."""
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
 
         src = tmp_path / "by_region.parquet"
@@ -341,10 +333,8 @@ class TestOrchestration:
         assert probed == []
 
     def test_explicit_bands_override_the_budget(self, tmp_path, fake_tools):
-        # Same fixture and the same band-forcing numbers as the test above,
-        # which the probe turns into country [0,0] + region [1,...]. Stating
-        # the plan has to beat that, or --bands cannot do the job it exists
-        # for: making two pyramids hand over at the same zooms.
+        # The probe would turn these numbers into country [0,0] + region [1,...]; an explicit
+        # --bands plan must beat that, so that two pyramids can hand over at the same zooms.
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
 
         src = tmp_path / "by_region.parquet"
@@ -473,10 +463,10 @@ class TestOrchestration:
         assert fake_tools["tiles"][0]["input"] != str(sibling)
 
     def test_band_planning_capped_by_derived_base_max(self, tmp_path, fake_tools):
-        """--include-features --features-min-zoom N without --max-zoom must plan
-        bands against the derived base max (N-1), not the full probe range --
-        otherwise the base band can invert (minzoom > maxzoom) and intermediate
-        bands overlap the features band."""
+        """--features-min-zoom N without --max-zoom plans bands against the derived base max (N-1).
+
+        Otherwise the base band can invert (minzoom > maxzoom) and overlap the features band.
+        """
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
 
         src = tmp_path / "by_region.parquet"
@@ -795,10 +785,6 @@ class TestApiAndCliWrappers:
         assert "tile-join failed" in result.output
 
 
-# ---------------------------------------------------------------------------
-# Integration (tippecanoe + tile-join + DuckDB community extensions)
-# ---------------------------------------------------------------------------
-
 _POINTS = [
     (2.35, 48.85, 4.0),
     (2.36, 48.86, 2.0),
@@ -919,11 +905,6 @@ def test_pyramid_per_level_with_features(tmp_path):
     assert {"r5", "r7", "features"} <= layers
     assert header["min_zoom"] == 0
     assert header["max_zoom"] >= 4
-
-
-# ---------------------------------------------------------------------------
-# #1191: --write-memory / memory_limit= bounds the pyramid's DuckDB work
-# ---------------------------------------------------------------------------
 
 
 def _duckdb_spelling(limit):

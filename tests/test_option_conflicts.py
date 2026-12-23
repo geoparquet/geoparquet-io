@@ -1,9 +1,4 @@
-"""One wording for "these two options cannot be given together" (#1367, concept 13).
-
-Seven sites raised ``"--a and --b are mutually exclusive"`` with their own copy of
-the sentence; ``cli.decorators.refuse_together`` is the one copy now, and the
-messages users see are unchanged.
-"""
+"""``cli.decorators.refuse_together`` owns the "options cannot be given together" wording."""
 
 from __future__ import annotations
 
@@ -82,7 +77,7 @@ def test_the_cli_messages_are_unchanged(buildings_test_file, tmp_path, args, mes
     ],
 )
 def test_the_two_audit_sites_use_the_one_wording(buildings_test_file, tmp_path, args, message):
-    """check bbox and process simplify raised their own sentence (#1367 audit 12)."""
+    """check bbox and process simplify use the shared wording."""
     out = str(tmp_path / "out.parquet")
     argv = [a.format(f=buildings_test_file, o=out) for a in args]
     result = CliRunner().invoke(cli, argv)

@@ -1,11 +1,4 @@
-"""The offline transport itself: what ``tests/http_transport.py`` promises.
-
-The extractor tests in ``test_arcgis_transport.py`` and ``test_wfs_transport.py``
-lean on a handful of harness behaviours -- route order, the sticky last reply,
-a loud failure for an unrouted request, the recorded query/form/timeout, and
-instant recorded sleeps. Each is pinned here so a change to the harness cannot
-quietly turn an extractor assertion vacuous.
-"""
+"""Pins the offline transport in ``tests/http_transport.py`` that the extractor tests rely on."""
 
 from __future__ import annotations
 
@@ -58,11 +51,7 @@ def test_replies_are_served_in_sequence_and_the_last_one_sticks(monkeypatch):
 
 
 def test_a_looping_extractor_fails_instead_of_hanging(monkeypatch):
-    """Dropping ``offset += batch`` in a pager re-requests one page forever.
-
-    That used to surface only as a hung job (the repo sets no pytest timeout);
-    the request cap turns it into a failure that names the repeating request.
-    """
+    """A pager that re-requests one page forever hits the request cap, which names the request."""
     http = FakeTransport.install(monkeypatch)
     http.max_requests = 5
     http.respond("/page", json_reply({"features": [1]}))
@@ -139,13 +128,8 @@ def test_install_is_undone_with_the_monkeypatch():
 
 
 def test_concurrent_requests_are_recorded_and_answered_in_one_order(monkeypatch):
-    """The parallel ArcGIS path fetches from a thread pool.
-
-    Recording a request and choosing its reply happen under one lock, so the
-    n-th recorded request is the one that received the n-th reply -- which is
-    what lets a test say "the first two requests get the failure" about a
-    window fetched by several threads. The matcher pauses to widen the gap
-    between the two steps; without the lock the pairing scrambles.
+    """The n-th recorded request receives the n-th reply, even from a thread pool.
+    The matcher pauses to widen the gap, so pairing scrambles without the lock.
     """
     http = FakeTransport.install(monkeypatch)
 

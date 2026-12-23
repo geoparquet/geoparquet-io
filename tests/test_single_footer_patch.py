@@ -1,14 +1,6 @@
-"""An M/ZM 2.0 output with non-planar edges takes ONE footer patch, not two (#1270).
+"""An M/ZM 2.0 output with non-planar edges takes one footer patch, not two.
 
-A GeoParquet 2.0 write of an M geometry with non-planar edges needs two footer
-edits: the ``geo`` block DuckDB omits for M geometries (#589) and the
-edges/GEOGRAPHY retype (#999). Each ``_patch_footer_file`` call is a full copy of
-every byte below the footer plus an atomic replace, so doing them separately
-doubles the post-write I/O on large outputs. Both edits go into one
-``_patch_footer_file`` call.
-
-The copy passes are counted at ``parquet_footer._copy_below_footer``, the one
-routine every footer patch pays its full-file copy through.
+Each patch copies the whole file, so the ``geo`` block and the GEOGRAPHY retype share one call.
 """
 
 from __future__ import annotations
@@ -35,10 +27,7 @@ _ROWS = 300
 def xym_geography(tmp_path) -> Path:
     """A native GEOGRAPHY XYM input with no ``geo`` key.
 
-    The shape a sedonadb-style 2.0 writer produces: the spherical edges live
-    only in the Parquet GEOGRAPHY logical type. Built by writing an XYM 2.0
-    COPY (whose ``geo`` key DuckDB omits, #589) and retyping the column with
-    gpio's own footer patch.
+    Its spherical edges live only in the Parquet GEOGRAPHY logical type.
     """
     path = tmp_path / "xym_geography.parquet"
     con = get_duckdb_connection(load_spatial=True)
@@ -151,10 +140,9 @@ def test_an_edges_free_mzm_write_still_patches_once(tmp_path, monkeypatch):
 def test_an_unpatchable_merged_footer_keeps_both_edits_in_the_block(
     xym_geography, tmp_path, monkeypatch, caplog
 ):
-    """The rewrite fallback must carry the merged block: geo repair AND edges.
+    """The rewrite fallback carries the merged block: the geo repair and the edges.
 
-    The GEOGRAPHY retype is lost, as it always is when the footer cannot be
-    patched, and the warning says so.
+    The GEOGRAPHY retype is lost, and the warning says so.
     """
     from geoparquet_io.core.parquet_footer import FooterPatchUnsupported
 
@@ -172,11 +160,9 @@ def test_an_unpatchable_merged_footer_keeps_both_edits_in_the_block(
 
 
 def test_a_raced_merged_patch_propagates_without_a_rewrite(xym_geography, tmp_path, monkeypatch):
-    """FooterPatchRaced keeps its meaning through the merge: no fallback rewrite.
+    """A raced merged patch propagates with no fallback rewrite.
 
-    ``convert`` wraps every failure in a ``GeoParquetError``, so the race is
-    asserted as that error's cause; the load-bearing check is that the rewrite
-    fallback was never taken.
+    ``convert`` wraps failures in ``GeoParquetError``, so the race is asserted as the cause.
     """
     from geoparquet_io.core.exceptions import GeoParquetError
     from geoparquet_io.core.parquet_footer import FooterPatchRaced
@@ -226,8 +212,8 @@ def test_a_pending_block_whose_edges_already_match_is_still_written(tmp_path):
     )
 
     block = geo_block(path)
-    # The geodesic bbox rides along on the same patch (#1272); the assertion
-    # here is that the deferred block reached the footer at all.
+    # The geodesic bbox rides along on the same patch; assert only that the deferred block reached
+    # the footer.
     block["columns"]["geometry"].pop("bbox", None)
     assert block == pending
     assert native_geo_edges(path) == ("Geography", "EdgeType.SPHERICAL")

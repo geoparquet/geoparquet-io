@@ -1,20 +1,5 @@
-"""A DuckDB-backed write says what it will do with a sub-vector request (#986).
-
-The write facade snaps any request above one 2,048-row vector and announces the
-change (``resolve_row_group_rows``, #961/#990). It deliberately passes a request
-of 2,048 rows *or fewer* through untouched, because ``pq.write_table`` honours
-such a request exactly and snapping it would override the only writer that could
-have obeyed.
-
-That passthrough left a hole. DuckDB's ``COPY`` rounds a sub-vector request up
-to 2,048 anyway, so ``gpio convert --row-group-size 249`` wrote 2,048-row groups
-and said nothing: the user read 249 in the command and 2,048 in the footer.
-``note_duckdb_copy_rounding`` closes it, at the funnels that know the write
-reaches ``COPY``, with the same sentence the sort commands print.
-
-The per-strategy divergence the tests below pin is measured, not assumed: on a
-10,000-row input a request of 249 produces 2,048-row groups under ``duckdb-kv``
-and 249-row groups under ``in-memory``, ``streaming`` and ``disk-rewrite``.
+"""A DuckDB-backed write says when it rounds a sub-vector row-group request up to 2,048.
+Other strategies honour the request exactly, so only the ``COPY`` funnels print the note.
 """
 
 from __future__ import annotations
@@ -116,7 +101,7 @@ def test_convert_says_nothing_when_no_size_is_requested(points_file, tmp_path):
 
 
 def test_the_python_api_says_it_too(points_file, tmp_path, said):
-    """``Table.write`` defaults to duckdb-kv, so it rounds and must say so (#971)."""
+    """``Table.write`` defaults to duckdb-kv, so it rounds and must say so."""
     output = tmp_path / "api.parquet"
     gpio.read(str(points_file)).write(str(output), row_group_rows=249)
     assert said == [NOTE_249]

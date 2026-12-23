@@ -1,13 +1,4 @@
-"""GDAL writer defects fixed once in ``write_gdal_format`` (#1161, #1320, #1333).
-
-Each test drives the real CLI. Measured on the base (DuckDB 1.5.6):
-
-* #1161: a WKB file whose geometry DuckDB reads as BLOB (no ``geo`` key) died in
-  ``convert flatgeobuf`` with "ICreateFeature: NULL geometry not supported with
-  spatial index", and left the partial ``.fgb`` behind.
-* #1320: ``--layer-name mylayer`` produced a layer named after the file stem.
-* #1333: STRUCT, LIST and MAP columns vanished from GeoPackage/FlatGeobuf output.
-"""
+"""``write_gdal_format`` handles NULL geometry, layer names and nested columns, through the CLI."""
 
 import json
 import sqlite3

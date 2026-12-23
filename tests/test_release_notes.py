@@ -6,9 +6,8 @@ from pathlib import Path
 
 import pytest
 
-# Repo tooling checks: this script runs once per release, by hand, and its only
-# network call is shelled out to `gh`. It belongs in the meta lane, beside the
-# other script tests, not in the fast suite.
+# Repo tooling checks: the script runs once per release, by hand, so these belong in the meta
+# lane. Its only network call is shelled out to `gh`.
 pytestmark = pytest.mark.meta
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -196,14 +195,8 @@ class TestOverrides:
         assert len(notes.entries) == 9
 
     def test_an_override_for_an_absent_pull_request_is_reported_and_skipped(self, capsys):
-        """Out-of-range overrides are a note, not a failure.
-
-        The file is keyed by pull-request number across the whole project, so
-        after the first generated release most of its entries belong to
-        releases that already shipped. Raising on them made release one work
-        and every release after it fail. The number still has to reach stderr:
-        an override that matches nothing rewrites nothing, and a mistyped
-        number is otherwise silent.
+        """Out-of-range overrides are a note on stderr, not a failure.
+        The file spans all releases, but a mistyped number would otherwise be silent.
         """
         notes = rn.apply_overrides(rn.parse(SAMPLE), {"9999": "fix: nothing"})
 

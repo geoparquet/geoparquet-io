@@ -1,18 +1,6 @@
-"""A Table from ``gpio.convert()`` describes its own geometry, like one from ``gpio.read()`` (#1222).
+"""A Table from ``gpio.convert()`` carries the same ``geo`` block as one from ``gpio.read()``.
 
-``gpio.convert()`` handed back a bare Arrow table: the geometry was WKB in a
-``large_binary`` column with no ``geo`` schema metadata, and the CRS lived only
-in a hint on the Python ``Table`` wrapper. Every ``Table`` method passes the
-Arrow table, not the wrapper, down to core, so
-
-* ``add_kdtree`` wrote it to a scratch file with ``pq.write_table``, DuckDB read
-  the column back as ``BLOB``, and ``ST_Centroid(BLOB)`` failed to bind; and
-* the cell-index methods (``add_h3``, ``add_quadkey``, ``add_s2``, ``add_a5``)
-  found no CRS on the table, took projected coordinates for degrees and
-  computed wrong cells without a word.
-
-The converted table now carries the same ``geo`` block a read one does, and the
-kdtree scratch path reads its geometry the way its siblings do.
+Table methods pass core the Arrow table, not the wrapper, so the CRS must be on the table.
 """
 
 from __future__ import annotations
@@ -49,7 +37,7 @@ def _points_geojson(path) -> str:
 
 @pytest.fixture(scope="module")
 def converted(tmp_path_factory):
-    """The #1222 reprex input, converted through the Python API."""
+    """400 points in a 20x20 grid, converted through the Python API."""
     return gpio.convert(_points_geojson(tmp_path_factory.mktemp("conv") / "p400.geojson"))
 
 
@@ -123,7 +111,7 @@ def test_add_bbox_metadata_runs_on_a_converted_table(converted):
 
 
 def test_kdtree_cells_split_the_converted_table(converted):
-    """The #1222 reprex: 400 points in a 20x20 grid split into 4 even cells."""
+    """400 points in a 20x20 grid split into 4 even kdtree cells."""
     cells = converted.add_kdtree(iterations=2).table.column("kdtree_cell").to_pylist()
 
     assert len(set(cells)) == 4

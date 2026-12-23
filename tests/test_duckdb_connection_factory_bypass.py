@@ -1,23 +1,6 @@
-"""Tests that the six former bare-`duckdb.connect()` call sites now route
-through `get_duckdb_connection()` (core/duckdb_utils.py).
+"""Six call sites route through `get_duckdb_connection()`, and the hook bans bare connects.
 
-Two separable claims are tested separately:
-
-1. The factory applies the mandatory session settings
-   (``arrow_large_buffer_size`` for >2GB string/WKB Arrow exports and, when the
-   spatial extension is loaded, ``geometry_always_xy`` for DuckDB 1.5 axis-order
-   correctness). That is the factory's own contract, so it is asserted exactly
-   once, in ``TestFactoryAppliesMandatorySettings``.
-
-2. Each call site delegates to the factory, and asks it for the right thing.
-   Those tests patch the module's ``get_duckdb_connection`` binding with a spy
-   that records the kwargs and delegates to the real factory. Re-checking the
-   settings there would prove nothing about the call site, so instead each one
-   pins the kwargs *it* chose — which is what a call site can actually get
-   wrong (e.g. skipping httpfs for a remote file, or disabling spatial).
-
-Also covers the pre-commit `duckdb-antipatterns` hook extension that bans
-bare `duckdb.connect(` outside `core/duckdb_utils.py`.
+The factory's settings are asserted once; each call site pins only the kwargs it chose.
 """
 
 from pathlib import Path
@@ -37,12 +20,7 @@ WKB_POINT = b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?\x00\x00\x00\x00\
 
 
 def _spy_factory(monkeypatch, module) -> list[dict]:
-    """Patch ``module.get_duckdb_connection`` with a delegating spy.
-
-    Returns a list that accumulates the kwargs of each call, so a test can
-    assert both that the call site went through the factory (the spy ran) and
-    what it asked the factory for.
-    """
+    """Patch ``module.get_duckdb_connection`` with a delegating spy; return each call's kwargs."""
     captured: list[dict] = []
 
     def spy(*args, **kwargs):
@@ -55,11 +33,7 @@ def _spy_factory(monkeypatch, module) -> list[dict]:
 
 
 def _kwargs_only_spy(monkeypatch, module) -> list[dict]:
-    """Like ``_spy_factory``, but never actually loads httpfs.
-
-    For tests that only care which extensions a call site *requests* — honoring
-    load_httpfs=True would make DuckDB install the extension over the network.
-    """
+    """Like ``_spy_factory``, but never loads httpfs, a possible network install."""
     captured: list[dict] = []
 
     def spy(**kwargs):
@@ -71,11 +45,7 @@ def _kwargs_only_spy(monkeypatch, module) -> list[dict]:
 
 
 class TestFactoryAppliesMandatorySettings:
-    """core/duckdb_utils.py (get_duckdb_connection).
-
-    The single place these settings are asserted. The call-site tests below
-    rely on this contract rather than re-proving it six times.
-    """
+    """The single place where get_duckdb_connection's mandatory settings are asserted."""
 
     def test_arrow_large_buffer_size_is_always_set(self):
         with real_get_duckdb_connection(load_spatial=False, load_httpfs=False) as con:
@@ -120,15 +90,9 @@ class TestBenchmarkDuckdb:
         assert captured == [{"load_httpfs": False}]
 
     def test_factory_setup_is_outside_the_measured_window(self, monkeypatch, tmp_path):
-        """The connection must be built before the timer starts: extension
-        install/load is fixed overhead the GeoPandas/pyogrio arms never pay, so
-        including it would bias the comparison against DuckDB.
+        """The connection is built before the timer starts.
 
-        Asserts the ORDER of the two calls rather than comparing elapsed times.
-        The earlier version timed a baseline run and required a second run of the
-        same COPY to land within a fixed 0.5s of it, which run-to-run jitter on a
-        loaded CI runner exceeds -- it failed on windows-latest/3.11 while
-        measuring nothing the ordering check misses.
+        Extension loading is overhead the GeoPandas/pyogrio arms never pay, so it would bias them.
         """
         import geoparquet_io.core.benchmark as benchmark
 
@@ -143,8 +107,7 @@ class TestBenchmarkDuckdb:
         class _TimeSpy:
             """Proxy benchmark's `time` module, recording perf_counter calls.
 
-            Scoped to the benchmark module so patching cannot disturb pytest's
-            own perf_counter use during the call.
+            Scoped to the benchmark module, so it cannot disturb pytest's own perf_counter use.
             """
 
             def __getattr__(self, name):
@@ -177,10 +140,8 @@ class TestWkbToWktPreview:
         wkt = inspect_utils.wkb_to_wkt_preview(WKB_POINT)
 
         assert "POINT" in wkt
-        # Converts bytes already in memory; no file, so no httpfs. The call
-        # site passes the auto sentinel (None): the factory loads spatial only
-        # when DuckDB's core lacks the GEOMETRY functions (#1353) -- and the
-        # WKT above proves the resolved connection can render either way.
+        # Converts bytes in memory, so no httpfs. None is the auto sentinel: the factory loads
+        # spatial only when DuckDB's core lacks the GEOMETRY functions.
         assert captured == [{"load_spatial": None, "load_httpfs": False}]
 
 
@@ -195,19 +156,14 @@ class TestGetColumnStatistics:
         columns_info = [{"name": "id", "is_geometry": False}]
         stats = inspect_utils.get_column_statistics(fields_v2_file, columns_info)
 
-        # Per-column failures are swallowed into a default dict, so asserting
-        # the key exists proves nothing — assert the computed values.
-        # APPROX_COUNT_DISTINCT over 100 distinct ids: an estimate, and its
-        # algorithm moved between DuckDB 1.5 (91) and 2.0 (98).
+        # Per-column failures become a default dict, so assert values, not keys.
+        # APPROX_COUNT_DISTINCT is an estimate that differs between DuckDB versions.
         assert 80 <= stats["id"]["unique"] <= 120
         assert stats["id"]["nulls"] == 0
         assert captured == [{"load_httpfs": False}]
 
     def test_requests_httpfs_for_a_remote_file(self, monkeypatch):
-        """A local file needs no httpfs, but a cloud-storage one does — the
-        sibling get_preview_data has always decided this per file, and this
-        function used to hardcode it off, so `inspect stats` on an s3:// file
-        could not open it."""
+        """A local file needs no httpfs, but a cloud-storage one does."""
         import geoparquet_io.core.inspect_utils as inspect_utils
 
         captured = _kwargs_only_spy(monkeypatch, inspect_utils)
@@ -263,10 +219,7 @@ class TestAntipatternHookBansBareConnect:
         return run_hook_script(self._hook_script(), cwd)
 
     def _write_workspace(self, tmp_path, extra_files):
-        """Build an isolated `geoparquet_io/` tree under tmp_path so these
-        tests never mutate the real, shared repo tree — this test suite runs
-        under pytest-xdist with parallel workers.
-        """
+        """Build an isolated `geoparquet_io/` tree, so xdist workers never touch the repo."""
         # A minimal stand-in for the factory's own internal connect, which
         # must stay exempt.
         files = {
@@ -308,9 +261,10 @@ class TestAntipatternHookBansBareConnect:
         ],
     )
     def test_hook_rejects_evasions_of_the_duckdb_prefix(self, tmp_path, label, source):
-        """Aliasing the module, importing `connect` directly, or using DuckDB's
-        implicit default connection all bypass the factory just as thoroughly as
-        a bare `duckdb.connect()`, so the hook must reject them too."""
+        """The hook rejects the other ways past the factory.
+
+        These are a module alias, a direct `connect` import and the implicit default connection.
+        """
         workspace = self._write_workspace(tmp_path, {f"{label}.py": source})
         result = self._run_hook(cwd=workspace)
         assert result.returncode != 0, result.stdout + result.stderr

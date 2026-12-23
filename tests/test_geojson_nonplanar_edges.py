@@ -1,4 +1,4 @@
-"""GeoJSON cannot express the non-planar edges declared by its input (#1289)."""
+"""GeoJSON cannot express the non-planar edges declared by its input."""
 
 import json
 from unittest.mock import Mock

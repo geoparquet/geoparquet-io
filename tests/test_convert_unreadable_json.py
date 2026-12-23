@@ -1,13 +1,5 @@
-"""A JSON file that is not GeoJSON is a clean error, never a crash (#1102).
-
-On DuckDB 1.5.5, ``ST_Read_Meta`` over a JSON file GDAL could not open as a
-vector dataset (a bare array of records, a ``{"data": [...]}`` wrapper) killed
-the process with SIGSEGV (duckdb/duckdb-spatial#860), so ``gpio convert`` died
-with no message at all. DuckDB 1.5.6 fixes it and the dependency floor now
-requires it, which leaves gpio's own error path to report the file instead.
-
-The CLI cases run in a subprocess on purpose: a segfault inside ``CliRunner``
-would take the whole pytest worker down rather than fail one test.
+"""A JSON file that is not GeoJSON is a clean error, never a crash.
+CLI cases run in a subprocess, because a segfault in ``CliRunner`` would kill the pytest worker.
 """
 
 from __future__ import annotations

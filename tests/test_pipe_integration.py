@@ -1,10 +1,4 @@
-"""
-Integration tests for Arrow IPC piping between CLI commands.
-
-Tests multi-stage pipelines like:
-    gpio add bbox input.parquet | gpio sort hilbert - output.parquet
-    gpio extract input.parquet | gpio add bbox - | gpio add quadkey - output.parquet
-"""
+"""Arrow IPC piping between CLI commands, in multi-stage subprocess pipelines."""
 
 from __future__ import annotations
 
@@ -19,7 +13,7 @@ import pytest
 
 from tests.conftest import safe_rmtree, safe_unlink
 
-# Whole-pipeline subprocess checks belong in the slow lane (#1402).
+# Whole-pipeline subprocess checks belong in the slow lane.
 pytestmark = pytest.mark.slow
 
 TEST_DATA_DIR = Path(__file__).parent / "data"
@@ -247,14 +241,7 @@ class TestEdgeCases:
 
 
 class TestStdinToNamedGeoJsonOutput:
-    """#723: `gpio convert geojson - out.geojson` failed with "File not found: -".
-
-    The message was wrong about what happened -- `-` is understood a moment
-    earlier in the redirect form, and the named path is the *output*. The
-    streaming converter already writes a FeatureCollection to a named path, so
-    the pipeline works once the CLI stops routing stdin through the file-mode
-    writer that can only open a path.
-    """
+    """`gpio convert geojson - out.geojson` writes a FeatureCollection from stdin."""
 
     @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
     def test_stdin_to_named_geojson_file(self, tmp_path):
@@ -295,13 +282,7 @@ class TestStdinToNamedGeoJsonOutput:
 
     @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
     def test_stdin_to_named_file_with_bbox_and_id_field(self, tmp_path):
-        """The combination neither #723 nor #726 covered on its own.
-
-        Routing stdin into file mode sends it through `_build_feature_query`,
-        the function #726 fixed. Before that fix this pipeline did not fail --
-        it silently wrote truncated, unparsable GeoJSON, which is worse than
-        the `File not found: -` it replaced. Guard the intersection.
-        """
+        """Stdin to a named file with --write-bbox and --id-field gives parseable GeoJSON."""
         import json
 
         output = tmp_path / "out.geojson"
@@ -324,14 +305,8 @@ class TestStdinToNamedGeoJsonOutput:
 
 
 class TestExtractIntoPartition:
-    """#722: `extract` -> ... -> `partition` died with a raw DuckDB traceback.
-
-    A filtered `extract` invalidates the input's `bbox` and `geometry_types`,
-    so it dropped them; the file-writing path recomputed them but the Arrow IPC
-    stream did not. `partition` spools its stdin to a temp Parquet, and DuckDB
-    refuses to read a Parquet whose `geo` metadata declares a geometry column
-    with no `geometry_types` -- so only the piped-into-partition case broke.
-    Both chains below are from docs/guide/piping.md.
+    """`extract` -> ... -> `partition` works on the chains in docs/guide/piping.md.
+    DuckDB refuses a spooled Parquet whose `geo` metadata lacks `geometry_types`.
     """
 
     @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
@@ -375,13 +350,8 @@ class TestExtractIntoPartition:
 
     @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
     def test_full_processing_pipeline_chain(self, output_dir):
-        """piping.md "Full Processing Pipeline" (lines 126-132), the same shape.
-
-        Three deviations from the printed example, none of them about #722:
-        `--force` on `add bbox` because this fixture already has a bbox column;
-        a wider `--bbox` and H3 resolution 2 instead of 8/4, because 766 points
-        cut to a handful per cell trip `partition h3`'s tiny-partition guard --
-        a data-size verdict, reached only once the chain is readable at all.
+        """piping.md "Full Processing Pipeline" runs end to end.
+        Wider bbox and coarser H3 than printed: few points per cell trip the tiny-partition guard.
         """
         result = run_pipeline(
             [
@@ -429,11 +399,7 @@ def _two_geometry_file(path: Path) -> Path:
 
 def _stream_without_geometry_types(dst: Path) -> Path:
     """Write an Arrow IPC stream file whose ``geo`` omits ``geometry_types``.
-
-    A stream can come from any producer, not just gpio, and DuckDB refuses to
-    open a Parquet file whose ``geo`` metadata declares a geometry column
-    without the key GeoParquet 1.1 requires -- so every command that spools its
-    stdin to a temp Parquet has to fill the gap in the file it owns (#722).
+    Any producer may send one, and DuckDB refuses a Parquet spooled from it as is.
     """
     import json
 
@@ -455,13 +421,7 @@ def _stream_without_geometry_types(dst: Path) -> Path:
 
 
 class TestProjectionDropsSecondaryGeometry:
-    """#722, the projection half: pruning, not just backfilling.
-
-    ``extract --include-cols`` can drop a secondary geometry column. The file
-    path prunes the ``geo`` metadata to the columns it writes; the stream path
-    did not, so the next stage got a ``geo`` block naming an absent column with
-    no ``geometry_types`` -- and DuckDB refused to read the temp Parquet.
-    """
+    """``extract --include-cols`` prunes a dropped secondary from the streamed ``geo`` block."""
 
     def test_stream_geo_metadata_names_only_present_columns(self, tmp_path):
         import json
@@ -505,13 +465,7 @@ class TestProjectionDropsSecondaryGeometry:
 
 
 class TestStdinWithoutGeometryTypes:
-    """Commands that spool stdin to a temp Parquet must fill in the missing key.
-
-    ``reproject`` and ``sort quadkey`` hand-rolled the bridge instead of using
-    ``read_stdin_to_temp_file``, so a stream whose ``geo`` omits
-    ``geometry_types`` reached DuckDB as an unreadable file and the command died
-    with a raw ``InvalidInputException`` (#722).
-    """
+    """Commands that spool stdin to a temp Parquet must fill in the missing key."""
 
     @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
     def test_reproject_from_stdin(self, tmp_path, output_file):
@@ -663,17 +617,8 @@ class TestStdinWithoutGeometryTypes:
 
 
 class TestZeroRowStreams:
-    """#804: streaming a zero-row result aborted the process with SIGABRT.
-
-    An empty result is an ordinary outcome of a spatial filter, not an error.
-    A DuckDB result with no rows exports an Arrow table whose columns are
-    ChunkedArrays with *zero* chunks; ``geoarrow.pyarrow.as_wkb`` then rebuilds
-    a ChunkedArray from an empty chunk list with no explicit type, which trips
-    an Arrow C++ ``Check failed`` and aborts the interpreter (exit 134). The
-    abort is not a Python exception, so these tests must shell out.
-
-    Note the ``--bbox=VALUE`` form: Windows ``cmd.exe`` does not strip single
-    quotes, so the quoted form only fails on the Windows CI matrix.
+    """Streaming a zero-row result must not abort the process inside Arrow C++.
+    An abort is not a Python exception, so these shell out. Quoted ``--bbox`` fails on Windows.
     """
 
     # Far outside the fixture's extent (Ghana/Burkina Faso), so zero rows match.
@@ -708,21 +653,7 @@ class TestZeroRowStreams:
     @staticmethod
     def _narrow(type_: pa.DataType) -> pa.DataType:
         """Reduce a type to the shape that is stable across readers.
-
-        Two differences here are real but orthogonal to this fix:
-
-        * DuckDB exports strings and blobs as ``large_string``/``large_binary``
-          while the Parquet writer stores the 32-bit forms -- for *every*
-          result, empty or not, so it is not a zero-row artifact.
-        * Whether ``geoarrow.pyarrow`` happens to be imported in *this* process
-          decides if the stream's ``ARROW:extension:name`` resolves into a
-          registered ``WkbType`` or stays a bare ``binary`` field carrying
-          metadata. Under ``pytest -n auto`` that depends on which other tests
-          share the worker, so comparing the raw types is order-dependent.
-
-        Unwrapping to storage type and narrowing the offsets leaves the part
-        the assertion is actually about: which columns there are, and what
-        they hold.
+        Unwraps geoarrow extension types and maps large offsets to the 32-bit forms.
         """
         if isinstance(type_, pa.ExtensionType):
             type_ = type_.storage_type
@@ -734,11 +665,7 @@ class TestZeroRowStreams:
 
     @staticmethod
     def _extension_name(field: pa.Field) -> str:
-        """The geoarrow extension name, however this process chose to expose it.
-
-        A registered extension type carries it as ``extension_name``; an
-        unregistered one leaves it in the field metadata. See ``_narrow``.
-        """
+        """The geoarrow extension name, from the registered type or else from the field metadata."""
         if isinstance(field.type, pa.ExtensionType):
             return field.type.extension_name
         return (field.metadata or {}).get(b"ARROW:extension:name", b"").decode()
@@ -774,14 +701,7 @@ class TestZeroRowStreams:
 
     @pytest.mark.skipif(not PLACES_PARQUET.exists(), reason="Test data not available")
     def test_zero_row_stream_schema_matches_a_non_empty_stream(self):
-        """The empty stream must be the same stream, minus the rows.
-
-        The bug this guards was a *typing* failure -- geoarrow rebuilding the
-        geometry column with no type at all -- so an empty result that merely
-        parses is not enough. Compared stream-to-stream, with no normalizing,
-        every field including the geoarrow extension metadata must be identical
-        to what the same command emits when rows do match.
-        """
+        """The empty stream has exactly the non-empty stream's schema, metadata included."""
         empty = subprocess.run(
             f"gpio extract {self.EMPTY_BBOX} {PLACES_PARQUET} -",
             shell=True,

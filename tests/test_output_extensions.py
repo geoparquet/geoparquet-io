@@ -1,5 +1,4 @@
-"""One extension -> output-format table (#1367): `gpio convert`, `Table.write` and the
-default output names all read ``format_writers.EXTENSION_TO_FORMAT``/``GDAL_FORMATS``."""
+"""`gpio convert`, `Table.write` and the default output names share one extension table."""
 
 from __future__ import annotations
 

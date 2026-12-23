@@ -1,19 +1,5 @@
-"""The geoarrow extension name is carried in two shapes, and every path must agree (#792).
-
-``geoarrow.pyarrow`` registers its extension types process-globally on import, so
-the same WKB column reaches gpio either as
-
-1. a resolved ``geoarrow.wkb`` extension type
-   (``field.type.extension_name == "geoarrow.wkb"``), or
-2. plain ``large_binary`` carrying ``ARROW:extension:name`` in the FIELD METADATA.
-
-Which one arrives depends on whether anything in the process imported
-``geoarrow.pyarrow`` -- an unstable thing to key behaviour on. #791 fixed the
-write strategies; these tests are the standing guard that the *shared* predicate
-and its metadata/streaming callers see both shapes too.
-
-Every test here builds the same column in both shapes and asserts the two paths
-agree. Agreement is the property; which branch is taken is secondary.
+"""Every path agrees on a WKB column carried as an extension type or as field metadata.
+Which shape arrives depends on whether anything in the process imported ``geoarrow.pyarrow``.
 """
 
 from __future__ import annotations
@@ -71,12 +57,8 @@ def metadata_only_table(with_geo: bool = True) -> pa.Table:
 
 
 def metadata_only_native_point_table(with_geo: bool = True) -> pa.Table:
-    """A NON-WKB geoarrow carrier: ``geoarrow.point`` over ``struct<x, y>``.
-
-    Declared in field metadata only, which is the shape gpio sees whenever
-    nothing in the process registered ``geoarrow.pyarrow``'s types. There are no
-    WKB bytes here at all -- the coordinates live in the struct -- so a cast to
-    binary is not a re-carrier, it is impossible (PyArrow raises).
+    """A NON-WKB geoarrow carrier: ``geoarrow.point`` over ``struct<x, y>``, in field metadata only.
+    It holds no WKB bytes, so PyArrow raises on a cast to binary.
     """
     schema = pa.schema(
         [
@@ -97,11 +79,7 @@ def metadata_only_native_point_table(with_geo: bool = True) -> pa.Table:
 
 def metadata_only_wkt_table(with_geo: bool = True) -> pa.Table:
     """A NON-WKB geoarrow carrier: ``geoarrow.wkt`` over ``string``.
-
-    Casting this to ``binary`` succeeds -- and produces WKT *text* in a column
-    the ``geo`` block still declares as ``encoding: WKT``. Nothing downstream
-    notices, which is why the cast has to be gated on the WKB names, not on
-    "is this geoarrow at all?".
+    A cast to ``binary`` succeeds but yields WKT *text*, so the cast must be gated on WKB names.
     """
     schema = pa.schema(
         [
@@ -124,12 +102,7 @@ BOTH_SHAPES = pytest.mark.parametrize("with_geo", [True, False])
 
 
 def _storage_type(field: pa.Field) -> pa.DataType:
-    """The field's underlying storage, whichever carrier shape it arrived in.
-
-    A round trip through Parquet resolves the extension type whenever
-    ``geoarrow.pyarrow`` happens to be imported, so assertions about the carrier
-    have to look past that -- which is the whole point of #792.
-    """
+    """The field's underlying storage, whichever carrier shape it arrived in."""
     if isinstance(field.type, pa.ExtensionType):
         return field.type.storage_type
     return field.type
@@ -191,7 +164,7 @@ class TestSharedPredicate:
         assert is_geoarrow_extension_field(field) is False
 
     def test_wkb_predicate_accepts_only_the_wkb_names(self):
-        """The strip gate is narrower than the version-detection gate (see #807 review)."""
+        """The strip gate is narrower than the version-detection gate."""
         from geoparquet_io.core.geoarrow_encoding import is_wkb_extension_field
 
         def marked(name: bytes, storage=pa.large_binary()):
@@ -265,10 +238,8 @@ class TestMetadataPathAgrees:
         assert resolved.column("geometry").to_pylist() == meta_only.column("geometry").to_pylist()
 
     def test_apply_geoparquet_metadata_agrees(self):
-        """The whole 1.1 apply path, with _canonicalize_wkb_columns as a second line of defence.
-
-        Not an isolation test of the backstop: _process_geometry_column_for_version
-        already strips the carrier, so this fails only when both mechanisms break.
+        """The whole 1.1 apply path agrees for both shapes.
+        Not an isolation test of _canonicalize_wkb_columns: it fails only when both strips break.
         """
         from geoparquet_io.core.arrow_geo_metadata import _apply_geoparquet_metadata
 
@@ -355,21 +326,8 @@ class TestWriteRoundTripAgrees:
 
 
 class TestNonWkbCarriersSurviveTheStrip:
-    """A geoarrow name is not a licence to cast to WKB bytes.
-
-    The 1.x "strip geoarrow to plain WKB" paths turn the carrier into
-    ``pa.binary()``. That is only meaningful for a column that already holds WKB
-    bytes -- ``geoarrow.wkb`` or ``ogc.wkb``. Gating them on "is this geoarrow at
-    all?" reaches two carriers it must not touch:
-
-    * ``geoarrow.point`` over ``struct<x, y>`` -- PyArrow cannot cast it, so the
-      write dies mid-flight with ``ArrowNotImplementedError``;
-    * ``geoarrow.wkt`` over ``string`` -- PyArrow *can* cast it, and the result is
-      WKT text sitting in a binary column the ``geo`` block still labels
-      ``encoding: WKT``. Nothing downstream notices.
-
-    Both only bite the metadata-declared shape, which is exactly the shape the
-    predicate was widened to see (#792, #807 review).
+    """Only ``geoarrow.wkb`` and ``ogc.wkb`` columns may be cast to WKB bytes.
+    PyArrow cannot cast ``geoarrow.point``, and ``geoarrow.wkt`` would become WKT text in binary.
     """
 
     def test_native_point_is_not_cast_by_strip(self):
@@ -406,7 +364,7 @@ class TestNonWkbCarriersSurviveTheStrip:
         assert out.column("geometry").to_pylist() == ["POINT (1 2)"]
 
     def test_native_point_write_does_not_crash(self, tmp_path):
-        """Writing a 1.1 file used to die with ArrowNotImplementedError here."""
+        """Writing a native point column as 1.1 must not raise ArrowNotImplementedError."""
         import pyarrow.parquet as pq
 
         from geoparquet_io.core.geoarrow_encoding import arrow_extension_name

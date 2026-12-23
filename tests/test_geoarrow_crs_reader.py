@@ -1,18 +1,5 @@
-"""One geoarrow-CRS reader, four entry points, and the no-`geo`-block gap (#863).
-
-Three modules used to carry their own "read the CRS off a geoarrow extension
-type" code, each subtly different: ``streaming._geoarrow_crs_to_projjson`` tried
-``to_json_dict()`` then ``to_json()`` and warned on failure, while
-``crs_utils._crs_from_extension_type`` and ``duckdb_metadata`` tried only
-``to_json_dict()`` and swallowed the failure. The same ``Crs`` object therefore
-resolved differently depending on which read path touched it.
-
-`TestCrsShapeMatrix` runs one shape table through every entry point that
-delegates to the consolidated ``crs_utils.geoarrow_crs_to_projjson`` and demands
-the *same* answer from each. `TestNoGeoBlockCrs` covers the second half of the
-issue: a GeoArrow file with no ``geo`` key-value metadata, read in a process
-that never imported ``geoarrow.pyarrow``, used to lose its CRS entirely and be
-written back out labelled with the CRS84 default.
+"""Every entry point resolves a geoarrow CRS through ``crs_utils.geoarrow_crs_to_projjson``.
+A GeoArrow file with no ``geo`` block keeps its CRS, with or without ``geoarrow.pyarrow``.
 """
 
 from __future__ import annotations
@@ -31,10 +18,6 @@ import pytest
 from geoparquet_io.core.crs_utils import _crs_from_extension_type, crs_of, geoarrow_crs_to_projjson
 from geoparquet_io.core.duckdb_metadata import _get_pyarrow_logical_type
 
-# ---------------------------------------------------------------------------
-# Carrier shapes
-# ---------------------------------------------------------------------------
-
 
 class _OpaqueCrs:
     """A CRS-ish object exposing neither PROJJSON accessor."""
@@ -45,9 +28,7 @@ class _OpaqueCrs:
 
 class _ExplodingCrs:
     """A geoarrow-shaped ``Crs`` whose PROJJSON accessor raises.
-
-    Real ``StringCrs.to_json_dict()`` calls pyproj, which raises for an
-    identifier PROJ does not know.
+    Real ``StringCrs.to_json_dict()`` raises for an identifier PROJ does not know.
     """
 
     def to_json_dict(self):
@@ -113,11 +94,6 @@ def _assert_resolved(resolved, expected):
         assert resolved == expected
 
 
-# ---------------------------------------------------------------------------
-# Entry points: each returns the resolved CRS value for one carrier
-# ---------------------------------------------------------------------------
-
-
 class _FakeGeoArrowType:
     """A duck-typed registered GeoArrow extension type holding a ``.crs``."""
 
@@ -137,9 +113,8 @@ class _FakeField:
         self.metadata = metadata
 
 
-# PyArrow rebuilds an extension type from its serialized form while a table is
-# assembled, so the payload cannot live on the instance; a module-level registry
-# keyed by the serialized token survives any number of round-trips.
+# PyArrow rebuilds an extension type from its serialized form, so the payload cannot live on
+# the instance; this registry is keyed by the serialized token.
 _CRS_PAYLOADS: dict[bytes, object] = {}
 
 
@@ -214,11 +189,7 @@ class TestCrsShapeMatrix:
 
 class TestGeometryTypeCrsFormatting:
     """Both ``extension_metadata`` rungs render a CRS the way DuckDB does.
-
-    These are the fallbacks ``_get_pyarrow_logical_type`` drops to when
-    ``field.type.crs`` yields nothing, and they now share one formatter with the
-    ``.crs`` rung -- so a PROJJSON dict is inlined as JSON and a reference string
-    (``srid:5070``, ``projjson:key``) stays verbatim, wherever it came from.
+    A PROJJSON dict is inlined as JSON; a reference string (``srid:5070``) stays verbatim.
     """
 
     @pytest.mark.parametrize(
@@ -261,7 +232,7 @@ class TestGeometryTypeCrsFormatting:
 
 
 class TestRejectionsAreReported:
-    """Every rejection warns -- silence is how a wrong CRS gets written (#863)."""
+    """Every rejection warns -- silence is how a wrong CRS gets written."""
 
     @pytest.mark.parametrize(
         "carrier,fragment",
@@ -314,16 +285,9 @@ class TestEmptyValuesFallThrough:
         assert crs["id"] == {"authority": "EPSG", "code": 3857}
 
 
-# ---------------------------------------------------------------------------
-# Issue #863 item 2: GeoArrow file with no `geo` block
-# ---------------------------------------------------------------------------
-
-
 def _write_geoarrow_only_parquet(path, identifier: str = "EPSG:3857") -> dict:
-    """A Parquet file carrying its CRS ONLY in ``ARROW:extension:metadata``.
-
-    No ``geo`` key-value metadata at all -- the shape a plain GeoArrow writer
-    produces. Coordinates are Web Mercator metres, impossible as lon/lat.
+    """A Parquet file carrying its CRS ONLY in ``ARROW:extension:metadata``, with no ``geo`` key.
+    Coordinates are Web Mercator metres, impossible as lon/lat.
     """
     projjson = _projjson(identifier)
     field = pa.field(
@@ -349,10 +313,10 @@ def _write_geoarrow_only_parquet(path, identifier: str = "EPSG:3857") -> dict:
 
 
 class TestNoGeoBlockCrs:
-    """A GeoArrow input with no ``geo`` block must keep its CRS (#863)."""
+    """A GeoArrow input with no ``geo`` block must keep its CRS."""
 
     def test_table_crs_reads_the_extension_metadata(self, tmp_path):
-        """``Table.crs`` used to be None, so the write labelled it CRS84."""
+        """``Table.crs`` reads the extension metadata, so the write does not label it CRS84."""
         import geoparquet_io as gpio
 
         src = tmp_path / "in.parquet"
@@ -379,16 +343,8 @@ class TestNoGeoBlockCrs:
         assert written["id"] == {"authority": "EPSG", "code": 3857}
 
     def test_write_preserves_the_crs_without_geoarrow_pyarrow_imported(self, tmp_path):
-        """The mirror-image import state of #816, pinned in a clean subprocess.
-
-        ``geoarrow.pyarrow`` registers its extension types globally, and whether
-        some earlier import in the session did so decides *where* PyArrow puts
-        the CRS. This test owns its process so the unregistered state -- the one
-        that lost the CRS -- is the one actually exercised.
-
-        ``gpio.read`` now registers the extension types itself (#1175), so the
-        unregistered state is reached the way a caller still can: wrapping a
-        table that plain ``pq.read_table`` produced.
+        """A write keeps the CRS when ``geoarrow.pyarrow`` was never imported, in a subprocess.
+        ``gpio.read`` registers the types itself, so the table comes from plain ``pq.read_table``.
         """
         src = tmp_path / "in.parquet"
         out = tmp_path / "out.parquet"

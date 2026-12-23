@@ -1,8 +1,6 @@
-"""Tests for --bucket-point on `gpio process aggregate` (issue #567).
+"""--bucket-point on `gpio process aggregate` keys from a bbox or point column.
 
-Keying can derive its point from a bbox covering column (or an existing point
-column) instead of the full geometry, so the (usually huge) geometry column is
-never scanned for the common cell-polygon output.
+The geometry column is then never scanned for the common cell-polygon output.
 """
 
 from dataclasses import replace
@@ -60,11 +58,6 @@ POINTS = [
     (10.001, 50.001, 6.0),
     (-120.0, 40.0, 1.0),
 ]
-
-
-# ---------------------------------------------------------------------------
-# Source-SQL construction (fast, no grid extension)
-# ---------------------------------------------------------------------------
 
 
 def test_read_grid_source_sql_bbox_mode(tmp_path):
@@ -154,11 +147,6 @@ def test_read_grid_source_sql_bbox_mode_transforms_non_crs84(tmp_path):
         assert "ST_Transform" in sql  # bbox coords are in the file's CRS
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# Validation / detection
-# ---------------------------------------------------------------------------
 
 
 def test_bbox_mode_errors_when_no_bbox_column(tmp_path):
@@ -268,9 +256,7 @@ def test_admin_joined_sql_uses_point_expr_and_select_list():
     assert "*" not in inner and '"geometry"' not in inner
 
 
-# ---------------------------------------------------------------------------
-# Antimeridian-crossing bboxes (xmin > xmax encodes a dateline crossing)
-# ---------------------------------------------------------------------------
+# In a bbox, xmin > xmax encodes a dateline crossing.
 
 
 def _write_bbox_rows(path, rows, bbox_col="bbox", with_geometry=False):
@@ -342,11 +328,6 @@ def test_bbox_center_no_wraparound_for_projected_crs(tmp_path):
         assert "360.0" in geographic_expr
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# Up-front validation of keying columns and --bucket-point values
-# ---------------------------------------------------------------------------
 
 
 def test_bucket_point_expr_bbox_mode_requires_column(tmp_path):
@@ -472,11 +453,6 @@ def test_core_error_messages_are_flag_neutral(tmp_path):
     assert "--" not in str(exc2.value)
 
 
-# ---------------------------------------------------------------------------
-# bbox mode combined with --where
-# ---------------------------------------------------------------------------
-
-
 def test_read_grid_source_sql_bbox_mode_with_where(tmp_path):
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from geoparquet_io.core.process.aggregate.grid_common import read_grid_source_sql
@@ -491,11 +467,6 @@ def test_read_grid_source_sql_bbox_mode_with_where(tmp_path):
         assert fetch_one(con.execute(f"SELECT count(*) FROM ({sql})"))[0] == 2
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# NULL bboxes and heterogeneous globs
-# ---------------------------------------------------------------------------
 
 
 def test_null_bbox_yields_null_keying_point(tmp_path):
@@ -556,11 +527,6 @@ def test_heterogeneous_glob_warns_about_missing_column(tmp_path, caplog):
         assert not caplog.records
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# Covering-metadata-first bbox auto-detection
-# ---------------------------------------------------------------------------
 
 
 def _write_parquet_with_covering(path, bbox_col, extra_bbox_col=None):
@@ -641,11 +607,6 @@ def test_resolve_bbox_column_autodetects_covering_name(tmp_path):
     assert _resolve_bbox_column_for_file(str(src), None, False) == "my_box"
 
 
-# ---------------------------------------------------------------------------
-# Both paths key from the PRIMARY geometry's bbox column, or from none (#1171)
-# ---------------------------------------------------------------------------
-
-
 _SECONDARY_BBOX_CASES = [
     ("undeclared", {}),
     ("declared-by-the-secondary", {"declare_boundary_covering": True}),
@@ -665,15 +626,7 @@ def _secondary_bbox_file(tmp_path, name, **kwargs):
 
 
 class TestBothPathsAgreeOnTheSecondarysBbox:
-    """``--bucket-point bbox`` never keys from a SECONDARY column's bbox (#1171).
-
-    The file path asks ``check_bbox_structure``, narrowed to the primary's own
-    ``covering`` plus the one self-evident conventional name. The table path's
-    ``_detect_bbox_column_from_table`` still name-matched any ``bbox``/
-    ``bounds``/``extent``/``*_bbox`` struct, so the same multi-geometry file
-    keyed a Point column's cells from the Polygon column's extents in memory
-    while refusing outright on disk.
-    """
+    """``--bucket-point bbox`` never keys from a secondary column's bbox, on file or table input."""
 
     @pytest.mark.parametrize(
         ("case", "kwargs"),
@@ -725,11 +678,6 @@ class TestBothPathsAgreeOnTheSecondarysBbox:
         table = pq.read_table(str(src))
         assert _detect_bbox_column_from_table(table) == "geometry_bbox"
         assert _resolve_bbox_column_for_table(table, None) == "geometry_bbox"
-
-
-# ---------------------------------------------------------------------------
-# Geometry-less (attribute + bbox only) inputs — the input this feature enables
-# ---------------------------------------------------------------------------
 
 
 def _write_geometry_less_bbox_file(path, rows, bbox_col="bbox"):
@@ -912,10 +860,8 @@ def test_bbox_column_from_covering_edge_cases():
     # Malformed refs (not [column, field] pairs) are ignored.
     bad_refs = dict.fromkeys(("xmin", "ymin", "xmax", "ymax"), "my_box.xmin")
     assert _bbox_column_from_covering(block({"geometry": {"covering": {"bbox": bad_refs}}})) is None
-    # Only the PRIMARY column's own covering speaks for the primary (#1171): a
-    # secondary's names the secondary's envelope, and a block with no
-    # `primary_column` -- which the spec requires at every version -- names no
-    # entry that could.
+    # Only the primary column's own covering speaks for the primary; a block with no
+    # `primary_column` names no entry that could.
     secondary = {"geometry": {}, "boundary": {"covering": {"bbox": refs}}}
     assert _bbox_column_from_covering(block(secondary)) is None
     no_primary = {"columns": {"geometry": {"covering": {"bbox": refs}}}}
@@ -1032,11 +978,6 @@ def test_build_exclude_clause_drops_only_existing_columns(tmp_path):
         assert build_exclude_clause(con, rel, ("geometry", "height")) == ' EXCLUDE ("height")'
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# End-to-end (grid community extensions)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.slow

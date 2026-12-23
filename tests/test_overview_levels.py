@@ -125,14 +125,8 @@ class TestEstimateBytesPerCell:
         assert big > small
 
     def test_estimator_sanity_gba_like_schema(self):
-        # Loose regression against recorded GlobalBuildingAtlas measurements:
-        # a5 res-5 z0 tile ~= 297 KB and res-6 z0 ~= 791 KB with all cells kept
-        # in one tile. For plausible res-5/6 populated-cell counts those imply
-        # roughly 25-125 compressed bytes per cell, so a GBA-like schema
-        # (count + 4 numeric rollups, polygon geometry) must land in that
-        # ballpark. Generous tolerance on purpose: this is a conservative
-        # budgeting heuristic, not a codec model -- do not tighten it to match
-        # one dataset.
+        # Measured a5 res-5/6 tiles imply roughly 25-125 compressed bytes per cell. The tolerance is
+        # generous on purpose: this is a budgeting heuristic, so do not tighten it to one dataset.
         est = estimate_bytes_per_cell(num_attributes=5, out_geometry="polygon")
         assert 40 <= est <= 160
 

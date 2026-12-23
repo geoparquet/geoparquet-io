@@ -1,53 +1,6 @@
-"""Write-contract characterization suite (issue #664, suite 4).
+"""Every write path and strategy meets one contract for what lands on disk.
 
-Pins the *observable* contract of gpio's write paths: what lands on disk, not
-how it got there. Three matrices, decoupled so the cross-product stays small:
-
-* **A1 — path x version.** The four public ways to write a GeoParquet file
-  (``write_parquet_with_metadata`` from a query, ``write_geoparquet_table``
-  from an Arrow table, ``api.Table.write``, and ``gpio convert geoparquet``)
-  are given the same 5-row input and each requested version, and must satisfy
-  the *same* expectation. This is the keystone for write-path unification: a
-  facade may only merge paths that already agree.
-* **A2 — strategy x shape.** The four write strategies against six input
-  shapes. ``tests/test_write_strategies.py`` already covers the no-geometry
-  shape across all four strategies; that combination is deliberately not
-  repeated here.
-* **A3 — kv passthrough.** Non-geo file-level key/value metadata (fiboa,
-  vecorel, STAC sidecars) surviving each path, plus ``extra_kv_metadata``.
-* **A4 — entry x strategy x two-geometry shape** lives in
-  ``tests/test_write_contract_two_geometry.py`` and shares the tables below.
-
-``core/validate.py::validate_geoparquet`` is the oracle — the same pattern
-``tests/test_geoparquet_corpus.py`` uses. Assertions are *properties* (row
-conservation, primary column, version, bbox, row-group structure) rather than
-whole-metadata snapshots, which churn on float formatting and key ordering.
-The exception is four tiny normalized geo-dict snapshots, one per version,
-which exist only to make a silently added or removed metadata field visible.
-Refresh them with ``GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_write_contract.py``.
-
-Policy on disagreement: where paths already disagree, this suite records the
-disagreement in ``KNOWN_DIVERGENCES`` / ``KNOWN_STRATEGY_DIVERGENCES`` and
-xfails — it does **not** pin either side as correct. Deciding which side wins
-is the write-facade's job. A divergence that stops reproducing fails loudly so
-the stale entry gets removed; anything *new* fails hard rather than being
-absorbed.
-
-A1 and A2 record no divergence today (A4's open one is in the strategy table),
-and that is the point: every divergence this
-suite was built to record has since been fixed, and the suite reported each one
-as "no longer reproduces" the moment it was. In order — #686 (`gpio convert
---geoparquet-version 1.0` emitting the 1.1-only `covering` key) by gpio #714,
-#687 (`write_geoparquet_table` ignoring `parquet-geo-only`) by #702, #688 (the
-streaming geometry type decided by geoarrow import order) by #707, #689
-(disk-rewrite ignoring row-group sizing) by #698, #691 (the validator rejecting
-GeoParquet 1.1's GeoArrow encodings) by #715, and #690 (convert and
-`Table.write` dropping sidecar kv metadata) by #710.
-
-What survives are the two disagreements outside that batch, both still xfailed:
-auto-version resolution splitting four ways on a native-geo input (gpio #600)
-and the validator's `crs_valid` check flipping with geoarrow registration (the
-gpio #603 family). Those two are the remaining write-facade decision list.
+Refresh snapshots: ``GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_write_contract.py``.
 """
 
 from __future__ import annotations
@@ -72,26 +25,16 @@ from geoparquet_io.core.write_funnels import write_geoparquet_table, write_parqu
 
 SNAPSHOT_DIR = Path(__file__).parent / "data" / "snapshots"
 UPDATE_SNAPSHOTS = os.environ.get("GPIO_UPDATE_SNAPSHOT") == "1"
-#: A snapshot refresh is a human deciding a metadata change is intended. In CI
-#: there is no human, so an auto-refresh would rewrite the canary to match
-#: whatever the build just produced and report success — turning the drift
-#: detector into a rubber stamp.
+#: In CI no human decides that a metadata change is intended, so an auto-refresh would make the
+#: drift detector pass on anything.
 IN_CI = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
-
-# ---------------------------------------------------------------------------
-# Known cross-path divergences — recorded, not pinned (see module docstring).
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Divergence:
     """One recorded cross-path disagreement.
 
-    ``assertion_contains`` narrows the xfail route: a structural
-    ``AssertionError`` is only absorbed when its message contains this
-    substring. Without it a bare ``except AssertionError`` would swallow *any*
-    failure on a case carrying a reason — a future row-loss or a CLI crash
-    would silently xfail instead of failing the build.
+    Only an ``AssertionError`` whose message contains ``assertion_contains`` becomes an xfail.
     """
 
     reason: str
@@ -101,9 +44,8 @@ class Divergence:
     #: FAILED check-name prefixes the oracle may report for this divergence
     #: (per-column checks are named "<check>_<geometry column>")
     oracle_prefixes: tuple[str, ...] = ()
-    #: True when the divergence only fires in some global-state configurations.
-    #: Suppresses the stale-entry check: not reproducing on this run is not
-    #: evidence that it was fixed, so silence must not be read as agreement.
+    #: True when the divergence fires only in some global-state configurations. Suppresses the
+    #: stale-entry check, because not reproducing on this run does not prove a fix.
     state_dependent: bool = False
 
 
@@ -123,26 +65,14 @@ AUTO_2_0_CRS_STATE = Divergence(
     state_dependent=True,
 )
 
-# (path, version) -> Divergence. A1 only.
-#
-# Empty: every A1 divergence this suite was written to record has since been
-# fixed (#686 by #714, #687 by #702). Kept rather than deleted -- the
-# adjudication machinery below is what makes a *new* disagreement fail loudly
-# instead of being absorbed, and an empty allowlist is the state that says
-# "all four paths agree at every version".
+# (path, version) -> Divergence, A1 only. Empty means all four paths agree at every version; the
+# table stays so that a new disagreement fails loudly.
 KNOWN_DIVERGENCES: dict[tuple[str, str], Divergence] = {}
 
 # (strategy, shape) -> Divergence for A2; (entry, "<shape>@<version>") for A4
 # (tests/test_write_contract_two_geometry.py).
-#
-# A2's entries are gone: #688 (fixed by #707) covered six streaming shapes and
-# #689 (fixed by #698) the disk-rewrite row-group cell. A4's one entry, #1433
-# (a geo rebuild dropping a 1.1 secondary's geometry_types), is fixed too.
 KNOWN_STRATEGY_DIVERGENCES: dict[tuple[str, str], Divergence] = {}
 
-# ---------------------------------------------------------------------------
-# Fixture data: built in-test, no new files under tests/data.
-# ---------------------------------------------------------------------------
 
 POINTS = [(-122.4, 37.8), (-74.0, 40.7), (2.35, 48.86), (139.7, 35.7), (151.2, -33.9)]
 BBOX = (-122.4, -33.9, 151.2, 48.86)
@@ -202,8 +132,7 @@ def normal_source(tmp_path_factory) -> str:
 def auto_sources(tmp_path_factory, normal_source) -> dict[str, tuple[str, int]]:
     """Inputs for auto version mode, as {kind: (path, row count)}.
 
-    ``native_geo_only`` is #600's repro, built the way that issue builds it:
-    DuckDB ``GEOPARQUET_VERSION 'NONE'`` — no ``geo`` key, native logical type.
+    ``native_geo_only`` is ``GEOPARQUET_VERSION 'NONE'``: no ``geo`` key, native logical type.
     """
     tmp = tmp_path_factory.mktemp("write_contract_auto")
     native = tmp / "native_geo_only.parquet"
@@ -283,11 +212,6 @@ SHAPE_EXPECTATIONS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# The contract assertion helper
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Expect:
     """The observable contract one write must satisfy."""
@@ -319,8 +243,7 @@ def _geo_metadata(path: str) -> dict | None:
 def _uses_native_geometry_type(path: str) -> bool:
     """True when any column carries a native Parquet GEOMETRY/GEOGRAPHY type.
 
-    Read from the Parquet logical types rather than the Arrow schema so the
-    answer does not shift with geoarrow.pyarrow's extension registration.
+    Read from the Parquet logical types, which geoarrow.pyarrow's registration does not change.
     """
     pf = pq.ParquetFile(path)
     try:
@@ -333,9 +256,7 @@ def _uses_native_geometry_type(path: str) -> bool:
 def assert_valid_geoparquet_output(path: str, expect: Expect) -> list[str]:
     """Assert the write contract; return the oracle's FAILED check names.
 
-    Structural violations raise immediately. Oracle failures are *returned* so
-    the caller can adjudicate them against the known-divergence tables instead
-    of losing the structural coverage to an early xfail.
+    Structural violations raise at once; the caller compares the rest with known divergences.
     """
     pf = pq.ParquetFile(path)
     try:
@@ -404,9 +325,7 @@ def assert_valid_geoparquet_output(path: str, expect: Expect) -> list[str]:
             )
 
     result = validate_geoparquet(path, validate_data=True, sample_size=0)
-    # No platform is excused: DuckDB <= 1.5.1 misread native-geo statistics on
-    # Windows (#721), but gpio now floors DuckDB at 1.5.6, which reads them
-    # correctly, so the oracle is enforced everywhere.
+    # No platform is excused: the DuckDB floor reads native-geo statistics correctly on Windows too.
     return [c.name for c in result.checks if c.status == CheckStatus.FAILED]
 
 
@@ -427,12 +346,7 @@ def _adjudicate(failed: list[str], divergence: Divergence | None) -> None:
 
 
 def _xfail_if_expected(exc: AssertionError, divergence: Divergence | None) -> None:
-    """Absorb a structural failure only when it is the one we recorded.
-
-    Any other AssertionError — a lost row, a CLI crash, a dropped column — is
-    re-raised, so a case carrying an xfail reason cannot silently swallow a new
-    regression.
-    """
+    """Absorb a structural failure only when it is the recorded one; re-raise any other."""
     if divergence is None or divergence.assertion_contains is None:
         raise exc
     if divergence.assertion_contains not in str(exc):
@@ -444,11 +358,6 @@ def _xfail_if_expected(exc: AssertionError, divergence: Divergence | None) -> No
             f"  divergence: {divergence.reason}"
         ) from exc
     pytest.xfail(divergence.reason)
-
-
-# ---------------------------------------------------------------------------
-# The four write paths, behind one signature
-# ---------------------------------------------------------------------------
 
 
 def _write_via_query(source: str, out: str, version: str, **kwargs) -> None:
@@ -493,14 +402,7 @@ WRITE_PATHS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# A1 — path x version
-# ---------------------------------------------------------------------------
-
-
-#: Paths that preserve the input's non-geo kv metadata, so A1 can exercise the
-#: passing direction of the helper's kv leg. The two that drop it are recorded
-#: as divergences and asserted in A3 instead.
+#: Paths that preserve the input's non-geo kv metadata, so A1 can exercise the helper's kv leg.
 KV_PRESERVING_PATHS = ("write_parquet_with_metadata", "write_geoparquet_table")
 
 
@@ -535,16 +437,9 @@ def _auto_resolution(path: str) -> tuple[str | None, bool]:
 @pytest.mark.parametrize("source_kind", ["wkb_1_1", "native_geo_only"])
 @pytest.mark.parametrize("path_name", sorted(WRITE_PATHS))
 def test_a1_auto_version_is_self_consistent(path_name, source_kind, auto_sources, tmp_path):
-    """Auto version mode must produce an internally consistent file.
+    """Auto version mode writes a file whose declared version matches its on-disk encoding.
 
-    This is the default users hit (no ``--geoparquet-version``). Rather than
-    pinning a version — auto is *supposed* to follow the input — this asserts
-    self-consistency: the declared version and the actual on-disk encoding must
-    agree. A 1.x declaration over a native GEOMETRY logical type, or a 2.0
-    declaration over plain WKB, is a file that lies about itself. All four
-    paths satisfy this today, in both directions, so it is a regression guard.
-
-    ``native_geo_only`` is #600's repro: no ``geo`` key, native logical type.
+    It asserts no fixed version, because auto follows the input.
     """
     source, rows = auto_sources[source_kind]
     out = tmp_path / f"auto_{path_name}_{source_kind}.parquet"
@@ -583,13 +478,7 @@ def test_a1_auto_version_is_self_consistent(path_name, source_kind, auto_sources
 
 @pytest.mark.parametrize("source_kind", ["wkb_1_1", "native_geo_only"])
 def test_a1_auto_version_agrees_across_paths(source_kind, auto_sources, tmp_path):
-    """All four paths must auto-resolve the same input to the same thing.
-
-    Auto is the default, so a disagreement here means the same file written
-    "the same way" through two supported entry points differs in version *and*
-    in whether the native geometry type survives. This is the single most
-    important cell for the write facade.
-    """
+    """All four paths auto-resolve the same input to the same version and encoding."""
     source, _ = auto_sources[source_kind]
     resolved = {}
     for path_name, write in sorted(WRITE_PATHS.items()):
@@ -597,8 +486,6 @@ def test_a1_auto_version_agrees_across_paths(source_kind, auto_sources, tmp_path
         write(source, str(out), None)
         resolved[path_name] = _auto_resolution(str(out))
 
-    # The native-geo-only cell was a recorded divergence (#600; write_geoparquet_table
-    # wrote no geo key) until #1367 put the whole decision in the facade.
     distinct = set(resolved.values())
     assert len(distinct) == 1, (
         "auto-resolved differently across write paths for the same input: "
@@ -609,28 +496,18 @@ def test_a1_auto_version_agrees_across_paths(source_kind, auto_sources, tmp_path
     )
 
 
-# ---------------------------------------------------------------------------
-# A2 — strategy x shape
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("shape", sorted(SHAPE_EXPECTATIONS))
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_a2_strategy_shape_contract(strategy, shape, shape_sources, tmp_path):
-    """Every strategy must produce the same file for every input shape.
+    """Every strategy produces the same file for every input shape.
 
-    The no-geometry shape is covered by tests/test_write_strategies.py and is
-    deliberately not repeated here.
+    The no-geometry shape is covered in tests/test_write_strategies.py.
     """
     rows, geometry_column, geometry_types, bbox = SHAPE_EXPECTATIONS[shape]
     source = shape_sources[shape]
     out = tmp_path / f"{strategy}_{shape}.parquet"
-    # Pin the row-group count only where there is more than one group's worth.
-    #
-    # An exact count is safe here but not universally: DuckDB's COPY TO can
-    # split differently under multi-threaded writes, so the exact-count leg of
-    # the contract is only meaningful because this fixture is 40 rows written
-    # by a single writer. Assert ranges, not equality, if this ever grows.
+    # An exact row-group count is safe only because this fixture is 40 rows from a single writer:
+    # DuckDB's COPY can split differently under threads. Assert ranges if it grows.
     row_group_rows = 10 if shape == "multi_row_group" else None
 
     _write_via_query(
@@ -656,16 +533,7 @@ def test_a2_strategy_shape_contract(strategy, shape, shape_sources, tmp_path):
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_a2_row_group_coarsen_contract(strategy, shape_sources, tmp_path):
-    """A request LARGER than the source's row groups must coarsen them (#697).
-
-    The ``multi_row_group`` leg of the A2 matrix above only exercises the
-    splitting direction (source groups of 10, request 10). The rewrite in
-    ``disk-rewrite`` issued one ``write_table`` per *source* row group, and each
-    of those starts a new group, so it could make groups smaller but never
-    larger: 40 groups of 10 came back as 40 groups of 10, silently ignoring a
-    ``row_group_rows=40`` request. This is the same cross-strategy divergence
-    family as #689, so it is pinned for all four.
-    """
+    """A request larger than the source's row groups coarsens them, on every strategy."""
     source = shape_sources["multi_row_group"]
     out = tmp_path / f"{strategy}_coarsen.parquet"
 
@@ -691,14 +559,9 @@ def test_a2_row_group_coarsen_contract(strategy, shape_sources, tmp_path):
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_a2_geoarrow_version_agrees_across_strategies(strategy, shape_sources, tmp_path):
-    """1.1-geoarrow must not depend on which strategy the caller asked for.
+    """1.1-geoarrow does not depend on which strategy the caller asked for.
 
-    The issue records "1.1-geoarrow is only writable by the streaming
-    strategy" as a known asymmetry. That is no longer true:
-    ``write_parquet_with_metadata`` auto-routes a WKB input to arrow-streaming
-    whatever the caller asked for, so all four requests now produce the same
-    natively encoded file, and since #715 taught the validator the GeoArrow
-    encodings GeoParquet 1.1 permits, the result validates clean too.
+    ``write_parquet_with_metadata`` routes a WKB input to arrow-streaming in every case.
     """
     out = tmp_path / f"geoarrow_{strategy}.parquet"
     _write_via_query(shape_sources["normal"], str(out), "1.1-geoarrow", write_strategy=strategy)
@@ -710,11 +573,6 @@ def test_a2_geoarrow_version_agrees_across_strategies(strategy, shape_sources, t
     )
     failed = assert_valid_geoparquet_output(str(out), expect)
     assert failed == [], f"1.1-geoarrow via {strategy} no longer validates: {failed}"
-
-
-# ---------------------------------------------------------------------------
-# A3 — kv / settings passthrough
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("path_name", sorted(WRITE_PATHS))
@@ -729,26 +587,16 @@ def test_a3_input_kv_metadata_survives(path_name, normal_source, tmp_path):
     finally:
         pf.close()
 
-    # No allowlist here any more: #710 gave `gpio convert geoparquet` and
-    # `Table.write` the same preservation every other path already had, so all
-    # four paths must keep the input's sidecar keys unconditionally.
+    # All four paths must keep the input's sidecar keys, with no allowlist.
     dropped = sorted(set(EXTRA_KV) - written)
     assert not dropped, f"{path_name} dropped input kv metadata {dropped}"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_a3_table_write_kv_survives_every_strategy(strategy, normal_source, tmp_path):
-    """Table.write's kv preservation must not depend on the strategy.
+    """Table.write's kv preservation does not depend on the strategy.
 
-    It used to. ``Table.write`` calls ``write_from_table`` directly, bypassing
-    the preservation merge in ``write_parquet_with_metadata``, so it inherited
-    whatever each strategy happened to do: the Arrow strategies copied non-geo
-    schema metadata across and kept the keys, while the DuckDB COPY paths
-    rebuilt the kv block from scratch and lost them. That made a caller's
-    sidecar payload survive or vanish according to a performance setting.
-
-    #710 pushed the input's preserved keys down to every strategy, so this now
-    pins agreement rather than documenting the split.
+    It calls ``write_from_table`` directly, bypassing ``write_parquet_with_metadata``'s merge.
     """
     out = tmp_path / f"api_kv_{strategy}.parquet"
     _write_via_api(normal_source, str(out), "1.1", write_strategy=strategy)
@@ -785,11 +633,6 @@ def test_a3_extra_kv_metadata_written(normal_source, tmp_path):
     assert json.loads(kv["stac"]) == {"type": "Feature"}
     assert set(EXTRA_KV).issubset(kv), "extra_kv_metadata evicted the input's own kv keys"
     assert "geo" in kv
-
-
-# ---------------------------------------------------------------------------
-# Normalized geo-dict snapshots — canaries for silent field drift
-# ---------------------------------------------------------------------------
 
 
 def _normalize_geo(geo: dict | None) -> dict:
@@ -842,21 +685,3 @@ def test_geo_metadata_snapshot(version, normal_source, tmp_path):
         "If the change is intended, refresh with "
         "GPIO_UPDATE_SNAPSHOT=1 uv run pytest tests/test_write_contract.py"
     )
-
-
-# ---------------------------------------------------------------------------
-# Global-state independence
-# ---------------------------------------------------------------------------
-#
-# This suite's highest-value finding was that the arrow-streaming strategy's
-# on-disk geometry type depended on whether anything in the process had
-# imported geoarrow.pyarrow. It is fixed (#688 by gpio #707), and the
-# regression test now lives in tests/test_streaming_write_determinism.py::
-# test_streaming_output_is_independent_of_geoarrow_import.
-#
-# The version that lived here is deliberately not kept alongside it. It was
-# strictly weaker -- it compared the geometry *type string* from two separate
-# subprocesses, where the surviving test compares the SHA-256 of the whole
-# written file -- and it carried a skipif for PYTEST_XDIST_WORKER, so under the
-# -n 4 the CI fast lane uses it never executed at all. Two tests of one
-# invariant, one of which cannot run where it matters, is worse than one.

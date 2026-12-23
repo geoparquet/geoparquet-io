@@ -1,42 +1,5 @@
-"""Owner guards G1, G2 and G4 of #1367, their exemption counts, and their self-tests.
-
-#1367 is "one owner per concept": a question such as "how is a GeoParquet file
-written", "how much memory may DuckDB use" or "is this CRS geographic" has one
-module that answers it, and every other module asks that one. The copies that
-answered it a second time are where most open defects came from. These checks
-make a *new* copy fail the build:
-
-* **G1, banned calls outside the owner.** Two layers. ruff ``TID251``
-  (``[tool.ruff.lint.flake8-tidy-imports.banned-api]`` in pyproject.toml) bans
-  the imports -- ``pyarrow.parquet.write_table``/``ParquetWriter``, ``psutil``,
-  ``os.sysconf``, ``requests``, ``httpx``. The AST walk below covers what an
-  import ban cannot express: a ``json.loads`` of the ``geo`` key, a ``SET
-  memory_limit`` literal, a hand-rolled SQL escape, a cgroup path, a
-  ``duckdb.__version__`` gate, the shapes of a private HTTP retry policy, and a
-  bare ``json.dumps`` report in ``cli/``.
-* **G2, owner-only definitions.** ``scripts/check_owner_defs.py``, run by the
-  ``owner-only-defs`` hook; this module pins its count.
-* **G4, dead code.** vulture at ``min_confidence = 60`` with
-  ``scripts/vulture_whitelist.py`` as the baseline; this module pins its size.
-
-(G5, the ``common.py`` guard, lives in ``tests/test_common_split_guards.py``.)
-
-Every exemption, for every check, is in ``scripts/owner_exemptions.toml`` with a
-reason. ``EXPECTED_COUNTS`` pins how many each check has, so a number can only
-move with a diff that shows it, and every entry must still match something, so
-an exemption cannot outlive the copy it excused. When a track deletes a copy it
-deletes the entry and lowers the number in the same commit.
-
-The self-tests at the bottom (G12) plant each banned pattern in a synthetic tree
-and assert the check fails on it: a guard that cannot fail protects nothing
-(#946, #970).
-
-Every check here reads source through ``tests/_guard_scan.py``: a file is
-parsed once per process and walked once (its node list and parent map kept),
-and each module's ``_Module`` is built once and shared by every arm and every
-root tuple that includes it. An arm whose shapes are all of a few node types
-iterates only those (``_Module.of``); each arm still runs on its own, in the
-worker that runs its test.
+"""Owner guards: a second copy of an owned decision, a banned call or dead code fails the build.
+Exemptions are in ``scripts/owner_exemptions.toml``; ``EXPECTED_COUNTS`` pins their number.
 """
 
 from __future__ import annotations
@@ -114,11 +77,8 @@ def load_exemptions(path: Path = EXEMPTIONS_FILE) -> dict:
     return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
-# ---------------------------------------------------------------------------
-# Shared matching: a hit is excused by exactly one entry, and every entry must
-# excuse exactly ``count`` hits (default 1), so a second copy in an already
+# Every entry must excuse exactly ``count`` hits (default 1), so a second copy in an already
 # exempted function or file still fails.
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -158,11 +118,6 @@ def _format(hits: list[Hit]) -> str:
     return "\n  ".join(f"{h.path}:{h.lineno} [{h.name}] {h.line.strip()}" for h in hits)
 
 
-# ---------------------------------------------------------------------------
-# G1, AST layer
-# ---------------------------------------------------------------------------
-
-
 def _owns(path: str, owners: tuple[str, ...]) -> bool:
     return any(fnmatchcase(path, pattern) for pattern in owners)
 
@@ -179,11 +134,9 @@ def _docstring_nodes(tree: ast.Module) -> set[int]:
 
 
 def _scopes(tree: ast.Module, parents: dict[int, ast.AST]) -> dict[int, str]:
-    """id(node) -> dotted name of the innermost enclosing def or class (a def or
-    class maps to its own name). One pass over the shared scan's breadth-first
-    node list: a parent is always named before its children. (The context and
-    operator singletons, ``ast.Load()`` and the like, are shared by every tree,
-    so their one recorded parent may come later; they are named when it does.)"""
+    """id(node) -> dotted name of the innermost enclosing def or class (a def maps to its own name).
+    ``ast.Load()`` and other singletons are shared by every tree, so their parent may come later.
+    """
     defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
     names: dict[int, str] = {}
     for node in walk(tree):
@@ -206,9 +159,7 @@ _HTTP_STATUS = {member.name: member.value for member in HTTPStatus}
 
 
 def _imports(tree: ast.Module) -> dict[str, str]:
-    """Local name -> dotted origin, for every import in the module
-    (``import json as j`` -> ``j: json``; ``from json import loads as l`` ->
-    ``l: json.loads``)."""
+    """Local name -> dotted origin per import: ``from json import loads as l`` -> ``json.loads``."""
     bound: dict[str, str] = {}
     for node in walk(tree):
         if isinstance(node, ast.Import):
@@ -300,10 +251,9 @@ class _Module:
         return isinstance(node, ast.Call) and self.dotted(node.func) in targets
 
     def const(self, node: ast.AST | None, depth: int = 0) -> object:
-        """A literal's value, following module names one binding deep at a time
-        (``Q = "'"``; ``TOO_MANY = 429``), simple arithmetic and string
-        concatenation, ``chr(39)``, and ``HTTPStatus`` members. ``None`` when
-        it cannot be known."""
+        """A literal's value, via module names, simple arithmetic, ``chr(39)`` and ``HTTPStatus``.
+        ``None`` when it cannot be known.
+        """
         if node is None or depth > 4:
             return None
         if isinstance(node, ast.Constant):
@@ -349,12 +299,8 @@ def _identifier_tokens(node: ast.AST, skip: frozenset[int] = frozenset()) -> Ite
 
 
 def _mentions_geo(node: ast.AST) -> bool:
-    """The ``geo`` key by constant (``b"geo"``, or ``key = 'geo'`` in a footer
-    query) or by an identifier token (``geo_bytes``).
-
-    A callee's own name is not read: ``parse_duckdb_geo_type(t)`` is a call whose
-    result is whatever that function returns, not the footer key. (Only this arm
-    skips callees; the retry arms read a callee's name on purpose.)
+    """The ``geo`` key as constant (``b"geo"``, ``key = 'geo'``) or name token (``geo_bytes``).
+    A callee's own name is not read: a call's result need not be the footer key.
     """
     for sub in ast.walk(node):
         if isinstance(sub, ast.Constant) and sub.value in ("geo", b"geo"):
@@ -366,10 +312,7 @@ def _mentions_geo(node: ast.AST) -> bool:
 
 
 def _geo_bound(m: _Module, node: ast.AST, depth: int = 2) -> bool:
-    """*node* mentions the geo key, or names a variable its function assigned
-    from an expression that does, up to *depth* assignments back
-    (``raw = md[b"geo"]``; ``row = con.execute("... key = 'geo'")`` then
-    ``text = row[0].decode()``)."""
+    """*node* mentions the geo key, or a variable set from one up to *depth* assignments back."""
     if _mentions_geo(node):
         return True
     if depth == 0:
@@ -383,14 +326,8 @@ def _geo_bound(m: _Module, node: ast.AST, depth: int = 2) -> bool:
 
 
 def _find_geo_parse(m: _Module) -> Iterator[Hit]:
-    """``json.loads`` of the ``geo`` key outside ``core/geo_metadata.py``,
-    however ``loads`` is imported, and with the key fetched in the call or up to
-    two assignments earlier.
-
-    Would have caught #982 and #913 (a bad-JSON or bad-UTF-8 ``geo`` block
-    that one reader warned about and another crashed on) and their regrowth in
-    #1120 and #1169: each new reader parsed the key itself instead of calling
-    the owner's parse-and-sanitize.
+    """``json.loads`` of the ``geo`` key outside ``core/geo_metadata.py``, however imported.
+    Call the owner's ``read_raw_geo`` or ``sanitized_carried_geo`` instead.
     """
     for node in walk(m.tree):
         if m.calls(node, "json.loads") and any(_geo_bound(m, a) for a in node.args):
@@ -402,12 +339,8 @@ _MEMORY_KEYS = {"memory_limit", "max_memory"}
 
 
 def _find_set_memory_limit(m: _Module) -> Iterator[Hit]:
-    """Setting DuckDB's memory ceiling outside memory_limits / duckdb_utils:
-    ``SET``/``PRAGMA memory_limit`` (or its alias ``max_memory``), or a
-    ``{"memory_limit": ...}`` connection config.
-
-    Would have caught the BigQuery extractor's own ``SET memory_limit``, a
-    second ceiling beside the one policy of #1156, #1174 and #1179.
+    """DuckDB's memory ceiling set outside memory_limits / duckdb_utils.
+    Seen: ``SET``/``PRAGMA`` ``memory_limit`` or ``max_memory``, or a ``memory_limit`` config key.
     """
     for node in m.strings():
         if _MEMORY_SETTING.search(node.value):
@@ -423,13 +356,8 @@ def _find_set_memory_limit(m: _Module) -> Iterator[Hit]:
 
 
 def _find_sql_escape(m: _Module) -> Iterator[Hit]:
-    """Doubling a quote by hand outside duckdb_utils: ``.replace("'", "''")``,
-    ``str.replace(v, '"', '""')``, or the same with the quote in a name or
-    built with ``chr(39)``.
-
-    Would have caught the hand-rolled escaper of #1101: ``quote_identifier``,
-    ``_escape_sql_string`` and ``sql_path`` are the only escapes, because
-    escaping is not idempotent and a second copy escapes twice (#718).
+    """A quote doubled by hand outside duckdb_utils: ``.replace("'", "''")``, however spelled.
+    Use ``quote_identifier``, ``sql_literal`` or ``sql_path``; escaping is not idempotent.
     """
     escapes = {("'", "''"), ('"', '""')}
     for node in walk(m.tree):
@@ -446,20 +374,8 @@ def _find_sql_escape(m: _Module) -> Iterator[Hit]:
 
 
 def _find_sql_escape_hand_quote(m: _Module) -> Iterator[Hit]:
-    """``_escape_sql_string`` reached from outside duckdb_utils: imported (under
-    any alias) or read as ``duckdb_utils._escape_sql_string``.
-
-    It is the bare escape under ``sql_literal`` and ``sql_path``; a caller of it
-    has to supply the quotes by hand (``f"'{_escape_sql_string(v)}'"``, or the
-    escaped value quoted lines later), and gets no NUL handling. Would have
-    caught the ~45 hand-quoted literals that bypassed ``sql_literal`` (#1367
-    T1e audit, finding 9).
-
-    The same escape reached the other way round is flagged too: a subscript of
-    a ``sql_path(...)`` or ``sql_literal(...)`` call -- ``sql_path(p)[1:-1]``,
-    the literal with its quotes cut off so a template can put them back -- is
-    a bare escape by another name, and with a NUL byte (``'a' || chr(0) ||
-    'b'``) is not even one quoted span (#1367 T1d+T1e audit 2, finding 4).
+    """``_escape_sql_string`` used outside duckdb_utils, or a slice like ``sql_path(p)[1:-1]``.
+    Use ``sql_literal`` or ``sql_path``, which add the quotes and handle NUL bytes.
     """
     name = "_escape_sql_string"
     for node in walk(m.tree):
@@ -485,11 +401,7 @@ def _calls_a_literal_builder(node: ast.AST) -> bool:
 
 
 def _find_cgroup(m: _Module) -> Iterator[Hit]:
-    """A ``/sys/fs/cgroup`` path outside ``core/memory_limits.py``.
-
-    Would have caught a second ceiling detector (#1156, #1174): the cgroup cap
-    is read in one place, so every connection agrees on the ceiling.
-    """
+    """A ``/sys/fs/cgroup`` path outside ``core/memory_limits.py``, its one reader."""
     for node in m.strings():
         if "/sys/fs/cgroup" in node.value:
             yield m.hit(node)
@@ -500,11 +412,7 @@ _PARQUET_METADATA_CALL = re.compile(r"(?i)\bparquet_metadata\s*\(")
 
 def _find_parquet_metadata(m: _Module) -> Iterator[Hit]:
     """A ``parquet_metadata(...)`` table-function call outside ``core/duckdb_metadata.py``.
-
-    Would have caught the per-row-group readers of #1367 concept 17 (T1c audit):
-    ``metadata_utils._get_num_rows_per_row_group`` and validate's ``geo_types``
-    query each opened their own connection over ``parquet_metadata()`` beside
-    the owner's ``_parquet_metadata_rows`` runner and its typed views.
+    Use the owner's ``_parquet_metadata_rows`` runner or its typed views.
     """
     for node in m.strings():
         if _PARQUET_METADATA_CALL.search(node.value):
@@ -512,12 +420,8 @@ def _find_parquet_metadata(m: _Module) -> Iterator[Hit]:
 
 
 def _find_duckdb_version(m: _Module) -> Iterator[Hit]:
-    """Reading DuckDB's version outside ``core/duckdb_utils.py``:
-    ``duckdb.__version__`` under any import alias, ``from duckdb import
-    __version__``, or ``importlib.metadata.version("duckdb")``.
-
-    Would have caught the three private DuckDB-version gates of #1357, #1358
-    and #1360, each deciding "is this 2.0" its own way.
+    """DuckDB's version outside ``core/duckdb_utils.py``; ask ``duckdb_capabilities()`` instead.
+    Seen: ``duckdb.__version__`` under any alias, or ``importlib.metadata.version("duckdb")``.
     """
     for node in walk(m.tree):
         if isinstance(node, ast.ImportFrom) and node.module == "duckdb":
@@ -531,12 +435,8 @@ def _find_duckdb_version(m: _Module) -> Iterator[Hit]:
                 yield m.hit(node)
 
 
-# The HTTP retry policy (attempts, delay, timeout, which statuses to retry,
-# Retry-After) is core/http_retry.py's. The arms below look for its shapes
-# rather than its names: #1367's T4a audit showed a name-based guard passing a
-# renamed constant, a tuple of statuses, a lowercase header and a ``cast()``
-# around an owner call, and the T0b audit a helper that sleeps, a two-statement
-# wrapper, ``num_retries=``, class constants, ``HTTPStatus`` and ``range(500, 600)``.
+# The HTTP retry policy (attempts, delay, timeout, statuses, Retry-After) is core/http_retry.py's.
+# The arms below look for its shapes, because a name-based guard passes a renamed copy.
 
 #: Owner entry points a caller may call but not wrap, partially apply, or hand
 #: its own policy literals. Read from the owner too, so a new one counts.
@@ -554,9 +454,8 @@ _HTTP_RECEIVERS = {"client", "session", "http", "httpx", "requests", "con", "con
 #: Calls that open a network client: the owner's, or a DuckDB connection whose
 #: remote read (httpfs) a loop retries.
 _CLIENT_FACTORIES = {"get_shared_http_client", "_get_shared_http_client", "get_duckdb_connection"}
-#: Name tokens that make a parameter, keyword or constant retry policy:
-#: ``max_retries``, ``num_retries``, ``max_tries``, ``attempts``, ``retry_delay``,
-#: ``backoff_factor``.
+#: Name tokens that make a parameter, keyword or constant retry policy, such as
+#: ``max_retries`` or ``backoff_factor``.
 _RETRY_TOKENS = {"retries", "retry", "tries", "attempts", "backoff"}
 
 
@@ -615,10 +514,9 @@ def _defers_to_owner(m: _Module, default: ast.AST) -> bool:
 
 
 def _names_a_request_budget(arg: ast.arg, default: ast.AST) -> bool:
-    """``timeout=CARTO_REQUEST_TIMEOUT``: a caller's own named, documented
-    request budget is caller policy (the #1367 T4a audit's ruling). Where that
-    constant is defined, ``retry_constants`` still flags it if its value merely
-    restates the owner's default; a literal ``timeout=60`` is still flagged."""
+    """``timeout=CARTO_REQUEST_TIMEOUT``: a caller's own named request budget is caller policy.
+    ``retry_constants`` still flags that constant if it merely restates the owner's default.
+    """
     if arg.arg != "timeout":
         return False
     name = default.id if isinstance(default, ast.Name) else getattr(default, "attr", "")
@@ -646,9 +544,9 @@ def _call_name(call: ast.Call) -> str | None:
 
 
 def _does_http(scope: ast.AST, nodes: Iterable[ast.AST] | None = None) -> bool:
-    """The code names an HTTP library, calls a verb on a client-like receiver,
-    opens a client, or hands a URL to a call. (*nodes*: ``ast.walk(scope)``,
-    when the caller already has it.)"""
+    """The code names an HTTP library, calls a verb on a client, opens one, or passes a URL.
+    *nodes* is ``ast.walk(scope)``, when the caller already has it.
+    """
     for sub in ast.walk(scope) if nodes is None else nodes:
         if isinstance(sub, ast.Name) and sub.id in _HTTP_NAMES:
             return True
@@ -671,9 +569,9 @@ def _does_http(scope: ast.AST, nodes: Iterable[ast.AST] | None = None) -> bool:
 
 
 def _helpers(m: _Module, subtree: Callable[[ast.AST], list[ast.AST]]) -> tuple[set[str], set[str]]:
-    """Module functions that wait, and module functions that make a request:
-    a call to one stands for the wait or the request it hides. (*subtree*:
-    ``list(ast.walk(node))``, remembered by the caller.)"""
+    """Module functions that wait, and module functions that make a request; calls count.
+    *subtree* is ``list(ast.walk(node))``, remembered by the caller.
+    """
     waits, requests = set(), set()
     for node in m.of((ast.FunctionDef, ast.AsyncFunctionDef)):
         nodes = subtree(node)
@@ -685,10 +583,9 @@ def _helpers(m: _Module, subtree: Callable[[ast.AST], list[ast.AST]]) -> tuple[s
 
 
 def _calls_a_verb(node: ast.AST, nodes: Iterable[ast.AST] | None = None) -> bool:
-    """An HTTP verb (``.get``, ``.post`` ...) on any receiver with a string
-    first argument: in code that also waits in a loop, ``c.get('u')`` is a
-    request whatever ``c`` is called. Only used beside a wait, where
-    ``dict.get`` in a sleeping loop is rare enough to be worth a look."""
+    """An HTTP verb (``.get``, ``.post`` ...) on any receiver with a string first argument.
+    Only valid beside a wait, because ``dict.get`` matches too.
+    """
     return any(
         isinstance(c, ast.Call)
         and isinstance(c.func, ast.Attribute)
@@ -700,15 +597,8 @@ def _calls_a_verb(node: ast.AST, nodes: Iterable[ast.AST] | None = None) -> bool
 
 
 def _find_retry_loop(m: _Module) -> Iterator[Hit]:
-    """A retry outside http_retry: code that makes an HTTP request and waits,
-    in a loop (the wait may be in an inner loop, and either half may sit in a
-    same-module helper the loop calls) or in a function that calls itself again
-    after waiting. Waits are ``time.sleep``, ``from time import sleep``, any
-    ``<x>.sleep`` and ``Event.wait``.
-
-    That is a private retry policy: its own attempt count, backoff and status
-    classification. Would have caught the WFS, ArcGIS and CARTO retry loops
-    that #1367's T4a folded into ``core/http_retry.py``.
+    """A retry outside http_retry: a request plus a wait, in a loop or a function that calls itself.
+    Use ``core/http_retry.py``'s ``make_request_with_retry`` or ``run_with_retry``.
     """
     walked: dict[int, list[ast.AST]] = {}
 
@@ -752,16 +642,8 @@ def _find_retry_loop(m: _Module) -> Iterator[Hit]:
 
 
 def _find_retry_constants(m: _Module, repo: Path) -> Iterator[Hit]:
-    """A retry constant outside ``core/http_retry.py``, at module level, in a
-    class body or in a function: an UPPER_CASE name carrying a retry token
-    (``MAX_RETRIES``, ``_N_TRIES``, ``BACKOFF``, ``MAX_ATTEMPTS``), the exact
-    ``DEFAULT_TIMEOUT``, or a ``*_TIMEOUT`` whose value equals an owner default.
-
-    The fragmentation that survived T4a (#1367): with the loops gone, each
-    caller kept its own attempt count, delay and timeout. A ``*_TIMEOUT`` with
-    its own value is a documented per-request budget of the caller (CARTO's
-    120, WFS's 600) and is not flagged; one that restates the owner's 60 is a
-    copy that drifts when the owner changes.
+    """A retry constant outside ``http_retry.py``: ``MAX_RETRIES``, ``BACKOFF``, ``*_TIMEOUT``.
+    A ``*_TIMEOUT`` counts only if it equals an owner default; its own value is a caller's budget.
     """
     _, owner_timeouts = _owner_surface(repo)
     for node in walk(m.tree):
@@ -789,17 +671,8 @@ def _is_retry_param(name: str) -> bool:
 
 
 def _find_retry_param_defaults(m: _Module) -> Iterator[Hit]:
-    """A default for a retry-policy parameter outside http_retry: any name
-    carrying a retry token (``max_retries``, ``num_retries``, ``max_tries``,
-    ``attempts``, ``retry_delay``, ``backoff``), or ``timeout``; whether the
-    default is a literal, ``+3`` or a local name.
-
-    The same T4a residue in signature form: a default in a caller's signature
-    is a policy that silently overrides the owner's, and the API and CLI
-    retyped the owner's 60-second timeout as literals (#1367 T4a audit,
-    finding 3). Allowed: ``None`` ("let the owner decide"), a bool switch, a
-    constant imported from the owner, and a ``timeout=`` naming a caller's
-    ``*_TIMEOUT`` budget.
+    """A default for a retry or ``timeout`` parameter outside http_retry; use ``None`` instead.
+    Also allowed: a bool switch, the owner's constant, or a caller's named ``*_TIMEOUT``.
     """
     for node in walk(m.tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -831,10 +704,9 @@ def _status_like(node: ast.AST) -> bool:
 
 
 def _status_set(m: _Module, node: ast.AST) -> bool:
-    """A set/tuple/list whose known members are all HTTP statuses, with a
-    retryable one among them. A member that cannot be resolved does not clear
-    it (``{429, OTHER}``); a lone 5xx above 504 in a tuple does not count
-    (``(512, 512)`` is a tile size)."""
+    """A set/tuple/list whose known members are all HTTP statuses, a retryable one among them.
+    An unresolved member does not clear it; a lone 5xx above 504 in a tuple does not count.
+    """
     known = [v for v in (m.const(e) for e in node.elts) if v is not None]
     if not known or not all(
         isinstance(v, int) and not isinstance(v, bool) and 100 <= v <= 599 for v in known
@@ -852,15 +724,8 @@ def _status_set(m: _Module, node: ast.AST) -> bool:
 
 
 def _find_retry_status_sets(m: _Module) -> Iterator[Hit]:
-    """Which HTTP statuses are worth another attempt, decided outside http_retry.
-
-    A set, tuple or list of statuses holding 408, 429 or a 5xx (one element
-    is enough: ``{429}``; members may be names or ``HTTPStatus`` members);
-    ``range(500, 600)``; and a comparison: ``s == 429`` (also via a name bound
-    to 429), ``status in (429, 503)``, ``500 <= s < 600``, ``code >= 500``,
-    ``status // 100 == 5``. Comparisons with other 4xx codes (``== 401``) are
-    error wording, not retry policy, and are not flagged.
-    A private ``{408, 429}`` is a second classification (T4a residue, #1367).
+    """HTTP retry statuses outside http_retry: ``{408, 429}``, ``range(500, 600)``, ``s >= 500``.
+    Comparisons with other 4xx codes (``== 401``) are error wording and pass.
     """
     for node in walk(m.tree):
         if isinstance(node, (ast.Set, ast.Tuple, ast.List)) and node.elts:
@@ -896,12 +761,8 @@ def _find_retry_status_sets(m: _Module) -> Iterator[Hit]:
 
 
 def _find_retry_after(m: _Module) -> Iterator[Hit]:
-    """Reading the ``Retry-After`` header, in any case, outside ``core/http_retry.py``,
-    including a header name built from pieces (``H + "-After"``).
-
-    The owner parses both RFC 9110 forms and caps the wait; a caller that
-    fetches the header itself is one step from parsing it itself (T4a residue).
-    httpx headers are case-insensitive, so ``"retry-after"`` is the same read.
+    """The ``Retry-After`` header read, in any case, outside ``core/http_retry.py``.
+    The owner parses both RFC 9110 forms and caps the wait: use ``parse_retry_after``.
     """
     inside: set[int] = set()
     for node in walk(m.tree):
@@ -916,16 +777,8 @@ def _find_retry_after(m: _Module) -> Iterator[Hit]:
 
 
 def _find_retry_wrappers(m: _Module, repo: Path) -> Iterator[Hit]:
-    """A private layer over an owner entry point outside http_retry:
-
-    * a function of three statements or fewer (docstring aside) that calls an
-      owner function, however it is dressed (``cast(...)``, ``bytes(...)``,
-      ``r = ...; return r``) and under any import alias -- the #1367 T4a
-      audit's ``_get_shared_http_client`` pass-through -- and a lambda that does;
-    * ``functools.partial(<owner function>, ...)``;
-    * a call that passes its own numeric retry policy under any retry-token
-      keyword (``max_retries=5``, ``num_retries=5``, ``retry_delay=2.0``) to any
-      callee, or a literal ``timeout=`` to an owner function.
+    """A wrapper, lambda or ``functools.partial`` over an owner entry point outside http_retry.
+    Also a numeric retry keyword to any callee, or a literal ``timeout=`` to an owner function.
     """
     surface, _ = _owner_surface(repo)
     owner_functions = set(surface) | {
@@ -979,13 +832,8 @@ def _find_retry_wrappers(m: _Module, repo: Path) -> Iterator[Hit]:
 
 
 def _find_json_dumps(m: _Module) -> Iterator[Hit]:
-    """``json.dumps``/``json.dump`` (however imported) in ``cli/`` and ``core/``:
-    reports go through ``core/json_output.py``.
-
-    ``dumps_json`` is strict JSON over values a bare ``json.dumps`` raises on
-    (a DATE, a DECIMAL) or prints as the non-JSON ``NaN`` (#1226). The modules
-    that serialize the geo block and other footer metadata are allowed per
-    file with exact counts in the exemptions: that is metadata, not a report.
+    """``json.dumps``/``json.dump`` in ``cli/`` and ``core/``: use ``json_output.dumps_json``.
+    Modules that serialize footer metadata are exempted per file with exact counts.
     """
     for node in walk(m.tree):
         if m.calls(node, "json.dumps", "json.dump"):
@@ -1028,14 +876,8 @@ def _names_row_groups(node: ast.AST) -> bool:
 
 
 def _find_row_group_policy(m: _Module) -> Iterator[Hit]:
-    """A row-group count decided outside ``parquet_writer`` (#981, #1030, #1215).
-
-    The default typed as a literal; a literal ``ROW_GROUP_SIZE n`` in a COPY;
-    ``row_group_size=<literal>``; a second default after ``or``
-    (``rows or DEFAULT_BATCH_SIZE``, ``self.row_group_rows or 50000``); and a
-    row-group-named constant bound to a past default. Each was a copy that
-    wrote its own number: 100,000 in the pyarrow settings, ``DEFAULT_BATCH_SIZE``
-    in the streaming strategy, the input's average in ``add bbox-metadata``.
+    """A row-group count decided outside ``parquet_writer``: call ``resolve_row_group_rows``.
+    Seen: the default, ``ROW_GROUP_SIZE n``, ``row_group_size=<literal>``, ``x or <n>``.
     """
     strings = {id(node) for node in m.strings()}
     for node in walk(m.tree):
@@ -1066,7 +908,7 @@ _VERSION_OWNERS = ("geoparquet_io/core/parquet_writer.py", "geoparquet_io/core/g
 _VERSION_SPELLINGS = frozenset(
     {"1.0", "1.1", "2.0", "1.1-geoarrow", "parquet-geo-only", "1.0.0", "1.1.0", "2.0.0"}
 )
-#: The write-path decoders of a carried ``geo`` block (T3a): a write reads its
+#: The write-path decoders of a carried ``geo`` block: a write reads its
 #: input's version off one of these, and only the owner may.
 _CARRIED_GEO_DECODERS = ("sanitized_carried_geo", "sanitized_carried_geo_of_file")
 
@@ -1126,9 +968,8 @@ def _decodes_carried_geo(m: _Module, node: ast.AST) -> bool:
 
 #: The spelled-out metadata versions a block declares.
 _METADATA_VERSIONS = frozenset({"1.0.0", "1.1.0", "2.0.0"})
-#: The writer's own version keys (``--geoparquet-version`` values). Not
-#: ``parquet-geo-only``: bound to a geometry-free write it names "no ``geo``
-#: key", which ``apply_output_kv_metadata`` owns, not a version.
+#: The writer's own version keys (``--geoparquet-version`` values). ``parquet-geo-only`` is left
+#: out: on a geometry-free write it means "no ``geo`` key", not a version.
 _SHORT_VERSIONS = _VERSION_SPELLINGS - _METADATA_VERSIONS - {"parquet-geo-only"}
 #: Prefixes a declared version is sniffed with.
 _VERSION_PREFIXES = frozenset({"1.", "2.", "1.0", "1.1", "2.0"})
@@ -1184,41 +1025,8 @@ _OUTPUT_VERSION_TYPES = (
 
 
 def _find_output_version(m: _Module) -> Iterator[Hit]:
-    """An output GeoParquet version decided outside ``parquet_writer`` (#1367 concept 1).
-
-    ``resolve_output_geoparquet_version`` is the one decision: explicit request,
-    then the input file, then the carried ``geo`` key, then the table's schema,
-    then the default. Its copies took one of three shapes. A read of the
-    carried block's ``version`` off a write-path decoder
-    (``sanitized_carried_geo(md).get("version")`` -- ``add bbox``'s
-    pass-through, which kept a 1.0 input at 1.0, and the table detector the
-    strategies each called), whatever wraps it; and a second default after
-    ``or`` (``resolve(...) or "1.1"`` in ``extract``,
-    ``... or DEFAULT_GEOPARQUET_VERSION`` in ``sort hilbert`` and
-    ``Table.write``) or in ``.get("version", "1.1.0")``.
-
-    Reporting the *input's* declared version is not a write decision: ``gpio
-    check`` reads it through ``read_raw_geo``/``raw_geo_of_file``, and ``gpio
-    inspect`` or a write command naming it in a refusal or advice asks the
-    owner's ``declared_version``. WFS and stac-geoparquet protocol versions
-    pass too.
-    A ``version`` inside a ``geo`` block literal (one with ``primary_column`` or
-    ``columns``) is block composition, which T3e's arm owns.
-
-    The first audit added the shapes it found passing at 0 (``version or
-    "1.1"``, a ``["version"]`` read on a geo-named block, ``GEOPARQUET_VERSIONS
-    .get``, a ``metadata_version`` fallback, a version literal bound to a
-    ``*version*`` name or parameter default, a GeoParquet version compared with
-    a literal); the second, the two shapes this PR deleted: a file-type ->
-    version map (a dict literal, or an ``if file_type == ...: return "2.0"``
-    chain -- ``check_fixes`` and ``validate`` each had one) and a
-    ``geoparquet_version="1.1"`` keyword literal at a call.
-
-    The comparison shape is a name heuristic and stays one: it counts only an
-    operand whose name says both ``geo`` and ``version``, so WFS's and
-    stac-geoparquet's ``version == "1.0.0"`` and ``gpio check``'s spec
-    comparisons of the declared version pass. A copy that compares under a
-    bare ``version`` name is not caught by this shape.
+    """A version decided outside ``parquet_writer``: call ``resolve_output_geoparquet_version``.
+    Reporting the *input's* version is allowed; read it with ``declared_version``.
     """
     for node in m.of(_OUTPUT_VERSION_TYPES):
         if _output_version_node(m, node) and not _in_geo_block_literal(m, node):
@@ -1282,14 +1090,8 @@ def _version_literal_bound(m: _Module, node: ast.AST) -> bool:
 
 
 def _version_literal_compared(m: _Module, node: ast.AST) -> bool:
-    """``geo_version == "1.0.0"``, ``geo_version.startswith("1.")``: a GeoParquet
-    version tested against a spelling, which is the owner's map
-    (``_version_for_file_type``, ``writable_geoparquet_version``).
-
-    Only an operand named for GeoParquet (``geo``/``geoparquet`` in the name)
-    counts: a bare ``version`` there is WFS's or stac-geoparquet's protocol
-    version, and ``gpio check``/``validate`` test the version an input
-    declares against the spec under their own names.
+    """``geo_version == "1.0.0"`` or ``geo_version.startswith("1.")``: the version map re-made.
+    Only an operand named for GeoParquet counts; a bare ``version`` is another protocol's.
     """
     if isinstance(node, ast.Compare):
         sides = (node.left, *node.comparators)
@@ -1413,22 +1215,8 @@ def _compares_to_a_scheme_name(node: ast.Compare, names: frozenset[str]) -> bool
 
 
 def _find_scheme_test(m: _Module, repo: Path) -> Iterator[Hit]:
-    """A URL-scheme test outside ``core/remote.py``: ``"://" in path``, a scheme
-    prefix spelled out (``startswith("s3://")``, a prefix tuple), a
-    tuple/list/set of two or more scheme names (``("s3", "gs", "az")``), a
-    compare against one scheme name (``url_scheme(x) == "s3"``) or a dict keyed
-    by scheme names (``{"s3": "s3", "gcs": "gs"}``).
-
-    ``remote.REMOTE_SCHEMES`` is the one scheme table, and ``is_remote_url``,
-    ``url_scheme`` and ``remote_family`` the tests over it. Would have caught
-    the six-scheme ``_is_remote_url`` in ``add/bbox_metadata.py`` (no
-    ``s3a``/``gcs``/``abfs``), the three-scheme ``startswith`` copies in
-    ``stac_check`` and ``admin_datasets`` that called ``gs://`` local, and the
-    ``"://" in`` test in ``process/simplify.py`` (#1367 T2e). Building a URL
-    (``f"s3://{bucket}"``) and splitting one (``.partition("://")``) are not
-    tests and pass. The single-name compare and the dict would have caught
-    upload's per-spelling dispatch and ``copy_file``'s private spelling map
-    that disagreed over ``s3a://``/``gcs://`` (PR #1387 review).
+    """A scheme test outside core/remote: ``"://" in p``, ``startswith("s3://")``, a scheme table.
+    Call ``is_remote_url``, ``url_scheme`` or ``remote_family``; building or splitting a URL passes.
     """
     names = _remote_scheme_names(repo)
     for node in walk(m.tree):
@@ -1459,16 +1247,8 @@ _EXISTENCE_CALLS = {"exists", "isfile", "is_file", "lexists"}
 
 
 def _find_overwrite_check(m: _Module) -> Iterator[Hit]:
-    """An overwrite check outside ``core/file_utils.py``: an ``if`` whose test
-    asks whether a path exists *and* reads the overwrite switch
-    (``if os.path.exists(out) and not force: raise ...``,
-    ``if overwrite and out.exists(): out.unlink()``).
-
-    ``file_utils.handle_output_overwrite`` is the one overwrite policy, with
-    one refusal (``output_exists_error``). Would have caught the nine hand-rolled
-    checks #1367 found -- pmtiles chunks and pyramid, process overview, ArcGIS,
-    CARTO, WFS, the format writers, ``add stac-metadata`` and the STAC API --
-    each with its own message, exception type and exit code (T2e).
+    """An ``if`` outside ``core/file_utils.py`` that tests both existence and the overwrite switch.
+    Call ``file_utils.handle_output_overwrite``, the one overwrite policy.
     """
 
     def switch(node: ast.AST) -> bool:
@@ -1492,8 +1272,8 @@ def _find_overwrite_check(m: _Module) -> Iterator[Hit]:
             yield m.hit(node)
 
 
-#: The stats aggregates ``core/geo_metadata.py`` owns (#1367 concept 5). Each
-#: string literal is read as a template, an f-string's ``{...}`` parts as ``{}``.
+#: The stats aggregates ``core/geo_metadata.py`` owns. Each string literal is read as a
+#: template, an f-string's ``{...}`` parts as ``{}``.
 _STATS_AGGREGATE = re.compile(
     r"(?is)\bST_Extent_Agg\b"
     r"|\b(?:min|max)\s*\(\s*ST_[XYZ](?:min|max)?\s*\("
@@ -1542,27 +1322,8 @@ def _string_template(node: ast.AST) -> str | None:
 
 
 def _find_geometry_stats(m: _Module) -> Iterator[Hit]:
-    """A geometry-stats or bounds aggregate outside ``core/geo_metadata.py``:
-    ``ST_Extent_Agg``, ``MIN``/``MAX`` of ``ST_XMin``..``ST_YMax``, of
-    ``ST_X``/``ST_Y`` or of a bbox struct's ``.xmin``..``.ymax``, or
-    ``ST_GeometryType`` under ``DISTINCT`` / ``GROUP BY`` / ``list(`` /
-    ``array_agg(``; and the same fold in Python -- ``min``/``max`` over a
-    comprehension of a bbox field (``min(b["xmin"] for b in boxes)``) or
-    ``pc.min_max``.
-
-    ``geo_metadata.geometry_stats_of`` / ``bounds_of`` / ``geometry_types_of``
-    are the one stats routine with one degenerate-geometry policy. Would have
-    caught the 15+ bounds queries #1367 found, which disagreed on empty input
-    (NULLs, ``[0, 0, 0, 0]`` or a raise), on EMPTY geometries and on the
-    antimeridian, and the non-finite coordinate that one of them let through
-    as ``Infinity`` while another died on it (#236, #1165). A per-row
-    ``ST_XMin(g)`` building a bbox *column* is not an aggregate and passes.
-
-    Not seen (named so a reviewer looks for them): an aggregate whose
-    expression is interpolated from another string (``MIN({x})`` with
-    ``x = "ST_XMin(g)"``), one assembled by concatenation, ``MIN(xmin)`` over
-    an aliased subquery, a fold indexing by position (``min(b[0] for ...)``),
-    and a hand-written loop with ``if v < lo: lo = v``.
+    """A geometry-stats or bounds aggregate outside ``core/geo_metadata.py``, in SQL or Python.
+    Use ``geometry_stats_of``, ``bounds_of`` ``geometry_types_of``; per-row ``ST_XMin(g)`` passes.
     """
     for node in walk(m.tree):
         if id(node) in m.docstrings or isinstance(m.parents.get(id(node)), ast.JoinedStr):
@@ -1574,9 +1335,8 @@ def _find_geometry_stats(m: _Module) -> Iterator[Hit]:
             yield m.hit(node)
 
 
-#: The values of a GeoParquet ``edges`` field (and of a Parquet GEOGRAPHY's
-#: edge algorithm). Spelled out here, not imported, so the arm still works on a
-#: tree whose owner is broken.
+#: The values of a GeoParquet ``edges`` field. Spelled out, not imported, so the arm still
+#: works on a tree whose owner is broken.
 _EDGE_NAMES = frozenset({"planar", "spherical", "vincenty", "thomas", "andoyer", "karney"})
 _EDGES_KEY = "edges"
 _KEY_METHODS = {"get", "pop", "setdefault"}
@@ -1682,9 +1442,9 @@ def _is_edge_constant(node: ast.AST) -> bool:
 
 
 def _decides_with_edge_constant(node: ast.AST) -> bool:
-    """``e == SPHERICAL``, ``e != PLANAR``, ``e in (PLANAR, ...)``, ``e or PLANAR``:
-    a decision the owner's predicates (``is_nonplanar``, ``is_geodesic``,
-    ``declared_edges``) make, re-made with its constants."""
+    """``e == SPHERICAL``, ``e in (PLANAR, ...)``, ``e or PLANAR``: a decision re-made by constant.
+    The owner's predicates are ``is_nonplanar``, ``is_geodesic`` and ``declared_edges``.
+    """
     if isinstance(node, ast.Compare):
         operands = (node.left, *node.comparators)
         return any(
@@ -1719,9 +1479,8 @@ def _logical_type_concat(node: ast.AST) -> bool:
     )
 
 
-#: Where a planar ``ST_Centroid(`` is a cell key: those sites take the
-#: owner's ``representative_point_sql``, which spells it for planar edges.
-#: ``index_ops.py`` is the IndexSpec driver, where add, sort and partition key.
+#: Where a planar ``ST_Centroid(`` is a cell key: those sites take the owner's
+#: ``representative_point_sql``, which spells it for planar edges.
 _CELL_KEY_DIRS = (
     "geoparquet_io/core/index_ops.py",
     "geoparquet_io/core/add/",
@@ -1765,34 +1524,8 @@ _EDGES_TYPES = (
 
 
 def _find_edges(m: _Module) -> Iterator[Hit]:
-    """An ``edges`` decision outside ``core/edges.py`` (#1367 concept 6): a
-    string that *is* an edges value (``"spherical"``, ``"planar"``, an
-    ellipsoidal algorithm name), or a read, write or test of the ``edges`` key.
-
-    The owner holds the vocabulary, the 1.x/2.0 version gate, the one
-    precedence between a request, a carried block and a native type, and the
-    key's readers and writers. Would have caught the five literal sets and the
-    readers #1367 found: two that recognised only ``SPHERICAL`` beside two that
-    took all five algorithms, the ``("planar", "spherical")`` pair in the
-    version gate duplicating ``validate.py``'s, and a carried-metadata fallback
-    that counted a typo as non-planar where the file reader ignored it.
-
-    The first audit added the shapes that passed it at 0: any case of a value
-    (``"SPHERICAL"``); a dict literal's ``"edges"`` key holding an expression,
-    ``.update`` with one and ``dict(edges=...)`` (a writer past ``set_edges``);
-    ``ga.EdgeType`` members and ``.edge_type`` (the GeoArrow carrier's four
-    hand-built writers and second reader); a case fold of an edges value; and a
-    GEOGRAPHY type's ``algorithm=`` text built in an f-string or parsed with a
-    pattern. A dict literal naming the field with ``None``, a constant, an owner
-    constant or a field-type table entry (a tuple, a lambda) is not a hit.
-
-    The second audit added a compare or ``or`` against an owner constant
-    (``e != PLANAR``, ``e or PLANAR``, ``alg == SPHERICAL``: the owner's
-    predicates re-made), an ``EdgeType`` imported by name (aliased or not),
-    ``"GEOGRAPHY(" +`` concatenation, a case fold of an edges value outside a
-    compare (``edges.casefold()``), and a planar ``ST_Centroid(`` cell key in
-    an add, partition or aggregate module (those take
-    ``representative_point_sql``).
+    """An ``edges`` value, key, compare or ``EdgeType`` outside ``core/edges.py``; ask the owner.
+    A planar ``ST_Centroid(`` cell key also counts: use ``representative_point_sql``.
     """
     for node in m.strings():
         if node.value.lower() in _EDGE_NAMES:
@@ -1845,9 +1578,7 @@ _BROAD_CATCHES = frozenset({"Exception", "BaseException"})
 
 
 def _answers_the_refusal(handler: ast.ExceptHandler) -> bool:
-    """A handler that catches the refusal's base, or anything broader, and does
-    not re-raise: a second answer to what ``patch_or_rewrite`` already decided.
-    A cleanup that ends in a bare ``raise`` hands the error on and is not one."""
+    """A handler that catches the refusal's base, or anything broader, and does not re-raise."""
     caught = set(_caught_names(handler))
     if "GeoParquetError" in caught:
         return True
@@ -1861,22 +1592,8 @@ def _answers_the_refusal(handler: ast.ExceptHandler) -> bool:
 
 
 def _find_footer_patch(m: _Module) -> Iterator[Hit]:
-    """The patch-else-rewrite decision spelled outside ``core/parquet_footer.py``
-    (#1367 concept 2). ``parquet_footer.patch_or_rewrite`` owns it; six callers
-    each hand-wrote it, one answered a race with a rewrite, one refused where
-    the others re-encoded, and each chose its own fallback codec (#1015). Seen:
-
-    * the private patch or fallback (``_patch_footer_file``, ``_fall_back``, or
-      their old public names) imported from the owner under any alias, read
-      as an attribute, or fetched by ``getattr``;
-    * a refusal (``FooterPatchUnsupported``/``FooterPatchRaced``) imported from
-      the owner, or caught -- bare, as an attribute, or in a tuple;
-    * ``except GeoParquetError``, ``except Exception``/``BaseException`` or a
-      bare ``except:`` around a ``patch_or_rewrite`` call that does not
-      re-raise: the refusal caught to answer it a second way;
-    * a direct call of the fallback, ``rewrite_footer_kv(...)``: a caller
-      that rewrites without asking whether the footer could be patched. Callers
-      hand it to ``patch_or_rewrite`` as a reference.
+    """Patch-else-rewrite decided outside ``core/parquet_footer.py``: call ``patch_or_rewrite``.
+    Seen: its private helpers, its refusals imported or caught, a direct ``rewrite_footer_kv(...)``.
     """
     for node in walk(m.tree):
         if isinstance(node, ast.ImportFrom) and node.module == _FOOTER_PATCH_OWNER_MODULE:
@@ -1959,12 +1676,8 @@ def _literal_column_default(node: ast.AST) -> ast.AST | None:
     return None
 
 
-#: Column names some resolver has matched as "the geometry", as spelled (lower
-#: case: ``("Geometry", "Geography")`` is the logical-type family pair, not
-#: names). Two or more of them in one list/tuple/set literal is a second
-#: candidates list; the owner's
-#: is ``geometry_detection.STANDARD_GEOMETRY_NAMES`` (a source's own extras go
-#: through ``primary_geometry_column(extra_names=...)``).
+#: Geometry column names in lower case. Two or more in one list/tuple/set literal is a second
+#: ``geometry_detection.STANDARD_GEOMETRY_NAMES``; pass extras as ``extra_names=``.
 _GEOMETRY_NAMES = frozenset(
     {"geometry", "geom", "the_geom", "wkb_geometry", "shape", "geo", "geography"}
 )
@@ -1995,9 +1708,7 @@ def _primary_literal(node: ast.AST) -> ast.AST | None:
 
 
 def _geometry_named_target(m: _Module, node: ast.AST) -> bool:
-    """Whether *node* is the value of an assignment to, or a keyword named, a
-    geometry column (``geom_col = ...``, ``primary = ...``,
-    ``f(geometry_column=...)``)."""
+    """Whether *node* is assigned to, or passed as a keyword named for, a geometry column."""
     up = m.parents.get(id(node))
     if isinstance(up, ast.keyword):
         return bool(up.arg and _GEOM_COLUMN_NAME.search(up.arg))
@@ -2015,14 +1726,8 @@ def _is_str_constant(node: ast.AST) -> bool:
 
 
 def _ifexp_literal(m: _Module, node: ast.AST) -> ast.AST | None:
-    """``"geometry" if x else y`` / ``x if c else "geometry"``: a geometry name as
-    one branch of a conditional is a column chosen by literal.
-
-    When *both* branches are strings it is a column only if it lands in a
-    geometry-named target or keyword (``geom_col = "geom" if legacy else
-    "geometry"``); otherwise it is a word for a message (``"geometry" if n == 1
-    else "geometries"``). ``None`` is not a string: ``"geometry" if has else
-    None`` is a column choice wherever it lands.
+    """``"geometry" if x else y``: a geometry name as one branch is a column chosen by literal.
+    Two string branches count only in a geometry-named target; otherwise they word a message.
     """
     if not isinstance(node, ast.IfExp):
         return None
@@ -2037,17 +1742,15 @@ def _ifexp_literal(m: _Module, node: ast.AST) -> ast.AST | None:
     return literal
 
 
-#: An expression that holds geometry columns (``geo_columns``,
-#: ``detect_geometry_columns(f)``, ``geometry_cols``): its first entry taken as
-#: *the* column is a "first native column" pick.
+#: An expression that holds geometry columns (``geo_columns``, ``geometry_cols``): taking its
+#: first entry as *the* column is a hit.
 _GEOM_COLUMNS_TEXT = re.compile(r"(?i)geo\w*_col")
 
 
 def _first_column_pick(m: _Module, node: ast.AST) -> bool:
-    """``next(iter(x))`` / ``x[0]``: the first entry of a collection taken as the
-    geometry column, instead of the resolver's rule -- either because the
-    collection holds geometry columns (``geo_columns[0]``) or because the pick
-    lands in a geometry-named target (``geom_col = columns[0]``)."""
+    """``next(iter(x))`` / ``x[0]`` taken as the geometry column, instead of the resolver's rule.
+    The collection holds geometry columns, or the pick lands in a geometry-named target.
+    """
     inner = None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "next":
         arg = node.args[0] if node.args else None
@@ -2062,9 +1765,9 @@ def _first_column_pick(m: _Module, node: ast.AST) -> bool:
 
 
 def _primary_get(m: _Module, node: ast.AST) -> ast.AST | None:
-    """``x.get("primary_column")`` outside the owner and the block decoder: the
-    block's claim read as the column, skipping the resolver's "the schema has
-    it" rule. The legitimate reads are ``[[G1.geometry_identity]]`` entries."""
+    """``x.get("primary_column")`` outside the owner and decoder skips the "schema has it" rule.
+    Legitimate reads are ``[[G1.geometry_identity]]`` entries.
+    """
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -2083,10 +1786,9 @@ _READ_KIND_TYPES = frozenset({"BLOB", "BINARY", "STRUCT", "GEOMETRY", "GEOGRAPHY
 
 
 def _type_test(m: _Module, node: ast.AST) -> bool:
-    """``t.upper().startswith("STRUCT")`` / ``startswith(("BLOB", "VARCHAR"))`` /
-    ``"BLOB" in t``: a read kind decided outside ``GeometryRead``. A prefix tuple
-    that also names non-geometry types (``"MAP"``, ``"UNION"``) is a general
-    type classifier, not a read kind."""
+    """``startswith(("BLOB", "VARCHAR"))`` / ``"BLOB" in t``: a ``GeometryRead`` kind re-made.
+    A prefix tuple that also names ``"MAP"`` or ``"UNION"`` is a general type classifier.
+    """
     if not isinstance(node, (ast.Call, ast.Compare)):
         return False
     if (
@@ -2110,10 +1812,7 @@ def _type_test(m: _Module, node: ast.AST) -> bool:
 
 def _positional_literal(node: ast.AST) -> ast.AST | None:
     """``bounds_of(src, "geometry")``: a column named by a positional literal.
-
-    An exception's first argument is a parameter name, a mapping lookup's
-    (``.get("geometry")``) a key of some other document (GeoJSON, STAC), and a
-    Click declaration's strings are parameter names: none is a column.
+    Not one: an exception's first argument, a mapping lookup's key, or a Click declaration.
     """
     if not isinstance(node, ast.Call):
         return None
@@ -2124,7 +1823,7 @@ def _positional_literal(node: ast.AST) -> ast.AST | None:
         return None
     if callee == "quote_identifier":
         # Quoting it as an identifier makes any geometry name a column name
-        # (``quote_identifier("the_geom")``, #1392 pass 3).
+        # (``quote_identifier("the_geom")``).
         return next(
             (a for a in node.args if _is_str_constant(a) and a.value in _GEOMETRY_NAMES), None
         )
@@ -2189,10 +1888,9 @@ def _calls_named(fn: ast.AST, name: str) -> list[ast.Call]:
 
 
 def _hand_rolled_read(m: _Module, fn: ast.AST) -> Iterator[ast.AST]:
-    """A function that decodes through the primitive (``geom_from_wkb_sql``)
-    after its own type test (``"BLOB" in t``) or into a view it builds: the
-    BLOB-vs-native read the owner's ``resolve_geometry_read`` /
-    ``create_geometry_view`` answer, re-derived."""
+    """A function that calls ``geom_from_wkb_sql`` after its own type test or into a view it builds.
+    The owner's ``resolve_geometry_read`` / ``create_geometry_view`` answer that read.
+    """
     if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return
     decodes = _calls_named(fn, "geom_from_wkb_sql")
@@ -2217,64 +1915,8 @@ def _hand_rolled_read(m: _Module, fn: ast.AST) -> Iterator[ast.AST]:
 
 
 def _find_geometry_identity(m: _Module) -> Iterator[Hit]:
-    """A literal ``"geometry"`` column-name default outside
-    ``core/geometry_detection.py``, or a WKB codec call (``ST_GeomFromWKB(`` /
-    ``ST_AsWKB(``) built outside it and ``core/duckdb_utils.py``.
-
-    ``geometry_detection.primary_geometry_column`` is the one resolver and it
-    never answers the literal: a schema with no geometry-like column is
-    ``None``, which the caller turns into ``GeometryColumnNotFoundError``.
-    Would have caught the nine resolvers #1367 found, four of which fell back
-    to ``"geometry"`` and so named a column the file did not have (a ``geom``
-    file read as having no CRS, #887 review), and the sort sentinel that
-    treated an explicit ``--geometry-column geometry`` as "detect". The literal
-    shapes: a parameter default named like a column (``geometry_column=``,
-    ``geom_col=``), ``x or "geometry"``, ``.get(k, "geometry")``,
-    ``geom_col = "geometry"``, ``geometry_column == "geometry"`` and a fallback
-    ``return "geometry"`` (one of several returns), a ``primary = "<name>"``
-    literal (``derive_geo_from_file``'s), and a second list of geometry
-    column names (``extract_bigquery``'s, with ``geo``/``geography``).
-    The audit's eight blind spots (#1392 pass 1) are shapes too: the literal
-    as a branch of a conditional (``"geometry" if x else y``), the first of a
-    set of geometry columns taken as the answer (``next(iter(geo_columns))``,
-    ``geo_columns[0]``), the block's primary read inline as the column
-    (``geometry_column = geo.get("primary_column")``), a name-fragment rule
-    (``"geo" in name.lower()``), a built column named by a literal keyword
-    (``geometry_column="geometry"``; ``BUILT_GEOMETRY_COLUMN`` is the name),
-    ``ST_GeomFromHEXWKB(``, and a function that decodes through the
-    primitive ``geom_from_wkb_sql`` after its own ``"BLOB" in t`` test or into
-    a view it builds (``resolve_geometry_read`` / ``create_geometry_view`` are
-    that read and that view).
-
-    The second pass (#1392 pass 2) made the narrowings precise: a conditional
-    whose branches are both strings is a column choice when it lands in a
-    geometry-named target or keyword (``None`` is not a string); every
-    ``.get("primary_column")`` outside the owner is a hit (``geo_metadata``,
-    T3a's block decoder, and the legitimate reads are ``[[G1.geometry_identity]]``
-    entries with their reasons); a first-entry pick into a geometry-named target is a hit whatever
-    the collection is called. New shapes: ``"geometry"`` as any positional
-    argument (not an exception's parameter name, a mapping key, or a Click
-    declaration) or any parameter's default, and a read-kind type test
-    (``startswith("STRUCT")``, ``startswith(("BLOB", "VARCHAR"))``,
-    ``"BLOB" in t``) outside the owner and ``duckdb_utils``; one that tests a
-    non-geometry column is an entry with its reason.
-
-    ``geometry_detection.resolve_geometry_read`` is the one BLOB-vs-native read
-    expression, and the WKB codec is spelled once in ``duckdb_utils``
-    (``as_wkb_sql`` / ``geom_from_wkb_sql``). What this does *not* make
-    impossible: a decode that tests the type some other way (``"GEOMETRY" ==
-    t``, a type set) before calling the primitive, or one that holds the
-    primitive's result in a variable another function decodes with.
-
-    Not seen (named so a reviewer looks for them): the literal held in a
-    constant first (``DEFAULT = "geometry"; col = x or DEFAULT``), a default
-    assigned to a name that says neither ``geom...col`` nor ``primary``
-    (``col = "geometry"``), a names list of one geometry name or built by
-    concatenation, an output column *named* ``geometry`` by an SQL alias or a
-    subscript assignment, a first-column pick from a container whose name does
-    not say ``geo..._col`` (``next(iter(inferred))``), a substring test without
-    a case fold (``"geo" in name``, indistinguishable from list membership),
-    and a codec call assembled by concatenation (``"ST_As" + "WKB("``).
+    """A literal geometry column name, first-column pick or WKB codec call outside the owners.
+    Use ``primary_geometry_column`` / ``resolve_geometry_read``, or ``as_wkb_sql``.
     """
     seen: set[int] = set()
     for found in _geometry_identity_nodes(m):
@@ -2449,9 +2091,9 @@ def _builds_suffix(value: ast.AST) -> bool:
 
 
 def _suffix_loop(m: _Module, node: ast.AST) -> bool:
-    """A loop that re-suffixes a name until a test says it is free: a ``while``
-    whose condition mentions the rebuilt name, or a ``for`` that returns or
-    breaks on ``name not in taken``."""
+    """A loop that re-suffixes a name until a test says it is free.
+    A ``while`` on the rebuilt name, or a ``for`` that returns or breaks on ``name not in taken``.
+    """
     if not isinstance(node, (ast.While, ast.For)):
         return False
     inner = list(ast.walk(node))
@@ -2528,9 +2170,7 @@ def _is_parameter(m: _Module, node: ast.Name) -> bool:
 
 
 def _iterates_column_source(m: _Module, node: ast.AST) -> bool:
-    """Whether *node* is a loop target over columns: a name that says so, a
-    column collection (``table.column_names``, ``schema.names``) or the
-    ``.items()`` of one."""
+    """Whether *node* is a loop target over columns: a telling name or a column collection."""
     if not isinstance(node, ast.Name):
         return False
     for loop in _enclosing_loops(m, node):
@@ -2595,10 +2235,9 @@ _SCHEMA_LISTING = re.compile(r"schema", re.IGNORECASE)
 
 
 def _is_schema_listing_source(m: _Module, source: ast.AST) -> bool:
-    """A loop iterable that is a raw schema listing: ``schema_info``,
-    ``get_schema_info(p)``, ``enumerate(schema_info)``, or a local assigned from
-    one (``rows = get_schema_info(p)``). ``root_schema_*(...)`` is the owner's
-    root-only walk, so it is not one."""
+    """A loop over a raw schema listing, such as ``get_schema_info(p)`` or a local from one.
+    ``root_schema_*(...)`` is the owner's root-only walk, so it is not one.
+    """
     calls = [n for n in ast.walk(source) if isinstance(n, ast.Call)]
     if any(_ident(c.func).startswith("root_schema_") for c in calls):
         return False
@@ -2651,12 +2290,9 @@ def _schema_name_read(m: _Module, node: ast.AST) -> bool:
 
 
 def _schema_listing_walk(m: _Module, node: ast.AST) -> bool:
-    """A walk of the full depth-first schema listing that tests or keys a column
-    by name, which a nested field of that name shadows: ``col.get("name") != g``,
-    ``col["name"] not in columns``, ``{col["name"]: ... for col in schema_info}``,
-    ``native[col["name"]] = ...`` -- also through ``name = col.get("name")``.
-    ``parquet_schema.root_schema_index`` / ``root_schema_columns`` own the walk;
-    a name compared that was not read off a schema listing is a resolved name."""
+    """A walk of the full schema listing that tests or keys a column by name.
+    A nested field shadows it: use ``parquet_schema.root_schema_index`` / ``root_schema_columns``.
+    """
     if isinstance(node, ast.DictComp):
         return _schema_name_read(m, node.key)
     if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
@@ -2689,10 +2325,9 @@ def _is_set_of_user_columns(node: ast.AST) -> bool:
 
 
 def _exact_column_compare(m: _Module, node: ast.AST, targets) -> bool:
-    """A case-sensitive test of a name a user typed against a schema or a column
-    list: ``col not in table.column_names``, ``c not in exclude_list``,
-    ``set(requested) - set(all_columns)``.
-    A literal on the left is the code's own name, not the user's."""
+    """A case-sensitive test of a user's name against columns: ``col not in table.column_names``.
+    A literal on the left is the code's own name, not the user's.
+    """
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
         return (
             _is_set_of_columns(node.left)
@@ -2799,40 +2434,8 @@ _COLUMN_FOLD_TYPES = (
 
 
 def _find_column_fold(m: _Module) -> Iterator[Hit]:
-    """A case fold applied to a column name, or a hand-written name suffixer or
-    lookup map, outside ``core/column_selection.py`` (#1367 concept 12).
-
-    ``column_selection.fold`` is the one rule (DuckDB's: ASCII only),
-    ``find_column`` the one lookup (a name that two columns fold to is refused),
-    ``matching_columns`` / ``has_column`` / ``same_column`` its other forms and
-    ``unique_name`` the one suffixer. Would have caught the eleven folding sites
-    (some ``.lower()``, some ASCII, one exact-only) that disagreed about whether
-    ``--bucket-point PT`` meant ``pt`` (#1109), and the three suffixers that
-    started at ``_1``, ``_2`` and ``_1`` with three notions of "taken".
-
-    What it sees: ``.lower()`` / ``.upper()`` / ``.casefold()`` on a name that
-    says it is a column or field, on the root of a call chain (``str(col)
-    .strip().lower()``), on the target of a loop or comprehension over columns,
-    names, fields or a schema, and on ``name`` / ``requested`` / ``base`` /
-    ``candidate`` inside a function that deals in columns; ``str.lower(col)`` and
-    ``map(str.lower, columns)``; a ``maketrans`` fold table; SQL ``lower(name)``
-    in a query string; a ``while``/``for`` that rebuilds ``f"{base}_{n}"``,
-    ``f"{base}{n}"``, ``base + "_" + str(n)`` or ``name += "_"`` until a
-    membership test says the name is free; a lookup map keyed by ``fold(...)``
-    (``{fold(c): c}``, ``d[fold(c)] = c``, ``d.setdefault(fold(c), c)``); and a
-    case-sensitive ``column in schema.names`` / ``table.column_names``; and a
-    walk of a schema listing (``get_schema_info`` rows) that tests or keys a
-    column by name -- ``col.get("name") != x``, ``col["name"] not in columns``,
-    ``{col["name"]: ... for col in schema_info}``, ``d[col["name"]] = ...``, also
-    through a local holding the name -- which a nested field of that name
-    shadows (``parquet_schema.root_schema_index`` / ``root_schema_columns``;
-    ``parquet_schema`` owns only this walk, not a fold or a suffix there).
-    A name compared that did not come off a schema listing is a resolved name
-    and is left to ``==``.
-
-    Not seen (named so a reviewer looks for them): a fold of a name held in a
-    variable that says nothing and is not a loop target, a suffix built with
-    ``%`` or ``.format``, and a lookup keyed by a fold held in a variable first.
+    """A column-name fold, suffixer, lookup map or exact match outside ``core/column_selection.py``.
+    Use ``fold``, ``find_column``, ``matching_columns``, ``unique_name`` or ``root_schema_index``.
     """
     targets = _column_targets(m)
     walk_owner = _owns(m.path, _schema_walk_owners())
@@ -2871,12 +2474,7 @@ def _is_str(node: ast.AST, values) -> bool:
 
 
 def _traces_to_columns(node: ast.AST, aliases: set[str]) -> bool:
-    """Whether ``node`` is a block's ``columns`` (or something inside it).
-
-    ``x["columns"]``, ``x.get("columns")``, ``x.setdefault("columns", ...)``, a
-    subscript or ``.get``/``.setdefault`` of one, an ``or`` over one, or a local
-    name bound to any of these.
-    """
+    """Whether ``node`` is a block's ``columns``, something inside it, or a local for either."""
     if isinstance(node, ast.Name):
         return node.id in aliases
     if isinstance(node, ast.BoolOp):
@@ -3030,10 +2628,7 @@ _BLOCK_NAME = re.compile(r"geo|block|carried")
 
 def _is_comprehension_copy(node: ast.AST) -> bool:
     """``{k: v for k, v in geo.items()}``: a copy of a block, key by key.
-
-    The receiver is a decoded block or a name that says it is one (``geo``,
-    ``block``, ``carried``...): a comprehension over another mapping (a STAC
-    payload) is not a ``geo`` block's copy.
+    The receiver must be a decoded block or a name that says it is one (``geo``, ``block``).
     """
     if not isinstance(node, ast.DictComp) or len(node.generators) != 1:
         return False
@@ -3099,9 +2694,9 @@ def _keyed_stores(scope: ast.AST) -> dict[str, list[tuple[str, ast.AST]]]:
 
 
 def _restated_blocks(scope: ast.AST) -> Iterator[ast.AST]:
-    """Stores that make a dict a block whatever its name: a ``version`` beside a
-    ``columns`` or ``primary_column`` on one name, or a block or entry key stored
-    on a parameter (the caller's dict, edited in place)."""
+    """Stores that make a dict a block whatever its name.
+    ``version`` beside ``columns``/``primary_column``, or a block or entry key on a parameter.
+    """
     params = _params(scope)
     for name, stores in _keyed_stores(scope).items():
         keys = {k for k, _ in stores}
@@ -3142,10 +2737,9 @@ def _block_edits(tree: ast.AST) -> Iterator[ast.AST]:
 
 
 def _entry_key_owners() -> dict[str, frozenset[str]]:
-    """``[G1.geo_compose_entry_key_owners]`` of the one exemptions file: the
-    modules that own one key of a column entry and apply its rule for the
-    composer. An edit of THAT key there is the composer's delegated step.
-    Read once per version of the file (the arm asks once per module)."""
+    """``[G1.geo_compose_entry_key_owners]``: the modules that own one key of a column entry.
+    Read once per version of the exemptions file.
+    """
     stat = EXEMPTIONS_FILE.stat()
     return _entry_key_owners_of(stat.st_mtime_ns, stat.st_size)
 
@@ -3180,43 +2774,8 @@ def _edited_key(m: _Module, node: ast.AST) -> str | None:
 
 
 def _find_geo_compose(m: _Module) -> Iterator[Hit]:
-    """A ``geo`` block composed or edited outside ``geo_metadata.compose_geo_block``
-    (#1367 concept 4).
-
-    Composed: a dict literal naming ``"version"`` beside ``"columns"``, or a
-    ``dict(version=..., columns=...)`` call. Would have caught the eleven
-    hand-built blocks #1367 found -- the extractors' (arcgis, carto, wfs),
-    raster's, simplify's two, the stream's, the derived 2.0 block, the
-    empty-table one -- each with its own version fallback and its own subset of
-    the gates. A report dict that only *mentions* a version and a primary column
-    (``inspect``'s summaries) has no ``columns`` and no splat, and is not a hit.
-
-    Edited (:func:`_block_edits`): a dict over a leading splat that re-states ``version``,
-    ``columns`` or ``primary_column``; any store, ``del``, ``.pop``,
-    ``.update`` or ``.setdefault(...)[k] =`` whose receiver traces to a block's
-    ``columns`` -- through a local alias too (``col = geo["columns"][p];
-    col["covering"] = b``); a ``.update(columns=...)`` on a block; and a
-    ``version``/``columns``/``primary_column`` store on a ``deepcopy``/``dict``
-    copy. Would have caught ``overview_file``'s ``geometry_types`` patch, the
-    streaming schema's, ``check --fix``'s supplied ``covering`` (a deepcopy then
-    ``setdefault("covering", {})["bbox"] =``), ``add bbox``'s splat re-statement
-    and reproject's CRS pop -- each a second composer writing one key the owner
-    never gated. (``add bbox-metadata`` composes its block; it is not an edit.)
-
-    Also (T3e audit pass 2, finding H): a ``version``/``columns``/
-    ``primary_column`` store on a block decoded from a ``geo`` key
-    (``json.loads(md[b"geo"])``, ``sanitized_carried_geo(...)``) or copied by a
-    comprehension; an edit through a loop target over ``columns.values()`` /
-    ``.items()``; and an edit of a ``col_meta`` parameter. The CRS and edges
-    owners' edits of their own key are the composer's delegated steps
-    (``[G1.geo_compose_entry_key_owners]`` in scripts/owner_exemptions.toml).
-
-    And (pass 3): a ``version`` stored beside a ``columns`` or
-    ``primary_column`` on one name, whatever it is called; a block or entry
-    key stored on a function parameter; a raw decoder's ``.block``
-    (``read_raw_geo``, ``raw_geo_of_file``) edited; and a key owner's setter
-    (``set_edges``, ``apply_output_crs``) called on a block entry outside the
-    owner of that key.
+    """A ``geo`` block composed or edited outside ``geo_metadata.compose_geo_block``: call that.
+    Owners of one entry key are ``[G1.geo_compose_entry_key_owners]`` in owner_exemptions.toml.
     """
     seen: set[int] = set()
     owned = _entry_key_owners().get(m.path, frozenset())
@@ -3314,24 +2873,8 @@ def _keeps_its_file(call: ast.Call) -> bool:
 
 
 def _find_staging(m: _Module) -> Iterator[Hit]:
-    """A file staged, published or named for scratch outside
-    ``file_utils.atomic_write`` / ``scratch_file`` / ``scratch_dir`` / ``scratch_path``
-    (#1367 concept 11, #1076).
-
-    Hits: ``os.replace``, ``os.rename`` and ``shutil.move`` (a publish
-    step); ``tempfile.mkstemp`` and a ``NamedTemporaryFile(delete=False)``
-    (a named temp kept past its block); and ``gettempdir()``, ``mkdtemp()``
-    or ``TemporaryDirectory()`` joined
-    into a file name. Would have caught the fourteen staging copies #1076's
-    family found -- reproject's ``NamedTemporaryFile`` + ``shutil.move`` that
-    leaked its temp on Ctrl-C, ``geometry-metrics``' unstaged rewrite that
-    clobbered its destination, the ``mkstemp`` writers that published 0600
-    (HANDOFFS row 34), ``staged_replacement``'s second staging rule, the
-    pmtiles ``.building`` and ``.meta.tmp`` renames -- and the hand-joined
-    ``gettempdir() / f"gpio_*_{uuid}.parquet"`` scratch names in the API, the
-    extractors and the stdin spool. ``gettempdir()`` used as a directory
-    (DuckDB's spill dir, tippecanoe's ``TMPDIR``) and a self-deleting probe
-    file are not hits.
+    """``os.replace``, ``shutil.move``, ``mkstemp`` or joined ``gettempdir()`` outside file_utils.
+    Use its ``atomic_write``, ``scratch_file``, ``scratch_dir`` or ``scratch_path``.
     """
     for node in walk(m.tree):
         if not isinstance(node, ast.Call):
@@ -3381,24 +2924,8 @@ def _is_pyproj_crs(m: _Module, node: ast.AST) -> bool:
 
 
 def _find_crs(m: _Module) -> Iterator[Hit]:
-    """A CRS question answered outside ``core/crs_utils.py``: a pyproj CRS built
-    here (``CRS(...)``, ``CRS.from_user_input`` / ``from_json_dict`` /
-    ``from_epsg`` / ``from_wkt``..., also through ``pyproj.CRS``), an
-    ``.is_geographic`` or ``.is_projected`` read, an ``.equals(...,
-    ignore_axis_order=...)`` comparison, or a PROJJSON ``GeographicCRS`` /
-    ``ProjectedCRS`` type word.
-
-    ``crs_utils`` owns ``is_geographic``, ``crs_equal``, ``projjson_for_label``
-    and ``crs_of`` (and ``load_crs``, the one place a pyproj object is built).
-    Would have caught the four is-geographic copies (the owner's name heuristic,
-    wfs's pyproj call with a hard-coded fallback, extract's and quadkey's
-    code lists that disagreed on ``None`` and on EPSG:4171), the two equality
-    copies, and the three label-to-PROJJSON resolvers #1367 found, one of which
-    wrote an ``{"id": ...}`` stub when pyproj could not resolve the label.
-    Not seen: a CRS built through ``getattr(pyproj, "CRS")`` or an attribute read
-    off an object this module did not build from pyproj (``.axis_info``,
-    ``.area_of_use``, ``.ellipsoid`` are facts about a loaded CRS, not the
-    questions above).
+    """A pyproj CRS built, compared, or asked ``.is_geographic`` outside ``core/crs_utils.py``.
+    Use its ``is_geographic``, ``crs_equal``, ``projjson_for_label``, ``crs_of`` or ``load_crs``.
     """
 
     def crs_literal(node):
@@ -3668,13 +3195,8 @@ def test_g1_no_unexempted_call_outside_its_owner(arm_name):
     )
 
 
-# ---------------------------------------------------------------------------
-# G1, import layer (ruff TID251)
-# ---------------------------------------------------------------------------
-
-#: Who owns each banned API. Mirrors the owner lines of
-#: [tool.ruff.lint.per-file-ignores]; the ruff run below ignores those so it can
-#: tell an owner from an exempted copy API by API.
+#: Who owns each banned API. Mirrors [tool.ruff.lint.per-file-ignores], which the ruff run
+#: below ignores so it can tell an owner from an exempted copy.
 TID251_OWNERS = {
     "pyarrow.parquet.write_table": (
         "geoparquet_io/core/write_funnels.py",
@@ -3805,11 +3327,6 @@ def test_g1_tid251_is_selected_and_bans_each_api():
     assert set(lint["flake8-tidy-imports"]["banned-api"]) == set(TID251_OWNERS)
 
 
-# ---------------------------------------------------------------------------
-# G2: owner-only definitions (scripts/check_owner_defs.py)
-# ---------------------------------------------------------------------------
-
-
 def _run_owner_defs(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(CHECK_OWNER_DEFS), *args],
@@ -3843,16 +3360,11 @@ def test_g2_hook_runs_the_owner_defs_script():
 
 
 def test_g2_the_schema_rule_it_replaced_is_still_in_the_table():
-    """The hook this grew out of banned ``def _(align|unify|reconcile)*schema``
-    outside arrow_types.py (#1007); that rule must survive the rewrite."""
+    """``def _(align|unify|reconcile)*schema`` stays banned outside arrow_types.py."""
     owners = load_exemptions()["G2"]["owners"]
     for glob in ("_align*schema", "_unify*schema", "_reconcile*schema"):
         assert owners[glob] == ["geoparquet_io/core/arrow_types.py"]
 
-
-# ---------------------------------------------------------------------------
-# G4: dead code (vulture)
-# ---------------------------------------------------------------------------
 
 _WHITELIST_LINE = re.compile(
     r"^(?P<name>[\w.]+)\s+# unused [\w ]+ \((?P<path>[^:()]+):\d+\) -- (?P<tag>dynamic): \S.*$"
@@ -3879,7 +3391,7 @@ def _whitelist_entries(key: str = "whitelist") -> list[tuple[str, str]]:
 
 def test_g4_vulture_runs_at_60_with_the_whitelist():
     """The package run is package-only: with tests/ on the path, a name only a
-    test called counted as used (T0b audit)."""
+    test called counted as used."""
     vulture = _pyproject()["tool"]["vulture"]
     assert vulture["min_confidence"] == 60
     assert vulture["paths"] == ["geoparquet_io", load_exemptions()["G4"]["whitelist"]]
@@ -3901,9 +3413,7 @@ def test_g4_every_whitelist_entry_is_tagged_dynamic(key):
 
 
 def _ast_identifiers(path: Path) -> set[str]:
-    """Every identifier the module's AST binds or uses: names, attributes,
-    def/class names, parameters, import aliases and keyword arguments. Text in
-    comments, strings and docstrings does not count."""
+    """Every identifier the module's AST binds or uses; comments and strings do not count."""
     found: set[str] = set()
     for node in walk(parse(path).tree):
         if isinstance(node, ast.Name):
@@ -3923,7 +3433,7 @@ def _ast_identifiers(path: Path) -> set[str]:
 
 
 def stale_whitelist_entries(repo: Path, entries: list[tuple[str, str]]) -> list[str]:
-    """Entries whose name no longer occurs in its file's AST."""
+    """Entries whose name does not occur in its file's AST."""
     cache: dict[str, set[str]] = {}
     stale = []
     for name, path in entries:
@@ -3937,16 +3447,10 @@ def stale_whitelist_entries(repo: Path, entries: list[tuple[str, str]]) -> list[
 
 @pytest.mark.parametrize("key", _WHITELISTS)
 def test_g4_every_whitelist_entry_still_names_something(key):
-    """A whitelist line whose name is gone from its file is a stale exemption
-    that a new finding of the same name would hide behind. Checked against
-    the AST, so a comment or string still holding the name does not keep it."""
+    """A whitelist line whose name is gone from its file would hide a new finding of that name."""
     stale = stale_whitelist_entries(REPO, _whitelist_entries(key))
     assert not stale, "delete these lines from the vulture whitelist:\n  " + "\n  ".join(stale)
 
-
-# ---------------------------------------------------------------------------
-# G3: near-duplicate functions (scripts/check_duplicates.py; pylint R0801)
-# ---------------------------------------------------------------------------
 
 CHECK_DUPLICATES = REPO / "scripts" / "check_duplicates.py"
 CHECK_PYLINT_DUPLICATES = REPO / "scripts" / "check_pylint_duplicates.py"
@@ -4033,11 +3537,6 @@ def test_g3_the_lint_job_runs_the_pre_push_stage():
     assert "pre-commit run --all-files --hook-stage pre-push" in " ".join(workflow.split())
 
 
-# ---------------------------------------------------------------------------
-# The counts, and the shape of the file
-# ---------------------------------------------------------------------------
-
-
 def _measured_counts() -> dict[str, int]:
     data = load_exemptions()
     counts = {f"G1.{arm}": len(data.get("G1", {}).get(arm, [])) for arm in ARMS}
@@ -4085,10 +3584,6 @@ def test_every_exemption_entry_names_a_path_and_a_reason():
 def test_g4_whitelist_has_a_reason():
     assert load_exemptions()["G4"]["reason"].strip()
 
-
-# ---------------------------------------------------------------------------
-# G12: each check fails on a planted violation
-# ---------------------------------------------------------------------------
 
 G1_PLANTS = {
     "binary_mb": "size = 1024 * 1024\n",
@@ -4232,9 +3727,7 @@ G1_CLEAN = {
 }
 
 
-#: Every shape the #1367 T4a audit probe found a name-based retry guard
-#: missing (scratchpad probe.py, audit-t4a-2.md), each with the arm that must
-#: catch it.
+#: Shapes a name-based retry guard misses, each with the arm that must catch it.
 RETRY_SHAPES = [
     ("retry_status_sets", "tuple", "RETRY = (429, 503)\n"),
     ("retry_status_sets", "list", "RETRY = [429, 503]\n"),
@@ -4424,8 +3917,8 @@ def test_g12_each_g1_arm_flags_its_pattern(arm_name, tmp_path):
     assert len(unexcused) == 1, unexcused
 
 
-#: Every spelling of the hand-written patch-else-rewrite the #1367 copies used
-#: (T2d), and the one-hop dodges around it, each with the hits it must raise.
+#: Every spelling of a hand-written patch-else-rewrite, and the one-hop dodges
+#: around it, each with the hits it must raise.
 FOOTER_PATCH_SHAPES = {
     "old kv patch, imported and called": (
         "from geoparquet_io.core.parquet_footer import patch_footer_kv\n\n"
@@ -4556,7 +4049,7 @@ def test_g12_footer_patch_arm_leaves_the_owners_callers_alone(shape, tmp_path):
     assert arm_hits(repo, "footer_patch") == []
 
 
-#: The other shapes of a scheme test the arm must see (PR #1387 review).
+#: The other shapes of a scheme test the arm must see.
 SCHEME_TEST_SHAPES = {
     "single-name compare": 'def is_s3(p):\n    return url_scheme(p) == "s3"\n',
     "reversed compare": 'def not_gs(p):\n    return "gs" != url_scheme(p)\n',
@@ -4588,8 +4081,7 @@ def test_g12_scheme_arm_fallback_reads_the_owner_table(tmp_path):
     assert _remote_scheme_names(tmp_path) == frozenset(REMOTE_SCHEMES)
 
 
-#: Every spelling of a stats aggregate the #1367 sweep found (T3b), each of
-#: which the geometry_stats arm must see...
+#: Every spelling of a stats aggregate the geometry_stats arm must see...
 STATS_SHAPES = {
     "ST_Extent_Agg": 'Q = "SELECT ST_XMin(ST_Extent_Agg(g)) FROM t"\n',
     "lower-case min over a line break": 'Q = """SELECT min(\n    ST_YMin(g)) FROM t"""\n',
@@ -4633,7 +4125,7 @@ def test_g12_geometry_stats_arm_passes_its_look_alikes(shape, tmp_path):
 
 
 #: Every shape of a literal ``"geometry"`` column default and of a WKB codec
-#: call the #1367 T3c sweep found, each of which the arm must see...
+#: call the arm must see...
 GEOMETRY_IDENTITY_SHAPES = {
     "or-fallback": 'def f(t):\n    return find(t) or "geometry"\n',
     "get-default": 'def f(geo):\n    return geo.get("primary_column", "geometry")\n',
@@ -4651,7 +4143,6 @@ GEOMETRY_IDENTITY_SHAPES = {
     "names tuple in a loop": 'def f(cols):\n    for n in ("shape", "geography"):\n        pass\n',
     "primary literal": 'def f(cols):\n    primary = "geometry"\n    return primary\n',
     "annotated primary literal": 'def f():\n    primary_column: str = "geom"\n',
-    # The audit's eight blind spots (#1392 pass 1).
     "conditional literal": 'def f(t, x):\n    return "geometry" if x else t\n',
     "conditional literal else": 'def f(t, x):\n    return t if x else "geometry"\n',
     "first native column": "def f(p):\n    return next(iter(detect_geometry_columns(p)))\n",
@@ -4671,7 +4162,6 @@ GEOMETRY_IDENTITY_SHAPES = {
         'def f(fields):\n    return [n for n in fields if "geo" in n.lower()]\n'
     ),
     "keyword naming a built column": 'def f(t):\n    return sort(t, geometry_column="geometry")\n',
-    # The audit's second pass (#1392 pass 2).
     "conditional with None": 'def f(has):\n    geometry_column = "geometry" if has else None\n',
     "two-name conditional into a geometry name": (
         'def f(legacy):\n    geom_col = "geom" if legacy else "geometry"\n'
@@ -4758,7 +4248,7 @@ def test_g12_geometry_identity_arm_lets_duckdb_utils_spell_the_codec_only(tmp_pa
     assert [h.name for h in hits] == ["col"], hits
 
 
-#: Every spelling of "decide a CRS question here" the crs arm must flag (T4c).
+#: Every spelling of "decide a CRS question here" the crs arm must flag.
 CRS_SHAPES = {
     "get chain with fallback": 'def f(geo, c):\n    return (geo.get("columns") or {}).get(c, {}).get("crs")\n',
     "get chain": 'def f(geo, c):\n    return geo.get("columns", {}).get(c, {}).get("crs")\n',
@@ -4836,11 +4326,7 @@ def test_g12_the_owner_is_exempt_and_only_the_owner(arm_name, tmp_path):
 
 
 def test_g12_geo_parse_ignores_geo_in_a_callee_name(tmp_path):
-    """The footer key, not the token ``geo`` in the name of a function whose result is parsed.
-
-    ``crs_utils._crs_from_read_type`` parses the CRS out of
-    ``parse_duckdb_geo_type(t)``; the key read by subscript or ``.get`` still flags.
-    """
+    """The footer key flags, not ``geo`` in the name of a function whose result is parsed."""
     clean = (
         "import json\n\ndef crs(t):\n    parsed = parse_duckdb_geo_type(t)\n"
         "    value = parsed[1]\n    return json.loads(value)\n"
@@ -5031,9 +4517,7 @@ def test_g12_g2_fails_an_entry_whose_count_is_off(tmp_path):
     ],
 )
 def test_g12_g2_the_covering_family_is_the_builders(tmp_path, name, flagged):
-    """Every ``*covering*`` name is the owners' since T3e (HANDOFFS row 16):
-    the checks elsewhere were renamed ``*cover*``, so a new covering helper
-    outside geo_metadata/bbox_structure is a copy of the composer's rule."""
+    """A ``*covering*`` helper outside geo_metadata/bbox_structure copies the composer's rule."""
     repo = _g2_tree(tmp_path, {"m.py": f"def {name}(x):\n    return x\n"})
     assert (_run_owner_defs("--repo", str(repo)).returncode == 1) is flagged
 
@@ -5606,9 +5090,7 @@ _BODY = """
 
 
 def test_g12_g3_the_signature_does_not_shift_the_numbering(tmp_path):
-    """Byte-identical bodies under signatures that differ by an annotation, a
-    default and an extra leading parameter are one pair (the T0c audit's
-    normaliser defect hid the stats twins this way)."""
+    """Identical bodies under signatures that differ slightly are one pair."""
     repo = _g3_tree(
         tmp_path,
         {
@@ -5666,8 +5148,7 @@ def test_g12_the_row_group_arm_leaves_owner_answers_alone(tmp_path, source):
     assert arm_hits(_plant(tmp_path, "row_group_policy", source), "row_group_policy") == [], source
 
 
-#: The copies of the output-version decision #1367 found (concept 1), each a
-#: shape the arm must flag...
+#: Copies of the output-version decision, each a shape the arm must flag...
 OUTPUT_VERSION_COPIES = [
     'def passthrough(md):\n    return sanitized_carried_geo(md).get("version")\n',
     'def detect(t):\n    geo = sanitized_carried_geo(t.schema.metadata)\n    return geo["version"]\n',
@@ -5806,8 +5287,7 @@ def test_g12_edges_arm_flags_every_shape(shape, tmp_path):
 
 
 #: Every shape of a column-name fold or hand-written suffixer the G1.column_fold
-#: arm must see (the base's eleven folding sites and three suffixers), and the
-#: look-alikes it must not.
+#: arm must see, and the look-alikes it must not.
 COLUMN_FOLD_SHAPES = {
     "lower of a column": "def f(col, x):\n    return col.lower() == x\n",
     "upper of a field": "def f(field_name):\n    return field_name.upper()\n",
@@ -5835,7 +5315,6 @@ COLUMN_FOLD_SHAPES = {
         "def f(base, taken):\n    for i in range(1, 100):\n"
         '        cand = f"{base}_{i}"\n        if cand not in taken:\n            return cand\n'
     ),
-    # The first audit's blind spots (#1395): each passed the arm at 0.
     "loop over names": "def f(names, want):\n    return [n for n in names if n.lower() == want]\n",
     "for over names": (
         "def f(names, want):\n    for n in names:\n        if n.lower() == want:\n"
@@ -5890,7 +5369,6 @@ COLUMN_FOLD_SHAPES = {
     "exact table membership": (
         "def f(table, column_name):\n    return column_name not in table.column_names\n"
     ),
-    # The second audit's shapes (#1395): the membership tests this PR routed away.
     "loop target not in schema.names": (
         "def f(table, column_list):\n    for col in column_list:\n"
         "        if col not in table.column_names:\n            raise ValueError(col)\n"
@@ -6340,34 +5818,25 @@ def test_size_limit_setter_guard_sees_each_spelling(tmp_path):
 #: A schema probe: ``LIMIT 0``, ``DESCRIBE``, or a ``TYPEOF(col)`` that reads a row for its type.
 query__PROBE_SQL = re.compile(r"\bLIMIT\s+0\b|\bDESCRIBE\b|\b(?i:typeof)\s*\(")
 
-#: The probe owner's own functions: the only code allowed to spell a schema probe.
-#: ``_query_schema_without_variant`` is ``query_schema``'s VARIANT fallback, and
-#: ``variant_columns`` the same DESCRIBE read, for naming those columns in the
-#: error a failed Arrow export raises (#1370).
+#: The probe owner's own functions: the only code allowed to spell a schema probe. The last
+#: two handle VARIANT columns, which a plain probe cannot export.
 query_PROBE_OWNER = "geoparquet_io/core/duckdb_utils.py"
 query_PROBE_OWNER_FUNCTIONS = frozenset(
     {"describe_query", "query_schema", "_query_schema_without_variant", "variant_columns"}
 )
 
-#: ``LIMIT 0`` / ``DESCRIBE`` literals left outside the owner functions, per file.
-#: Only sites inside functions a later track deletes; each names the track and may
-#: only go down (a routed site lowers its file's number in the same commit).
+#: ``LIMIT 0`` / ``DESCRIBE`` literals left outside the owner functions, per file. May only
+#: go down: a routed site lowers its file's number in the same commit.
 
-#: A Parquet logical type read as a string, as either reader renders it: DuckDB's
-#: ``GeometryType(...)``/``GeographyType(...)`` anywhere in a literal, or PyArrow's
-#: ``Geometry(``/``Geography(`` at its start; plus a bare family name used as a
-#: prefix or substring test (``lt.startswith("Geometry")``, ``"Geography" in lt``).
-#: Comparing an owner-decided *label* (``== "Geography"``) is not a probe.
+#: A Parquet logical type read as a string, as DuckDB or PyArrow renders it, or a bare family
+#: name used as a prefix or substring test. Comparing an owner's *label* is not a probe.
 query__NATIVE_PROBE = re.compile(r"(?<!ST_)Geo(?:graphy|metry)Type|^Geo(?:graphy|metry)\\?\(")
 query__FAMILIES = frozenset({"Geometry", "Geography"})
 
 #: Native-type string probes left outside ``duckdb_metadata.py``. May only go down.
 
-#: Tests of a DuckDB type name (DESCRIBE / TYPEOF output) for GEOMETRY outside
-#: ``duckdb_utils.py`` / ``duckdb_metadata.py``: ``"GEOMETRY" in t``, ``t.startswith("GEOMETRY")``,
-#: ``t.upper() == "GEOMETRY"`` (owner: ``duckdb_utils.parse_duckdb_geo_type``). Comparing an owner's answer
-#: (``parse_duckdb_geo_type(t)[0] == "GEOMETRY"``, ``native_geo_type(lt) == ...``)
-#: is not one. May only go down.
+#: Tests of a DuckDB type name for GEOMETRY outside the owners, such as ``"GEOMETRY" in t``.
+#: Call ``duckdb_utils.parse_duckdb_geo_type``; comparing its answer is allowed.
 
 query__GEO_TYPE_OWNERS = frozenset(
     {"native_geo_type", "parse_duckdb_geo_type", "is_native_geo_column"}
@@ -6600,9 +6069,8 @@ def test_query_guards_catch_new_copies(tmp_path):
     }
 
 
-#: Where text reaches the user uncleaned. ``warn``/``error`` are not here: the
-#: logging layer cleans once (``logging_config``), so a caught
-#: exception can be interpolated into a log line without a call-site wrap.
+#: Where text reaches the user uncleaned. ``warn``/``error`` are not here, because the logging
+#: layer (``logging_config``) cleans once.
 exception_REPORTERS = {
     "echo",
     "print",
@@ -6641,12 +6109,8 @@ def exception__call_name(call: ast.Call) -> str | None:
 
 
 def exception__wrapped(arg: ast.AST, trusted: frozenset[str] = frozenset()) -> ast.AST:
-    """The argument with every cleaned subtree removed.
-
-    Cleaned: a ``sanitize_*`` / ``clean_error_text`` call, and the ``.reason`` /
-    ``.message`` of a name bound by ``except <gpio error> as x``, which
-    ``GeoParquetError`` cleans at construction. The same attribute on any other
-    exception (``URLError.reason``) is raw text.
+    """The argument minus every cleaned subtree: ``sanitize_*`` and ``clean_error_text`` calls.
+    ``.reason``/``.message`` are clean only on a gpio error, not on e.g. ``URLError.reason``.
     """
 
     class _Strip(ast.NodeTransformer):
@@ -6730,11 +6194,7 @@ def exception__is_gpio_error(handler_type: ast.expr | None) -> bool:
 
 def exception_unsanitized_reports(source: str | ast.Module) -> list[tuple[str, int]]:
     """``(enclosing function, line)`` for each raw-exception report in ``source``.
-
-    Two shapes: an ``except ... as e`` body that reports ``e``, and a function
-    handed an exception (by parameter name or annotation) that reports it
-    outside any ``except`` body -- the helper that builds a ``ClickException``
-    from ``exc.reason`` is invisible to the first shape.
+    Sees an ``except ... as e`` body that reports ``e``, and a function handed an exception.
     """
     tree = ast.parse(source) if isinstance(source, str) else source
     found: list[tuple[str, int]] = []

@@ -1,22 +1,6 @@
-"""Guard against the DuckDB result-object API that 2.0 removed.
+"""Guard against the DuckDB result-object API that 2.0 removed, by walking the source tree.
 
-DuckDB 2.0's Python client drops ``.arrow()``, ``.fetch_record_batch()`` and
-``.pl()`` from what ``execute()`` returns (``AttributeError``), and drops
-``.fetchone()`` / ``.fetchmany()`` / ``.execute()`` from relations. The form
-that runs on 1.5 and 2.0 alike is the relation API: ``con.sql(q).arrow()``,
-``con.sql(q).to_arrow_reader(batch_size=n)``.
-
-Most of the suite runs on the locked 1.5.x, where the removed calls still
-work, so a new ``con.execute(q).arrow()`` would pass every test there and
-fail only on the 2.0 CI leg. This walks the source tree instead, so the
-regression fails on every leg.
-
-The walk is the shared scan's (``tests/_guard_scan.py``: each file parsed once
-per process). A file whose text cannot hold a shape is not parsed at all: a
-flagged call names its method after a ``.`` in the source, and a flagged lambda
-is a literal whose text spells ``->`` and a ``list_``/``array_``/``map_`` call
-(or is written with an escape). Not seen, so named: an arrow or a function name
-split across two implicitly concatenated literals (``"p -" "> p.x"``).
+``con.sql(q).arrow()`` and ``con.sql(q).to_arrow_reader(batch_size=n)`` run on 1.5 and 2.0.
 """
 
 from __future__ import annotations
@@ -41,7 +25,7 @@ def _sources() -> list[Path]:
     return sorted(p for p in python_files(*SCANNED) if p.resolve() != here)
 
 
-# Methods an execute() result no longer has on 2.0.
+# Methods an execute() result lacks on 2.0.
 REMOVED_ON_EXECUTE_RESULTS = {"arrow", "fetch_record_batch", "pl"}
 
 
@@ -56,9 +40,8 @@ def _is_execute_call(node: ast.AST) -> bool:
 # Not removed on 2.0, but a partial read leaves the result open; see fetch_one.
 LEAVES_RESULT_OPEN = {"fetchone", "fetchmany"}
 
-#: A test that deliberately leaves an execute() result open (to pin the open-
-#: result behavior itself) marks the call line with this and the guard skips it.
-#: Only the open-result arm honors it: the removed API crashes on 2.0 regardless.
+#: Marks a call line that deliberately leaves an execute() result open. Only the open-result arm
+#: honors it: the removed API crashes on 2.0 regardless.
 EXEMPT_MARK = "guard: open-result ok"
 
 
@@ -77,10 +60,10 @@ def _identifier_text(path: Path) -> str:
 
 
 def _calls_by_outer_function(tree: ast.Module) -> tuple[list, dict[int, set[str]]]:
-    """One walk of *tree*: every ``X.attr(...)`` call with the outermost
-    function around it (``None`` at module level), and for each outermost
-    function the names it (nested functions included) assigns straight from an
-    ``X.execute(...)`` call."""
+    """Every ``X.attr(...)`` call with its outermost function, None at module level.
+
+    Also, per outermost function, the names assigned straight from an ``X.execute(...)`` call.
+    """
     functions = (ast.FunctionDef, ast.AsyncFunctionDef)
     calls: list[tuple[ast.Call, ast.AST | None]] = []
     bound: dict[int, set[str]] = {}
@@ -99,9 +82,10 @@ def _calls_by_outer_function(tree: ast.Module) -> tuple[list, dict[int, set[str]
 
 
 def _violations(path: Path) -> list[str]:
-    """A call is checked against the names its outermost enclosing function
-    binds from ``execute()``: that set holds every inner function's too, so it
-    answers for each scope around the call at once."""
+    """A call is checked against the names its outermost function binds from ``execute()``.
+
+    They include every inner function's.
+    """
     if not _RESULT_METHOD_CALL.search(_identifier_text(path)):
         return []
     parsed = parse(path)
@@ -138,12 +122,8 @@ def test_no_source_calls_the_execute_result_arrow_api():
     )
 
 
-# A SQL lambda in the arrow form DuckDB 2.0's binder rejects: `p -> ...` or
-# `(p, i) -> ...` as an argument (after `(` or `,`). The `lambda p, i: ...`
-# form binds on 1.5 and 2.0 alike.
-# Literals are checked joined (implicit concatenation and f-string parts), so a
-# lambda split across lines is seen whole; only text that calls a list, array
-# or map function is SQL enough to check, which keeps prose arrows out.
+# A SQL lambda in the arrow form DuckDB 2.0 rejects; `lambda p, i: ...` binds on 1.5 and 2.0.
+# Only text that calls a list, array or map function is checked, which keeps prose arrows out.
 _ARROW_LAMBDA = re.compile(r"[(,]\s*(?:\w+|\(\s*\w+(?:\s*,\s*\w+)*\s*\))\s*->")
 _LAMBDA_TAKING_CALL = re.compile(r"\b(?:list|array|map)_\w+\s*\(")
 

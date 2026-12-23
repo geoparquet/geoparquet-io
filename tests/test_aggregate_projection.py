@@ -1,16 +1,4 @@
-"""The aggregate scan and its materializations read only the columns they use (#1179).
-
-`gpio process aggregate` reduces a file to one row per bucket, and the only
-input columns that reach that row are the keying source, the ``--metric``
-columns and the ``--breakdown`` column. The scan nevertheless projected
-``SELECT *``, and with ``--breakdown`` it materialized every one of those
-columns into the ``__agg_keyed`` / ``__agg_joined`` temp table -- one full-width
-copy of the input for a 42 GB / 134M-row file.
-
-These tests pin the narrowing and, more importantly, that it changes nothing
-about the answer: every case is computed both ways -- the pre-change
-``SELECT *`` source and the narrowed one -- and the two tables must be equal.
-"""
+"""The aggregate scan reads only the columns it uses, and answers as ``SELECT *`` does."""
 
 from __future__ import annotations
 
@@ -152,11 +140,6 @@ def _scan_projections(con, sql: str) -> set[str]:
     return found
 
 
-# ---------------------------------------------------------------------------
-# What the narrowed source relation exposes
-# ---------------------------------------------------------------------------
-
-
 class TestTheNarrowedSource:
     def test_projects_only_the_keying_point_and_the_aggregated_columns(self, con, points_parquet):
         sql = read_grid_source_sql(
@@ -216,11 +199,6 @@ class TestTheNarrowedSource:
         assert "note" in str(excinfo.value) and "crop" in str(excinfo.value)
 
 
-# ---------------------------------------------------------------------------
-# What actually reaches the Parquet reader and the temp tables
-# ---------------------------------------------------------------------------
-
-
 class TestWhatIsRead:
     def test_projection_reaches_the_parquet_scan_through_a_where_clause(self, con, points_parquet):
         """``--where`` sits on the same SELECT as the projection, so both push down."""
@@ -266,11 +244,7 @@ class TestWhatIsRead:
         ],
     )
     def test_the_command_builds_the_narrowed_scan(self, points_parquet, tmp_path, kwargs, expected):
-        """The entry point, not just the builder, asks for the narrow relation.
-
-        Parity alone cannot see this -- the two paths agree by construction --
-        so the generated SQL is read back from ``--show-sql``.
-        """
+        """The command itself asks for the narrow relation, read back from ``--show-sql``."""
         skip_if_grid_unavailable("a5")
         from click.testing import CliRunner
 
@@ -358,19 +332,13 @@ def test_the_command_itself_produces_the_wide_answer(
     )
     key = CELL_COLUMN[scheme]
     written = pq.read_table(out)
-    # Values, not Arrow types: the writer may re-encode geometry and widens
-    # string types on the round trip. Geometry parity is pinned above, on the
-    # two SQL paths themselves.
+    # Values, not Arrow types: the writer may re-encode geometry and widens string types on the
+    # round trip.
     stats = [c for c in wide.column_names if c not in ("geometry", "centroid")]
     assert [c for c in written.column_names if c not in ("geometry", "centroid")] == stats
     assert _sorted(written.select(stats), key).to_pylist() == (
         _sorted(wide.select(stats), key).to_pylist()
     )
-
-
-# ---------------------------------------------------------------------------
-# The admin engine narrows the same way (no Overture download: a local stand-in)
-# ---------------------------------------------------------------------------
 
 
 def _write_admin(path: str) -> None:
@@ -508,11 +476,6 @@ def test_admin_join_materialization_holds_only_the_aggregated_columns(
     assert columns == ["__admin_code", "__admin_name", "__bnd", "crop", "height"]
 
 
-# ---------------------------------------------------------------------------
-# A requested column that collides with an internal alias
-# ---------------------------------------------------------------------------
-
-
 def _write_points_with_reserved_name(path: str) -> None:
     """An input carrying a real column named like one of the internal aliases."""
     con = duckdb.connect()
@@ -530,13 +493,7 @@ def _write_points_with_reserved_name(path: str) -> None:
 
 @pytest.mark.parametrize("engine", ["grid", "admin"])
 def test_a_metric_named_like_an_internal_alias_reports_cleanly(tmp_path, engine):
-    """``--metric sum:__key`` must not reach DuckDB as an unbindable column.
-
-    ``needed_source_columns`` drops a requested name that collides with an
-    internal alias, so validating against the raw column set would wave the
-    request through and the narrowed query would then fail to bind it. Both
-    engines must refuse it up front instead (#1179 review).
-    """
+    """Both engines refuse ``--metric sum:__key`` up front, before DuckDB fails to bind it."""
     from geoparquet_io.core.exceptions import InvalidParameterError
 
     src = tmp_path / "reserved.parquet"

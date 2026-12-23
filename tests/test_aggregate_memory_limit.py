@@ -1,22 +1,6 @@
-"""`gpio process aggregate` and `gpio process overview` run inside a memory limit (#1179).
+"""`gpio process aggregate` and `overview` open their connections inside a memory limit.
 
-`gpio process aggregate a5` on a 42 GB / 134M-row GeoParquet peaked at 115.2 GiB
-MaxRSS to produce 37,206 cells. The five DuckDB connections these commands open
-passed no ``memory_limit``, so DuckDB sized itself for the node -- blind to the
-Slurm job cgroup -- exactly the family #1153/#1154 closed for writes.
-
-The aggregate paths end in ``con.execute(sql).arrow().read_all()``: there is no
-COPY for ``scoped_write_memory_limit`` to wrap, so the cap has to land on the
-connection when it is opened. These tests pin that:
-
-  * every one of the five sites opens its connection through the shared
-    bounded-connection helper, and forwards the caller's ``memory_limit``;
-  * an explicit limit is really SET on the connection, not merely logged;
-  * without one, the default is half the process's memory *ceiling*, which
-    follows the job cgroup (Slurm nests the cap above the process's own group);
-  * threads shrink with the limit so DuckDB spills rather than raising;
-  * row order is not preserved -- a GROUP BY decides the output order anyway;
-  * `--write-memory` reaches all four commands from the CLI.
+They read client-side with no COPY to wrap, so the cap is set when the connection opens.
 """
 
 from __future__ import annotations
@@ -38,11 +22,6 @@ from geoparquet_io.core.process.overview import detect, rollup
 from tests.conftest import skip_if_grid_unavailable
 
 GIB = 1024**3
-
-
-# ---------------------------------------------------------------------------
-# fixtures and helpers
-# ---------------------------------------------------------------------------
 
 
 def _write_points(path: str, rows: int = 2000) -> None:
@@ -106,8 +85,7 @@ def _duckdb_default(key: str):
 def connection_spy(monkeypatch):
     """Record the settings every bounded aggregate connection is opened with.
 
-    Patched on each owning module by name, with ``raising=True``: a site that
-    stops using the shared helper (or never started) fails here immediately.
+    Patched by name with ``raising=True``, so a site that drops the shared helper fails here.
     """
     records: list[dict] = []
     real = memory_limits.open_bounded_connection
@@ -140,16 +118,12 @@ def _fake_cgroups(tmp_path, proc_lines: list[str], files: dict[str, str]):
     return str(proc), str(root)
 
 
-# ---------------------------------------------------------------------------
-# Layer 0: no aggregate/overview site may open an unbounded connection
-# ---------------------------------------------------------------------------
-
 BOUNDED = "open_bounded_connection"
 SITES = [
     pytest.param(grid_common, "aggregate_grid_file", BOUNDED, id="aggregate-grid-file"),
     pytest.param(grid_common, "aggregate_grid_table", BOUNDED, id="aggregate-grid-table"),
-    # The admin join's connection is admin_datasets' (#1367); it opens the
-    # bounded one for aggregate's client-side read.
+    # The admin join's connection is admin_datasets'; it opens the bounded one for aggregate's
+    # client-side read.
     pytest.param(
         by_admin, "aggregate_by_admin", "open_admin_join_connection", id="aggregate-by-admin"
     ),
@@ -169,11 +143,6 @@ def test_site_opens_a_bounded_connection_and_forwards_the_limit(module, func, he
         "memory_limit=memory_limit" in source or "memory_limit=options.memory_limit" in source
     )
     assert forwards, f"{func} drops its memory_limit argument"
-
-
-# ---------------------------------------------------------------------------
-# The cap really lands on the connection
-# ---------------------------------------------------------------------------
 
 
 class TestTheLimitIsSet:
@@ -242,7 +211,7 @@ class TestTheDefaultLimit:
     def test_a_slurm_job_cgroup_cap_drives_the_default(
         self, points_parquet, tmp_path, monkeypatch, connection_spy
     ):
-        """The cap sits on the job cgroup, above the process's own group (#1153)."""
+        """The cap sits on the job cgroup, above the process's own group."""
         proc, root = _fake_cgroups(
             tmp_path,
             ["0::/system.slice/slurmstepd.scope/job_205790/step_batch/user/task_0"],
@@ -306,11 +275,6 @@ class TestThreadsAndOrdering:
         """The output order comes from the GROUP BY, so buffering for it is waste."""
         aggregate_by_a5(str(points_parquet), str(tmp_path / "out.parquet"), resolution=5)
         assert connection_spy[0]["preserve_insertion_order"] is False
-
-
-# ---------------------------------------------------------------------------
-# The CLI flag
-# ---------------------------------------------------------------------------
 
 
 class TestTheCliFlag:

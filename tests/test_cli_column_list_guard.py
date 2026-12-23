@@ -1,48 +1,5 @@
 """Every option carrying a comma-separated column list rejects a blank entry.
-
-The sibling of ``tests/test_cli_column_name_guard.py``. #959 closed the #933
-sweep for options carrying **one** column name; the list-valued options were
-left out because a callback validating "the value" is the wrong shape when the
-value is ``"a,b,c"`` -- each *entry* needs checking (#969).
-
-``gpio extract bigquery ... --include-cols '   '`` split to ``['']``, and the
-empty string reached ``quote_identifier()`` in ``_handle_dry_run`` /
-``_build_select_with_wkb``, surfacing as a raw
-``ValueError: cannot quote an empty SQL identifier`` traceback at exit 1.
-``gpio extract carto`` reached the same call through ``_build_carto_query``,
-after a network round-trip. The guard is a shared Click callback wired up by
-:func:`geoparquet_io.cli.decorators.column_list_option`, so it fires during
-parameter processing, before any file is read or any service is contacted.
-
-``test_no_unreviewed_cols_option_appeared`` walks the live command tree, so a
-new list-valued column option declared with a bare ``@click.option`` fails here
-rather than shipping unguarded. Its sweep matches the **spelling** ``--*-cols``,
-which is a filter on what has to be *classified*, not a claim of coverage: a
-list-valued option spelled some other way is invisible to it. Membership is
-decided by tracing the value, exactly as in the sibling module, and the
-list-shaped values that fall outside the spelling filter are recorded in
-``LIST_VALUED_OUTSIDE_THE_SWEEP`` with the reason each is already safe.
-
-An entirely empty value is **unset**, not a blank entry. Every backend reads
-these options through ``core.column_selection.split_column_list``
-(``core/extract.py``, ``core/extract_bigquery.py``, ``core/carto.py``,
-``core/arcgis.py``, ``core/pmtiles.py``), which keeps the
-``[c.strip() for c in v.split(",")] if v else None`` semantics those call sites
-used to spell out, so ``""`` has always meant "option not given" -- which is
-what ``--include-cols "$COLS"`` with an unset variable expands to. The guard
-preserves that and rejects only a value that carries a blank *entry*: ``"   "``
-and ``"id,,name"`` are truthy on main, split to a list containing ``""``, and
-are the actual #969 defect.
-
-The Click layer owns *blank entries only*. Whether a non-blank name actually
-exists is a schema question, so it belongs to whichever backend can see the
-schema -- ``core.extract.build_column_selection`` for parquet,
-``core.column_selection.resolve_columns_against_schema`` for BigQuery, Carto and
-ArcGIS -- and is covered in those backends' own tests.
-
-This module is the Click half only. Because the Python API never goes through
-Click, the same blank entries are rejected again in ``core/``; that half lives
-in ``tests/test_core_column_list_guard.py`` (#980).
+An entirely empty value means unset. The live-tree sweep matches only the spelling ``--*-cols``.
 """
 
 from __future__ import annotations
@@ -61,38 +18,27 @@ GUARDED_LIST_OPTIONS = {
     ("extract", "arcgis"): ["--exclude-cols", "--include-cols"],
     ("extract", "bigquery"): ["--exclude-cols", "--include-cols"],
     ("extract", "carto"): ["--exclude-cols", "--include-cols"],
-    # Forwarded verbatim to a `gpio extract` subprocess (core/pmtiles.py), so a
-    # blank entry used to fail there, one process away from the user.
+    # Forwarded verbatim to a `gpio extract` subprocess (core/pmtiles.py).
     ("pmtiles", "create"): ["--include-cols"],
 }
 
-# Options the sweep matches but that deliberately carry no guard. Empty: every
-# option in the tree spelled ``--*-cols`` is in GUARDED_LIST_OPTIONS above.
-# That is a statement about this dict, not about coverage -- see
-# LIST_VALUED_OUTSIDE_THE_SWEEP for what the spelling filter cannot see.
+# Options the sweep matches but that deliberately carry no guard. The ``--*-cols`` filter
+# cannot see every list option: LIST_VALUED_OUTSIDE_THE_SWEEP records the others.
 REVIEWED_UNGUARDED_LISTS: dict[tuple[str, ...], list[str]] = {}
 
-# List-shaped values the ``--*-cols`` sweep does **not** match, traced and found
-# already validated where the names are used. Recorded so the limit of the
-# spelling filter is written down rather than implied, and pinned by
-# ``test_out_of_sweep_params_still_exist`` so a rename cannot leave the note
-# stale. Keyed by command path, valued by parameter name as Click knows it.
+# List-shaped values the ``--*-cols`` sweep does **not** match, already validated where the
+# names are used. Keyed by command path, valued by parameter name as Click knows it.
 LIST_VALUED_OUTSIDE_THE_SWEEP = {
-    # Positional COLUMNS, comma-separated. Every one of the three code paths
-    # checks each name against the schema before quoting it: the Arrow path
-    # (core/sort_by_column.py sort_table_by_column), the file path
-    # (_build_sort_query) and the streaming path (_build_streaming_sort_query)
-    # all raise "column '   ' not found" first.
+    # Positional COLUMNS, comma-separated. All three code paths in core/sort_by_column.py check
+    # each name against the schema before quoting it.
     ("sort", "column"): ["columns"],
-    # ``--metric`` carries comma-separated ``func:column`` pairs. parse_metrics()
-    # (core/process/aggregate/common.py) skips an entry that strips to empty, so
-    # a blank one is dropped rather than quoted.
+    # ``--metric`` carries comma-separated ``func:column`` pairs. parse_metrics() skips an entry
+    # that strips to empty, so a blank one is dropped rather than quoted.
     ("process", "aggregate", "a5"): ["metric"],
     ("process", "aggregate", "h3"): ["metric"],
     ("process", "aggregate", "admin"): ["metric"],
-    # Not identifiers, so no exposure to quote_identifier() at all:
-    # ``--levels`` is a list of integers, ``--converters`` names conversion
-    # backends, and ``--metric-nodata`` carries numeric fill values.
+    # Not identifiers: ``--levels`` is integers, ``--converters`` names conversion backends, and
+    # ``--metric-nodata`` carries numeric fill values.
 }
 
 # Leading positional arguments per command, so a *missing* argument is never
@@ -120,11 +66,7 @@ def _iter_options(command: click.Command, path: tuple[str, ...]):
 
 
 def _column_list_options():
-    """Every option in the tree whose flag looks like a column list.
-
-    Matches ``--*-cols``, accumulating per command so a second list option on
-    one command cannot hide behind the first.
-    """
+    """Every option in the tree whose flag matches ``--*-cols``, accumulated per command."""
     found: dict[tuple[str, ...], list[str]] = {}
     for path, option in _iter_options(cli, ()):
         if option.is_flag:
@@ -209,13 +151,8 @@ class TestBlankEntryIsRejected:
 
 
 class TestWhollyEmptyMeansUnset:
-    """``--include-cols ""`` is "option not given", the way it always was.
-
-    Every backend reads the option as ``... if v else None``, so the empty
-    string was already unset before any guard existed. ``--include-cols
-    "$COLS"`` with an unset ``COLS`` expands to exactly this, so rejecting it
-    would break working invocations for no gain: there is no blank *entry* to
-    protect against, because there is no entry at all.
+    """``--include-cols ""`` means "option not given".
+    ``--include-cols "$COLS"`` with an unset ``COLS`` expands to exactly this.
     """
 
     @pytest.mark.parametrize(

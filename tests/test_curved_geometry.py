@@ -1,4 +1,4 @@
-"""Tests for non-linear geometry detection and error reporting (issue #643)."""
+"""Tests for non-linear geometry detection and error reporting."""
 
 import sqlite3
 import struct
@@ -97,11 +97,9 @@ class TestUnsupportedWkbError:
         assert "Unsupported geometry type in WKB" in message
 
     def test_envelope_and_large_payload_still_classified(self, tmp_path):
-        """The header slice must cover the largest GPKG envelope (XYZM, 64 B).
+        """The header slice covers the largest GPKG envelope (XYZM, 64 B).
 
-        The scan reads only the leading header bytes rather than whole blobs, so
-        a geometry carrying a full envelope and a megabyte of coordinates must
-        still be classified from the slice alone.
+        The scan reads only the leading header bytes, never whole blobs.
         """
         flags = 4 << 1  # envelope indicator 4 -> 64-byte XYZM envelope
         header = b"GP\x00" + bytes([flags]) + struct.pack("<i", 0) + b"\x00" * 64

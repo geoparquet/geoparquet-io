@@ -1,23 +1,5 @@
-"""The planar operations #1289 left unguarded: the sibling exports, and overview.
-
-#1297 made ``gpio convert geojson`` (and therefore ``gpio pmtiles``) refuse an
-input whose geometry column declares non-planar edges: GeoJSON gives its
-segments straight Cartesian interpretation, so the same coordinates mean a
-different shape once the declaration is gone. GeoPackage, FlatGeobuf, Shapefile
-and a WKT CSV say exactly as little about edge interpolation, yet they wrote the
-file silently -- a BigQuery GEOGRAPHY export became a planar GeoPackage with no
-warning and no record that its rings had been reinterpreted. The refusal is now
-one policy (``edges.require_planar_export``) asked by one file-level gatherer
-(``geometry_repair.require_planar_export_file``), so the five export formats,
-the CLI and the Python API all answer alike.
-
-``gpio process overview`` is the other end of #1289's direction: its rollup is
-planar (cells unioned and centroided on the plane) and the planar answer is the
-one gpio gives until geodesic support lands, but it was the last such operation
-that did not say so. It joins ``add bbox``, ``add kdtree``, ``simplify``,
-``reproject`` and ``aggregate`` on ``warn_planar_math_for_file``.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1289
+"""Planar export formats refuse non-planar edges, through ``edges.require_planar_export``.
+``gpio process overview`` warns instead, because its rollup is planar.
 """
 
 from __future__ import annotations
@@ -43,9 +25,8 @@ from geoparquet_io.core.format_writers import (
 )
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 
-#: A cap around the north pole: the canonical shape whose meaning depends on the
-#: edge interpretation (the whole polar region on the sphere, a degenerate
-#: collinear ring on the plane).
+#: A cap around the north pole: the whole polar region on the sphere, a degenerate collinear
+#: ring on the plane.
 CAP = "POLYGON((0 80,90 80,180 80,-90 80,0 80))"
 
 #: Each planar-only writer under test, with the label its refusal must name and
@@ -81,11 +62,6 @@ def _source(tmp_path, *, name: str = "cap.parquet", **kwargs):
     return path
 
 
-# ---------------------------------------------------------------------------
-# The policy itself
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("edges", ["spherical", "vincenty", "thomas", "andoyer", "karney"])
 def test_the_owner_refuses_every_known_algorithm_and_names_it(edges):
     with pytest.raises(GeoParquetError, match=edges) as raised:
@@ -111,11 +87,6 @@ def test_a_target_with_no_repair_opt_out_does_not_mention_one():
     with pytest.raises(GeoParquetError) as raised:
         require_planar_export("CSV", "geometry", "spherical")
     assert "geometry repair" not in str(raised.value)
-
-
-# ---------------------------------------------------------------------------
-# The writers
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("fmt", sorted(WRITERS))
@@ -171,9 +142,7 @@ def test_explicit_planar_block_overrides_a_native_edge_type(tmp_path):
 
 def test_a_nonplanar_secondary_column_does_not_block_a_planar_export(tmp_path):
     """The gate judges the exported geometry, not a column carried along beside it.
-
-    The guard is asked directly: the GDAL writers refuse two geometry columns
-    for their own reasons, which would hide whether this one let the file past.
+    Asked directly, because the GDAL writers refuse two geometry columns for other reasons.
     """
     table = _table("POINT(1 2)", edges=None)
     table = table.append_column("secondary", _table(carrier="native").column("geometry"))
@@ -183,12 +152,7 @@ def test_a_nonplanar_secondary_column_does_not_block_a_planar_export(tmp_path):
 
 
 def test_csv_without_wkt_exports_a_nonplanar_input(tmp_path):
-    """``--no-wkt`` leaves the geometry out of the SELECT: nothing to refuse.
-
-    The attribute-only CSV carries no coordinates at all, so no edge
-    interpretation is lost and the export must go through -- while the same
-    file with its WKT column still refuses.
-    """
+    """``--no-wkt`` leaves the geometry out of the SELECT: nothing to refuse."""
     source = _source(tmp_path)
     attributes_only = tmp_path / "attrs.csv"
     write_csv(str(source), str(attributes_only), include_wkt=False)
@@ -207,11 +171,7 @@ def test_cli_csv_no_wkt_exports_a_nonplanar_input(tmp_path):
 
 
 def test_a_declaration_for_a_column_the_schema_lacks_lets_the_export_through(tmp_path):
-    """A stale ``geo`` block must be judged, not turned into a missing-column error.
-
-    Nothing non-planar can leave a file whose schema has no such column, so the
-    attribute-only export runs as it did before the guard existed.
-    """
+    """A ``geo`` block naming a column the schema lacks does not block an attribute-only export."""
     geo = {
         "version": "1.1.0",
         "primary_column": "ghost",
@@ -229,12 +189,7 @@ def test_a_declaration_for_a_column_the_schema_lacks_lets_the_export_through(tmp
 
 
 def test_a_block_key_spelled_in_another_case_is_still_refused(tmp_path):
-    """The block spells the exported column one way, the schema another.
-
-    ``collect_nonplanar_edges`` answers in the block's spelling and the
-    resolver in the schema's, so an exact-match lookup let a ``Geometry``
-    declaration beside a ``geometry`` column export unrefused.
-    """
+    """A ``Geometry`` declaration beside a ``geometry`` column is still refused."""
     geo = {
         "version": "1.1.0",
         "primary_column": "Geometry",
@@ -259,12 +214,7 @@ def test_a_block_key_spelled_in_another_case_is_still_refused(tmp_path):
 
 
 def test_the_file_guard_takes_its_target_by_keyword(tmp_path):
-    """Two positional strings in the sibling's opposite order invited a transpose.
-
-    ``warn_planar_math_for_file(op, input_path)`` against
-    ``require_planar_export_file(input_path, target=...)``: a swapped pair used
-    to be a silent no-op, so the target is keyword-only.
-    """
+    """The target is keyword-only, because the sibling guard takes the opposite order."""
     source = _source(tmp_path)
     with pytest.raises(TypeError):
         require_planar_export_file(str(source), "FlatGeobuf")
@@ -278,11 +228,6 @@ def test_a_glob_is_checked_past_its_first_file(tmp_path):
     with pytest.raises(GeoParquetError, match="non-planar"):
         write_geopackage(str(tmp_path / "*.parquet"), str(output))
     assert not output.exists()
-
-
-# ---------------------------------------------------------------------------
-# The two surfaces users reach it through
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("fmt", sorted(WRITERS))
@@ -320,23 +265,13 @@ def test_table_write_shares_the_guard(tmp_path, fmt):
     assert not output.exists()
 
 
-# ---------------------------------------------------------------------------
-# The planar operation that ran without announcing itself
-# ---------------------------------------------------------------------------
-
-
 class _RollupStarted(RuntimeError):
     """Raised in place of the rollup, to mark the point the warning precedes."""
 
 
 @pytest.mark.parametrize("edges", ["spherical", None])
 def test_overview_says_its_rollup_is_planar_before_it_starts(tmp_path, monkeypatch, caplog, edges):
-    """A warning, not a refusal: the rollup goes on, having said what it is.
-
-    The rollup itself is not what is under test here (and a real one reads an
-    administrative dataset), so it is replaced by a marker: the warning has to
-    be out before ``create_overviews`` opens its connection at all.
-    """
+    """Overview warns that its rollup is planar before ``create_overviews`` opens a connection."""
     import logging
 
     from geoparquet_io.core.process.overview import create_overviews, run

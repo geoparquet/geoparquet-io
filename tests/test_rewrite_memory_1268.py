@@ -1,26 +1,6 @@
-"""Regression tests for the #1268 rewrite-memory work.
+"""Table-chain steps hand DuckDB only the columns they need, never the whole table.
 
-The table-centric helpers behind the Python API chain
-(``gpio.convert(...).sort_hilbert().add_bbox().write(...)``) used to round-trip
-the *entire* table through DuckDB for every step, holding two to three full
-copies of the data at once (1.05 GB RSS for a 95 MB input). They now compute
-only what each step needs inside DuckDB — sort indices, a bbox column, the
-repaired rows — and build the result from the caller's own Arrow buffers:
-
-* ``hilbert_order_table`` sorts (hilbert key, row index) pairs and reorders
-  with ``Table.take``, so the original bytes, encodings and column order
-  survive untouched;
-* ``add_bbox_table`` computes just the bbox struct column and appends it;
-* ``repair_arrow_table_geometry`` counts and repairs in ONE DuckDB scan that
-  returns only the repaired rows (NULL elsewhere), patched into the original
-  column client-side.
-
-These tests pin the byte-fidelity those rewrites bought, and catch a return
-of the whole-table round-trip directly: a spy on ``con.register`` sees every
-column DuckDB is handed, and buffer addresses show which columns were copied.
-A peak-RSS ratio used to stand in for both and separated the implementations
-by little more than allocator noise. Columns past 2 GiB (32-bit offsets) are
-built by repeating one chunk zero-copy.
+A spy on ``con.register`` and the buffer addresses show what was copied.
 """
 
 import logging
@@ -49,7 +29,7 @@ def con():
 
 @pytest.fixture
 def points_table(con):
-    """Geometry FIRST, then attributes — order the DuckDB round-trip used to break."""
+    """Geometry first, then attributes, so a changed column order shows."""
     wkbs = [_wkb(con, f"POINT({x} {x})") for x in (30, 5, 20, 10)]
     return pa.table(
         {
@@ -143,8 +123,7 @@ class TestAddBboxTableFidelity:
         )
         result = add_bbox_table(table, geometry_column="geometry")
         assert result.num_rows == 2
-        # The stats owner's rule (#1367): a NULL geometry has no bbox, so the
-        # row is a NULL struct, as every other bbox writer now says it.
+        # A NULL geometry has no bbox, so the row is a NULL struct.
         assert result.column("bbox").to_pylist()[1] is None
 
 
@@ -187,11 +166,7 @@ class TestRepairSingleScan:
         assert n == 0
 
 
-# ---------------------------------------------------------------------------
-# Round-trip detectors. A step that hands the whole table to DuckDB is what
-# #1268 removed; these catch it deterministically, where a peak-RSS ratio only
-# separated the two implementations by allocator noise.
-# ---------------------------------------------------------------------------
+# Round-trip detectors: a step that hands the whole table to DuckDB fails here.
 
 
 class _RegisterSpy:
@@ -271,8 +246,7 @@ class TestNoWholeTableRoundTrip:
         spies = register_spy(duckdb_utils)
         result = mod.add_bbox_table(rich_table, geometry_column="geometry")
 
-        # The bbox comes from the stats owner's Arrow kernel (#1367), so no
-        # attribute column is ever handed to DuckDB.
+        # The bbox comes from the stats owner's Arrow kernel, so no attribute column reaches DuckDB.
         assert _registered_columns(spies) <= {"geometry"}
         # Zero-copy: every input column is the caller's own buffers, untouched.
         for name in rich_table.column_names:
@@ -316,13 +290,7 @@ class TestNoWholeTableRoundTrip:
 def test_hilbert_take_adds_no_column_sized_transient():
     """Reordering allocates the output, not a concatenated copy of each column first.
 
-    ``Table.take`` on a multi-chunk column concatenates the chunks before taking
-    (pyarrow 25), so the largest column briefly exists twice on top of the
-    output. Measured as the Arrow pool's peak over the input's bytes, in a fresh
-    process because the pool's high-water mark never resets: the input is built
-    on numpy-owned buffers, so the pool holds only what the sort allocates.
-    Measured (deterministic): concat-then-take 1.89x, the chunk-wise gather
-    1.35x (its 16 MiB batches over a ~92 MB table).
+    Runs in a fresh process, because the Arrow pool's high-water mark never resets.
     """
     script = textwrap.dedent(
         """
@@ -360,11 +328,6 @@ def test_hilbert_take_adds_no_column_sized_transient():
     line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("POOL_PEAK_RATIO="))
     ratio = float(line.split("=")[1])
     assert ratio < 1.6, f"hilbert_order_table peaked at {ratio:.2f}x the table's bytes"
-
-
-# ---------------------------------------------------------------------------
-# Edge cases the review found.
-# ---------------------------------------------------------------------------
 
 
 class TestHilbertOrderEdgeCases:
@@ -506,10 +469,7 @@ class TestRepairEdgeCases:
         assert "could not check" in caplog.text.lower()
 
 
-# ---------------------------------------------------------------------------
-# Columns past the 2 GiB a 32-bit offset can address (#1285 review P1). Built
-# by repeating one chunk zero-copy, so the logical size costs no real memory.
-# ---------------------------------------------------------------------------
+# Columns past the 2 GiB a 32-bit offset can address, built by repeating one chunk zero-copy.
 
 _ROW_BYTES = 1 << 20
 _ROWS_PER_CHUNK = 210  # 210 MiB a chunk; eleven of them pass 2 GiB
@@ -527,11 +487,9 @@ def _repeated_chunk(row: bytes, typ=pa.binary()) -> pa.Array:
 
 
 def test_repair_past_2_gib_patches_without_combining(con, caplog):
-    """The geometry column is 2.2 GiB logical; repair patches the one dirty chunk.
+    """Repair of a 2.2 GiB geometry column patches only the one dirty chunk.
 
-    The bulk rows are a point followed by padding, which DuckDB's TRY() rejects
-    as unreadable in microseconds — they pass through unchanged, so the scan is
-    cheap and only the last, small chunk holds a repairable geometry.
+    DuckDB's TRY() rejects the padded bulk rows as unreadable, so they pass through unchanged.
     """
     from geoparquet_io.core.geometry_repair import repair_arrow_table_geometry
 
@@ -554,10 +512,9 @@ def test_repair_past_2_gib_patches_without_combining(con, caplog):
 
 @pytest.mark.slow
 def test_hilbert_past_2_gib_attribute_column(con):
-    """A 2.2 GiB string column survives the reorder (``Table.take`` overflowed).
+    """A 2.2 GiB string column survives the reorder, where ``Table.take`` would overflow.
 
-    Slow for its memory, not its time: the input is one 210 MiB chunk repeated,
-    but the reordered output is real, ~2.3 GB.
+    Slow for its memory: the reordered output really takes ~2.3 GB.
     """
     from geoparquet_io.core.hilbert_order import hilbert_order_table
 
@@ -623,7 +580,7 @@ def test_hilbert_multi_chunk_geoarrow_wkb_column(con):
 
 
 def test_repair_halves_a_chunk_whose_patch_overflows(con, monkeypatch):
-    """A chunk the repaired bytes no longer fit (offset overflow) is patched in halves."""
+    """A chunk that the repaired bytes do not fit (offset overflow) is patched in halves."""
     import geoparquet_io.core.geometry_repair as mod
 
     real = mod._if_else_chunk
@@ -669,9 +626,7 @@ def test_registered_dictionary_geometry_reads_flat(con):
 def test_eager_rewrite_peak_rss_and_bytes(tmp_path):
     """The 1M-polygon eager rewrite stays below 600 MB, with the same COPY bytes.
 
-    Generate outside the measured process. Fix the policy ceiling so a large
-    build host exercises the same read budget; smaller hosts keep fewer threads.
-    This complements the Arrow-pool gather bound, which cannot see DuckDB buffers.
+    The policy ceiling is fixed, so a large host exercises the same read budget.
     """
     import json
     from pathlib import Path

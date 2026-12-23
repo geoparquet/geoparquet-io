@@ -44,8 +44,7 @@ class TestHilbertRgSizeGuidance:
         from geoparquet_io.core.parquet_writer import DEFAULT_ROW_GROUP_ROWS
 
         assert "10000" in caplog.text or "10,000" in caplog.text
-        # The guidance quotes the sort default, so it must not be a literal here
-        # either -- it moved to 49,152 in #961.
+        # The guidance quotes the sort default, so it must not be a literal here.
         assert f"{DEFAULT_ROW_GROUP_ROWS:,}" in caplog.text
 
     @patch("geoparquet_io.core.hilbert_order.run_sort")
@@ -107,11 +106,7 @@ class TestHilbertRgSizeGuidance:
 
 
 class TestHilbertOrderTableEmptyGeometries:
-    """Tests for hilbert_order_table handling of empty/null geometries.
-
-    Issue #442: ST_Hilbert does not support empty geometries.
-    Fix: Empty/null geometries are placed at the end of the sorted output.
-    """
+    """hilbert_order_table puts empty and null geometries last; ST_Hilbert rejects empty."""
 
     def test_mixed_empty_and_valid_geometries(self):
         """Table with mix of valid and empty geometries should sort correctly."""
@@ -257,11 +252,7 @@ class TestHilbertOrderTableEmptyGeometries:
 
 
 class TestHilbertOrderCLIEmptyGeometries:
-    """CLI integration tests for empty/null geometry handling.
-
-    Tests that the CLI paths (_hilbert_order_streaming, _hilbert_order_file_based)
-    handle empty geometries gracefully, matching the Python API behavior.
-    """
+    """The CLI paths, streaming and file-based, handle empty geometries as the Python API does."""
 
     @pytest.fixture
     def mixed_empty_parquet(self, tmp_path):

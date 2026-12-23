@@ -1,20 +1,6 @@
-"""Streaming-write output must not depend on ``geoarrow.pyarrow`` import state (#688).
+"""Streaming-write output does not depend on whether ``geoarrow.pyarrow`` has been imported.
 
-``geoarrow.pyarrow`` registers its extension types process-globally on import, and
-several ordinary gpio code paths import it. That registration changed what DuckDB's
-Arrow export handed the arrow-streaming write strategy, so the ON-DISK geometry type
-of a 1.1 file depended on unrelated import history:
-
-  clean interpreter    -> ``large_binary`` + raw ``ARROW:extension:name`` field
-                          metadata  (fails validate's ``geometry_byte_array``)
-  after the import     -> registered ``geoarrow.wkb`` extension, which PyArrow
-                          writes as a native Parquet GEOMETRY logical type
-                          (fails ``version_features_match`` for a 1.1 file)
-
-Both variants are invalid GeoParquet 1.1 and which one you got was decided by
-import order. The canonical 1.x streaming geometry column is plain ``binary``
-WKB with no extension metadata — matching what every other write strategy
-already produces.
+The canonical 1.x geometry column is plain ``binary`` WKB with no extension metadata.
 """
 
 from __future__ import annotations
@@ -49,10 +35,8 @@ GEO_1_1 = {
 }
 
 
-# A second geometry column, which GeoParquet allows and gpio carries through
-# ``geometry_info["secondary"]``. Validation treats every column in
-# ``geo["columns"]`` alike, so a secondary must satisfy the same per-version
-# requirements as the primary.
+# A second geometry column. Validation treats every column in ``geo["columns"]`` alike, so it must
+# satisfy the same per-version requirements as the primary.
 GEO_MULTI = {
     "version": "1.1.0",
     "primary_column": "geometry",
@@ -144,24 +128,15 @@ def _wkb_values(table: pa.Table, column: str) -> list[bytes]:
 
 
 def _failed_checks(path: str) -> list[str]:
-    """Every validator failure, on every platform.
-
-    The `native_geo_stats_contains_data_*` checks used to be excused on win32:
-    DuckDB <= 1.5.1 misread the geospatial statistics of a native GEOMETRY
-    column there (#721). gpio now floors DuckDB at 1.5.5, which reads them
-    correctly, so nothing is excused any more.
-    """
+    """Every validator failure, on every platform."""
     result = validate_geoparquet(path)
     return [f"{c.name}: {c.message}" for c in result.checks if c.status.value == "failed"]
 
 
 class TestCanonicalStreamingSchema:
-    """``_build_streaming_schema`` must normalize every WKB carrier to plain binary.
+    """``_build_streaming_schema`` normalizes every WKB carrier to one plain binary field.
 
-    This is the import-state-independent half of the regression: it feeds the
-    strategy each of the three carriers DuckDB can hand back and asserts they all
-    collapse to one canonical field, without depending on what this interpreter
-    happens to have imported.
+    It is fed each carrier DuckDB can return, whatever this interpreter has imported.
     """
 
     def _geometry_field_for(self, geometry_field: pa.Field) -> pa.Field:
@@ -188,11 +163,9 @@ class TestCanonicalStreamingSchema:
         assert field.type == pa.binary()
 
     def test_unregistered_extension_metadata_is_stripped(self):
-        """The clean-interpreter carrier as PyArrow actually presents it.
+        """The clean-interpreter ``ARROW:extension:name`` field metadata is stripped.
 
-        Without the registration PyArrow leaves ``ARROW:extension:name`` sitting
-        on the field metadata; carried through to the writer it lands in the
-        file's ARROW:schema and makes the column non-canonical.
+        Carried to the writer, it lands in ARROW:schema and makes the column non-canonical.
         """
         source = pa.field(
             "geometry",
@@ -235,8 +208,7 @@ class TestStreamingWriteProducesValid11:
     """End-to-end: a 1.1 streaming write is valid GeoParquet whatever is imported."""
 
     def test_geometry_column_is_plain_byte_array(self, tmp_path):
-        # Force the "polluted" process state this test class is about; the point
-        # of the fix is that it no longer changes the output.
+        # Register the extension types, which must not change the output.
         import geoarrow.pyarrow  # noqa: F401
 
         src = _write_source(tmp_path / "src.parquet")
@@ -289,12 +261,8 @@ class TestNativeVersionsUnaffected:
         assert extension_name != "geoarrow.wkb"
 
 
-# The two writes must happen in one interpreter, in this order, so the first is
-# provably before any geoarrow registration. Splitting them across two processes
-# would work too, but one subprocess halves the cost and removes the ordering
-# assumption. Kept subprocess-based (rather than importing geoarrow in-process)
-# because the registration is global and irreversible — see
-# tests/test_crs_normalize.py for the same pattern.
+# Both writes run in one interpreter, in this order, so the first is provably before any geoarrow
+# registration. A subprocess, because the registration is global and irreversible.
 _TWO_WRITE_SCRIPT = textwrap.dedent(
     """
     import sys
@@ -334,11 +302,9 @@ _TWO_WRITE_SCRIPT = textwrap.dedent(
 
 
 def test_streaming_output_is_independent_of_geoarrow_import(tmp_path):
-    """The headline invariant, end to end: same input, same bytes out.
+    """The same input gives the same output before and after the geoarrow import.
 
-    Runs in a subprocess because ``geoarrow.pyarrow``'s registration cannot be
-    undone once this interpreter has done it, and the fast suite pollutes itself
-    nondeterministically under xdist.
+    Runs in a subprocess, because the registration cannot be undone in this interpreter.
     """
     src = _write_source(tmp_path / "src.parquet")
     clean_out = tmp_path / "clean.parquet"
@@ -377,13 +343,9 @@ def test_wkb_versions_write_plain_binary(tmp_path, version):
 
 
 class TestSecondaryGeometryColumns:
-    """A secondary geometry column must follow the same rules as the primary.
+    """A secondary geometry column follows the same rules as the primary.
 
-    ``validate_geoparquet`` runs ``native_geo_type_present`` and
-    ``v2_uses_native_types`` over *every* column in ``geo["columns"]``, so
-    demoting a secondary to plain binary makes a 2.0 file invalid — and on
-    parquet-geo-only, where the geo metadata is dropped entirely, the native
-    logical type is the column's only remaining geometry identity.
+    Demoted to plain binary it makes a 2.0 file invalid and loses its parquet-geo-only identity.
     """
 
     def test_20_writes_both_columns_native(self, tmp_path):
@@ -466,11 +428,7 @@ class TestCarrierGuards:
 
 
 class TestOversizedBatchSplit:
-    """Narrowing to plain ``binary`` reintroduces Arrow's 2 GB 32-bit offset ceiling.
-
-    A batch above it is split rather than overflowing, so the guard does not
-    regress writes of very large geometries that worked (invalidly) before.
-    """
+    """A batch above the 2 GB 32-bit offset ceiling of plain ``binary`` is split, not overflowed."""
 
     def _batch(self):
         schema = pa.schema([pa.field("id", pa.int64()), pa.field("geometry", pa.large_binary())])
@@ -514,21 +472,17 @@ class TestOversizedBatchSplit:
         assert _geometry_field(out).type == pa.binary()
 
     def test_split_measures_registered_extension_arrays(self, monkeypatch):
-        """A registered geoarrow.wkb column must be measurable too.
+        """A registered geoarrow.wkb column is measurable too.
 
-        PyArrow's binary kernels reject extension arrays outright, so the split
-        has to measure the storage — otherwise the oversized path blows up only
-        in processes that happen to have imported geoarrow.pyarrow, which is the
-        very state-dependence this module is about.
+        PyArrow's binary kernels reject extension arrays, so the split measures the storage.
         """
         import geoarrow.pyarrow as ga
 
         from geoparquet_io.core import streaming
         from geoparquet_io.core.write_strategies.arrow_streaming import _binary_cast_spans
 
-        # geoarrow.large_wkb is exactly what DuckDB's 64-bit Arrow export resolves
-        # to once the extension types are registered: extension name geoarrow.wkb
-        # over large_binary storage. That is the shape that actually gets narrowed.
+        # DuckDB's 64-bit Arrow export resolves to geoarrow.large_wkb once the extension types are
+        # registered: extension name geoarrow.wkb over large_binary storage.
         geometry = pa.ExtensionArray.from_storage(
             ga.large_wkb(), pa.array(POINT_WKB * 2, pa.large_binary())
         )
@@ -543,14 +497,9 @@ class TestOversizedBatchSplit:
         assert sum(length for _, length in spans) == 4
 
     def test_two_columns_overflowing_at_different_rows_are_merged(self, monkeypatch):
-        """Every narrowed column's boundaries must constrain the same span list.
+        """Every narrowed column's boundaries constrain the same span list.
 
-        The other cases here have one oversized column, or two whose rows are
-        the same size and so split at identical offsets — neither can tell a
-        real merge from an implementation that just keeps the last column's
-        boundaries. Here the two columns carry different per-row sizes, so
-        their natural split points interleave, and each returned span has to
-        satisfy both budgets at once.
+        The columns have different per-row sizes, so each span must satisfy both budgets at once.
         """
         from geoparquet_io.core import streaming
         from geoparquet_io.core.write_strategies.arrow_streaming import _binary_cast_spans
@@ -587,12 +536,9 @@ class TestOversizedBatchSplit:
                 )
 
     def test_split_write_20_with_crs_and_secondary_column(self, tmp_path, monkeypatch):
-        """The hardest combination through the split path.
+        """A split 2.0 write with a CRS and a secondary column keeps every row's values.
 
-        Native 2.0 conversion goes through ``pa.ExtensionArray``, which cannot
-        carry a slice offset — and the split path hands it *sliced* batches. If
-        the offset were dropped, every part after the first would silently repeat
-        the parent's leading rows, so pin the row values, not just the types.
+        ``pa.ExtensionArray`` cannot carry a slice offset; dropping it would repeat leading rows.
         """
         from geoparquet_io.core import streaming
 

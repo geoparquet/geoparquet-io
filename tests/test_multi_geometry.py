@@ -1,15 +1,4 @@
-"""Tests for multi-geometry column support.
-
-GeoParquet files can have multiple geometry columns (e.g., 'geometry' for point
-locations and 'boundary' for polygon boundaries). This module tests that gpio
-correctly preserves all geometry columns during conversion.
-
-Key behaviors tested:
-- Detection of all geometry columns from GeoParquet metadata
-- Preservation of secondary geometry columns in output
-- Metadata generation for all geometry columns
-- Bbox/Hilbert computed from primary column only (documented behavior)
-"""
+"""gpio preserves every geometry column; bbox and Hilbert use the primary column only."""
 
 import io
 import json
@@ -141,11 +130,7 @@ class TestMultiGeometryConversion:
         assert geo_meta["primary_column"] == "geometry"
 
     def test_convert_preserves_crs_for_all_columns(self, tmp_path):
-        """CRS should be preserved for all geometry columns.
-
-        Note: EPSG:4326 is the default CRS and may be omitted per GeoParquet spec.
-        When CRS is missing, it implies EPSG:4326.
-        """
+        """CRS is preserved for all geometry columns; the EPSG:4326 default may be omitted."""
         from geoparquet_io.core.convert import convert_to_geoparquet
 
         input_file = tmp_path / "input.parquet"
@@ -172,10 +157,9 @@ class TestMultiGeometryConversion:
         # Missing CRS is valid for 4326
 
     def test_convert_preserves_different_crs_per_column(self, tmp_path):
-        """Each geometry column's CRS should be preserved independently.
+        """Each geometry column's CRS is preserved independently.
 
-        Note: EPSG:4326 (primary) may be omitted per GeoParquet spec.
-        EPSG:3857 (secondary) should be explicitly preserved.
+        EPSG:4326 (primary) may be omitted, but EPSG:3857 (secondary) must be explicit.
         """
         from geoparquet_io.core.convert import convert_to_geoparquet
 
@@ -216,12 +200,7 @@ class TestMultiGeometryConversion:
 
 
 class TestMultiGeometryBboxAndHilbert:
-    """Tests for bbox and Hilbert ordering with multiple geometry columns.
-
-    DOCUMENTED BEHAVIOR: Bbox column and Hilbert ordering are computed based
-    on the PRIMARY geometry column only. Secondary geometry columns are
-    preserved but do not influence spatial indexing.
-    """
+    """Bbox column and Hilbert ordering are computed from the primary geometry column only."""
 
     def test_bbox_added_for_primary_column_only(self, tmp_path):
         """Bbox covering metadata should reference primary column only."""
@@ -391,12 +370,7 @@ class TestMultiGeometryVersions:
 
 
 class TestColumnNamePreservation:
-    """Tests for preserving original geometry column names (issue #328).
-
-    GeoParquet files can have non-standard geometry column names like
-    "the_geom" or "my_geometry". These should be preserved during conversion,
-    not renamed to "geometry".
-    """
+    """Non-standard geometry column names such as "the_geom" are preserved, not renamed."""
 
     def test_preserves_custom_primary_column_name(self, tmp_path):
         """Custom geometry column name should be preserved in output."""
@@ -478,13 +452,9 @@ class TestColumnNamePreservation:
 
 
 class TestWriteStrategiesWithMultiGeometry:
-    """Tests for multi-geometry support across different write strategies.
+    """All write strategies handle multiple geometry columns.
 
-    Ensures all write strategies (duckdb-kv, disk-rewrite, in-memory,
-    streaming) correctly handle multiple geometry columns.
-
-    These tests use write_parquet_with_metadata directly since convert_to_geoparquet
-    doesn't expose write_strategy parameter.
+    convert_to_geoparquet has no write_strategy, so this calls write_parquet_with_metadata.
     """
 
     def _setup_test_query(self, tmp_path, input_filename="input.parquet"):
@@ -630,15 +600,9 @@ class TestWriteStrategiesWithMultiGeometry:
 
 
 class TestMultiGeometryReproject:
-    """Reproject must not strip a secondary column's derived stats (#890).
+    """Reproject keeps a secondary column's derived stats, because it transforms only the primary.
 
-    ``gpio convert reproject`` transforms the PRIMARY geometry column only —
-    the query is ``SELECT * EXCLUDE (geometry), ST_Transform(geometry, ...)``,
-    so a secondary column's bytes reach the output byte-for-byte. Its carried
-    ``geometry_types``/``bbox`` therefore still describe the rows and must
-    survive; blanket-invalidating them left the output without the
-    ``geometry_types`` GeoParquet 1.1 requires, and DuckDB refuses to open such
-    a file at all: "Geoparquet column 'boundary' does not have geometry types".
+    DuckDB refuses a file whose geometry column has no ``geometry_types``.
     """
 
     def _reproject(self, tmp_path, name, **kwargs):
@@ -690,7 +654,7 @@ class TestMultiGeometryReproject:
         assert geo_meta["columns"]["boundary"]["geometry_types"] == ["Polygon"]
 
     def test_duckdb_can_read_the_output(self, tmp_path):
-        """The end-user symptom of #890: the output was unreadable outright."""
+        """DuckDB can open the reprojected output."""
         import duckdb
 
         output_file, _ = self._reproject(tmp_path, "duckdb")
@@ -704,28 +668,9 @@ class TestMultiGeometryReproject:
 
 
 class TestMultiGeometryDerivedStatsInvalidation:
-    """A row-changing write must leave a secondary column readable (#934).
+    """A row-changing write leaves a secondary column readable, with ``geometry_types`` present.
 
-    ``geometry_types`` is REQUIRED by GeoParquet 1.1, and only the PRIMARY
-    geometry column's is recomputed on a file-write path. Deleting the key to
-    mark it stale therefore left a secondary column with no ``geometry_types``
-    at all, which DuckDB refuses to open — "Geoparquet column 'boundary' does
-    not have geometry types" — and which ``gpio check spec`` fails. gpio wrote a
-    file gpio rejects.
-
-    Two answers, chosen per site by whether the carried stats OVER- or
-    UNDER-cover the output:
-
-    * A row filter over a single file keeps a subset of the rows, so the
-      secondary column's carried stats still cover it — the strip is scoped to
-      the primary and the real ``["Polygon"]`` survives.
-    * A multi-file merge or a partition split carries the FIRST file's (or the
-      whole input's) stats, which under-cover or misdescribe the output. Those
-      cannot be kept, so the key is emptied to ``[]`` — the spec's "not known"
-      — rather than deleted. Since #952 the duckdb-kv write then treats that
-      emptiness as the gap it is and recomputes the REAL list from the rows it
-      writes, so the merge/partition assertions below pin ``["Polygon"]``, not
-      the sentinel the strip leaves behind.
+    A row filter keeps its over-covering stats; a merge or partition split recomputes them.
     """
 
     @staticmethod
@@ -752,17 +697,14 @@ class TestMultiGeometryDerivedStatsInvalidation:
         )
         assert failed == [], f"gpio check spec failed on gpio's own output: {failed}"
 
-    #: The merged boundary extent of :meth:`_glob_input`'s two parts. The first
-    #: part's own stats say ``[-0.5, -0.5, 2.5, 2.5]``: carried, they would
-    #: under-cover the merge.
+    #: The merged boundary extent of :meth:`_glob_input`'s two parts. The first part's own stats end
+    #: at 2.5, so carrying them would under-cover the merge.
     MERGED_BOUNDARY_BBOX = [-0.5, -0.5, 12.5, 12.5]
 
     def _glob_input(self, tmp_path):
-        """Two files behind a glob -- the multi-file merge shape.
+        """Two files behind a glob, the multi-file merge shape.
 
-        The second part is the first shifted by (10, 10) but still carries the
-        first's ``geo`` block, so a write that kept the carried stats instead of
-        recomputing them would be caught by the merged extent.
+        The second part is shifted by (10, 10) but still carries the first's ``geo`` block.
         """
         import duckdb
 
@@ -875,13 +817,9 @@ class TestMultiGeometryDerivedStatsInvalidation:
         return self._geo_of_arrow_stream(buffer.getvalue())
 
     def test_stdout_recomputes_the_secondary_exactly(self, tmp_path, monkeypatch):
-        """The stream path must not settle for the file path's over-cover.
+        """The stdout stream recomputes every column, so a secondary's stats are exact.
 
-        A file output can only recompute the PRIMARY column, so a row filter
-        leaves a secondary column's carried stats in place -- wider than the
-        rows written, which the spec allows. The stdout stream recomputes EVERY
-        column from the rows it writes, so scoping the strip there would ship
-        over-cover when the exact answer was free.
+        A file output recomputes only the primary and keeps a secondary's wider stats.
         """
         input_file = tmp_path / "in.parquet"
         create_multi_geometry_geoparquet(str(input_file))
@@ -925,12 +863,7 @@ class TestMultiGeometryDerivedStatsInvalidation:
     # --- extract: multi-file merge (recomputed) -----------------------------
 
     def test_extract_over_a_glob_recomputes_rather_than_carries(self, tmp_path):
-        """The first file's stats under-cover the merge, so they cannot be kept.
-
-        The strip empties the key to ``[]``; the write then fills the gap from
-        the rows it writes (#952), so the output carries the real list rather
-        than the sticky sentinel it used to.
-        """
+        """The first file's stats under-cover the merge, so the write recomputes the real list."""
         from geoparquet_io.core.extract import extract
 
         output_file = tmp_path / "out.parquet"
@@ -982,7 +915,7 @@ class TestMultiGeometryDerivedStatsInvalidation:
     # --- partition (recomputed) ----------------------------------------------
 
     def test_partition_writes_readable_partitions(self, tmp_path):
-        """Each partition's secondary stats now describe that partition (#952)."""
+        """Each partition's secondary stats describe that partition."""
         from geoparquet_io.core.partition.common import partition_by_column
 
         input_file = tmp_path / "in.parquet"

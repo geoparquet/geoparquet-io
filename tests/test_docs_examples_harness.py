@@ -1,12 +1,4 @@
-"""Unit tests for the docs-as-tests harness itself.
-
-The harness is test infrastructure, which makes it exactly the kind of code that
-can quietly stop working — a parser that silently matches nothing turns 400
-examples into 0 tests and the suite still goes green. These tests pin the
-behaviour that non-vacuity depends on: indented fences are found, directives are
-read, unknown directives are loud, and the seeder produces the placeholder names
-the guides use.
-"""
+"""Tests for the docs-as-tests harness, which would stay green if it silently matched nothing."""
 
 from __future__ import annotations
 
@@ -346,13 +338,7 @@ def test_every_seed_source_exists():
 
 
 class TestSkipOnPlatform:
-    """``skip-on`` takes out one platform, not the block.
-
-    A command the shell on one platform cannot deliver intact still deserves
-    to run on the others. ``skip`` cannot express that: it stops the block
-    everywhere, and the no-passing-commands guard then (correctly) reports it
-    as hiding a command that works.
-    """
+    """``skip-on`` takes out one platform; the block still runs on the others."""
 
     def test_the_named_platform_is_skipped_and_the_rest_run(self):
         d = parse_directives('skip-on="win32: MSYS expands the quoted glob"')
@@ -397,7 +383,7 @@ class TestSkipOnPlatform:
 
 @pytest.mark.parametrize("directive", ["", "fast", "slow", "network"])
 def test_every_docs_example_is_slow(tmp_path, directive):
-    """Even former fast examples are whole-pipeline checks (#1402)."""
+    """Every docs example is slow, whatever its directive says."""
     marks = []
     item = SimpleNamespace(block=_block(tmp_path, directive), add_marker=marks.append)
     DocExampleItem._apply_marks(item)

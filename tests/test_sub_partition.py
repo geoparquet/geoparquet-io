@@ -314,14 +314,9 @@ class TestSubPartitionCLI:
 
 
 class TestQuadkeyDirectoryResolutions:
-    """Quadkey takes two resolutions, and directory mode has to forward both (#854).
+    """Directory mode forwards both quadkey resolutions.
 
-    ``gpio partition quadkey`` builds the cell column at ``--resolution`` and
-    splits on the first ``--partition-resolution`` characters of it. Directory
-    mode forwarded only the first, so the documented
-    ``--min-size ... --resolution N`` run failed once per file on the single-file
-    gate ("must specify either --auto or both ...") and ``--auto`` was the only
-    way through.
+    ``--resolution`` builds the cell column; ``--partition-resolution`` is the prefix it splits on.
     """
 
     @staticmethod
@@ -422,7 +417,7 @@ class TestQuadkeyDirectoryResolutions:
         assert "--partition-resolution" in result.output
 
     def test_quadkey_only_options_reach_the_partitioner(self, temp_partition_dir, monkeypatch):
-        """``--use-centroid`` was dropped by directory mode the same way (#854)."""
+        """Directory mode forwards ``--use-centroid`` to the partitioner."""
         from geoparquet_io.core import sub_partition as core_sub_partition
 
         _test_file, threshold = self._seed(temp_partition_dir)
@@ -449,7 +444,7 @@ class TestQuadkeyDirectoryResolutions:
 
 
 class TestSubPartitionFailuresAreReported:
-    """A directory sub-partition that partitions nothing must not exit 0 (#778)."""
+    """A directory sub-partition that partitions nothing must not exit 0."""
 
     @staticmethod
     def _seed(directory) -> int:
@@ -491,11 +486,7 @@ class TestSubPartitionFailuresAreReported:
     def test_an_unavailable_extension_is_reported_once_not_once_per_file(
         self, cli_runner, temp_partition_dir, monkeypatch
     ):
-        """The preflight sits above the file loop, so N files get one message.
-
-        Before this, `gpio partition s2 <dir>/ --min-size` printed the whole
-        extension paragraph once per file and still exited 0.
-        """
+        """The preflight sits above the file loop, so N files get one message."""
         from geoparquet_io.core.exceptions import ExtensionUnavailableError
 
         size = self._seed(temp_partition_dir)
@@ -526,15 +517,13 @@ class TestSubPartitionFailuresAreReported:
 
 
 class TestA5SubPartitioning:
-    """A5 was the one hierarchical index that could not sub-partition (#733).
+    """A5 sub-partitions a directory like the other hierarchical indexes.
 
-    When ``gpio partition s2`` cannot load the ``geography`` extension its own
-    error tells users to switch to A5 -- which made A5's missing ``--min-size``
-    / ``--in-place`` the gap that mattered most.
+    The error for a missing ``geography`` extension sends S2 users here.
     """
 
     def test_sub_partition_directory_supports_a5(self, temp_partition_dir):
-        """The registry in core/sub_partition.py used to raise for 'a5'."""
+        """The registry in core/sub_partition.py accepts 'a5'."""
         from pathlib import Path
 
         from geoparquet_io.core.sub_partition import sub_partition_directory
@@ -680,9 +669,7 @@ class TestA5SubPartitioning:
 def _seed_with_a_null_geometry_row(directory) -> str:
     """Write a copy of the buildings fixture with one extra NULL-geometry row.
 
-    A NULL geometry produces a NULL index cell, and ``partition_by_column``
-    drops rows whose partition value is NULL -- so the sub-partition output has
-    fewer rows than the input it was built from.
+    ``partition_by_column`` drops rows whose index cell is NULL, so the output has fewer rows.
     """
     from pathlib import Path
 
@@ -701,10 +688,9 @@ def _seed_with_a_null_geometry_row(directory) -> str:
 
 
 class TestInPlaceRowCountGuard:
-    """--in-place deleted the original after checking only that SOME output existed.
+    """--in-place keeps the original when the output has fewer rows than the input.
 
-    Rows whose partition value is NULL are dropped, so a file with a NULL or
-    empty geometry lost those rows and the original was removed anyway.
+    Rows whose partition value is NULL (NULL or empty geometry) are dropped from the output.
     """
 
     def test_in_place_keeps_the_original_when_rows_are_lost(self, temp_partition_dir):
@@ -911,14 +897,7 @@ class TestH3ExtensionPreflight:
 
 
 class TestApiDirectorySubPartition:
-    """Directory sub-partitioning was reachable only from the CLI (#811).
-
-    ``ops.partition_by_*`` takes a single table, so ``--min-size`` /
-    ``--in-place`` -- the mode that turns oversized admin or string partitions
-    into spatially indexed subdirectories -- had no Python front door at all.
-    ``ops.sub_partition_by_<index>`` is that door: a function over a *directory*,
-    one per index, mirroring the CLI command it is spelled after.
-    """
+    """``ops.sub_partition_by_<index>`` sub-partitions a directory, mirroring the CLI."""
 
     @staticmethod
     def _seed(directory) -> tuple[str, str]:
@@ -1088,7 +1067,7 @@ class TestApiDirectorySubPartition:
         assert not (Path(temp_partition_dir) / "large_quadkey").exists()
 
     def test_quadkey_takes_both_resolutions(self, temp_partition_dir):
-        """The API twin of the fixed CLI run: two resolutions, no auto (#854)."""
+        """The API takes two quadkey resolutions without auto, like the CLI."""
         from geoparquet_io.api import ops
 
         large, _small = self._seed(temp_partition_dir)
@@ -1112,11 +1091,7 @@ class TestApiDirectorySubPartition:
     def test_a_lone_quadkey_resolution_is_refused_up_front_on_both_doors(
         self, cli_runner, temp_partition_dir
     ):
-        """Both doors say which resolution is missing, before any file is touched.
-
-        This used to be a per-file failure on the single-file gate through the
-        CLI, and the API mirrored it (#854).
-        """
+        """Both front doors say which resolution is missing, before any file is touched."""
         from geoparquet_io.api import ops
         from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -1147,7 +1122,7 @@ class TestApiDirectorySubPartition:
         assert os.path.exists(large), "a refused run touched the originals"
 
     def test_preview_lists_candidates_and_writes_nothing(self, temp_partition_dir):
-        """The CLI's --preview: say what would happen, change nothing (#790)."""
+        """The CLI's --preview: say what would happen, change nothing."""
         from geoparquet_io.api import ops
 
         large, small = self._seed(temp_partition_dir)
@@ -1240,10 +1215,9 @@ class TestApiDirectorySubPartition:
         assert os.path.exists(large)
 
     def test_preview_needs_no_resolution_exactly_like_the_cli(self, temp_partition_dir):
-        """`gpio partition h3 <dir> --min-size ... --preview` plans without a
-        resolution -- the CLI's preview branch never reaches the resolution
-        check -- so the API's preview must plan too, and return the same shape
-        it would with one. A real run without a resolution still refuses.
+        """The API's preview plans without a resolution, as the CLI's does, in the same shape.
+
+        A real run without a resolution still refuses.
         """
         from geoparquet_io.api import ops
         from geoparquet_io.core.exceptions import InvalidParameterError
@@ -1314,7 +1288,7 @@ class TestApiDirectorySubPartition:
         assert len(exc.value.result["errors"]) == 1
 
     def test_s2_refuses_without_the_geography_extension(self, temp_partition_dir):
-        """S2 cannot run in this release (#737): wired, and refusing for that reason."""
+        """S2 is wired, and refuses when the geography extension is unavailable."""
         from geoparquet_io.api import ops
         from geoparquet_io.core.exceptions import ExtensionUnavailableError
         from tests.conftest import skip_if_geography_available
@@ -1335,10 +1309,7 @@ class TestApiDirectorySubPartition:
 def _front_door_invocations(index_args, index_kwargs):
     """The (CLI args, API kwargs) pairs one index's front-door case runs.
 
-    Every knob `partition <idx>` shares with `ops.sub_partition_by_<idx>` travels
-    to core through `**run`, which no signature shows, so each one is set by some
-    invocation; tests/test_parity_registry.py fails when a shared knob is left out.
-    A resolution (or --auto) is required on every run.
+    Every shared knob must be set by some invocation; tests/test_parity_registry.py checks it.
     """
     run_args = ["--in-place", "--hive", "--overwrite", "--force", "--skip-analysis"]
     run_kwargs = {"in_place": True, "hive": True, "overwrite": True, "force": True}
@@ -1356,11 +1327,9 @@ def _front_door_invocations(index_args, index_kwargs):
 
 
 class TestSubPartitionFrontDoorParity:
-    """`gpio partition <index> <dir> --min-size` and its `ops` twin are one operation.
+    """`gpio partition <index> <dir> --min-size` and its `ops` twin make the same core call.
 
-    Both front doors reach `core.sub_partition.sub_partition_directory`; patch it
-    and compare the calls, so a knob wired into one door and not the other fails
-    here rather than in a user's script (#811).
+    Both reach `core.sub_partition.sub_partition_directory`, which is patched to compare the calls.
     """
 
     CASES = [

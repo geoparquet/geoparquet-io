@@ -1,7 +1,5 @@
-"""Tests for --metric-nodata sentinel handling in `gpio process aggregate` (issue #566).
-
-Sentinel values (e.g. -999) are mapped to NULL for metric computation only, so
-sum/avg/min/max ignore them while `count` still counts every feature.
+"""`gpio process aggregate --metric-nodata` maps sentinel values to NULL for metrics only.
+sum/avg/min/max ignore them, while `count` still counts every feature.
 """
 
 from dataclasses import replace
@@ -27,8 +25,7 @@ from geoparquet_io.core.process.aggregate.common import (
 from geoparquet_io.core.process.aggregate.grid_common import GridScheme, build_grid_query
 from geoparquet_io.core.process.aggregate.options import AggregateOptions
 
-# A scheme with trivial SQL templates so the shared grid engine can be exercised
-# end-to-end on a plain DuckDB connection (no community extension, no network).
+# A scheme with trivial SQL templates, so the grid engine runs on a plain DuckDB connection.
 # key_template ignores the geometry and keys every row to the resolution value.
 _DUMMY_SCHEME = GridScheme(
     name="dummy",
@@ -55,11 +52,6 @@ def _write_points_geoparquet(path, rows):
         """
     )
     con.close()
-
-
-# ---------------------------------------------------------------------------
-# Parsing
-# ---------------------------------------------------------------------------
 
 
 def test_parse_metric_nodata_single():
@@ -109,11 +101,6 @@ def test_parse_metric_nodata_normalizes_nan():
     assert parse_metric_nodata("nan,-999") == ["nan", "-999"]
 
 
-# ---------------------------------------------------------------------------
-# SQL generation (shared by grid + admin paths)
-# ---------------------------------------------------------------------------
-
-
 def test_build_metric_select_single_sentinel():
     metrics = parse_metrics("avg:height,max:height")
     sql = build_metric_select(metrics, nodata_values=["-999"])
@@ -148,11 +135,6 @@ def test_metric_nodata_verified_against_duckdb():
     con.close()
 
 
-# ---------------------------------------------------------------------------
-# Column-type-aware sentinel literals (P1 NaN, P2 REAL/float32, integer columns)
-# ---------------------------------------------------------------------------
-
-
 def test_resolve_metric_column_types():
     con = duckdb.connect()
     metrics = parse_metrics("avg:height,min:name")
@@ -164,9 +146,7 @@ def test_resolve_metric_column_types():
 
 
 def test_resolve_metric_column_types_keys_by_the_requested_spelling():
-    """``sum:HEIGHT`` is accepted against a ``Height`` column (DuckDB folds ASCII
-    identifiers), so its type must be found under ``HEIGHT``, not under what
-    DESCRIBE reports."""
+    """``sum:HEIGHT`` against a ``Height`` column finds its type under ``HEIGHT``."""
     con = duckdb.connect()
     types = resolve_metric_column_types(
         con, "SELECT CAST(1 AS REAL) AS Height, 'x' AS Label", parse_metrics("sum:HEIGHT,max:LABEL")
@@ -313,11 +293,6 @@ def test_varchar_metric_with_nodata_raises():
         )
 
 
-# ---------------------------------------------------------------------------
-# Validation
-# ---------------------------------------------------------------------------
-
-
 def test_metric_nodata_requires_metric(tmp_path):
     src = tmp_path / "f.parquet"
     _write_points_geoparquet(src, [(10.0, 50.0, 5.0)])
@@ -437,9 +412,9 @@ def test_build_grid_query_varchar_metric_with_nodata_raises():
 
 @pytest.mark.parametrize("metric", ["avg:height", "avg:HEIGHT"])
 def test_build_grid_query_real_column_sentinel_executes(metric):
-    """Grid wiring resolves the REAL column type so the sentinel actually matches,
-    whichever case the metric spells the column in; without the cast the sentinel
-    is summed as data (a -3.4e+38 where a real mean belongs)."""
+    """Grid wiring casts the sentinel to the REAL column type, whichever case the metric uses.
+    Without the cast the sentinel is summed as data.
+    """
     con = duckdb.connect()
     source = (
         "SELECT * FROM (VALUES (CAST(2.0 AS REAL), NULL), "
@@ -645,11 +620,6 @@ def test_cli_metric_nodata_requires_metric(tmp_path):
     )
     assert result.exit_code != 0
     assert "metric" in result.output.lower()
-
-
-# ---------------------------------------------------------------------------
-# End-to-end (needs grid community extensions)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.slow

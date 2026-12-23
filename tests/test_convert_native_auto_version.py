@@ -1,10 +1,4 @@
-"""Auto mode must not relabel a GeoArrow-native input as WKB (#1176).
-
-Auto mode read the input's *version* (1.1.0) and answered "1.1". The nested-list geometry then passed through the conversion
-query untouched while the output's ``geo`` block declared ``encoding: WKB`` --
-a file whose metadata contradicts its own schema. ``1.1-geoarrow`` is the
-version that describes a native 1.1 file, so that is what auto resolves to.
-"""
+"""Auto mode resolves a GeoArrow-native input to ``1.1-geoarrow``, never to WKB metadata."""
 
 import json
 
@@ -87,13 +81,7 @@ class TestConvertPreservesNativeEncoding:
         assert pq.read_table(str(output)).num_rows == pq.read_table(path).num_rows
 
     def test_an_explicit_1_1_keeps_the_native_encoding(self, native_input, tmp_path):
-        """``--geoparquet-version 1.1`` is satisfiable: 1.1 permits the six encodings.
-
-        It used to be honoured in the block and nowhere else -- the coordinate
-        struct passed through under ``encoding: WKB``, the same
-        file-contradicts-itself output #1176 fixed for auto mode, and one
-        ``gpio check spec`` fails (#1438).
-        """
+        """An explicit ``--geoparquet-version 1.1`` keeps the native encoding, which 1.1 permits."""
         path, encoding = native_input
         output = tmp_path / "out.parquet"
 
@@ -105,7 +93,7 @@ class TestConvertPreservesNativeEncoding:
 
     @pytest.mark.parametrize("version", ["1.0", "2.0", "parquet-geo-only"])
     def test_a_wkb_only_version_is_refused(self, native_input, version, tmp_path):
-        """1.0 and the 2.0 draft are WKB-only, and nothing re-encodes a struct (#1438)."""
+        """1.0 and the 2.0 draft are WKB-only, and nothing re-encodes a struct."""
         path, encoding = native_input
         output = tmp_path / "out.parquet"
 

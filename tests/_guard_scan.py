@@ -1,17 +1,4 @@
-"""The one source scan the tree guards share: each file parsed and walked once.
-
-``tests/test_owner_guards.py`` (31 G1 arms, the size/cap/query guards) and
-``tests/test_duckdb2_result_api_guard.py`` both read every module under
-``geoparquet_io/`` (and the latter ``tests/``) as an AST. Each used to parse the
-tree for itself and every arm walked it with ``ast.walk`` again; on CI that was
-the bulk of the two files' ~400 worker-seconds. Here a file is parsed once per
-process and walked once, on first use: the breadth-first node list and each
-node's parent are kept, so a check iterates a list instead of re-walking the
-tree.
-
-Not a ``conftest.py``: plain helpers, imported by name. The leading underscore
-keeps pytest from collecting it.
-"""
+"""The source scan the tree guards share: each file is parsed and walked once per process."""
 
 from __future__ import annotations
 
@@ -53,9 +40,10 @@ class Source:
 
     @property
     def parents(self) -> dict[int, ast.AST]:
-        """id(node) -> parent. The context and operator singletons
-        (``ast.Load()`` and the like) are shared by every tree; theirs is the
-        last parent seen, as with any map built this way."""
+        """Map id(node) to its parent.
+
+        Trees share operator singletons such as ``ast.Load()``, so theirs is the last parent seen.
+        """
         if self._parents is None:
             self._index()
         return self._parents
@@ -100,17 +88,13 @@ def python_files(*roots: Path) -> list[Path]:
 
 
 def walk(tree: ast.AST) -> Iterable[ast.AST]:
-    """``ast.walk(tree)``, from the node list the file's :class:`Source` keeps
-    when *tree* is a parsed module (walked once, then reused by every check);
-    a subtree is walked as usual."""
+    """``ast.walk(tree)``, from the :class:`Source` node list when *tree* is a parsed module."""
     source = getattr(tree, _SOURCE, None)
     return source.nodes if source is not None else ast.walk(tree)
 
 
 def walk_scope(scope: ast.AST) -> list[ast.AST]:
-    """``ast.walk`` of one scope's own code (nested functions and lambdas are
-    scopes of their own), remembered on the scope: a checker asks for the same
-    scope many times."""
+    """``ast.walk`` of one scope's own code, without nested functions and lambdas; cached."""
     cached = getattr(scope, _SCOPE_NODES, None)
     if cached is not None:
         return cached

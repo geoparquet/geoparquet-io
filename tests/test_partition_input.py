@@ -1,12 +1,4 @@
-"""
-Tests for reading and processing partitioned GeoParquet data.
-
-These tests verify that gpio commands properly handle partition input:
-- Directory paths (flat partitions)
-- Glob patterns
-- Partition info detection
-- Aggregation across partitions
-"""
+"""gpio commands read partitioned input given as a directory or a glob."""
 
 import os
 import shutil
@@ -83,12 +75,7 @@ class TestResolveReadPath:
         assert resolve_read_path(buildings_test_file) == (buildings_test_file, {})
 
     def test_a_single_file_under_a_hive_directory_is_not_read_as_a_partition(self, tmp_path):
-        """A ``key=value`` ancestor must not switch hive partitioning on.
-
-        ``resolve_partition_path`` infers hive mode from the directory names
-        alone, so calling it unguarded would make a plain single-file read
-        sprout the partition keys as extra columns.
-        """
+        """A ``key=value`` ancestor must not switch hive partitioning on for a single file."""
         hive_dir = tmp_path / "country=US"
         hive_dir.mkdir()
         one_file = hive_dir / "part.parquet"
@@ -264,12 +251,8 @@ class TestExtractPartition:
 
 
 class TestCheckPartition:
-    """Tests for gpio check commands on partitioned data.
-
-    The country partition declares a 1.1 ``covering`` over a bbox struct in
-    Overture's ``xmin, xmax, ymin, ymax`` order, which the spec rejects, so
-    ``check all`` and ``check bbox`` fail it and exit 1 (#1241). These tests are
-    about which files a partition input resolves to, not that verdict.
+    """Which files gpio check resolves a partition input to.
+    The fixture's covering order is illegal, so ``check all`` and ``check bbox`` exit 1.
     """
 
     def test_check_all_partition_default(self, country_partition_dir):
@@ -359,13 +342,8 @@ class TestPartitionDataIntegrity:
 
 
 class TestOutputInsideInputDataset:
-    """``extract`` refuses to write into the dataset it is reading (#867).
-
-    A directory or glob is re-globbed on every run, so an output left inside
-    it silently joins the input: the second run reads its own first output
-    back and the row count doubles, exit 0, no warning. The guard lives in
-    ``handle_output_overwrite``, the one call every directory-reading command
-    already makes, so ``extract`` and both sorts inherit it together.
+    """``extract`` refuses to write into the dataset it is reading.
+    The next run would glob that output as input and double the row count.
     """
 
     def test_extract_refuses_an_output_inside_the_input_directory(self, tmp_path, places_test_file):
@@ -414,7 +392,7 @@ class TestOutputInsideInputDataset:
 
 
 class TestEmptyPartitionDirectory:
-    """An empty directory names itself instead of blaming the reader (#867)."""
+    """An empty directory names itself instead of blaming the reader."""
 
     def test_resolve_read_path_reports_no_parquet_files(self, tmp_path):
         empty = tmp_path / "empty"

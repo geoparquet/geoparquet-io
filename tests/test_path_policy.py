@@ -1,11 +1,5 @@
-"""One path classification and one overwrite policy across commands (#1367 T2e).
-
-``core/remote`` owns the scheme table, ``core/file_utils`` the glob/partition
-classification and the overwrite check. These tests pin that every command
-reads the same answer from them: a remote scheme is remote everywhere, a file
-whose name holds ``[`` is one file everywhere (#1243), and an existing output
-is refused everywhere with the one message unless the command's switch is
-given.
+"""Every command reads one path classification and one overwrite policy.
+``core/remote`` owns the scheme table; ``core/file_utils`` owns globs and the overwrite check.
 """
 
 from __future__ import annotations
@@ -47,10 +41,6 @@ def _run(*args):
 def _explain(result) -> str:
     return f"exit {result.exit_code}; {result.exception!r}; output:\n{result.output[-1500:]}"
 
-
-# ---------------------------------------------------------------------------
-# The scheme table: one answer per path, from every test over it
-# ---------------------------------------------------------------------------
 
 #: path -> (url_scheme, family)
 SCHEMES = {
@@ -95,11 +85,6 @@ def test_display_path_strips_secrets_from_remote_urls_only():
     signed = "https://host/a.parquet?X-Amz-Signature=secret"
     assert "secret" not in display_path(signed)
     assert display_path("/data/o'brien?.parquet") == "/data/o'brien?.parquet"
-
-
-# ---------------------------------------------------------------------------
-# Glob classification: a regular file is one file, whatever its name (#1243)
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -181,10 +166,6 @@ def test_every_command_reads_a_bracket_named_file_as_one_file(
     assert "Partitioned input detected" not in result.output
 
 
-# ---------------------------------------------------------------------------
-# The one overwrite policy: same refusal, same switch semantics, everywhere
-# ---------------------------------------------------------------------------
-
 #: command -> (argv builder for an existing output, its suffix, the switch that replaces it)
 OVERWRITE_COMMANDS = {
     "extract": (lambda src, out: ("extract", "geoparquet", src, out), ".parquet", "--overwrite"),
@@ -253,11 +234,6 @@ def test_the_python_api_names_its_own_switch(tmp_path):
         generate_stac(PLACES, out, bucket="s3://bucket/")
 
 
-# ---------------------------------------------------------------------------
-# One store spelling per family: upload and copy_file read the same map
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
@@ -304,11 +280,6 @@ def test_canonical_store_url_respells_only_aliases(url, expected):
     from geoparquet_io.core.remote import canonical_store_url
 
     assert canonical_store_url(url) == expected
-
-
-# ---------------------------------------------------------------------------
-# Direct pins for the small owner helpers
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -390,10 +361,6 @@ def test_unlink_released_file_retries_then_gives_up_quietly(tmp_path, monkeypatc
     assert len(calls) == len(file_utils._UNLINK_WAITS)
 
 
-# ---------------------------------------------------------------------------
-# One remote listing: partition info, the all-files read and the GeoJSON sweep
-# ---------------------------------------------------------------------------
-
 REMOTE_GLOB = "s3://bkt/parts/*.parquet"
 REMOTE_FILES = ["s3://bkt/parts/a.parquet", "s3://bkt/parts/b.parquet"]
 
@@ -437,11 +404,6 @@ def test_stac_lists_a_partition_like_every_other_reader(tmp_path):
     found = [str(p) for p in _find_partition_files(str(tmp_path))]
     assert found == get_all_parquet_files(str(tmp_path))
     assert len(found) == 3
-
-
-# ---------------------------------------------------------------------------
-# A remote in-place rewrite is the owner's call too
-# ---------------------------------------------------------------------------
 
 
 def test_the_owner_refuses_a_remote_in_place_rewrite_without_the_switch():
@@ -501,11 +463,6 @@ def test_a_writer_already_exists_error_is_the_refusal_only_without_the_switch(
         format_writers.write_gdal_format(
             str(PLACES), str(tmp_path / "o.gpkg"), "geopackage", overwrite=overwrite
         )
-
-
-# ---------------------------------------------------------------------------
-# A fix's --fix-output is an output like any other
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("command", ["bbox", "all"])

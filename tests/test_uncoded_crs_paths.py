@@ -1,15 +1,5 @@
-"""Every transform path reprojects a projected CRS that has no authority code (#1258).
-
-The input is a small square near Tokyo in a custom Transverse Mercator whose
-PROJJSON has no ``id``. The authority-code-only resolver read it as lon/lat, so
-``convert geojson`` wrote metres as degrees and ``pmtiles create`` tiled them
-off the map, while ``convert reproject`` (a different resolver) got it right.
-Each test holds one path to the lon/lat answer, for the CRS in a ``geo`` block
-and for the CRS only in the native GEOMETRY logical type.
-
-The streamed paths are covered too. ``convert geojson -`` read the stream's CRS
-with an EPSG-only parser (#1261), and ``Table.reproject`` / ``aggregate_h3``
-ignored the GeoArrow field of a native-only table (#1262).
+"""Every transform path reprojects a projected CRS that has no authority code.
+The CRS is in a ``geo`` block or only in the native GEOMETRY type, from a file or a stream.
 """
 
 from __future__ import annotations
@@ -108,11 +98,6 @@ def _invoke(*args: str):
     return result
 
 
-# --------------------------------------------------------------------------- #
-# convert geojson (pmtiles create pipes through it)
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_convert_geojson_file(variant, fixtures, tmp_path):
     out = tmp_path / "out.geojson"
@@ -122,7 +107,7 @@ def test_convert_geojson_file(variant, fixtures, tmp_path):
 
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_convert_geojson_stdin(variant, fixtures, tmp_path):
-    """The ``--where``/``--bbox`` pmtiles path: an Arrow stream on stdin (#1261)."""
+    """The ``--where``/``--bbox`` pmtiles path: an Arrow stream on stdin."""
     from geoparquet_io.core.geojson_stream import _convert_from_stream
 
     table = gpio.read(str(fixtures[variant])).to_arrow()
@@ -257,8 +242,9 @@ def test_stream_transform_reads_the_stream_crs(fixtures):
 
 
 def test_an_input_aware_builder_gets_the_edges_and_the_metadata(tmp_path):
-    """The one contract: ``(source, con, source_crs, edges, metadata)``, the edges
-    read from the input file (#1293)."""
+    """The builder contract is ``(source, con, source_crs, edges, metadata)``.
+    The edges are read from the input file.
+    """
     from geoparquet_io.core.stream_io import execute_transform
 
     src = tmp_path / "spherical.parquet"
@@ -302,10 +288,6 @@ def test_table_explicit_null_crs_is_not_read_from_the_field():
     assert crs_of(_explicit_null_crs_table()) is None
 
 
-# --------------------------------------------------------------------------- #
-# add grid keys, partition, metrics
-# --------------------------------------------------------------------------- #
-
 _GRID_CASES = [
     ("h3", "h3_cell", ["--resolution", "7"]),
     ("a5", "a5_cell", ["--resolution", "10"]),
@@ -343,11 +325,6 @@ def test_geometry_metrics_to_stdout(variant, fixtures, tmp_path):
     assert area[0].as_py() == pytest.approx(40_000.0, rel=0.01)
 
 
-# --------------------------------------------------------------------------- #
-# Python API
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_table_grid_keys(variant, fixtures):
     table = gpio.read(str(fixtures[variant]))
@@ -371,7 +348,7 @@ def test_table_to_geojson(variant, fixtures, tmp_path):
 
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_table_reproject(variant, fixtures):
-    """#1262: a native-only table's CRS is on the GeoArrow field, not in a geo block."""
+    """A native-only table's CRS is on the GeoArrow field, not in a geo block."""
     result = gpio.read(str(fixtures[variant])).reproject(target_crs="EPSG:4326")
     geom = shapely.from_wkb(result.to_arrow().column("geometry")[0].as_py())
     _assert_tokyo(geom.centroid.x, geom.centroid.y)
@@ -384,11 +361,6 @@ def test_table_aggregate_h3(variant, fixtures):
     assert got.to_arrow().column("h3_cell").to_pylist() == (
         want.to_arrow().column("h3_cell").to_pylist()
     )
-
-
-# --------------------------------------------------------------------------- #
-# pmtiles create, end to end through tippecanoe
-# --------------------------------------------------------------------------- #
 
 
 def _pmtiles_bounds(path: Path) -> tuple[float, float, float, float]:

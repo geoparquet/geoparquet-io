@@ -1,16 +1,6 @@
-"""Meta-tests for the coverage-reporting leg of the `test` matrix in tests.yml.
+"""Exactly one `test` matrix cell in tests.yml measures coverage and runs both coverage gates.
 
-Exactly one matrix combination reports coverage: it is the only job that
-measures lines at all, the only one that uploads to Codecov, the only one that
-enforces the coverage floor, and the only one that runs the 90% diff-cover gate.
-
-Four separate places key off that decision (checkout depth, the pytest flag
-list, the Codecov upload, the diff-cover gate). While each re-derived
-`matrix.os == ... && matrix.python-version == ...` for itself, moving the
-baseline -- dropping 3.11, adding 3.14 -- turned all four false simultaneously:
-no coverage measured, nothing uploaded, and BOTH gates silently gone with every
-required check green. The decision therefore lives in ONE job-level env flag,
-and these tests keep it that way.
+One job-level env flag decides which cell, so moving the baseline cannot drop a gate silently.
 """
 
 import re
@@ -116,9 +106,7 @@ class TestCoverageLegIsSingleSourced:
     def test_cells_carry_only_os_and_python_version(self, test_job: dict[str, Any]):
         """A matrix key beyond these two would rename the generated job.
 
-        GitHub appends every matrix value to the default job name, so a
-        `coverage: true` key would report `test (ubuntu-latest, 3.11, true)`.
-        That is why the coverage flag is a job-level `env`.
+        GitHub appends each matrix value to the job name, so the coverage flag is a job `env`.
         """
         for event in EVENTS:
             for cell in cells(test_job, event):
@@ -158,11 +146,7 @@ class TestCoverageLegIsSingleSourced:
         )
 
     def test_no_step_re_derives_the_coverage_condition(self, test_job: dict[str, Any]):
-        """Nothing below the job level may compare matrix values itself.
-
-        This is the regression guard: the bug was four independent copies of
-        the same condition, not any one of them being wrong.
-        """
+        """Nothing below the job level may compare matrix values itself."""
         steps = _steps_text(test_job)
         comparisons = (
             "matrix.os ==",
@@ -188,7 +172,7 @@ class TestCoverageLegStillEnforcesTheGates:
     """The one leg that measures coverage still carries every gate."""
 
     def test_coverage_leg_measures_and_reports(self, test_job: dict[str, Any]):
-        """`addopts` no longer carries coverage, so these flags are what measures."""
+        """`addopts` carries no coverage, so these flags are what measures."""
         step = _step_by_name(test_job, "Run fast tests")
         cov_args = step["env"]["COV_ARGS"]
         for flag in ("--cov=geoparquet_io", "--cov-report=xml"):
@@ -201,14 +185,9 @@ class TestCoverageLegStillEnforcesTheGates:
     def test_the_floor_is_read_from_pyproject_and_nothing_overrides_it(
         self, test_job: dict[str, Any], coverage_config: dict[str, Any]
     ):
-        """One number, in `[tool.coverage.report] fail_under`.
+        """The floor is one number, in `[tool.coverage.report] fail_under`.
 
-        pytest-cov falls back to that value when no `--cov-fail-under` is given,
-        so a second copy in COV_ARGS would not be a cross-check: an explicit
-        flag silently wins, and the pyproject value -- the one every local
-        `--cov` run and every prose mention cites -- becomes a lie the moment
-        the two drift. The first version of this floor lived in three places and
-        two prose sites were missed in the very PR that moved it.
+        An explicit `--cov-fail-under` silently wins over it, so COV_ARGS must not carry one.
         """
         floor = coverage_config["report"]["fail_under"]
         assert isinstance(floor, int) and 80 <= floor < 100, (
@@ -222,13 +201,9 @@ class TestCoverageLegStillEnforcesTheGates:
         )
 
     def test_the_floors_echoes_agree_with_its_home(self):
-        """The prose that repeats the number, and the dated measurement, match.
+        """The prose that repeats the floor, and the dated measurement, match its home.
 
-        `scripts/coverage_floor.py --apply` moves them all at once; this is the
-        check that a hand edit did not move one and leave the rest (the way the
-        previous ratchet left a stale dated comment for #1038 to clean up).
-        Runs in the fast lane because the meta lane is post-merge, which is too
-        late to catch a drifted echo in the PR that moves the floor.
+        `scripts/coverage_floor.py --apply` moves them all at once.
         """
         from scripts import coverage_floor
 
@@ -240,8 +215,7 @@ class TestCoverageLegStillEnforcesTheGates:
     def test_branch_coverage_stays_on(self, coverage_config: dict[str, Any]):
         """`branch = true` is what makes the floor a combined figure.
 
-        Turning it off does not fail any check: `fail_under` quietly becomes a
-        line-only floor that the same tree clears with several points to spare.
+        Turning it off fails no other check: `fail_under` quietly becomes a line-only floor.
         """
         assert coverage_config["run"].get("branch") is True, (
             "[tool.coverage.run] branch must stay true: the fail_under floor was "
@@ -261,12 +235,7 @@ class TestCoverageLegStillEnforcesTheGates:
         assert "--fail-under=90" in step["run"], "diff-cover must gate changed lines at 90%"
 
     def test_diff_cover_counts_partial_branches(self, test_job: dict[str, Any]):
-        """diff-cover ignores coverage.xml's branch data unless asked.
-
-        Without `--branch-coverage`, a new `if` whose else-arm never ran is 100%
-        covered on its changed lines; the flag is what turns `branch = true`
-        into a changed-lines gate rather than only a floor metric.
-        """
+        """diff-cover ignores coverage.xml's branch data unless `--branch-coverage` is passed."""
         step = _step_by_name(test_job, "Diff coverage gate")
         assert "--branch-coverage" in step["run"], (
             "diff-cover must be passed --branch-coverage, or partial branches on "

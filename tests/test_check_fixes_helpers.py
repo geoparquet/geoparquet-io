@@ -69,13 +69,7 @@ class TestApplyCompressionFix:
     """Tests for _apply_compression_fix function."""
 
     def test_no_compression_fix_needed(self, tmp_path, monkeypatch):
-        """Test when no compression or row group fix is needed.
-
-        Here the file to place *is* the user's input -- every earlier step
-        declined to rewrite anything -- so it must be copied to the output and
-        left where it was. Moving it is what deleted files under
-        ``--fix-output`` (#1036).
-        """
+        """With nothing to fix, the user's input is copied to the output and left where it was."""
 
         from geoparquet_io.core.check_fixes import _apply_compression_fix
 
@@ -133,13 +127,7 @@ class TestApplyCompressionFix:
 
 
 class TestFixBboxAll:
-    """Tests for fix_bbox_all function.
-
-    ``fix_bbox_all`` is the entry point ``check bbox --fix`` uses for a 1.x file,
-    so every output below is also handed the shared oracle (WP-1 of #1018):
-    ``check spec`` clean, the rows preserved, the CRS from both carriers read
-    separately, and the covering resolved against the real schema.
-    """
+    """fix_bbox_all, the entry point ``check bbox --fix`` uses on 1.x files, writes sound output."""
 
     def test_column_only_fix(self, buildings_test_file, temp_output_dir):
         """Test fixing only bbox column."""
@@ -162,11 +150,7 @@ class TestFixBboxAll:
         assert_buildings_output_is_sound(output_file)
 
     def test_metadata_only_fix(self, places_v11_file, temp_output_dir):
-        """Test fixing only bbox metadata.
-
-        Uses the 1.1 places fixture: covering is a 1.1-only key, so adding it to
-        the 1.0 original is now refused outright (gpio #686).
-        """
+        """Fixes only the bbox metadata of a 1.1 file; covering is a 1.1-only key."""
         import os
         import shutil
 
