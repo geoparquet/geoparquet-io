@@ -267,3 +267,57 @@ def test_signed_http_input_keeps_query(points, tmp_path):
         ops.create_pmtiles(url, output, min_zoom=2, max_zoom=2)
         assert set(decoded(output, tmp_path, 2)["name"]) == {"alpha", "beta"}
         assert seen and all(path.endswith("?signature=secret&token=kept") for _, path in seen)
+
+
+def test_tippecanoe_failure_preserves_output(points, tmp_path, monkeypatch):
+    from geoparquet_io.core import pmtiles
+
+    output = tmp_path / "old.pmtiles"
+    output.write_bytes(b"previous archive")
+    monkeypatch.setattr(pmtiles, "_check_tippecanoe", lambda: True)
+
+    def fail_after_write(commands, tiler, *args):
+        Path(tiler[tiler.index("-o") + 1]).write_bytes(b"incomplete archive")
+        raise RuntimeError("failed tiler")
+
+    monkeypatch.setattr(pmtiles, "_run_pipeline", fail_after_write)
+    with pytest.raises(RuntimeError, match="failed tiler"):
+        ops.create_pmtiles(points, output, backend="tippecanoe", force=True)
+    assert output.read_bytes() == b"previous archive"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["old.pmtiles", "points.parquet"]
+
+
+def test_tippecanoe_refuses_levelled_input(points, tmp_path, monkeypatch):
+    from geoparquet_io.core import pmtiles
+
+    monkeypatch.setattr(pmtiles, "_check_tippecanoe", lambda: True)
+    source = tmp_path / "levelled.parquet"
+    table = pq.read_table(points)
+    pq.write_table(
+        table.replace_schema_metadata({**table.schema.metadata, b"geo:overviews": b"{}"}), source
+    )
+    with pytest.raises(InvalidParameterError, match="tylertoo export-pmtiles"):
+        ops.create_pmtiles(source, tmp_path / "out.pmtiles", backend="tippecanoe")
+
+
+def test_layer_injection_interrupt_reaps_tiler(monkeypatch):
+    import io
+    from unittest.mock import Mock
+
+    from geoparquet_io.core import pmtiles
+
+    upstream = Mock(stdout=io.BytesIO(b""))
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE, text=True
+    )
+    monkeypatch.setattr(pmtiles, "_pump_features", Mock(side_effect=KeyboardInterrupt))
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            pmtiles._run_with_layer_injection([upstream], lambda **kwargs: child, "kind")
+        assert child.poll() is not None
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.wait()
+        if child.stdin:
+            child.stdin.close()

@@ -123,7 +123,7 @@ A Table still viewing its source tiles that file; a derived Table writes its row
 to a temporary GeoParquet first. File input is required: save stdin before tiling.
 Levelled overview files are refused; use `tylertoo export-pmtiles` to respect
 their levels. Empty input is an error with tylertoo; tippecanoe writes an empty
-archive. With tylertoo, a failed or interrupted run preserves the previous archive
+archive. A failed or interrupted run preserves the previous archive
 and removes staged files. Use `--force` / `force=True` to replace an existing output.
 
 #### Defaults and tuning

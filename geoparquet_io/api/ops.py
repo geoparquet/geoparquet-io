@@ -3003,20 +3003,20 @@ def create_pmtiles(
         attribution: Attribution HTML for the tiles
         layer_by_column: Split tiles into layers grouped by the values of this column
         simplify_only_low_zooms: Tippecanoe only (None resolves to True).
-        no_simplification_of_shared_nodes: Pass --no-simplification-of-shared-nodes (default: True)
-        no_tile_size_limit: Pass --no-tile-size-limit, removing the tile size
-            cap (default: True). Set False to respect tippecanoe's size limit so
-            that drop_densest_as_needed actually drops features on dense data.
+        no_simplification_of_shared_nodes: Preserve shared polygon borders.
+            None uses tylertoo False or tippecanoe True.
+        no_tile_size_limit: True disables both tylertoo caps or tippecanoe's cap.
+            None keeps tylertoo caps and removes tippecanoe's cap; False keeps caps.
         drop_densest_as_needed: Tippecanoe only (None resolves to True).
             Only takes effect when there is a tile size limit to drop against.
-        maximum_tile_bytes: Set an explicit per-tile byte cap via
-            --maximum-tile-bytes. Takes precedence over no_tile_size_limit.
+        maximum_tile_bytes: Explicit compressed per-tile byte cap.
+            Takes precedence over no_tile_size_limit.
         force: Pass --force to overwrite the output file if it already exists.
-        chunks: Split the input into an ``NxM`` grid of chunks, tile each and
+        chunks: Tippecanoe-only. Split the input into an ``NxM`` grid of chunks, tile each and
             tile-join them, bounding tippecanoe's scratch by the chunk (#1116).
             Needs ``max_zoom``; cannot be combined with ``bbox``.
         temporary_directory: Existing directory for this run's scratch
-            (tippecanoe's ``-t`` and the gpio children's temp files);
+            (the tiler's spill and the gpio children's temp files);
             defaults to the OS temp directory.
 
     Raises:

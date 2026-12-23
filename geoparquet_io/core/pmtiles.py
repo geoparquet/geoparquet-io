@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import IO
 
 from geoparquet_io.core.column_selection import split_column_list
+from geoparquet_io.core.duckdb_metadata import get_kv_metadata
 from geoparquet_io.core.duckdb_utils import uses_aws_profile
 from geoparquet_io.core.exceptions import InvalidParameterError, redact_credentials
 from geoparquet_io.core.file_utils import atomic_write, handle_output_overwrite, scratch_file
+from geoparquet_io.core.geo_metadata import is_levelled_overview
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import debug, info, success
@@ -343,7 +345,7 @@ def _format_proc_error(proc: "subprocess.Popen[bytes]", stderr_bytes: bytes) -> 
     msg = f"{cmd_name} failed with exit code {proc.returncode}"
     if stderr_text:
         msg = f"{msg}\nstderr:\n{stderr_text}"
-    return msg
+    return redact_credentials(msg)
 
 
 def _log_pipeline(
@@ -385,10 +387,8 @@ def _spawn_gpio_chain(
 
             if i > 0 and processes[-2].stdout:
                 processes[-2].stdout.close()
-    except Exception:
-        for proc in processes:
-            if proc.poll() is None:
-                proc.terminate()
+    except BaseException:
+        _terminate_processes(processes)
         raise
 
     return processes
@@ -446,6 +446,19 @@ def _pump_features(
     return wrote_any
 
 
+def _terminate_processes(processes: list["subprocess.Popen"]) -> None:
+    """Reap every child before an output or scratch context can remove its files."""
+    for proc in processes:
+        if proc.poll() is None:
+            proc.terminate()
+    for proc in processes:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 def _run_with_layer_injection(
     processes: list["subprocess.Popen"],
     start_tiler: Callable[..., subprocess.Popen],
@@ -491,12 +504,8 @@ def _run_with_layer_injection(
         if tippecanoe_proc.returncode != 0:
             raise RuntimeError(f"tippecanoe failed with exit code {tippecanoe_proc.returncode}")
 
-    except Exception:
-        # Ensure processes are cleaned up on failure
-        if tippecanoe_proc.poll() is None:
-            tippecanoe_proc.terminate()
-        if last_proc.poll() is None:
-            last_proc.terminate()
+    except BaseException:
+        _terminate_processes([tippecanoe_proc, last_proc])
         raise
 
 
@@ -577,15 +586,8 @@ def _run_pipeline(
             _run_with_layer_injection(processes, start_tiler, layer_by_column)
         else:
             _run_simple(processes, start_tiler, verbose)
-    except KeyboardInterrupt:
-        for proc in processes:
-            proc.terminate()
-        raise
-    except Exception:
-        for proc in processes:
-            if proc.poll() is None:
-                proc.terminate()
-        raise
+    finally:
+        _terminate_processes(processes)
 
 
 def _addressed_tiles(archive_path: str) -> int | None:
@@ -651,21 +653,13 @@ def _run_file_commands(
                 stderr.seek(0)
                 diagnostic = stderr.read()
                 if proc.returncode:
-                    errors.append(redact_credentials(_format_proc_error(proc, diagnostic)))
+                    errors.append(_format_proc_error(proc, diagnostic))
                 elif verbose and diagnostic:
                     info(redact_credentials(diagnostic.decode(errors="replace").strip()))
             if errors:
                 raise RuntimeError("\n\n".join(errors))
         finally:
-            for proc in processes:
-                if proc.poll() is None:
-                    proc.terminate()
-            for proc in processes:
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            _terminate_processes(processes)
 
 
 @uses_aws_profile
@@ -693,13 +687,7 @@ def _create_with_tylertoo(
     """Keep gpio's CRS/filter semantics, then let tylertoo own native tiling policy."""
     from geoparquet_io.core.aws_credentials import aws_profile_env
     from geoparquet_io.core.crs_utils import source_crs_string
-    from geoparquet_io.core.duckdb_metadata import get_kv_metadata
-    from geoparquet_io.core.geo_metadata import is_levelled_overview
 
-    if is_levelled_overview(get_kv_metadata(input_path)):
-        raise InvalidParameterError(
-            "input_path", "Levelled overviews must be tiled with `tylertoo export-pmtiles`"
-        )
     if src_crs is None:
         src_crs = source_crs_string(input_path, verbose=verbose)
     env = aws_profile_env(profile, scratch_env(scratch))
@@ -759,6 +747,7 @@ def _create_with_tylertoo(
         _run_file_commands([command], env, verbose)
 
 
+@uses_aws_profile
 def create_pmtiles_from_geoparquet(
     input_path: str,
     output_path: str,
@@ -811,24 +800,23 @@ def create_pmtiles_from_geoparquet(
         attribution: Attribution HTML for the tiles
         layer_by_column: Split tiles into layers grouped by values of this column
         simplify_only_low_zooms: Tippecanoe only (None resolves to True).
-        no_simplification_of_shared_nodes: Pass --no-simplification-of-shared-nodes (default: True)
-        no_tile_size_limit: Pass --no-tile-size-limit, removing the tile size
-            cap (default: True). Set False to respect tippecanoe's size limit so
-            that drop_densest_as_needed actually drops features on dense data.
+        no_simplification_of_shared_nodes: Preserve shared polygon borders.
+            None uses tylertoo False or tippecanoe True.
+        no_tile_size_limit: True disables both tylertoo caps or tippecanoe's cap.
+            None keeps tylertoo caps and removes tippecanoe's cap; False keeps caps.
         drop_densest_as_needed: Tippecanoe only (None resolves to True).
             Only drops features to bring a tile back under the size limit, so it
             has no effect while no_tile_size_limit is True.
-        maximum_tile_bytes: Set an explicit per-tile byte cap via
-            --maximum-tile-bytes. Takes precedence over no_tile_size_limit.
+        maximum_tile_bytes: Explicit compressed per-tile byte cap.
+            Takes precedence over no_tile_size_limit.
         force: Pass --force to overwrite the output file if it already exists.
-        chunks: Tile an ``NxM`` grid of disjoint chunks and tile-join them,
+        chunks: Tippecanoe-only. Tile an ``NxM`` grid of disjoint chunks and tile-join them,
             bounding tippecanoe's scratch by the chunk rather than the dataset
             (#1116); see :mod:`geoparquet_io.core.pmtiles_chunks`. Needs
             ``max_zoom``; cannot be combined with ``bbox``.
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True).
-            Prevents tippecanoe TopologyExceptions on self-intersecting polygons.
-            Set False to pass geometry through unrepaired.
-        temporary_directory: Scratch for this run -- tippecanoe's ``-t`` and
+        repair_geometry: None uses native repair or True for tippecanoe.
+            False requires tippecanoe and passes geometry through unrepaired.
+        temporary_directory: Scratch for this run -- the tiler's spill and
             the gpio children's temp files. Must exist; defaults to the OS
             temp directory (``TMPDIR``). Several times the input in size.
 
@@ -885,6 +873,10 @@ def create_pmtiles_from_geoparquet(
     # Check the source before an extract/reproject child can lose its edge
     # declaration, and before tippecanoe can create or overwrite an archive.
     require_planar_export_file(input_path, target=GEOJSON_EXPORT, profile=profile)
+    if is_levelled_overview(get_kv_metadata(input_path)):
+        raise InvalidParameterError(
+            "input_path", "Levelled overviews must be tiled with `tylertoo export-pmtiles`"
+        )
 
     if backend == "tylertoo":
         if layer_by_column and cols and layer_by_column not in cols:
@@ -973,25 +965,26 @@ def create_pmtiles_from_geoparquet(
         src_crs,
         repair_geometry=repair_geometry,
     )
-    tippecanoe_cmd = _build_tippecanoe_command(
-        output_path,
-        layer,
-        min_zoom,
-        max_zoom,
-        verbose,
-        attribution,
-        layer_by_column,
-        simplify_only_low_zooms=simplify_only_low_zooms,
-        no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
-        no_tile_size_limit=no_tile_size_limit,
-        drop_densest_as_needed=drop_densest_as_needed,
-        maximum_tile_bytes=maximum_tile_bytes,
-        force=force,
-        temporary_directory=scratch,
-    )
+    with atomic_write(output_path, suffix=Path(output_path).suffix) as building:
+        tippecanoe_cmd = _build_tippecanoe_command(
+            building,
+            layer,
+            min_zoom,
+            max_zoom,
+            verbose,
+            attribution,
+            layer_by_column,
+            simplify_only_low_zooms=simplify_only_low_zooms,
+            no_simplification_of_shared_nodes=no_simplification_of_shared_nodes,
+            no_tile_size_limit=no_tile_size_limit,
+            drop_densest_as_needed=drop_densest_as_needed,
+            maximum_tile_bytes=maximum_tile_bytes,
+            force=force,
+            temporary_directory=scratch,
+        )
 
-    _run_pipeline(gpio_commands, tippecanoe_cmd, verbose, layer_by_column, scratch)
-    _refuse_tileless_archive(input_path, output_path)
+        _run_pipeline(gpio_commands, tippecanoe_cmd, verbose, layer_by_column, scratch)
+        _refuse_tileless_archive(input_path, building)
 
     if verbose:
         success(f"Created {output_path}")

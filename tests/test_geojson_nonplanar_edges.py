@@ -266,6 +266,7 @@ def test_pmtiles_preflight_receives_explicit_profile(monkeypatch):
     monkeypatch.setattr("geoparquet_io.core.pmtiles._check_tippecanoe", lambda: True)
     monkeypatch.setattr("geoparquet_io.core.pmtiles._run_pipeline", Mock())
     monkeypatch.setattr("geoparquet_io.core.write_funnels.collect_nonplanar_edges", collect)
+    monkeypatch.setattr("geoparquet_io.core.pmtiles.get_kv_metadata", lambda path: {})
     create_pmtiles_from_geoparquet(
         "s3://fake-bucket/input.parquet", "out.pmtiles", profile="test-only", backend="tippecanoe"
     )

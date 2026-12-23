@@ -750,6 +750,7 @@ class TestScratchDirectory:
         with (
             patch("geoparquet_io.core.pmtiles._check_tippecanoe", return_value=True),
             patch("geoparquet_io.core.pmtiles._run_pipeline") as run,
+            patch("geoparquet_io.core.pmtiles.get_kv_metadata", return_value={}),
         ):
             create_pmtiles_from_geoparquet(
                 "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path), backend="tippecanoe"
