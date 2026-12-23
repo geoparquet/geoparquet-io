@@ -1925,8 +1925,8 @@ class Table:
         Args:
             output_dir: Output directory path
             resolution: Quadkey resolution for sorting (0-23). Required unless ``auto=True``.
-            partition_resolution: Resolution for partition boundaries (0-23), also required then.
-            auto: Calculate both resolutions from the data (default: False); excludes them.
+            partition_resolution: Resolution for partition boundaries (0-23). Required unless ``auto=True``.
+            auto: Calculate both resolutions from the data (default: False). Excludes setting either.
             target_rows: Target rows per partition when ``auto=True`` (default: 100000)
             max_partitions: Maximum partitions when ``auto=True`` (default: 10000)
             compression: Compression codec (default: ZSTD)
@@ -2687,7 +2687,7 @@ class Table:
             options: Which repairs to apply and where, as one :class:`gpio.CheckOptions`.
             checks: **Deprecated**: use ``CheckOptions(checks=...)``. None (default) applies all.
             output: **Deprecated**: use ``CheckOptions(fix_output=...)``. None repairs in memory.
-            overwrite: **Deprecated**: use ``CheckOptions(overwrite=True)``. Remote always is.
+            overwrite: **Deprecated**: use ``CheckOptions``. A remote output is always replaced.
             verbose: Log each fix as it runs
 
         Returns:
@@ -2695,7 +2695,7 @@ class Table:
 
         Raises:
             InvalidParameterError: An unknown check name, or ``output`` naming the source file
-            GeoParquetError: ``output`` exists and ``overwrite`` is not set
+            GeoParquetError: A local ``output`` exists and ``overwrite`` is not set
         """
         from pathlib import Path
 

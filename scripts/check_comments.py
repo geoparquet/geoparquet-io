@@ -40,7 +40,7 @@ Node = ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 
 def _hist(text: str) -> bool:
-    return "://" not in text and bool(HISTORY.search(MEASURED.sub("", text)))
+    return "://" not in text and bool(HISTORY.search(text))
 
 
 def _comments(lines: list[tuple[int, str, bool]]) -> list[tuple[int, str]]:
@@ -154,6 +154,8 @@ def check(path: Path, root: Path) -> list[str]:
         return []
     # str.splitlines would also break on form feeds and separators inside string literals.
     rows = path.read_text(encoding="utf-8").split("\n")
+    if rel == "pyproject.toml":
+        rows = [MEASURED.sub("(", row) for row in rows]
     if path.suffix != ".py":
         found = _comments(_config_comments(rows, path.suffix == ".toml"))
     else:

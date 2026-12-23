@@ -196,13 +196,15 @@ Neither holds history: no issue numbers, dates, "used to", "no longer", "previou
 "formerly". Rationale and history go in the commit message and the pull request body.
 
 `scripts/check_comments.py` enforces this on Python files, TOML files,
-`.pre-commit-config.yaml`, and the workflows. Four exceptions apply:
+`.pre-commit-config.yaml`, and the workflows. Five exceptions apply:
 
 - A line with a URL can name an issue. Record an upstream bug as one line with its URL.
 - Click command and group docstrings are the `--help` text and have no limits.
 - Public names in `geoparquet_io/api/` can add `Args:`, `Returns:`, `Raises:`, `Yields:`, or
   `Attributes:` sections with one line per entry.
 - Test data in `tests/data/` and `tests/fixtures/` is not checked.
+- The dated coverage figure in `pyproject.toml` stays, because `scripts/coverage_floor.py`
+  rewrites it.
 
 ### CVE ignores
 

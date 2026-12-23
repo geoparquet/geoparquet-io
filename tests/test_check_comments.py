@@ -42,7 +42,7 @@ def _codes(root, rel, text):
             "m.py",
             "COM-HIST",
             ["# https://x.org/12 #12\n"],
-            ["x = 1  # fixed in #12\n", "# Measured 2026-01-02\n", "# In May 2026\n"],
+            [FLOOR, "x = 1  # fixed in #12\n", "# Measured 2026-01-02\n", "# In May 2026\n"],
         ),
         (
             "geoparquet_io/api/t.py",
