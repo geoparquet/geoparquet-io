@@ -56,7 +56,8 @@ set -euo pipefail
 #   Fine-grained, this repository only:
 #       - Contents, Pull requests, Issues, Commit statuses, Workflows:
 #         Read and write
-#   or a classic PAT with the `repo` and `workflow` scopes.
+#   A classic PAT with the `repo` and `workflow` scopes also works, but it
+#   reaches every repository its owner can write to.
 # =============================================================================
 
 REPO="geoparquet/geoparquet-io"

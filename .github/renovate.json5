@@ -25,8 +25,7 @@
   // what users of the package have to satisfy.
   rangeStrategy: "update-lockfile",
 
-  // Fixes for advisories against direct dependencies skip the schedule and the
-  // release age. security-audit.yml covers transitive ones.
+  // Fixes for known advisories skip the schedule and the release age.
   osvVulnerabilityAlerts: true,
 
   // The changelog takes one line per squashed pull request.
@@ -51,6 +50,14 @@
       // checks pass.
       matchUpdateTypes: ["minor", "patch", "pin", "digest"],
       automerge: true,
+    },
+    {
+      // uv.lock holds these twice, for different Python versions. Renovate
+      // cannot pin such an update, so uv may lock a newer release than the one
+      // that passed the release age. A person checks the version.
+      matchPackageNames: ["owslib", "rasterio"],
+      groupName: "python dependencies locked twice",
+      automerge: false,
     },
     {
       // The supported Python range is a release decision.
