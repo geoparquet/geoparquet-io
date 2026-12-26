@@ -51,6 +51,7 @@ from geoparquet_io.core.geo_metadata import (
     QuerySource,
     SchemaSource,
     _bbox_claimed_by_another_column,
+    _reconcile_recomputed_bbox_covering,
     bbox_column_to_declare,
     bbox_struct_sql,
     compose_geo_block,
@@ -161,7 +162,7 @@ def _retarget_carried_geo(
         ),
     )
     if recomputed_bbox_col is not None:
-        __reconcile_recomputed_bbox_covering(block, geom_col, recomputed_bbox_col)
+        _reconcile_recomputed_bbox_covering(block, geom_col, recomputed_bbox_col)
     return with_geo_key(metadata, block)
 
 
