@@ -73,7 +73,9 @@ def test_null_and_empty_geometry_get_null_bbox():
     geoms[0] = None
     geoms[1] = b"\x01\x03\x00\x00\x00\x00\x00\x00\x00"  # empty Polygon WKB
     table = src.set_column(
-        src.schema.get_field_index("geometry"), "geometry", pa.array(geoms, src.schema.field("geometry").type)
+        src.schema.get_field_index("geometry"),
+        "geometry",
+        pa.array(geoms, src.schema.field("geometry").type),
     ).replace_schema_metadata(src.schema.metadata)
     from geoparquet_io.core.reproject import reproject_table
 
