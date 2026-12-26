@@ -2431,7 +2431,7 @@ def build_bbox_covering(column: str) -> dict:
     return {axis: [column, axis] for axis in ("xmin", "ymin", "xmax", "ymax")}
 
 
-def reconcile_recomputed_bbox_covering(geo_meta: dict, geom_col: str, bbox_col: str) -> None:
+def _reconcile_recomputed_bbox_covering(geo_meta: dict, geom_col: str, bbox_col: str) -> None:
     """Narrow ``geom_col``'s covering on ``bbox_col`` to 2D and drop any other column's sharing it."""
     for col_name, col_meta in geo_meta["columns"].items():
         covering = col_meta.get("covering")
