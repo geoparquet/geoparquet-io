@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
-from geoparquet_io.core.bbox_structure import bbox_shaped_struct_columns, check_bbox_structure
+from geoparquet_io.core.bbox_structure import (
+    bbox_covering_column_for,
+    bbox_shaped_struct_columns,
+    check_bbox_structure,
+)
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import (
@@ -159,6 +163,19 @@ NULL_CRS_TABLE_ERROR = (
 )
 
 
+def _table_declared_bbox_column(table: pa.Table, geom_col: str) -> str | None:
+    """The bbox column ``geom_col`` declares as its covering, if the table has it."""
+    geo_meta = sanitized_carried_geo(table.schema.metadata)
+    if not geo_meta:
+        return None
+    bbox_col = bbox_covering_column_for(geo_meta, geom_col)
+    if bbox_col is None or bbox_col == geom_col or bbox_col not in table.column_names:
+        return None
+    if not pa.types.is_struct(table.schema.field(bbox_col).type):
+        return None
+    return bbox_col
+
+
 def reproject_table(
     table: pa.Table,
     target_crs: str = "EPSG:4326",
@@ -192,17 +209,44 @@ def reproject_table(
 
         source_table = create_geometry_view(con, "__input_table", geom_col, "__input_view")
 
+        # A bbox covering column holds coordinates in the source CRS, so recompute it
+        # from the reprojected geometry instead of carrying the stale values.
+        bbox_col = _table_declared_bbox_column(table, geom_col)
+        exclude = quote_identifier(geom_col)
+        bbox_select = ""
+        if bbox_col is not None:
+            exclude += f", {quote_identifier(bbox_col)}"
+            bbox_select = (
+                f", {bbox_struct_sql(quote_identifier(geom_col), geom_col)}"
+                f" AS {quote_identifier(bbox_col)}"
+            )
+
         # CRS values may be free-form strings from file metadata, so escape them like any
         # other SQL literal.
         source_crs_literal = sql_literal(effective_source_crs)
         target_crs_literal = sql_literal(target_crs)
         transformed = f"ST_Transform({quote_identifier(geom_col)}, {source_crs_literal}, {target_crs_literal})"
-        query = f"""
-            SELECT
-                * EXCLUDE ({quote_identifier(geom_col)}),
-                {as_wkb_sql(transformed)} AS {quote_identifier(geom_col)}
-            FROM {source_table}
-        """
+        if bbox_col is None:
+            query = f"""
+                SELECT
+                    * EXCLUDE ({exclude}),
+                    {as_wkb_sql(transformed)} AS {quote_identifier(geom_col)}
+                FROM {source_table}
+            """
+        else:
+            # The CTE computes the reprojected geometry once; the bbox is read from it.
+            query = f"""
+                WITH reprojected AS (
+                    SELECT
+                        * EXCLUDE ({exclude}),
+                        {transformed} AS {quote_identifier(geom_col)}
+                    FROM {source_table}
+                )
+                SELECT
+                    * EXCLUDE ({quote_identifier(geom_col)}),
+                    {as_wkb_sql(quote_identifier(geom_col))} AS {quote_identifier(geom_col)}{bbox_select}
+                FROM reprojected
+            """
 
         result = con.sql(query).arrow().read_all()
 
