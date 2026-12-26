@@ -51,9 +51,11 @@ from geoparquet_io.core.geo_metadata import (
     QuerySource,
     SchemaSource,
     _bbox_claimed_by_another_column,
+    bbox_column_to_declare,
     bbox_struct_sql,
     compose_geo_block,
     geo_key_value,
+    reconcile_recomputed_bbox_covering,
     sanitized_carried_geo,
     sanitized_carried_geo_of_file,
     strip_derived_stats,
@@ -125,7 +127,15 @@ def _edges_columns_to_drop(
     return {geom_col}
 
 
-def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str, con) -> dict:
+def _retarget_carried_geo(
+    source,
+    metadata: dict,
+    geom_col: str,
+    target_crs: str,
+    con,
+    *,
+    recomputed_bbox_col: str | None = None,
+) -> dict:
     """``metadata`` with its ``geo`` block composed for ``target_crs``.
 
     Other columns keep their declaration. An unreadable block comes back as it was.
@@ -151,6 +161,8 @@ def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str
             column_edges={geom_col: PLANAR} if planar else None,
         ),
     )
+    if recomputed_bbox_col is not None:
+        reconcile_recomputed_bbox_covering(block, geom_col, recomputed_bbox_col)
     return with_geo_key(metadata, block)
 
 
@@ -174,6 +186,16 @@ def _table_declared_bbox_column(table: pa.Table, geom_col: str) -> str | None:
     if not pa.types.is_struct(table.schema.field(bbox_col).type):
         return None
     return bbox_col
+
+
+def _table_bbox_column(table: pa.Table, geom_col: str) -> str | None:
+    """The bbox column to recompute for ``geom_col``: its covering, or the primary's undeclared ``bbox``."""
+    bbox_col = _table_declared_bbox_column(table, geom_col)
+    if bbox_col is not None:
+        return bbox_col
+    if geom_col != primary_geometry_column(table):
+        return None
+    return bbox_column_to_declare(table.schema, sanitized_carried_geo(table.schema.metadata))
 
 
 def reproject_table(
@@ -211,7 +233,7 @@ def reproject_table(
 
         # A bbox covering column holds coordinates in the source CRS, so recompute it
         # from the reprojected geometry instead of carrying the stale values.
-        bbox_col = _table_declared_bbox_column(table, geom_col)
+        bbox_col = _table_bbox_column(table, geom_col)
         exclude = quote_identifier(geom_col)
         bbox_select = ""
         if bbox_col is not None:
@@ -255,7 +277,12 @@ def reproject_table(
             metadata = dict(table.schema.metadata)
             if b"geo" in metadata:
                 metadata = _retarget_carried_geo(
-                    SchemaSource(result.schema, metadata), metadata, geom_col, target_crs, con
+                    SchemaSource(result.schema, metadata),
+                    metadata,
+                    geom_col,
+                    target_crs,
+                    con,
+                    recomputed_bbox_col=bbox_col,
                 )
             result = result.replace_schema_metadata(metadata)
 

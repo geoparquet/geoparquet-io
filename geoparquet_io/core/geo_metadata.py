@@ -2431,6 +2431,18 @@ def build_bbox_covering(column: str) -> dict:
     return {axis: [column, axis] for axis in ("xmin", "ymin", "xmax", "ymax")}
 
 
+def reconcile_recomputed_bbox_covering(geo_meta: dict, geom_col: str, bbox_col: str) -> None:
+    """Narrow ``geom_col``'s covering on ``bbox_col`` to 2D and drop any other column's sharing it."""
+    for col_name, col_meta in geo_meta["columns"].items():
+        covering = col_meta.get("covering")
+        if not isinstance(covering, dict) or _covering_column(covering.get("bbox")) != bbox_col:
+            continue
+        if col_name == geom_col:
+            covering["bbox"] = build_bbox_covering(bbox_col)
+        else:
+            col_meta.pop("covering", None)
+
+
 #: The only column name a writer treats as the geometry's bounding box without provenance.
 #: Broader names (`bounds`, `*_bbox`) may be unrelated, and readers would prune matching rows.
 SELF_EVIDENT_BBOX_COLUMN = "bbox"
