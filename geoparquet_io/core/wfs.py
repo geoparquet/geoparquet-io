@@ -1343,7 +1343,9 @@ def _build_wfs_feature_query(
 
     Without ``can_unnest_props`` the query returns geometry only.
     """
-    fid_col = "feature.id AS _wfs_fid," if extract_fid else ""
+    # DuckDB combines the STRUCT fields of both COALESCE arguments. This supplies a NULL id
+    # when the whole page omits it and keeps the inferred type when it is present.
+    fid_col = "COALESCE(feature, {'id': NULL}).id AS _wfs_fid," if extract_fid else ""
     fid_select = "_wfs_fid," if extract_fid else ""
 
     if can_unnest_props:
@@ -1866,7 +1868,7 @@ def _refine_tiles_adaptive(
 def _deduplicate_tiles(table: pa.Table) -> pa.Table:
     """Deduplicate features that appear in multiple tiles, and drop the _wfs_fid column.
 
-    Uses _wfs_fid where present and geometry bytes where it is NULL.
+    Match by feature ID when present, otherwise by geometry and all properties.
     """
     if table.num_rows == 0:
         if "_wfs_fid" in table.column_names:
@@ -1881,7 +1883,7 @@ def _deduplicate_tiles(table: pa.Table) -> pa.Table:
         if "_wfs_fid" in table.column_names:
             all_cols = [c for c in table.column_names if c != "_wfs_fid"]
             col_list = ", ".join(quote_identifier(c) for c in all_cols)
-            # Deduplicate by fid when present, fall back to geometry for NULL fids
+            # Different features can share a location. Without IDs, drop only exact repeats.
             query = f"""
                 SELECT {col_list}
                 FROM (
@@ -1890,23 +1892,12 @@ def _deduplicate_tiles(table: pa.Table) -> pa.Table:
                     WHERE "_wfs_fid" IS NOT NULL
                 ) WHERE _rn = 1
                 UNION ALL
-                SELECT {col_list}
-                FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY geometry) AS _rn
-                    FROM tile_data
-                    WHERE "_wfs_fid" IS NULL
-                ) WHERE _rn = 1
+                SELECT DISTINCT {col_list}
+                FROM tile_data
+                WHERE "_wfs_fid" IS NULL
             """
         else:
-            all_cols = table.column_names
-            col_list = ", ".join(quote_identifier(c) for c in all_cols)
-            query = f"""
-                SELECT {col_list}
-                FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY geometry) AS _rn
-                    FROM tile_data
-                ) WHERE _rn = 1
-            """
+            query = "SELECT DISTINCT * FROM tile_data"
 
         result = con.sql(query)
         return result.arrow().read_all()

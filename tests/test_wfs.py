@@ -5016,29 +5016,28 @@ class TestDeduplicateTiles:
         result = _deduplicate_tiles(table)
         assert "_wfs_fid" not in result.column_names
 
-    def test_fallback_geometry_dedup_when_no_fid(self):
-        """When _wfs_fid is absent, deduplicate by geometry bytes."""
-        import pyarrow as pa
-
+    def test_colocated_features_without_ids_keep_distinct_properties(self):
+        """Without a feature ID, only complete repeats can be removed across tiles."""
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
         table = pa.table(
             {
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01"], type=pa.binary()),
-                "name": pa.array(["x", "y", "x"]),
+                "geometry": pa.array([b"a", b"b", b"a", b"b", b"c"], type=pa.binary()),
+                "name": pa.array(["park", "shop", "park", "cafe", "shop"]),
             }
         )
+        null_ids = pa.nulls(table.num_rows, type=pa.string())
+        for source in (table, table.append_column("_wfs_fid", null_ids)):
+            result = _deduplicate_tiles(source)
+            assert "_wfs_fid" not in result.column_names
+            assert sorted(result["name"].to_pylist()) == ["cafe", "park", "shop", "shop"]
 
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 2
-
-    def test_null_fid_uses_geometry_dedup(self):
-        """Features with NULL _wfs_fid should be deduplicated by geometry."""
+    def test_null_fid_deduplicates_repeated_rows(self):
+        """Deduplicate repeated rows with NULL IDs alongside identified features."""
         import pyarrow as pa
 
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        # Mix of valid fids and NULLs - NULLs should use geometry dedup
         table = pa.table(
             {
                 "_wfs_fid": pa.array(["a", None, None, "b"], type=pa.string()),
@@ -5048,26 +5047,8 @@ class TestDeduplicateTiles:
         )
 
         result = _deduplicate_tiles(table)
-        # "a" and "b" kept (unique fids), one of the two NULL rows kept (same geometry)
+        # "a" and "b" kept (unique fids), one copy of the repeated NULL row
         assert result.num_rows == 3
-        assert "_wfs_fid" not in result.column_names
-
-    def test_all_null_fids_uses_geometry_dedup(self):
-        """When all fids are NULL, deduplicate entirely by geometry."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _deduplicate_tiles
-
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array([None, None, None, None], type=pa.string()),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01", b"\x02"], type=pa.binary()),
-                "name": pa.array(["a", "b", "a", "b"]),
-            }
-        )
-
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 2
         assert "_wfs_fid" not in result.column_names
 
 
