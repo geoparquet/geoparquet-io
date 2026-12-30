@@ -547,15 +547,18 @@ def test_extract_fid_preserves_pages_without_feature_ids(monkeypatch):
         feature["properties"] = {}
     third["features"][0]["id"] = 0
     third["features"][1]["id"] = None
-    http.respond(_is_getfeature, geojson_reply(first), geojson_reply(second), geojson_reply(third))
+    fourth = _geojson(2, start=6)
+    fourth["features"][0]["id"] = 2**63
+    fourth["features"][1]["id"] = 2**63 + 1
+    http.respond(_is_getfeature, *map(geojson_reply, (first, second, third, fourth)))
 
     table = fetch_all_features_duckdb(
-        SERVICE, TYPENAME, "2.0.0", total_count=6, page_size=2, extract_fid=True
+        SERVICE, TYPENAME, "2.0.0", total_count=8, page_size=2, extract_fid=True
     )
 
-    assert table["_wfs_fid"].to_pylist() == [None, None, None, None, 0, None]
-    assert table["id"].to_pylist() == ["cities.0", "cities.1", None, None, None, None]
-    assert len(set(table["geometry"].to_pylist())) == 6
+    assert table["_wfs_fid"].to_pylist() == [None] * 4 + [0, None, 2**63, 2**63 + 1]
+    assert table["id"].to_pylist() == ["cities.0", "cities.1"] + [None] * 6
+    assert len(set(table["geometry"].to_pylist())) == 8
 
 
 def test_a_declared_server_crs_rides_along_on_the_table(monkeypatch):

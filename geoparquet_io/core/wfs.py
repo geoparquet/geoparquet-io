@@ -1754,6 +1754,12 @@ def _fetch_wfs_page(
 
             result = con.sql(query)
             table = result.arrow().read_all()
+            if extract_fid:
+                # The first _wfs_fid is the ID, even if a property has the same name.
+                # An all-null page should not determine the ID type for other pages.
+                fid = table.column_names.index("_wfs_fid")
+                if table.column(fid).null_count == table.num_rows:
+                    table = table.set_column(fid, "_wfs_fid", pa.nulls(table.num_rows))
 
             parse_time = time.time() - parse_start
             total_time = time.time() - start_time
@@ -1863,6 +1869,19 @@ def _refine_tiles_adaptive(
     for tile in tiles:
         refined.extend(_subdivide(tile, 0))
     return refined
+
+
+def _unified_wfs_schema(schemas: list[pa.Schema], *, extract_fid: bool) -> pa.Schema:
+    schema = _compute_unified_schema(schemas)
+    if not extract_fid:
+        return schema
+
+    # DuckDB exports HUGEINT as decimal128. Mixing it with BIGINT via double can merge IDs.
+    hugeint = pa.decimal128(38, 0)
+    id_types = {field.type for s in schemas for field in s if field.name == "_wfs_fid"}
+    if id_types - {pa.null()} == {pa.int64(), hugeint}:
+        return schema.set(schema.get_field_index("_wfs_fid"), pa.field("_wfs_fid", hugeint))
+    return schema
 
 
 def _deduplicate_tiles(table: pa.Table) -> pa.Table:
@@ -1976,7 +1995,7 @@ def _fetch_with_spatial_tiles(
     # Unify schemas to handle type mismatches across tiles (e.g., int64 vs decimal128)
     if len(all_tables) > 1:
         schemas = [t.schema for t in all_tables]
-        unified_schema = _compute_unified_schema(schemas)
+        unified_schema = _unified_wfs_schema(schemas, extract_fid=True)
         all_tables = [
             _cast_table_to_schema(t, unified_schema, page_info=f"tile {i + 1}")
             for i, t in enumerate(all_tables)
@@ -2425,7 +2444,7 @@ def fetch_all_features_duckdb(
     # Unify schemas to handle type mismatches across pages (e.g., int64 vs decimal128)
     if len(tables) > 1:
         schemas = [t.schema for t in tables]
-        unified_schema = _compute_unified_schema(schemas)
+        unified_schema = _unified_wfs_schema(schemas, extract_fid=extract_fid)
         tables = [
             _cast_table_to_schema(t, unified_schema, page_info=f"page {i + 1}")
             for i, t in enumerate(tables)
