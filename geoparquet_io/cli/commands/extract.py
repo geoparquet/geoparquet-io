@@ -847,7 +847,7 @@ def _deprecated_version_callback(ctx, param, value):
     default=True,
     help="Automatically subdivide into spatial tiles when server caps responses "
     "(e.g., maxFeatures or startIndex limits). Enabled by default. "
-    "Use --no-auto-tile to disable and accept partial data.",
+    "Use --no-auto-tile to disable and accept partial data, with a warning.",
 )
 @click.option(
     "--sort-by",

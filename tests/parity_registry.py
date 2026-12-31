@@ -923,7 +923,7 @@ ONE_SIDED: dict[tuple[str, str, str], str] = {
     **_each("cli", _GAP, "convert geojson", ("description", "keep_crs", "no_seq", "pretty")),
     **_each("cli", _GAP, "convert geoparquet", ("allow_no_geometry", "crs", "csv_max_line_size")),
     **_each("cli", _GAP, "extract geoparquet", ("geometry", "skip_count", "use_first_geometry")),
-    **_each("cli", _GAP, "extract wfs", ("bbox_mode", "output_crs", "sort_by")),
+    **_each("cli", _GAP, "extract wfs", ("bbox_mode", "output_crs")),
     **_each("cli", _GAP, "add bbox", "force"),
     **_each("cli", _GAP, "add admin-divisions", "no_cache"),
     **_each(

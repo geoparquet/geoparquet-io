@@ -639,36 +639,97 @@ def test_parallel_pages_are_yielded_in_offset_order(monkeypatch):
     assert first_ids == [0, 10, 20]
 
 
-def test_an_empty_page_stops_sequential_paging(monkeypatch):
+@pytest.mark.parametrize(
+    ("recounted", "error"),
+    [
+        (300, r"counted 300 features but sent 100"),
+        (290, r"counted 290 features but sent 100"),
+        (100, None),
+    ],
+)
+def test_missing_rows_fail_the_download_unless_the_layer_shrank(
+    monkeypatch, caplog, recounted, error
+):
     http = FakeTransport.install(monkeypatch)
-    stub_service(
-        http,
-        total=300,
-        page_replies=(json_reply(_page(0, 100)), json_reply({"features": []})),
-    )
+    http.respond(_is_count, json_reply({"count": recounted}))
+    http.respond(_is_query, _offset_aware(100))
 
-    pages = list(fetch_all_features(SERVICE, _layer_info(300), batch_size=100))
+    def _download():
+        pages = fetch_all_features(SERVICE, _layer_info(300), batch_size=100, max_workers=3)
+        return [len(page["features"]) for page in pages]
 
-    assert [len(page["features"]) for page in pages] == [100]
-    assert len(http.matching(_is_query)) == 2
+    if error:
+        with pytest.raises(GeoParquetError, match=error):
+            _download()
+    else:
+        assert _download() == [100]
+        assert "first counted 300 features and now 100" in caplog.text
+    assert len(http.matching(_is_count)) == 1
 
 
-def test_a_short_page_realigns_the_next_offset(monkeypatch):
+@pytest.mark.parametrize("output_crs", [None, "EPSG:3857"])
+def test_a_server_that_ignores_the_offset_fails_the_download(monkeypatch, output_crs):
+    """Every page holds the first rows, so the row count alone looks complete."""
     http = FakeTransport.install(monkeypatch)
-    stub_service(
-        http,
-        total=300,
-        page_replies=(
-            json_reply(_page(0, 60)),
-            json_reply(_page(60, 100)),
-            json_reply(_page(160, 100)),
-            json_reply({"features": []}),
-        ),
-    )
+    reply = json_reply(_page(0, 50))
+    if output_crs:
+        rows = [{"attributes": {"OBJECTID": i}, "geometry": {"x": i, "y": 0}} for i in range(50)]
+        fields = [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]
+        reply = json_reply(
+            {
+                "geometryType": "esriGeometryPoint",
+                "spatialReference": {"wkid": 3857},
+                "fields": fields,
+                "features": rows,
+            }
+        )
+    stub_service(http, total=100, layer=_layer_json(max_record_count=50), page_replies=(reply,))
 
-    list(fetch_all_features(SERVICE, _layer_info(300), batch_size=100))
+    with pytest.raises(GeoParquetError, match="offset 50 repeats the page before it.*--limit 50 "):
+        arcgis_to_table(SERVICE, output_crs=output_crs)
 
-    assert http.param_series("resultOffset")[1:] == ["60", "160", "260"]
+
+def test_a_wrong_count_names_the_limit_that_accepts_the_rows(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=100, page_replies=(_offset_aware(95),))
+
+    with pytest.raises(GeoParquetError, match="counted 100 features but sent 95.*--limit 95 "):
+        arcgis_to_table(SERVICE)
+
+    assert arcgis_to_table(SERVICE, limit=95).num_rows == 95
+
+
+def test_a_layer_that_sends_nothing_is_not_told_to_use_limit_0(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=100, page_replies=(_offset_aware(0),))
+
+    with pytest.raises(GeoParquetError, match="counted 100 features but sent 0. Run it again.$"):
+        arcgis_to_table(SERVICE)
+
+
+def test_equal_rows_in_one_page_only_warn(monkeypatch, caplog):
+    page = _page(0, 3)
+    page["features"][2] = page["features"][1]
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=3, page_replies=(json_reply(page),))
+
+    (received,) = fetch_all_features(SERVICE, _layer_info(3))
+
+    assert len(received["features"]) == 3
+    assert "equal another row" in caplog.text
+
+
+def test_rows_of_a_joined_layer_can_look_the_same(monkeypatch, caplog):
+    """--include-cols can leave out the attributes that tell a repeated object id apart."""
+    first, second = _page(0, 2), _page(2, 2)
+    second["features"][0] = first["features"][1]
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=4, page_replies=(json_reply(first), json_reply(second)))
+
+    pages = fetch_all_features(SERVICE, _layer_info(4), batch_size=2, out_fields="name")
+
+    assert [len(page["features"]) for page in pages] == [2, 2]
+    assert "equal another row" in caplog.text
 
 
 @pytest.mark.parametrize(("cap", "workers"), [(40, 1), (10, 3)])

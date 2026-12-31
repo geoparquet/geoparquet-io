@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from geoparquet_io.core.duckdb_utils import as_wkb_sql, geom_from_wkb_sql
 from geoparquet_io.core.exceptions import clean_error_text
@@ -58,6 +59,7 @@ from geoparquet_io.core.duckdb_utils import (
     get_duckdb_connection,
     parse_duckdb_geo_type,
     quote_identifier,
+    sql_literal,
     sql_path,
 )
 from geoparquet_io.core.exceptions import (
@@ -95,7 +97,15 @@ from geoparquet_io.core.logging_config import (
     success,
     warn,
 )
-from geoparquet_io.core.paging import Page, fetch_pages
+from geoparquet_io.core.paging import (
+    MissingRowsError,
+    Page,
+    RepeatedPageError,
+    RepeatedRowsError,
+    check_row_count,
+    fetch_pages,
+    warn_of_equal_rows,
+)
 from geoparquet_io.core.reproject import reproject_table
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -126,6 +136,14 @@ class EmptyLayerError(WFSError):
             f"No features returned from WFS service for layer '{typename}'.\n"
             "Check that the layer exists and is not empty."
         )
+
+
+class _OffsetIgnoredError(WFSError):
+    """Every page starts at the first row, so paging got only the first ``received`` rows."""
+
+    def __init__(self, message: str, received: int) -> None:
+        self.received = received
+        super().__init__(message)
 
 
 class LayerNotFoundError(WFSError):
@@ -1357,6 +1375,16 @@ def _probe_properties_type(
     return props_type, can_unnest_props
 
 
+#: An empty id, as text or JSON, or the one GeoTools makes up for a feature of a table without a
+#: key: another one per request.
+_UNUSABLE_FID = r'^"?"?$|fid-[-0-9a-f]+_[-0-9a-f]+_[-0-9a-f]+"?$'
+
+
+def _fid_sql(expression: str) -> str:
+    """The feature id in ``expression``, or NULL when it does not identify a feature."""
+    return f"CASE WHEN NOT regexp_matches({expression}, '{_UNUSABLE_FID}') THEN {expression} END"
+
+
 def _build_wfs_feature_query(
     response_path: str, extract_fid: bool, can_unnest_props: bool, max_object_size: int
 ) -> str:
@@ -1366,11 +1394,8 @@ def _build_wfs_feature_query(
     """
     # COALESCE merges the two structs' fields, so a page without ids gives NULL, not a binder
     # error. JSON text keeps 7 and "7" apart, whatever type each page infers.
-    fid_col = (
-        "CAST(to_json(COALESCE(feature, {'id': NULL}).id) AS VARCHAR) AS _wfs_fid,"
-        if extract_fid
-        else ""
-    )
+    fid = _fid_sql("CAST(to_json(COALESCE(feature, {'id': NULL}).id) AS VARCHAR)")
+    fid_col = f"{fid} AS _wfs_fid," if extract_fid else ""
     fid_select = "_wfs_fid," if extract_fid else ""
 
     if can_unnest_props:
@@ -1578,7 +1603,11 @@ def _gml_geometry_column(
 
 
 def _parse_gml_response(
-    con: duckdb.DuckDBPyConnection, tmp_path: str, extract_fid: bool, content_type: str
+    con: duckdb.DuckDBPyConnection,
+    tmp_path: str,
+    extract_fid: bool,
+    content_type: str,
+    keep_gml_id: bool = False,
 ) -> pa.Table:
     """Parse a GML FeatureCollection into the same shape the GeoJSON path returns.
 
@@ -1614,8 +1643,10 @@ def _parse_gml_response(
     # gml:id tells a row that came twice from an equal feature. GDAL writes '' (not NULL) when it
     # is missing, and a shared '' must not count as an id.
     if extract_fid and "gml_id" in other_columns:
-        select_parts.append("NULLIF(gml_id, '') AS _wfs_fid")
-        excluded.append("gml_id")
+        fid = _fid_sql("NULLIF(gml_id, '')")
+        select_parts.append(f"{fid} AS _wfs_fid")
+        if not keep_gml_id:
+            excluded.append("gml_id")
     exclude_list = ", ".join(quote_identifier(c) for c in excluded)
     select_parts.append(f"* EXCLUDE({exclude_list})")
 
@@ -1697,6 +1728,7 @@ def _fetch_wfs_page(
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_delay: float = DEFAULT_RETRY_DELAY,
     output_format: str | None = None,
+    keep_gml_id: bool = False,
 ) -> pa.Table:
     """Fetch a WFS page via httpx, with retries, and parse it with DuckDB locally.
 
@@ -1747,7 +1779,7 @@ def _fetch_wfs_page(
 
             if body_kind == "gml":
                 parse_start = time.time()
-                table = _parse_gml_response(con, tmp_path, extract_fid, content_type)
+                table = _parse_gml_response(con, tmp_path, extract_fid, content_type, keep_gml_id)
                 debug(
                     f"Parsed {table.num_rows:,} GML rows in {time.time() - parse_start:.1f}s "
                     f"(total: {time.time() - start_time:.1f}s)"
@@ -1847,13 +1879,10 @@ def _refine_tiles_adaptive(
     Probes the server's feature count for each tile.
     """
 
-    def _subdivide(
-        bbox: tuple[float, float, float, float], depth: int
-    ) -> list[tuple[float, float, float, float]]:
+    def _count(bbox: tuple[float, float, float, float], depth: int) -> int | None:
         if depth >= max_depth:
-            return [bbox]
-
-        count = _get_feature_count(
+            return None
+        return _get_feature_count(
             service_url,
             typename,
             version,
@@ -1862,7 +1891,10 @@ def _refine_tiles_adaptive(
             axis_order=axis_order,
         )
 
-        if count is not None and count == 0:
+    def _subdivide(
+        bbox: tuple[float, float, float, float], count: int | None, depth: int
+    ) -> list[tuple[float, float, float, float]]:
+        if count == 0:
             return []
 
         if count is None or count <= max_per_tile:
@@ -1879,14 +1911,19 @@ def _refine_tiles_adaptive(
             (mx, my, xmax, ymax),
         ]
 
+        counts = [_count(q, depth + 1) for q in quadrants]
+        # Splitting divides nothing: the server may ignore the bbox. Its count can move meanwhile.
+        if all(c is not None and c > max_per_tile and c >= 0.9 * count for c in counts):
+            return [bbox]
+
         result = []
-        for q in quadrants:
-            result.extend(_subdivide(q, depth + 1))
+        for q, q_count in zip(quadrants, counts, strict=True):
+            result.extend(_subdivide(q, q_count, depth + 1))
         return result
 
     refined = []
     for tile in tiles:
-        refined.extend(_subdivide(tile, 0))
+        refined.extend(_subdivide(tile, _count(tile, 0), 0))
     return refined
 
 
@@ -1997,6 +2034,7 @@ def _fetch_with_spatial_tiles(
             extract_fid=True,
             sort_by=sort_by,
             output_format=output_format,
+            accept_partial=True,
         )
         if tile_table.num_rows > 0:
             all_tables.append(tile_table)
@@ -2193,6 +2231,53 @@ def _single_fetch_mode(
     return _with_server_crs(_infer_column_types(table), _read_server_crs(table))
 
 
+def _row_keys(table: pa.Table) -> tuple[list, bool]:
+    """A hash per row of a page, id included, and whether each row has an id of its own.
+
+    An id alone does not name a feature: some servers number the features of each response.
+    """
+    # A made-up gml_id differs between two answers with the same row.
+    rows = table.select([name for name in table.column_names if name != "gml_id"])
+    cells = []
+    for position, column in enumerate(rows.schema):
+        # Two pages can read one value as other types, or leave out a column without values.
+        cell = f"c{position}"
+        if pa.types.is_integer(column.type) or pa.types.is_floating(column.type):
+            cell = f"CAST({cell} AS DOUBLE)"
+        elif pa.types.is_nested(column.type):
+            cell = f"CAST({cell} AS VARCHAR)"
+        name = sql_literal(column.name)
+        cells.append(f"CASE WHEN {cell} IS NOT NULL THEN {name} || hash({cell}) END")
+    con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
+    try:
+        con.register("_wfs_page", rows.rename_columns([f"c{i}" for i in range(len(cells))]))
+        query = f"SELECT hash(concat_ws(' ', {', '.join(cells)})) AS key FROM _wfs_page"
+        keys = con.sql(query).arrow().read_all()["key"].to_pylist()
+    finally:
+        con.close()
+    ids = table["_wfs_fid"] if "_wfs_fid" in table.column_names else None
+    return keys, ids is not None and pc.count_distinct(ids, mode="only_valid").as_py() == len(ids)
+
+
+def _warn_if_ids_hide_repeats(pages: list[pa.Table]) -> None:
+    """Warn about equal rows when ids are numbered per response, and so differ for one feature."""
+    if not pages:
+        return
+    ids = pa.concat_tables(
+        page.select(["_wfs_fid"]).cast(pa.schema([("_wfs_fid", pa.large_string())]))
+        for page in pages
+    )["_wfs_fid"]
+    if pc.count_distinct(ids).as_py() == len(ids):
+        return
+    keys = [key for page in pages for key in _row_keys(page.drop(["_wfs_fid"]))[0]]
+    if repeated := len(keys) - len(set(keys)):
+        warn_of_equal_rows(repeated)
+
+
+def _without_ids(pages: list[pa.Table]) -> list[pa.Table]:
+    return [p.drop(["_wfs_fid"]) if "_wfs_fid" in p.column_names else p for p in pages]
+
+
 def fetch_all_features_duckdb(
     service_url: str,
     typename: str,
@@ -2207,17 +2292,53 @@ def fetch_all_features_duckdb(
     sort_by: str | None = None,
     total_count: int | None = None,
     output_format: str | None = None,
+    accept_partial: bool = False,
+    count_version: str | None = None,  # of total_count, when it is not ``version``
 ) -> pa.Table:
     """Fetch WFS features as an Arrow table, paginating and parallelizing by ``max_workers``.
 
-    ``total_count`` avoids a second count query; ``output_format`` None takes the server's default.
+    Raises MissingRowsError when the server sends fewer than it counts; ``accept_partial`` warns.
     """
+
+    def _recount(at_version: str = count_version or version) -> int | None:
+        count = _get_feature_count(
+            service_url,
+            typename,
+            at_version,
+            bbox=bbox,
+            crs=crs,
+            axis_order=axis_order,
+        )
+        return min(count, max_features) if count is not None and max_features else count
+
+    def _check(received: int) -> None:
+        if total_count is None or received > total_count:
+            if received != max_features:
+                warn(
+                    f"The server gives no usable feature count for '{typename}', so gpio cannot "
+                    "check that the download is complete. A server that caps its responses may "
+                    "have left features out."
+                )
+            return
+        try:
+            check_row_count(received, total_count, _recount)
+        except MissingRowsError as e:
+            if accept_partial:
+                warn(e.finding)
+            elif count_version not in (None, version) and _recount(version) == received:
+                # Either count can be the wrong one, and a complete download must not fail.
+                warn(
+                    f"The server counts {e.expected:,} features in WFS {count_version}, but "
+                    f"{received:,} in WFS {version}, which is what it sent."
+                )
+            else:
+                way_through = "--no-auto-tile (Python: auto_tile=False)"
+                raise MissingRowsError(received, e.expected, way_through) from e
+
     # Use provided count or query at this version
     if total_count is None:
-        total_count = _get_feature_count(
-            service_url, typename, version, bbox=bbox, crs=crs, axis_order=axis_order
-        )
-    if max_features and total_count:
+        total_count = _recount()
+    elif max_features:
         total_count = min(total_count, max_features)
 
     # Single request for small datasets or when count is unknown
@@ -2247,12 +2368,15 @@ def fetch_all_features_duckdb(
         expected = total_count or max_features
         if total_count == 0 and table.num_rows == 0:
             return table
+        if max_features:
+            table = table.slice(0, max_features)
         if expected and table.num_rows < expected and version != "1.0.0":
             # Server returned fewer than expected — likely has a maxFeatures cap.
             # Fall through to adaptive pagination to fetch the rest.
             needs_pagination = True
             page_size = table.num_rows or page_size
         else:
+            _check(table.num_rows)
             return table
 
     # Paginated mode — sequential (max_workers=1) or parallel
@@ -2302,7 +2426,7 @@ def fetch_all_features_duckdb(
         if startindex_limit is not None and offset > startindex_limit:
             if total_count and offset < total_count:
                 raise _startindex_error(startindex_limit, offset, total_count)
-            return Page(None, 0)
+            return Page(None, [])
         url = _build_wfs_url(
             service_url,
             typename,
@@ -2316,21 +2440,46 @@ def fetch_all_features_duckdb(
             output_format=output_format,
         )
         try:
-            table = _fetch_wfs_page(url, extract_fid=extract_fid, output_format=output_format)
+            table = _fetch_wfs_page(
+                url, extract_fid=True, output_format=output_format, keep_gml_id=not extract_fid
+            )
         except Exception as e:
             raise WFSError(f"Failed to fetch {count:,} features at offset {offset:,}: {e}") from e
         if max_features:
             # A server that ignores the count can send rows past the user's limit.
             table = table.slice(0, effective_total - offset)
         debug(f"Offset {offset:,}: {table.num_rows:,} of {count:,} features")
-        return Page(table, table.num_rows)
+        keys, unique = _row_keys(table)
+        return Page(table, keys, unique)
 
-    tables = [
-        page.content
+    tables = []
+    unique_ids = []
+    try:
         for page in fetch_pages(
             _fetch, total=effective_total, page_size=page_size, workers=actual_workers
-        )
-    ]
+        ):
+            tables.append(page.content)
+            unique_ids.append(page.unique_keys)
+    except RepeatedRowsError as e:
+        rows_before = e.received if isinstance(e, RepeatedPageError) else None
+        message = f"{e} Naming a unique attribute with --sort-by (Python: sort_by) can help."
+        if rows_before and max_features:
+            message = f"{e} Without --limit, gpio can download the layer in spatial tiles."
+        if rows_before and rows_before == total_count:
+            debug("The server repeats its rows after the last one.")
+        elif accept_partial:
+            warn(message)
+        else:
+            message += " --no-auto-tile (Python: auto_tile=False) accepts what the server sends."
+            if rows_before:
+                raise _OffsetIgnoredError(message, rows_before) from e
+            raise WFSError(message) from e
+    else:
+        # Without unique ids in a page, fetch_pages warns about the equal rows that it finds.
+        _warn_if_ids_hide_repeats(tables if all(unique_ids) else [])
+    if not extract_fid:
+        tables = _without_ids(tables)
+    _check(sum(table.num_rows for table in tables))
     if not tables:
         raise EmptyLayerError(typename)
 
@@ -2372,6 +2521,12 @@ def _looks_like_server_cap(count: int) -> bool:
     if count >= 10000 and count % 10000 == 0:
         return True
     return False
+
+
+def _is_capped(received: int, expected: int, shortfall: Exception | None) -> bool:
+    """Whether the server held back features that smaller requests can get."""
+    ignores_offset = isinstance(shortfall, _OffsetIgnoredError)
+    return received < expected and (ignores_offset or _looks_like_server_cap(received))
 
 
 def _get_tiling_bbox(
@@ -2464,6 +2619,47 @@ def _output_crs_projjson(crs: str) -> dict:
         ) from e
 
 
+def _filter_locally(table: pa.Table, bbox: tuple[float, float, float, float], crs: str) -> pa.Table:
+    """Keep the features that intersect ``bbox``, which is in ``crs``."""
+    debug("Applying local bbox filter...")
+    # The DuckDB roundtrip below drops Arrow schema metadata, including the server-declared
+    # CRS. Capture it first and re-attach afterwards.
+    server_crs = _read_server_crs(table)
+    # The bbox is in the requested CRS, but the geometries are in the CRS the server returned.
+    # Align them so the filter doesn't drop valid rows.
+    filter_bbox: tuple[float, float, float, float] = bbox
+    if server_crs and not crs_equal(server_crs, crs):
+        filter_bbox = _reproject_bbox_for_local_filter(bbox, crs, server_crs)
+    filter_sql = _build_local_bbox_filter(filter_bbox, BUILT_GEOMETRY_COLUMN)
+    con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
+    try:
+        con.register("features", table)
+        filtered = con.sql(f"SELECT * FROM features WHERE {filter_sql}").arrow()
+        table = _with_server_crs(filtered.read_all(), server_crs)
+        debug(f"After local filter: {table.num_rows:,} features")
+    finally:
+        con.close()
+    return table
+
+
+def _expected_count(
+    service_url: str, typename: str, version: str, count_filter: dict[str, Any]
+) -> tuple[int | None, str]:
+    """The server's feature count, and the WFS version that gave it."""
+    # Try the WFS 2.0.0 count first (higher limits). A 1.1.0-only server may reject it, so
+    # stay quiet there; only the fallback's failure costs auto-tiling, and it warns.
+    count = _get_feature_count(
+        service_url, typename, "2.0.0", warn_on_failure=False, **count_filter
+    )
+    if count:
+        version = "2.0.0"
+    else:
+        count = _get_feature_count(service_url, typename, version, **count_filter)
+    if count:
+        debug(f"Server reports {count:,} features")
+    return count, version
+
+
 def wfs_to_table(
     service_url: str,
     typename: str,
@@ -2532,26 +2728,16 @@ def wfs_to_table(
         bbox_hint_shown = _warn_if_bbox_looks_lon_lat(bbox, crs, layer_info.bbox)
         _warn_if_axis_order_ignored(version, axis_order)
 
-    # Get expected feature count for cap detection
-    # Try WFS 2.0.0 first for count query since it often has higher/no limits
-    expected_count = None
+    expected_count = count_version = None
     # Count a server-side bbox with that bbox: against the whole layer's count, a small
     # filtered page looks like a server cap.
     count_filter: dict[str, Any] = (
         {"bbox": bbox, "crs": crs, "axis_order": axis_order} if bbox and use_server_bbox else {}
     )
-    if auto_tile and version != "1.0.0":
-        # Try the WFS 2.0.0 count first (higher limits). A 1.1.0-only server may reject it, so
-        # stay quiet there; only the fallback's failure costs auto-tiling, and it warns.
-        expected_count = _get_feature_count(
-            service_url, layer_info.typename, "2.0.0", warn_on_failure=False, **count_filter
+    if version != "1.0.0":
+        expected_count, count_version = _expected_count(
+            service_url, layer_info.typename, version, count_filter
         )
-        if not expected_count:
-            expected_count = _get_feature_count(
-                service_url, layer_info.typename, version, **count_filter
-            )
-        if expected_count:
-            debug(f"Server reports {expected_count:,} features")
 
     # Check for startIndex limit (proactive tiling for pagination limits)
     use_tiling = False
@@ -2597,22 +2783,29 @@ def wfs_to_table(
             output_format=output_format,
         )
     else:
+        shortfall: MissingRowsError | _OffsetIgnoredError | None = None
         # Pass expected_count so we don't re-query at this version: some servers return
         # different counts by WFS version.
-        table = fetch_all_features_duckdb(
-            service_url=service_url,
-            typename=layer_info.typename,
-            version=version,
-            max_features=limit,
-            bbox=bbox if use_server_bbox else None,
-            crs=crs,
-            max_workers=max_workers,
-            page_size=page_size,
-            axis_order=axis_order,
-            sort_by=effective_sort_by,
-            total_count=expected_count,
-            output_format=output_format,
-        )
+        try:
+            table = fetch_all_features_duckdb(
+                service_url=service_url,
+                typename=layer_info.typename,
+                version=version,
+                max_features=limit,
+                bbox=bbox if use_server_bbox else None,
+                crs=crs,
+                max_workers=max_workers,
+                page_size=page_size,
+                axis_order=axis_order,
+                sort_by=effective_sort_by,
+                total_count=expected_count,
+                output_format=output_format,
+                accept_partial=not auto_tile,
+                count_version=count_version,
+            )
+            received = table.num_rows
+        except (MissingRowsError, _OffsetIgnoredError) as e:
+            shortfall, received = e, e.received
 
         # Fewer features than expected and a count that looks like a server cap: retry with
         # spatial tiling to bypass the cap.
@@ -2620,14 +2813,13 @@ def wfs_to_table(
             auto_tile
             and version != "1.0.0"
             and expected_count
-            and table.num_rows < expected_count
-            and _looks_like_server_cap(table.num_rows)
+            and _is_capped(received, expected_count, shortfall)
             and not limit  # Don't retry if user specified a limit
         ):
             tiling_bbox = _get_tiling_bbox(bbox, use_server_bbox, layer_info, crs)
             if tiling_bbox:
                 warn(
-                    f"Server capped response at {table.num_rows:,} features "
+                    f"Server capped response at {received:,} features "
                     f"(expected {expected_count:,}). Auto-tiling to fetch all..."
                 )
                 # Use a synthetic "startindex_limit" equal to the cap for tile sizing
@@ -2636,7 +2828,7 @@ def wfs_to_table(
                     typename=layer_info.typename,
                     version=version,
                     total_count=expected_count,
-                    startindex_limit=table.num_rows,  # Use the cap as the limit
+                    startindex_limit=received,  # Use the cap as the limit
                     layer_bbox=tiling_bbox,
                     crs=crs,
                     max_workers=max_workers,
@@ -2646,6 +2838,11 @@ def wfs_to_table(
                     sort_by=effective_sort_by,
                     output_format=output_format,
                 )
+                # A server that ignores the bbox too sends the same first rows for each tile.
+                if table.num_rows > received or isinstance(shortfall, MissingRowsError):
+                    shortfall = None
+        if shortfall is not None:
+            raise shortfall
 
     if table.num_rows == 0:
         if bbox:
@@ -2659,24 +2856,7 @@ def wfs_to_table(
 
     # Apply local bbox filter if needed
     if bbox and not use_server_bbox:
-        debug("Applying local bbox filter...")
-        # The DuckDB roundtrip below drops Arrow schema metadata, including the server-declared
-        # CRS. Capture it first and re-attach afterwards.
-        server_crs = _read_server_crs(table)
-        # The bbox is in the requested CRS, but the geometries are in the CRS the server returned.
-        # Align them so the filter doesn't drop valid rows.
-        filter_bbox: tuple[float, float, float, float] = bbox
-        if server_crs and not crs_equal(server_crs, crs):
-            filter_bbox = _reproject_bbox_for_local_filter(bbox, crs, server_crs)
-        filter_sql = _build_local_bbox_filter(filter_bbox, BUILT_GEOMETRY_COLUMN)
-        con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
-        try:
-            con.register("features", table)
-            filtered = con.sql(f"SELECT * FROM features WHERE {filter_sql}").arrow()
-            table = _with_server_crs(filtered.read_all(), server_crs)
-            debug(f"After local filter: {table.num_rows:,} features")
-        finally:
-            con.close()
+        table = _filter_locally(table, bbox, crs)
 
     # Repair before CRS resolution, so the rest of the pipeline sees valid geometry. The
     # helper restores the table's schema metadata, including the server-CRS marker.
@@ -2736,7 +2916,7 @@ def convert_wfs_to_geoparquet(
 ) -> None:
     """Extract a WFS layer and save it as optimized GeoParquet.
 
-    Disabling ``auto_tile`` accepts silently truncated results when the server caps responses.
+    Disabling ``auto_tile`` accepts truncated results, with a warning.
     """
     configure_verbose(verbose)
 

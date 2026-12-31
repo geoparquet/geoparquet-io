@@ -233,7 +233,7 @@ gpio extract wfs https://geo.example.com/wfs layer1,layer2,layer3 ./output/ \
 ```
 
 !!! tip "Auto-Tiling"
-    When a WFS server caps responses (e.g., maxFeatures=1M), gpio automatically subdivides the bbox and fetches all features. Disable with `--no-auto-tile` if you want the capped response.
+    When a WFS server caps responses (e.g., maxFeatures=1M), gpio automatically subdivides the bbox and fetches all features. Disable with `--no-auto-tile` if you want the capped response; gpio then warns with both counts. A tiled download with missing features warns too. Any other download with fewer features than the server counts fails.
 
 !!! tip "Performance"
     For datasets under ~100K features, the default single-stream mode is fastest. Use `--workers 2-4` for very large datasets (1M+ features) where server timeouts occur.

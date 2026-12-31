@@ -5,13 +5,17 @@ The oracle is the request issued and the file written; OWSLib parses a canned Ge
 
 from __future__ import annotations
 
+import itertools
+
 import pyarrow.parquet as pq
 import pytest
 
+from geoparquet_io.api import Table, ops
 from geoparquet_io.core.exceptions import GeoParquetError, RemoteAccessError
 from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.http_retry import MAX_RETRY_AFTER, make_request_with_retry
 from geoparquet_io.core.wfs import (
+    EmptyLayerError,
     LayerNotFoundError,
     WFSError,
     _fetch_wfs_page,
@@ -544,7 +548,7 @@ def test_a_geojson_page_becomes_an_arrow_table(monkeypatch):
 
 def test_extract_fid_reads_pages_with_missing_null_numeric_and_mixed_ids(monkeypatch):
     http = FakeTransport.install(monkeypatch)
-    ids = ["absent", "absent", "7", 7, 2**63, 2**63 + 1, None, "7b"]
+    ids = ["absent", "", "7", 7, 2**63, 2**63 + 1, None, "7b"]
     document = _geojson(8)
     for feature, fid in zip(document["features"], ids, strict=True):
         feature["id"] = fid
@@ -731,16 +735,261 @@ def test_a_startindex_cap_beyond_reach_is_an_actionable_error(monkeypatch):
     assert "--auto-tile" in message
 
 
+def _stub_short_layer(monkeypatch, *, counted, held, page=_geojson):
+    """A server that counts ``counted`` features and holds ``held``."""
+    wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
+    http = FakeTransport.install(monkeypatch)
+    count = f' numberMatched="{counted}"' if counted else ""
+    http.respond(_is_hits, xml_reply(f"<wfs:FeatureCollection{count}/>".encode()))
+    http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
+
+    def _serve(request):
+        start = int(request.params.get("startIndex", 0))
+        asked = int(request.params.get("count", request.params.get("maxFeatures", held)))
+        return geojson_reply(page(min(asked, held - start), start=start))(request)
+
+    http.respond(_is_getfeature, _serve)
+    return http
+
+
+@pytest.mark.parametrize("page_size", [100, 1000])
+def test_missing_features_fail_the_download_unless_tiling_is_off(monkeypatch, caplog, page_size):
+    http = _stub_short_layer(monkeypatch, counted=300, held=250)
+    message = "server counted 300 features but sent 250"
+
+    with pytest.raises(GeoParquetError, match=f"{message}.*--no-auto-tile"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=page_size)
+    # The count, one recount, and the count of the version that sent the features.
+    assert len(http.matching(_is_hits)) == 3
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=page_size, auto_tile=False)
+    assert table.num_rows == 250
+    assert message in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("version", "limit", "warns"),
+    [("1.0.0", None, True), ("2.0.0", None, True), ("2.0.0", 5, False)],
+)
+def test_a_download_that_cannot_be_checked_says_so(monkeypatch, caplog, version, limit, warns):
+    _stub_short_layer(monkeypatch, counted=None, held=10)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, version, max_features=limit)
+
+    assert table.num_rows == (limit or 10)
+    assert ("cannot check that the download is complete" in caplog.text) is warns
+
+
+def test_a_capped_server_that_ignores_the_offset_is_tiled(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
+
+    def _serve(request):
+        box = request.params.get("bbox", "-180,-90,180,90").split(",")[:4]
+        xmin, ymin, xmax, ymax = map(float, box)
+        inside = [i for i in range(300) if xmin <= i - 150 <= xmax and ymin <= 37.5 <= ymax]
+        if _is_hits(request):
+            reply = f'<wfs:FeatureCollection numberMatched="{len(inside)}"/>'
+            return xml_reply(reply.encode())(request)
+        document = _geojson(300)
+        for index, feature in enumerate(document["features"]):
+            feature["geometry"]["coordinates"] = [index - 150, 37.5]
+        features = [document["features"][i] for i in inside[:100]]
+        return geojson_reply({**document, "features": features})(request)
+
+    http.respond(lambda _request: True, _serve)
+
+    table = wfs_to_table(SERVICE, TYPENAME)
+
+    assert sorted(table["pop"].to_pylist()) == list(range(1000, 1300))
+
+
+@pytest.mark.parametrize("auto_tile", [True, False])
+def test_counts_that_differ_by_version_only_warn(monkeypatch, caplog, auto_tile):
+    """WFS 2.0.0 counts 300. The 250 of 1.1.0 can be right, or capped like the pages."""
+    http = _stub_short_layer(monkeypatch, counted=250, held=250)
+    http.respond(
+        lambda request: _is_hits(request) and request.params["version"] == "2.0.0",
+        xml_reply(b'<wfs:FeatureCollection numberMatched="300"/>'),
+    )
+    http.routes.insert(0, http.routes.pop())
+
+    table = wfs_to_table(SERVICE, TYPENAME, version="1.1.0", auto_tile=auto_tile)
+
+    assert table.num_rows == 250
+    assert "300" in caplog.text and "250" in caplog.text
+
+
+@pytest.mark.parametrize("auto_tile", [True, False])
+def test_ids_numbered_per_response_do_not_make_a_page_a_repeat(monkeypatch, auto_tile):
+    http = _stub_short_layer(
+        monkeypatch, counted=200, held=200, page=lambda n, start=0: _numbered(_geojson(n, start))
+    )
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=50, auto_tile=auto_tile)
+
+    assert sorted(table["pop"].to_pylist()) == list(range(1000, 1200))
+    assert len(http.matching(_is_getfeature)) == 4
+
+
+def _numbered(document):
+    for index, feature in enumerate(document["features"]):
+        feature["id"] = f"cities.{index}"
+    return document
+
+
+def _page_with_a_row_of_the_page_before(count, start=0):
+    document = _geojson(count, start=start)
+    if start:
+        document["features"][0] = _geojson(1, start=start - 1)["features"][0]
+    return document
+
+
+def test_a_row_sent_twice_only_warns_without_auto_tile(monkeypatch, caplog):
+    page = _page_with_a_row_of_the_page_before
+    _stub_short_layer(monkeypatch, counted=200, held=200, page=page)
+
+    with pytest.raises(WFSError, match="1 features more than once.*--sort-by.*--no-auto-tile"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100)
+
+    assert wfs_to_table(SERVICE, TYPENAME, page_size=100, auto_tile=False).num_rows == 200
+    assert "1 features more than once" in caplog.text
+
+
+def test_a_paged_layer_that_sends_nothing_says_so(monkeypatch):
+    _stub_short_layer(monkeypatch, counted=100, held=0)
+
+    with pytest.raises(GeoParquetError, match="counted 100 features but sent 0. Run it again.$"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=50)
+    with pytest.raises(EmptyLayerError):
+        wfs_to_table(SERVICE, TYPENAME, page_size=50, auto_tile=False)
+
+
+def test_a_row_sent_twice_under_another_id_warns(monkeypatch, caplog):
+    """Ids numbered per response cannot tell a repeat from a second, equal feature."""
+    _stub_short_layer(
+        monkeypatch,
+        counted=200,
+        held=200,
+        page=lambda n, start=0: _numbered(_page_with_a_row_of_the_page_before(n, start)),
+    )
+
+    assert wfs_to_table(SERVICE, TYPENAME, page_size=100).num_rows == 200
+    assert "1 downloaded rows equal another row" in caplog.text
+
+
+def test_tiles_stop_splitting_when_the_count_of_an_ignored_bbox_moves(monkeypatch):
+    page = _page_ignoring_the_offset(lambda _start, index: index)
+    http = _stub_short_layer(monkeypatch, counted=200, held=200, page=page)
+    counts = itertools.cycle([200, 203, 197, 201, 199])
+    http.respond(
+        _is_hits,
+        lambda request: xml_reply(
+            f'<wfs:FeatureCollection numberMatched="{next(counts)}"/>'.encode()
+        )(request),
+    )
+    http.routes.insert(0, http.routes.pop())
+
+    with pytest.raises(WFSError, match="repeats the page before it"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100)
+
+
+def _page_ignoring_the_offset(ids):
+    """The first rows whatever the offset, with ids of the given kind."""
+
+    def _page(count, start=0):
+        document = _geojson(count)
+        for index, feature in enumerate(document["features"]):
+            feature["id"] = ids(start, index)
+        return document
+
+    return _page
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        lambda _start, index: f"cities.{index}",
+        lambda start, index: f"fid-{start:x}_{index:x}_-7fff",
+        lambda _start, _index: None,
+    ],
+    ids=["ids", "ids-made-up-per-request", "no-ids"],
+)
+def test_a_server_that_repeats_a_page_fails_the_download(monkeypatch, caplog, ids):
+    _stub_short_layer(monkeypatch, counted=200, held=200, page=_page_ignoring_the_offset(ids))
+
+    with pytest.raises(WFSError, match="offset 100 repeats the page before it.*--no-auto-tile"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100)  # the stub ignores a tile's bbox too
+    with pytest.raises(WFSError, match="Without --limit"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100, limit=150)
+
+    assert wfs_to_table(SERVICE, TYPENAME, page_size=100, auto_tile=False).num_rows == 100
+    assert "counted 200 features but sent 100" in caplog.text
+
+
+@pytest.mark.parametrize("auto_tile", [True, False])
+def test_a_repeated_page_after_the_last_row_is_harmless(monkeypatch, caplog, auto_tile):
+    """A --limit above the layer size asks for one page more than there is."""
+    _stub_short_layer(
+        monkeypatch,
+        counted=100,
+        held=200,
+        page=_page_ignoring_the_offset(lambda _start, index: index),
+    )
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=100, limit=200, auto_tile=auto_tile)
+
+    assert table.num_rows == 100
+    assert "Incomplete" not in caplog.text
+
+
+@pytest.mark.parametrize("reader", [ops.from_wfs, Table.from_wfs])
+def test_the_python_api_can_name_the_sort_attribute(monkeypatch, reader):
+    http = _stub_short_layer(monkeypatch, counted=200, held=200)
+
+    reader(SERVICE, TYPENAME, page_size=100, sort_by="pop")
+
+    assert {request.params.get("sortBy") for request in http.matching(_is_getfeature)} == {"pop"}
+
+
+def test_equal_rows_without_ids_only_warn(monkeypatch, caplog):
+    """Two equal rows can be two features, or one that moved to the next page."""
+
+    def _page(count, start=0):
+        document = _geojson(count, start=start)
+        for feature in document["features"]:
+            del feature["id"]
+            if feature["properties"]["pop"] == 1150:
+                feature.update(_geojson(1, start=50)["features"][0], id=None)
+        return document
+
+    _stub_short_layer(monkeypatch, counted=200, held=200, page=_page)
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=100)
+
+    assert table.num_rows == 200
+    assert "1 downloaded rows equal another row, and no usable feature ids" in caplog.text
+
+
+def test_a_limit_reaches_past_a_count_that_is_too_low(monkeypatch):
+    _stub_short_layer(monkeypatch, counted=150, held=250)
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=100, limit=200)
+
+    assert table.num_rows == 200
+
+
 @pytest.mark.parametrize(
     ("held", "counted", "limit", "rows"),
     [
         pytest.param(550, 550, 5000, 550, id="limit-above-the-layer-size"),
         pytest.param(1000, 550, 590, 590, id="server-counts-too-few"),
         pytest.param(550, "unknown", 5000, 550, id="no-count"),
+        pytest.param(1000, 550, 5000, 600, id="limit-past-the-cap"),
         pytest.param(0, 0, 5000, 0, id="nothing-matches"),
     ],
 )
-def test_a_limit_with_a_startindex_cap(monkeypatch, held, counted, limit, rows):
+def test_a_limit_with_a_startindex_cap(monkeypatch, caplog, held, counted, limit, rows):
     """The stub refuses a page that starts past the cap of 500."""
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=held, page_size=100, startindex_limit=500, counted=counted)
@@ -748,6 +997,9 @@ def test_a_limit_with_a_startindex_cap(monkeypatch, held, counted, limit, rows):
     table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=100, max_features=limit)
 
     assert table.num_rows == rows
+    assert ("cannot check that the download is complete" in caplog.text) is (
+        rows == 600 or counted == "unknown"
+    )
 
 
 def test_short_pages_that_end_past_the_startindex_cap_say_why(monkeypatch):

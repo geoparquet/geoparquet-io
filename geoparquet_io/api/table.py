@@ -675,6 +675,7 @@ class Table:
         strict_crs: bool = False,
         auto_tile: bool = True,
         repair_geometry: bool = True,
+        sort_by: str | None = None,
     ) -> Table:
         """Create Table from WFS layer.
         For very large datasets (1M+ features), use max_workers > 1 for parallel pagination.
@@ -689,7 +690,8 @@ class Table:
             page_size: Features per page when using parallel mode (default: 100000)
             axis_order: How the x,y bbox is sent: 'auto', 'xy', or 'latlon' (e.g. ArcGIS WFS)
             strict_crs: Fail when the server returns another CRS. False (default) warns, uses it.
-            auto_tile: Tile when the server caps responses (default: True). False can truncate.
+            auto_tile: Tile when the server caps responses (default: True). False warns if truncated.
+            sort_by: Attribute to order pages by; a unique one is safest (default: the first one)
 
         Returns:
             Table for chaining operations
@@ -708,6 +710,7 @@ class Table:
             strict_crs=strict_crs,
             auto_tile=auto_tile,
             repair_geometry=repair_geometry,
+            sort_by=sort_by,
         )
         return cls(table)
 

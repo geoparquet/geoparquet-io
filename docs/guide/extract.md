@@ -1435,6 +1435,8 @@ The ladder is entered when a page comes back as any of:
 
 A JSON envelope is the server's considered answer, so it descends at once; a bare 5xx may be a blip, so the transport's usual attempts (each logged as `HTTP 500 (attempt n/3)`) run first. Each descent is then logged as one warning naming the offset, the size that failed, what the server said, the offset the download resumes from and that the smaller size sticks. Authentication errors (498/499), bad parameters (400), HTTP 501/503 (unsupported, unavailable) and a JSON error 500 whose message or `details` say what actually went wrong are not a page-size problem and fail as before, the last with a reminder that `--batch-size` exists. If even `batch_size=1` is refused, the error states that fact with the server's last message, then points at `--max-allowable-offset` and `--timeout` for a heavy layer or a retry later for a failing service.
 
+The download must also be complete. gpio compares the features it received with the layer's own count, counts once more on a mismatch, and fails with both numbers if they still differ. It fails too when the server sends the same feature on two pages, because then others are missing. With `--include-cols`, equal rows can be different features of a joined layer, so they are a warning. If the server's count is wrong, `--limit` with the number it sent accepts the rows.
+
 When you already know the page size a layer tolerates, set it up front with `--batch-size` (CLI) or `batch_size` (Python) and skip the walk. The default is the server's `maxRecordCount`, capped at 2000; the value must be a positive integer.
 
 === "CLI"
@@ -1619,6 +1621,9 @@ For datasets with 1 million+ features, use parallel pagination to avoid server t
 
 !!! tip "Auto-Tiling for Capped Servers"
     Many WFS servers impose maxFeatures limits (e.g., 1M features). When gpio detects a capped response, it automatically subdivides the bbox and fetches all features. Disable with `--no-auto-tile` if you want the capped response.
+
+!!! note "Incomplete downloads fail"
+    gpio compares the features it received with the server's own count. On a mismatch it counts once more, and fails with both numbers if they still differ. It also fails when the server sends the same feature on two pages, because then others are missing: name a unique attribute with `--sort-by`. With `--no-auto-tile` and for tiled downloads, missing and repeated features are a warning. If WFS 2.0.0 gives another count than the version of the download, and the download matches the count of its own version, that is a warning too. A server that gives no count (always so in WFS 1.0.0) gets a warning that the download cannot be checked.
 
 !!! tip "When to use parallel"
     - **Single stream (default)**: Fastest for datasets under ~100K features

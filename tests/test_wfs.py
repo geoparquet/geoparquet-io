@@ -1,6 +1,7 @@
 """Tests for WFS extraction on mocked HTTP responses; the network tests are marked."""
 
 import contextlib
+import itertools
 import logging
 import os
 import re
@@ -2328,11 +2329,11 @@ class TestAutoPageSingleWorker:
         def mock_fetch(url, extract_fid=False, **kwargs):
             nonlocal call_count
             call_count += 1
-            n = 10000 if call_count == 1 else 5000
+            first, n = (0, 10000) if call_count == 1 else (10000, 5000)
             return pa.table(
                 {
                     "geometry": pa.array([b"\x01\x02"] * n, type=pa.binary()),
-                    "name": pa.array(["a"] * n),
+                    "name": pa.array(range(first, first + n)),
                 }
             )
 
@@ -4683,13 +4684,33 @@ class TestRefineTilesAdaptive:
         assert len(result) == 1
         assert result[0] == tiles[0]
 
+    def test_splits_a_tile_whose_parts_hold_most_features_but_fit(self):
+        """Large polygons lie in several quadrants, so a split can take away little."""
+        from geoparquet_io.core.wfs import _refine_tiles_adaptive
+
+        counts = [1050, 960, 960, 960, 960]
+        with patch("geoparquet_io.core.wfs._get_feature_count", side_effect=counts):
+            result = _refine_tiles_adaptive(
+                [(0.0, 0.0, 1.0, 1.0)],
+                "http://mock/wfs",
+                "layer",
+                "1.1.0",
+                crs="EPSG:4326",
+                axis_order="auto",
+                max_per_tile=1000,
+            )
+
+        assert len(result) == 4
+
     def test_max_depth_prevents_infinite_recursion(self):
         """Recursion should stop at max_depth even if tiles are still too large."""
         from geoparquet_io.core.wfs import _refine_tiles_adaptive
 
         tiles = [(0.0, 0.0, 1.0, 1.0)]
 
-        with patch("geoparquet_io.core.wfs._get_feature_count", return_value=999999):
+        # Each tile is too large, and a split reduces the count.
+        counts = itertools.count(999999, -40000)
+        with patch("geoparquet_io.core.wfs._get_feature_count", side_effect=counts):
             result = _refine_tiles_adaptive(
                 tiles,
                 "http://mock/wfs",
@@ -5193,19 +5214,8 @@ class TestServerCapDetection:
         """A capped 10,005 response with a higher 2.0.0 count triggers reactive tiling."""
         import pyarrow as pa
 
-        from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+        from geoparquet_io.core.paging import MissingRowsError
         from geoparquet_io.core.wfs import wfs_to_table
-
-        # Build a real table whose row count looks like a drifted server cap.
-        con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
-        try:
-            capped_table = (
-                con.sql("SELECT ST_AsWKB(ST_Point(0, 0)) AS geometry FROM range(10005)")
-                .arrow()
-                .read_all()
-            )
-        finally:
-            con.close()
 
         tiled_table = pa.table(
             {
@@ -5222,7 +5232,10 @@ class TestServerCapDetection:
             # 2.0.0 reports the true count; the capped fetch returns fewer.
             patch("geoparquet_io.core.wfs._get_feature_count", return_value=11000),
             patch("geoparquet_io.core.wfs._probe_startindex_limit", return_value=None),
-            patch("geoparquet_io.core.wfs.fetch_all_features_duckdb", return_value=capped_table),
+            patch(
+                "geoparquet_io.core.wfs.fetch_all_features_duckdb",
+                side_effect=MissingRowsError(received=10005, expected=11000),
+            ),
             patch(
                 "geoparquet_io.core.wfs._fetch_with_spatial_tiles", return_value=tiled_table
             ) as mock_tile,

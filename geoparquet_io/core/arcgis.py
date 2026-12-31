@@ -62,7 +62,13 @@ from geoparquet_io.core.http_retry import (
     make_request_with_retry,
 )
 from geoparquet_io.core.logging_config import configure_verbose, debug, progress, success, warn
-from geoparquet_io.core.paging import Page, fetch_pages
+from geoparquet_io.core.paging import (
+    Page,
+    RepeatedPageError,
+    RepeatedRowsError,
+    check_row_count,
+    fetch_pages,
+)
 from geoparquet_io.core.parquet_writer import version_to_describe
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -573,6 +579,20 @@ def fetch_features_page(
     return data
 
 
+def _feature_keys(
+    features: list[dict], oid_field: str | None, all_fields: bool
+) -> tuple[list[str], bool]:
+    """A key per feature, and whether equal keys mean the same feature.
+
+    A joined layer repeats an object id with other attributes, which --include-cols can leave out.
+    """
+    rows = [(f.get("id"), f.get("properties") or f.get("attributes") or {}) for f in features]
+    if all(fid is not None or attributes.get(oid_field) is not None for fid, attributes in rows):
+        keys = [repr(row) for row in rows]
+        return keys, all_fields and len(set(keys)) == len(keys)
+    return [repr(feature) for feature in features], False
+
+
 def fetch_all_features(
     service_url: str,
     layer_info: ArcGISLayerInfo,
@@ -615,6 +635,15 @@ def fetch_all_features(
     if max_features is not None:
         total = min(total, max_features)
 
+    oid_field = next(
+        (str(f["name"]) for f in layer_info.fields if f.get("type") == "esriFieldTypeOID"), None
+    )
+    all_fields = out_fields == "*"
+    if output_wkid is not None and oid_field and not all_fields:
+        # EsriJSON has no feature id outside the attributes. The schema cast drops the extra field.
+        if not any(same_column(oid_field, name.strip()) for name in out_fields.split(",")):
+            out_fields = f"{out_fields},{oid_field}"
+
     def _fetch(offset: int, count: int) -> Page:
         progress(f"Fetching features {offset + 1}-{offset + count} of {total}...")
         try:
@@ -640,7 +669,12 @@ def fetch_all_features(
         if max_features is not None:
             # A server that ignores resultRecordCount can send rows past the user's limit.
             features = page["features"] = features[: total - offset]
-        return Page(page, len(features))
+        keys, unique = _feature_keys(features, oid_field, all_fields)
+        return Page(page, keys, unique)
+
+    def _recount() -> int:
+        count = get_feature_count(service_url, where, bbox=bbox, token=token, timeout=timeout)
+        return count if max_features is None else min(count, max_features)
 
     def _smaller_batch(error: BatchTooLargeError, offset: int, count: int) -> int:
         reduced = _get_reduced_batch_size(count)
@@ -650,11 +684,27 @@ def fetch_all_features(
         return reduced
 
     fetched = 0
-    for page in fetch_pages(
-        _fetch, total=total, page_size=max_batch, workers=max_workers, on_refused=_smaller_batch
-    ):
-        fetched += page.rows
-        yield page.content
+    pages = fetch_pages(
+        _fetch,
+        total=total,
+        page_size=max_batch,
+        workers=max_workers,
+        on_refused=_smaller_batch,
+    )
+    try:
+        for page in pages:
+            fetched += len(page.keys)
+            yield page.content
+    except RepeatedPageError as e:
+        raise GeoParquetError(
+            f"{e} --limit {e.received} (Python: limit={e.received}) gets the rows before it."
+        ) from e
+    except RepeatedRowsError as e:
+        raise GeoParquetError(
+            f"{e} Another --batch-size can help. If the layer really holds equal rows, name its "
+            "columns with --include-cols (Python: include_cols): gpio then only warns."
+        ) from e
+    check_row_count(fetched, total, _recount)
     if verbose:
         debug(f"Fetched {fetched} features total using {max_workers} worker(s)")
 
