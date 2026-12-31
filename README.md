@@ -42,8 +42,9 @@ conda install -c conda-forge geoparquet-io
 ```
 
 > **Note:** the conda-forge feedstock doesn't yet carry gpio's DuckDB pin (`<1.6`, see
-> [#1346](https://github.com/geoparquet/geoparquet-io/issues/1346)), so a plain install pulls
-> DuckDB 2.0 and breaks `add s2`/`partition s2`/a5. Pin it: `conda install -c conda-forge geoparquet-io 'python-duckdb<1.6'`
+> [#1346](https://github.com/geoparquet/geoparquet-io/issues/1346)) or its PyArrow pin (`<27`), so a
+> plain install can pull DuckDB 2.0, which breaks `add s2`/`partition s2`/a5, or PyArrow 27, which
+> makes gpio write wrong CRSs. Pin both: `conda install -c conda-forge geoparquet-io 'python-duckdb<1.6' 'pyarrow<27'`
 
 ## Quickstart
 

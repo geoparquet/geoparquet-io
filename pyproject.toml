@@ -27,7 +27,9 @@ classifiers = [
 dependencies = [
     "click>=8.0.0",
     "click-plugins>=1.1.1",  # Plugin system for extending CLI
-    "pyarrow>=23.0.1",  # PYSEC-2026-113 fix
+    # The floor is the PYSEC-2026-113 fix. pyarrow 27 swaps what a geometry type without a CRS
+    # means (apache/arrow#55598), so gpio would write an unknown CRS as OGC:CRS84.
+    "pyarrow>=23.0.1,<27",
     # The floor avoids a segfault in ST_Read_Meta on 1.5.5 (duckdb/duckdb-spatial#860). Keep <1.6
     # until the 'geography' extension (S2) is published for the next release, 2.0.
     "duckdb>=1.5.6,<1.6",

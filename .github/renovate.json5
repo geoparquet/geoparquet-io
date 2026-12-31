@@ -76,5 +76,11 @@
       matchPackageNames: ["duckdb"],
       allowedVersions: "<1.6",
     },
+    {
+      // pyarrow 27 makes gpio write wrong CRSs. Remove this with the <27 cap
+      // in pyproject.toml.
+      matchPackageNames: ["pyarrow"],
+      allowedVersions: "<27",
+    },
   ],
 }
