@@ -5,6 +5,7 @@ Supports WFS 1.0.0, 1.1.0 and 2.0.0.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -22,7 +23,7 @@ import pyarrow.compute as pc
 
 from geoparquet_io.core.duckdb_utils import as_wkb_sql, geom_from_wkb_sql
 from geoparquet_io.core.exceptions import clean_error_text
-from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
+from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN, primary_geometry_column
 from geoparquet_io.core.sizing import BYTES_PER_MIB, bytes_to_mb
 from geoparquet_io.core.wfs_defaults import DEFAULT_WFS_PAGE_SIZE
 
@@ -45,6 +46,7 @@ __all__ = [
 
 from geoparquet_io.core.arrow_types import _cast_table_to_schema, _compute_unified_schema
 from geoparquet_io.core.bbox_parse import BBox, parse_bbox, refuse_wrap
+from geoparquet_io.core.column_selection import fold, unique_name
 from geoparquet_io.core.crs_utils import (
     UnresolvableCRSError,
     crs_equal,
@@ -1368,7 +1370,7 @@ def _infer_column_types(table: pa.Table, declared_types: dict[str, str]) -> pa.T
     try:
         for name, column in zip(table.column_names, table.columns, strict=True):
             columns[name] = column
-            declared = declared_types.get(name)
+            declared = declared_types.get(name.removeprefix(_ATTRIBUTE_MARK))
             casts = _casts_for(declared)
             # A repeated GML element is a list. GDAL made lists of numbers, never of dates.
             is_list = declared in _XSD_NUMBER | {"float", "double", "boolean"} and _is_list(column)
@@ -1431,9 +1433,40 @@ def _probe_properties(
         if 'Could not find key "properties" in struct' in str(e):
             return None
         raise
+    except duckdb.NotImplementedException as e:
+        if "Duplicate name" not in str(e):
+            raise
+        return _probe_colliding_properties(con, response_path, max_object_size)
     if properties.id != "struct":
         return None
     return [(name, _type_with_text(sql_type)) for name, sql_type in properties.children]
+
+
+def _probe_colliding_properties(
+    con: duckdb.DuckDBPyConnection, response_path: str, max_object_size: int
+) -> list[tuple[str, str]]:
+    """:func:`_probe_properties` for names that differ only in case, which no STRUCT can hold.
+
+    shortcut: arrays and objects stay JSON text, so a page that types them fails the download.
+    """
+    columns = "{'features': 'STRUCT(properties JSON)[]'}"
+    (structure,) = fetch_one(
+        con.execute(f"""
+            SELECT json_group_structure(feature.properties)
+            FROM (
+                SELECT unnest(features) AS feature
+                FROM read_json(
+                    {sql_path(response_path)}, columns={columns}, records=true,
+                    maximum_object_size={max_object_size}
+                )
+            )
+        """)
+    )
+    types = {"UBIGINT": "BIGINT", "BIGINT": "BIGINT", "DOUBLE": "DOUBLE", "BOOLEAN": "BOOLEAN"}
+    return [
+        (name, types.get(found, "VARCHAR") if isinstance(found, str) else "VARCHAR")
+        for name, found in json.loads(structure).items()
+    ]
 
 
 #: An empty id, as text or JSON, or the one GeoTools makes up for a feature of a table without a
@@ -1461,7 +1494,13 @@ def _build_wfs_feature_query(
     if extract_fid:
         # JSON text keeps 7 and "7" apart.
         selected = f"{_fid_sql('CAST(feature.id AS VARCHAR)')} AS _wfs_fid, {selected}"
-    if properties:
+    if properties and len({fold(name) for name, _ in properties}) < len(properties):
+        feature_type += ", properties JSON"
+        for name, sql_type in properties:
+            pointer = sql_literal("/" + name.replace("~", "~0").replace("/", "~1"))
+            value = f"json_extract_string(feature.properties, {pointer})"
+            selected += f", CAST({value} AS {sql_type}) AS {quote_identifier(name)}"
+    elif properties:
         attributes = ", ".join(
             f"{quote_identifier(name)} {sql_type}" for name, sql_type in properties
         )
@@ -1813,14 +1852,53 @@ def _download_wfs_page(url: str, accept: str, tmp_dir: str) -> _WfsDownload:
     return _WfsDownload(tmp_path, content_type, body_kind, total_bytes)
 
 
-def _refuse_geometry_attribute(table: pa.Table) -> pa.Table:
-    """Refuse a page where an attribute has the name of the geometry column; one would be lost."""
-    if table.column_names.count(BUILT_GEOMETRY_COLUMN) > 1:
-        raise WFSError(
-            f"The layer has an attribute named '{BUILT_GEOMETRY_COLUMN}', "
-            "which is also the name of the output geometry column."
-        )
-    return table
+#: Marks an attribute named like the geometry column until :func:`_name_geometry`.
+_ATTRIBUTE_MARK: Final = "_wfs_attribute_"
+
+
+def _renamed(table: pa.Table, names: list[str]) -> pa.Table:
+    """``table`` with new column names. ``rename_columns`` alone drops the server's CRS."""
+    return table.rename_columns(names).replace_schema_metadata(table.schema.metadata)
+
+
+def _mark_geometry_attributes(table: pa.Table, geometry: int | None = None) -> pa.Table:
+    """Tell attributes called ``geometry``, in any case, apart from the column at ``geometry``."""
+    if geometry is None:
+        geometry = table.column_names.index(BUILT_GEOMETRY_COLUMN)
+    return _renamed(
+        table,
+        [
+            _ATTRIBUTE_MARK + name
+            if i != geometry and fold(name) == BUILT_GEOMETRY_COLUMN
+            else name
+            for i, name in enumerate(table.column_names)
+        ],
+    )
+
+
+def _suffix_case_collisions(table: pa.Table) -> pa.Table:
+    """Rename ``Name`` beside ``name`` to ``Name_1``: DuckDB cannot tell them apart."""
+    bare = [name.removeprefix(_ATTRIBUTE_MARK) for name in table.column_names]
+    geometry = table.column_names.index(BUILT_GEOMETRY_COLUMN)
+    del bare[geometry]
+    names: list[str] = []
+    for name in bare:
+        free = unique_name(name, names) == name
+        names.append(name if free else unique_name(name, [*names, *bare]))
+        if not free:
+            warn(f"Column '{name}' is now '{names[-1]}': another name differs only in case.")
+    names.insert(geometry, BUILT_GEOMETRY_COLUMN)
+    return _mark_geometry_attributes(_renamed(table, names), geometry)
+
+
+def _name_geometry(table: pa.Table) -> tuple[pa.Table, str]:
+    """``(table, geometry column)``: attributes keep their names, and the geometry gets a free one."""
+    names = [name.removeprefix(_ATTRIBUTE_MARK) for name in table.column_names]
+    index = table.column_names.index(BUILT_GEOMETRY_COLUMN)
+    names[index] = unique_name(BUILT_GEOMETRY_COLUMN, names[:index] + names[index + 1 :])
+    if names[index] != BUILT_GEOMETRY_COLUMN:
+        warn(f"The layer has an attribute named 'geometry'; the geometry is '{names[index]}'.")
+    return _renamed(table, names), names[index]
 
 
 def _fetch_wfs_page(
@@ -1885,7 +1963,7 @@ def _fetch_wfs_page(
                     f"Parsed {table.num_rows:,} GML rows in {time.time() - parse_start:.1f}s "
                     f"(total: {time.time() - start_time:.1f}s)"
                 )
-                return _refuse_geometry_attribute(table)
+                return _mark_geometry_attributes(table)
 
             # One scan reads both the count (DuckDB can't UNNEST empty JSON arrays) and the
             # authoritative CRS the server reported, if any.
@@ -1911,7 +1989,7 @@ def _fetch_wfs_page(
             parse_time = time.time() - parse_start
             total_time = time.time() - start_time
             debug(f"Parsed {table.num_rows:,} rows in {parse_time:.1f}s (total: {total_time:.1f}s)")
-            return _with_server_crs(_refuse_geometry_attribute(table), server_crs)
+            return _with_server_crs(_mark_geometry_attributes(table), server_crs)
         except WFSError:
             raise
         except Exception as e:
@@ -2994,7 +3072,7 @@ def wfs_to_table(
             raise EmptyLayerError(typename)
 
     # On the whole download, so that no page or tile decides a type of its own.
-    table = _infer_column_types(table, layer_info.declared_types)
+    table = _suffix_case_collisions(_infer_column_types(table, layer_info.declared_types))
 
     # Apply local bbox filter if needed
     if bbox and not use_server_bbox:
@@ -3009,6 +3087,7 @@ def wfs_to_table(
     # when it gave one; otherwise fall back to a coordinate-range guess.
     table, crs = _resolve_crs_for_output(table, crs, output_crs, strict_crs)
     table = _label_timestamps_as_utc(table)
+    table, geometry_column = _name_geometry(table)
 
     # Drop the internal server-CRS marker unconditionally so it never leaks into
     # the output file, regardless of whether geo metadata is written below.
@@ -3019,7 +3098,7 @@ def wfs_to_table(
     geo_meta = compose_geo_block(
         SchemaSource(table.schema),
         GeoBlockOptions(
-            geometry_column=BUILT_GEOMETRY_COLUMN,
+            geometry_column=geometry_column,
             version="1.0",
             covering=None,
             crs=_output_crs_projjson(crs),
@@ -3084,12 +3163,14 @@ def convert_wfs_to_geoparquet(
         repair_geometry=repair_geometry,
     )
 
+    geometry_column = primary_geometry_column(table)
+
     # Apply Hilbert ordering (unless skipped)
     if not skip_hilbert and table.num_rows > 0:
         progress("Applying Hilbert curve ordering...")
         from geoparquet_io.core.hilbert_order import hilbert_order_table
 
-        table = hilbert_order_table(table, geometry_column=BUILT_GEOMETRY_COLUMN)
+        table = hilbert_order_table(table, geometry_column=geometry_column)
         debug("Hilbert sort complete")
 
     # Add bbox column (unless skipped)
@@ -3097,7 +3178,7 @@ def convert_wfs_to_geoparquet(
         progress("Adding bbox column...")
         from geoparquet_io.core.add.bbox import add_bbox_table
 
-        table = add_bbox_table(table, geometry_column=BUILT_GEOMETRY_COLUMN)
+        table = add_bbox_table(table, geometry_column=geometry_column)
         debug("Bbox column added")
 
     # Write output

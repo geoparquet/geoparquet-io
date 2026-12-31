@@ -1690,6 +1690,10 @@ a number, a boolean, a date or a time only when that loses nothing, so codes
 such as `01` stay text. A timestamp column with offsets is
 stored as UTC, with that zone in its type.
 
+An attribute called `geometry` keeps its name, and the geometry column becomes
+`geometry_1` (or the first free number). Of two attributes that differ only in case,
+such as `name` and `Name`, the second one becomes `Name_1`.
+
 ### Axis Order
 
 Pass `--bbox` as x,y (lon,lat for a geographic layer). gpio then picks the

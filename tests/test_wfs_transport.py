@@ -6,6 +6,7 @@ The oracle is the request issued and the file written; OWSLib parses a canned Ge
 from __future__ import annotations
 
 import itertools
+import json
 from datetime import date
 
 import pyarrow as pa
@@ -1086,17 +1087,56 @@ def test_a_page_without_values_does_not_turn_numbers_into_text(monkeypatch):
     assert table["empty"].null_count == 4
 
 
-def test_an_attribute_named_geometry_is_refused(monkeypatch):
+@pytest.mark.parametrize(
+    ("properties", "names"),
+    [
+        ({"geometry": "stone"}, ["geometry_1", "geometry"]),
+        ({"Geometry": "stone", "geometry_1": 1}, ["geometry_2", "Geometry", "geometry_1"]),
+        (
+            {"geometry": "a", "Geometry": "b", "geometry_1": "c"},
+            ["geometry_3", "geometry", "Geometry_2", "geometry_1"],
+        ),
+        ({"name": "low", "Name": "Up", "size": 1.5}, ["geometry", "name", "Name_1", "size"]),
+    ],
+)
+@pytest.mark.parametrize("route", ["pages", "tiles", "reprojected", "local bbox"])
+def test_attributes_keep_colliding_names(monkeypatch, tmp_path, route, properties, names):
+    """An attribute is absent from the first page, so one page cannot decide the names."""
+
     def _page(count, start=0):
         document = _geojson(count, start=start)
         for feature in document["features"]:
-            feature["properties"]["geometry"] = "stone"
+            feature["properties"] = {} if start == 0 else dict(properties)
         return document
 
-    _stub_short_layer(monkeypatch, counted=4, held=4, page=_page)
+    http = _stub_short_layer(monkeypatch, counted=4, held=4, page=_page)
+    options = {
+        "reprojected": {"output_crs": "EPSG:3857"},
+        "local bbox": {"bbox": (-130, 30, -110, 40), "bbox_mode": "local"},
+    }.get(route, {})
+    if route == "tiles":
+        refusal = bytes_reply(b"startIndex is limited to 2", status=400, content_type="text/plain")
+        http.respond(_is_startindex_probe, refusal)
+        http.routes.insert(0, http.routes.pop())
+    out = tmp_path / "out.parquet"
 
-    with pytest.raises(WFSError, match="attribute named 'geometry'"):
-        wfs_to_table(SERVICE, TYPENAME, page_size=2)
+    convert_wfs_to_geoparquet(
+        SERVICE,
+        TYPENAME,
+        str(out),
+        page_size=1 if route == "tiles" else 2,
+        skip_bbox=True,
+        **options,
+    )
+
+    table = pq.read_table(out)
+    assert sorted(table.column_names) == sorted(names)
+    assert json.loads(table.schema.metadata[b"geo"])["primary_column"] == names[0]
+    held = [row for row in table.to_pylist() if row[names[1]] is not None]
+    assert [[row[name] for name in names[1:]] for row in held] == [[*properties.values()]] * len(
+        held
+    )
+    assert held and Table(table).geometry_column == names[0]
 
 
 def test_text_beside_numbers_in_one_property_is_not_quoted(monkeypatch):
