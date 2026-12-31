@@ -9,6 +9,7 @@ from geoparquet_io.core.crs_utils import (
     UnresolvableCRSError,
     _crs_from_geoarrow_field,
     _format_crs_display,
+    crs_of,
     field_type_crs_is_unknown,
     is_default_crs,
     is_empty_crs_value,
@@ -156,6 +157,8 @@ def with_stated_type_crs(table, geo_meta: dict | None = None):
     """
     if geo_meta is None:
         geo_meta = sanitized_carried_geo(table.schema.metadata)
+        for name in bare_wkb_fields(table.schema):
+            crs_of(table, geometry_column=name)  # for its warning about projected coordinates
     columns = geo_meta.get("columns") or {}
     return with_field_crs(
         table, {name: type_crs_for(columns.get(name)) for name in bare_wkb_fields(table.schema)}

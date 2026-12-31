@@ -446,11 +446,42 @@ def warn_srid0_crs_once(key: str) -> None:
         _emit_srid0_crs_warning(key)
 
 
+@lru_cache(maxsize=256)
+def _emit_bare_type_warning(geometry_column: str, num_rows: int) -> None:
+    """Emit the bare-type warning once per column and row count, which a sort keeps (LRU-bounded)."""
+    warn(
+        f"The type of geometry column '{geometry_column}' names no CRS, so gpio reads it as "
+        "OGC:CRS84, but its coordinates are not lon/lat. Name their CRS, for example with "
+        "`Table.reproject(..., source_crs=...)`. If the table comes from `pq.read_table()`, "
+        "read the file with `gpio.read()` instead: PyArrow 27 and later drop an unknown CRS."
+    )
+
+
+def _warn_if_bare_type_hides_a_crs(table, geometry_column: str) -> None:
+    """Warn when a type that names no CRS holds coordinates that OGC:CRS84 cannot have.
+    The coordinates decide: DuckDB returns ordinary lon/lat as the same bare type.
+    """
+    from geoparquet_io.core.geo_metadata import bounds_of
+    from geoparquet_io.core.geoarrow_encoding import bare_wkb_fields
+
+    if not hasattr(table, "slice") or geometry_column not in bare_wkb_fields(table.schema):
+        return
+    try:
+        # shortcut: the first 1000 rows decide; scan all if projected data near 0,0 slips by.
+        extent = bounds_of(table.select([geometry_column]).slice(0, 1000), geometry_column)
+    except GeoParquetError:  # the write reports an infinite or unreadable geometry
+        return
+    # 360, not 180 and 90: longitudes from 0 to 360 are ordinary data.
+    if extent and max(map(abs, extent)) > 360:
+        _emit_bare_type_warning(geometry_column, table.num_rows)
+
+
 def reset_null_crs_warnings() -> None:
-    """Clear the null, empty, ``srid:0`` and rebuilt-CRS warn-once caches. Intended for tests."""
+    """Clear the null, empty, bare-type, ``srid:0`` and rebuilt-CRS warn-once caches. Intended for tests."""
     _emit_null_crs_warning.cache_clear()
     _emit_empty_crs_warning.cache_clear()
     _emit_srid0_crs_warning.cache_clear()
+    _emit_bare_type_warning.cache_clear()
     _emit_rebuilt_crs_warning.cache_clear()
 
 
@@ -614,7 +645,9 @@ def _wrap_query_with_crs(
     """
 
 
-def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = False):
+def _crs_of_table(
+    table, geometry_column: str | None = None, *, quiet: bool = False, fallback: bool = False
+):
     """Return the CRS of ``geometry_column`` in a pyarrow table or schema, as stated.
     The block is sanitized first, because the answer decides how an output is keyed.
     """
@@ -634,6 +667,8 @@ def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = Fa
     crs = col_meta["crs"] if "crs" in col_meta else _crs_from_geoarrow_field(table, col)
     if not quiet and _table_unknown_by_field_only(table, geo_meta, col):
         warn_srid0_crs_once(f"table:{col}:{id(table)}")
+    if crs is None and not quiet and not fallback:
+        _warn_if_bare_type_hides_a_crs(table, col)
     if isinstance(crs, str) and _is_srid_text(crs) and not is_unknown_type_crs(crs):
         from geoparquet_io.core.duckdb_metadata import resolve_crs_reference
 
@@ -645,9 +680,9 @@ def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = Fa
     return crs or None
 
 
-def crs_of(source, verbose=False, geometry_column=None, *, quiet=False):
-    """The CRS of a RAW Parquet path or an Arrow table's primary geometry column. The one reader.
-    The ``geo`` key wins, null included, then the type. ``None``: null, unnamed or file default.
+def crs_of(source, verbose=False, geometry_column=None, *, quiet=False, fallback=False):
+    """The CRS of a RAW Parquet path or Arrow table's primary geometry column: ``geo``, then type.
+    ``None``: null, unnamed or file default. ``fallback``: the caller has a CRS for an unnamed one.
     """
     if isinstance(source, os.PathLike):
         source = os.fspath(source)
@@ -656,7 +691,7 @@ def crs_of(source, verbose=False, geometry_column=None, *, quiet=False):
     if isinstance(source, pa.Schema):
         return _crs_of_table(source, geometry_column, quiet=quiet)
     if hasattr(source, "schema") and hasattr(source, "column_names"):
-        return _crs_of_table(source, geometry_column, quiet=quiet)
+        return _crs_of_table(source, geometry_column, quiet=quiet, fallback=fallback)
     return _crs_of_file(source, verbose, geometry_column, quiet=quiet)
 
 

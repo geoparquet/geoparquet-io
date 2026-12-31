@@ -773,7 +773,11 @@ class Table:
         """
         from geoparquet_io.core.crs_utils import crs_of
 
-        embedded: dict | str | None = crs_of(self._table, geometry_column=self._geometry_column)
+        embedded: dict | str | None = crs_of(
+            self._table,
+            geometry_column=self._geometry_column,
+            fallback=self._crs_hint is not None,
+        )
         if embedded is not None:
             return embedded
         return self._crs_hint

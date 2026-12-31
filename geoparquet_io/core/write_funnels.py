@@ -1673,7 +1673,7 @@ def write_geoparquet_table(
         input_crs = (
             PARQUET_UNKNOWN_CRS
             if table_crs_is_unknown(table, geometry_column)
-            else crs_of(table, geometry_column=geometry_column, quiet=True)
+            else crs_of(table, geometry_column=geometry_column)
         )
 
     # Validated and resolved once, by the owner; every write below takes it.

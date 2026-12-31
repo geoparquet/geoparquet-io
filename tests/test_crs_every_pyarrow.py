@@ -19,7 +19,7 @@ from click.testing import CliRunner
 import geoparquet_io as gpio
 from geoparquet_io.api import ops
 from geoparquet_io.cli.main import cli
-from geoparquet_io.core.crs_utils import crs_of, source_crs_is_unknown
+from geoparquet_io.core.crs_utils import crs_of, reset_null_crs_warnings, source_crs_is_unknown
 from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 from geoparquet_io.core.stream_io import _file_stream_metadata
 from geoparquet_io.core.write_funnels import write_geoparquet_table
@@ -235,3 +235,38 @@ def test_a_stream_of_a_file_without_an_arrow_schema(tmp_path):
     result = subprocess.run([sys.executable, "-c", code, *command], capture_output=True, check=True)
     field = pa.ipc.open_stream(io.BytesIO(result.stdout)).schema.field("geometry")
     assert "5070" in str(field.type.crs)
+
+
+def test_projected_coordinates_without_a_crs_warn_once(tmp_path, caplog):
+    """pyarrow 27 hands over an unknown CRS as a type that names none, as DuckDB does lon/lat."""
+
+    def warnings(x, y, crs=None):
+        caplog.clear()
+        reset_null_crs_warnings()
+        wkb = [struct.pack("<BIdd", 1, 1, x + i / 100, y) for i in range(1500)]
+        bare = ga.wkb().wrap_array(pa.array(wkb, pa.binary()))
+        table = gpio.Table(pa.table({"id": range(1500, 0, -1), "geometry": bare}), crs=crs)
+        table.sort_column("id").write(tmp_path / "sorted.parquet")
+        table.sort_hilbert().add_bbox()
+        table.reproject("EPSG:4326", source_crs=crs)
+        table.write(tmp_path / "out.parquet")
+        return [r.message for r in caplog.records if "names no CRS" in r.message]
+
+    assert len(warnings(500_000.0, 60.0)) == 1
+    assert warnings(500_000.0, 60.0, crs="EPSG:5070") == []
+    assert warnings(-90.0, 40.0) == warnings(270.0, 40.0) == []
+
+
+@pytest.mark.parametrize(
+    "export",
+    [
+        lambda table, out: gpio.Table(table).write(f"{out}.gpkg"),
+        lambda table, out: gpio.Table(table).partition_by_string(out, "name"),
+        lambda table, out: ops.convert_to_geopackage(table, f"{out}.gpkg"),
+    ],
+)
+def test_an_export_through_a_temp_file_warns_too(export, tmp_path, caplog):
+    reset_null_crs_warnings()
+    wkb = pa.array([struct.pack("<BIdd", 1, 1, 500_000.0, 60.0)] * 100, pa.binary())
+    export(pa.table({"geometry": ga.wkb().wrap_array(wkb), "name": ["a"] * 100}), tmp_path / "out")
+    assert sum("names no CRS" in r.message for r in caplog.records) == 1
