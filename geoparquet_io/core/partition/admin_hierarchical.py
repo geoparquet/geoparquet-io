@@ -265,7 +265,7 @@ def _finalize_admin_partition(
     if created and vecorel:
         from geoparquet_io.core.constants import ensure_vecorel_columns
 
-        ensure_vecorel_columns(output_file, verbose)
+        ensure_vecorel_columns(output_file, verbose, write_options.write)
 
     return created
 

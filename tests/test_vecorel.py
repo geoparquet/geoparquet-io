@@ -1,9 +1,11 @@
 """Tests for Vecorel integration (admin column naming and metadata)."""
 
 import json
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
@@ -18,6 +20,7 @@ from geoparquet_io.core.constants import (
     VECOREL_METRICS_SCHEMA,
 )
 from geoparquet_io.core.extract import extract
+from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 from tests._defrag_fixtures import SIDECAR_KEYS, geo_block, point_wkb, write_with_geo
 
 
@@ -314,3 +317,45 @@ class TestVecorelSchemaFix:
             written = pq.read_table(output)
             assert written["id"].to_pylist() == [None, "a"]
             assert written["geometry"].null_count == 1
+
+    @pytest.mark.parametrize("command", ["add-metrics", "add-admin", "partition-admin"])
+    def test_an_added_id_keeps_the_callers_write_settings(self, tmp_path, monkeypatch, command):
+        """The id column is a second write of the file, so it takes the first one's options."""
+        from geoparquet_io.core.add.admin_divisions import add_admin_divisions_multi
+        from geoparquet_io.core.add.geometry_metrics import add_geometry_metrics
+        from geoparquet_io.core.admin_datasets import AdminDatasetFactory, OvertureAdminDataset
+        from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+        from geoparquet_io.core.partition.admin_hierarchical import partition_by_admin_hierarchical
+
+        source, admin, out = (str(tmp_path / name) for name in ("in.parquet", "a.parquet", "out"))
+        square = "ST_GeomFromText('POLYGON((0 0, 0 10, 10 10, 10 0, 0 0))')"
+        with get_duckdb_connection() as con:
+            write_parquet_with_metadata(
+                con, f"SELECT i, {square} AS geometry FROM range(5000) t(i)", source
+            )
+            box = "{'xmin': 0.0, 'xmax': 10.0, 'ymin': 0.0, 'ymax': 10.0}"
+            write_parquet_with_metadata(
+                con,
+                f"SELECT s AS subtype, 'US' AS country, 'US-CA' AS region, {square} AS geometry, "
+                f"{box} AS bbox FROM (VALUES ('country'), ('region')) t(s)",
+                admin,
+            )
+        dataset = OvertureAdminDataset(source_path=admin)
+        monkeypatch.setattr(AdminDatasetFactory, "create", staticmethod(lambda *a, **k: dataset))
+        options = {"compression": "GZIP", "row_group_rows": 2048, "vecorel": True}
+        if command == "add-metrics":
+            add_geometry_metrics(source, out := f"{out}.parquet", **options)
+        elif command == "add-admin":
+            out = f"{out}.parquet"
+            add_admin_divisions_multi(source, out, "overture", ["country", "region"], **options)
+        else:
+            partition_by_admin_hierarchical(
+                source, out, "overture", ["country", "region"], **options
+            )
+            (out,) = Path(out).rglob("*.parquet")
+
+        footer = pq.read_metadata(out)
+        assert "id" in footer.schema.names
+        groups = [footer.row_group(i) for i in range(footer.num_row_groups)]
+        assert [group.num_rows for group in groups] == [2048, 2048, 904]
+        assert {group.column(0).compression for group in groups} == {"GZIP"}

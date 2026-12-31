@@ -204,12 +204,7 @@ def _add_metrics_file_based(
             from geoparquet_io.core.constants import ensure_vecorel_columns
 
             _add_vecorel_metadata_to_file(staged, verbose, write)
-            ensure_vecorel_columns(
-                staged,
-                verbose,
-                compression=write.compression,
-                compression_level=write.compression_level,
-            )
+            ensure_vecorel_columns(staged, verbose, write)
 
     success(f"Added {AREA_COLUMN} and {PERIMETER_COLUMN} to: {output_parquet}")
 
