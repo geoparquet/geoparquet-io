@@ -531,30 +531,50 @@ class TestKdtreeAutoSizing:
         mock_stdin.buffer = ipc_buffer
         monkeypatch.setattr(sys, "stdin", mock_stdin)
 
-    def test_streaming_auto_sizes_the_tree_from_the_row_count(
-        self, buildings_test_file, monkeypatch
-    ):
-        """A stdin-to-stdout pipe takes `_add_kdtree_streaming`; auto must work there too."""
+    def _pipe_through(self, monkeypatch, parquet_path, **kwargs):
+        """The table a stdin-to-stdout pipe writes, which takes `_add_kdtree_streaming`."""
         import io
 
         from pyarrow import ipc
 
         from geoparquet_io.core.add.kdtree import add_kdtree_column
 
-        self._pipe_in(monkeypatch, buildings_test_file)
+        self._pipe_in(monkeypatch, parquet_path)
         output_buffer = io.BytesIO()
         mock_stdout = mock.MagicMock()
         mock_stdout.buffer = output_buffer
         mock_stdout.isatty.return_value = False
         monkeypatch.setattr(sys, "stdout", mock_stdout)
 
-        add_kdtree_column("-", "-", auto_target_rows=("rows", 10))
+        add_kdtree_column("-", "-", **kwargs)
 
         output_buffer.seek(0)
-        result = ipc.RecordBatchStreamReader(output_buffer).read_all()
-        assert "kdtree_cell" in result.column_names
+        return ipc.RecordBatchStreamReader(output_buffer).read_all()
+
+    def test_streaming_auto_sizes_the_tree_from_the_row_count(
+        self, buildings_test_file, monkeypatch
+    ):
+        result = self._pipe_through(monkeypatch, buildings_test_file, auto_target_rows=("rows", 10))
+
         # 42 rows at a 10-row target -> 2 splits -> ids of length 3 ('0' + 2)
         assert {len(c) for c in result.column("kdtree_cell").to_pylist()} == {3}
+
+    def test_streaming_exact_gives_the_cells_the_file_output_gives(
+        self, buildings_test_file, tmp_path, monkeypatch
+    ):
+        """`--exact` passes no sample size, on the pipe as well as to a file."""
+        from geoparquet_io.core.add.kdtree import add_kdtree_column
+
+        exact = {"iterations": 2, "sample_size": None}
+        to_file = tmp_path / "exact.parquet"
+        add_kdtree_column(buildings_test_file, str(to_file), verbose=True, **exact)
+
+        streamed = self._pipe_through(monkeypatch, buildings_test_file, **exact)
+
+        def cells(table):
+            return dict(zip(*table.select(["id", "kdtree_cell"]).to_pydict().values(), strict=True))
+
+        assert cells(streamed) == cells(pq.read_table(to_file))
 
     def test_partition_reads_stdin_input(self, buildings_test_file, tmp_path, monkeypatch):
         """`partition_by_kdtree("-", ...)` spools the piped stream to a temp file."""
