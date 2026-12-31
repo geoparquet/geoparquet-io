@@ -3,7 +3,9 @@
 from geoparquet_io.core.column_selection import has_column
 from geoparquet_io.core.common import add_computed_column
 from geoparquet_io.core.duckdb_metadata import get_column_names, get_usable_column_names
+from geoparquet_io.core.duckdb_utils import uses_aws_profile
 from geoparquet_io.core.file_utils import atomic_write
+from geoparquet_io.core.parquet_writer import WriteOptions
 
 # Default column name for H3 cell IDs
 DEFAULT_H3_COLUMN_NAME = "h3_cell"
@@ -79,35 +81,34 @@ def build_collection_metadata(
 VECOREL_NON_NULLABLE = {"id", "geometry", "admin:country_code"}
 
 
+@uses_aws_profile
 def ensure_vecorel_columns(
     parquet_file: str,
     verbose: bool = False,
-    compression: str | None = None,
-    compression_level: int | None = None,
+    write: WriteOptions | None = None,
 ) -> None:
     """Rewrite a file in place with Vecorel's id column, required columns and ms timestamps.
 
-    An unset ``compression`` keeps the file's codec, at that codec's default level.
+    ``write`` is the options ``parquet_file`` was written with: adding the id is a second write.
     """
+    write = write or WriteOptions()
     # Add id column if missing, staged beside the file (file_utils.atomic_write)
     if not has_column(get_usable_column_names(parquet_file), "id"):
         with atomic_write(parquet_file) as staged:
-            # Both pass through as given: ``None`` is the owner's default, and a
-            # level set without a codec still applies to the default codec.
             add_computed_column(
                 parquet_file,
                 staged,
                 column_name="id",
                 sql_expression="CAST(row_number() OVER () AS VARCHAR)",
-                compression=compression,
-                compression_level=compression_level,
+                verbose=verbose,
+                **write.funnel_kwargs(),
             )
 
     # Only mark columns non-nullable if they exist in the file. RAW path:
     # get_column_names escapes its own argument.
     columns = get_column_names(parquet_file)
     non_nullable = [c for c in VECOREL_NON_NULLABLE if c in columns]
-    _fix_vecorel_schema(parquet_file, non_nullable, compression_level=compression_level)
+    _fix_vecorel_schema(parquet_file, non_nullable, compression_level=write.compression_level)
 
 
 def _fix_vecorel_schema(
@@ -189,7 +190,7 @@ def _fix_vecorel_schema(
                 for rg_idx in range(pf.metadata.num_row_groups):
                     rg_table = pf.read_row_group(rg_idx)
                     rg_table = rg_table.cast(new_schema)
-                    writer.write_table(rg_table)
+                    writer.write_table(rg_table, row_group_size=max(rg_table.num_rows, 1))
             # Release the read handle before the staged file replaces the
             # source: Windows refuses to replace a file that is still open.
             pf.close()

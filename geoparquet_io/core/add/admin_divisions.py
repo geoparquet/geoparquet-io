@@ -444,7 +444,7 @@ def add_admin_divisions_multi(
     if vecorel:
         from geoparquet_io.core.constants import ensure_vecorel_columns
 
-        ensure_vecorel_columns(output_parquet, verbose)
+        ensure_vecorel_columns(output_parquet, verbose, run.options)
 
     progress("\nResults:")
     progress(
