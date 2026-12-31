@@ -173,8 +173,11 @@ def _fix_vecorel_schema(
     from geoparquet_io.core.write_funnels import open_parquet_writer
 
     # Keep the file's codec. Parquet records no level, so resolve one through the owner:
-    # if omitted, pyarrow uses ZSTD level 1.
-    codec = codec_from_footer(pf.metadata.row_group(0).column(0).compression, compression_level)
+    # if omitted, pyarrow uses ZSTD level 1. A file with no rows records no codec to keep.
+    if pf.num_row_groups:
+        codec = codec_from_footer(pf.metadata.row_group(0).column(0).compression, compression_level)
+    else:
+        codec = codec_from_footer(None, None)
 
     try:
         with atomic_write(parquet_file) as staged:
