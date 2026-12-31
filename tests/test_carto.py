@@ -535,8 +535,9 @@ class TestCartoToTable:
         )
         assert b"geo" in table.schema.metadata
 
+        # The table holds a GeoArrow column, which gpio describes as 2.0.
         geo_meta = json.loads(table.schema.metadata[b"geo"])
-        assert geo_meta["version"] == "1.1.0"
+        assert geo_meta["version"] == "2.0.0"
         assert geo_meta["primary_column"] == "geometry"
 
     def test_output_has_correct_crs(self):

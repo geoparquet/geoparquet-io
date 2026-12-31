@@ -1436,7 +1436,11 @@ class TestDuckDBNativeWFS:
     )
 
     @pytest.mark.network
-    @pytest.mark.xfail(reason="requires external WFS endpoint, flaky in CI", strict=False)
+    @pytest.mark.xfail(
+        reason="External WFS service (transportforcairo.com) unreliable",
+        raises=WFSError,
+        strict=False,
+    )
     def test_fetch_wfs_page_returns_arrow_table(self):
         """DuckDB-native fetch should return an Arrow table with geometry."""
         from geoparquet_io.core.wfs import _fetch_wfs_page
@@ -1454,7 +1458,11 @@ class TestDuckDBNativeWFS:
         assert table.num_rows <= 10
 
     @pytest.mark.network
-    @pytest.mark.xfail(reason="requires external WFS endpoint, flaky in CI", strict=False)
+    @pytest.mark.xfail(
+        reason="External WFS service (transportforcairo.com) unreliable",
+        raises=WFSError,
+        strict=False,
+    )
     def test_fetch_wfs_page_geometry_is_wkb(self):
         """Geometry should be WKB binary format."""
         from geoparquet_io.core.wfs import _fetch_wfs_page

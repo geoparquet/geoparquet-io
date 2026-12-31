@@ -2539,10 +2539,17 @@ class TestAdaptiveBatchNetworkIntegration:
 
     @pytest.fixture
     def expected_feature_count(self):
-        """Fetch current feature count from the service dynamically."""
+        """The service's feature count, or a skip when its server is down after every retry."""
         from geoparquet_io.core.arcgis import get_feature_count
+        from geoparquet_io.core.exceptions import RemoteAccessError
+        from geoparquet_io.core.http_retry import classify_httpx_error
 
-        return get_feature_count(self.MOZ_ADMIN3_SERVICE)
+        try:
+            return get_feature_count(self.MOZ_ADMIN3_SERVICE, timeout=15)
+        except RemoteAccessError as exc:
+            if exc.__cause__ is None or not classify_httpx_error(exc.__cause__).retryable:
+                raise
+            pytest.skip(f"mozgis.gov.mz unavailable: {exc}")
 
     def test_mozambique_admin3_adaptive_batch_issue_382(self, output_file, expected_feature_count):
         """The batch size shrinks by itself when a layer of complex polygons returns HTML errors.
