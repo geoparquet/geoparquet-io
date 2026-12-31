@@ -262,6 +262,10 @@ def _gdal_select_exprs(
     return exprs
 
 
+#: GDAL takes an Arrow column of exactly this name for the feature ID, never for an attribute.
+_ARROW_FID = "OGC_FID"
+
+
 def _gpkg_collision_options(column_names: list[str], geometry_col: str | None) -> list[str]:
     """``FID=``/``GEOMETRY_NAME=`` options, emitted only when a source column is named fid or geom.
     On a collision GDAL refuses the write or silently drops the attribute.
@@ -435,6 +439,15 @@ def write_gdal_format(
         )
         if where_filter:
             source_query += f" WHERE {where_filter}"
+        if (
+            format_name == "geopackage"
+            and _ARROW_FID in schema.names
+            and geometry_col != _ARROW_FID
+        ):
+            # Not the FID= option: a feature ID must be a unique integer, and this may be neither.
+            others = [name for name in schema.names if name != _ARROW_FID]
+            renamed = quote_identifier(unique_name(_ARROW_FID.lower(), others))
+            source_query = f"SELECT * RENAME ({quote_identifier(_ARROW_FID)} AS {renamed}) FROM ({source_query})"
 
         def copy_query(target: str) -> str:
             return f"""

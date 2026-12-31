@@ -159,6 +159,10 @@ Convert GeoParquet to other formats with automatic format detection:
     table.write('output.dat', format='csv')
     ```
 
+A column named `OGC_FID`, which files converted from GeoJSON have, is written to
+GeoPackage as `ogc_fid`: GDAL keeps the upper-case name for its own feature ID.
+FlatGeobuf and Shapefile store no such column, so rename it first if you need its values.
+
 ### Non-planar Edges Are Not Exportable
 
 Every format gpio exports to — GeoPackage, FlatGeobuf, Shapefile, CSV and
