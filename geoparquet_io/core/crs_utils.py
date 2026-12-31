@@ -634,6 +634,10 @@ def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = Fa
     crs = col_meta["crs"] if "crs" in col_meta else _crs_from_geoarrow_field(table, col)
     if not quiet and _table_unknown_by_field_only(table, geo_meta, col):
         warn_srid0_crs_once(f"table:{col}:{id(table)}")
+    if isinstance(crs, str) and _is_srid_text(crs) and not is_unknown_type_crs(crs):
+        from geoparquet_io.core.duckdb_metadata import resolve_crs_reference
+
+        crs = resolve_crs_reference("", crs)  # as for a file's Parquet type
     if is_empty_crs_value(crs):
         warn_empty_crs_once(crs)
         return None
