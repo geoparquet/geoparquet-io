@@ -20,10 +20,14 @@ from geoparquet_io.core.add.s2 import add_s2_table
 from geoparquet_io.core.add.stac_metadata import DEFAULT_STAC_GEOPARQUET_VERSION
 from geoparquet_io.core.add.stac_metadata import add_stac_metadata as _add_stac_metadata_file
 from geoparquet_io.core.add.stac_metadata import add_stac_metadata_table as _add_stac_metadata_table
+from geoparquet_io.core.arrow_geo_metadata import with_stated_type_crs as _with_stated_type_crs
 from geoparquet_io.core.carto import CARTO_REQUEST_TIMEOUT
 from geoparquet_io.core.extract import extract_table
 from geoparquet_io.core.file_utils import scratch_path as _scratch_path
 from geoparquet_io.core.file_utils import unlink_released_file as _unlink_released_file
+from geoparquet_io.core.geoarrow_encoding import (
+    with_parquet_crs as _with_parquet_crs,
+)
 from geoparquet_io.core.hilbert_order import hilbert_order_table
 from geoparquet_io.core.http_retry import DEFAULT_TIMEOUT
 from geoparquet_io.core.iceberg import write_iceberg_table
@@ -1746,7 +1750,7 @@ def convert_to_geojson(
     try:
         import pyarrow.parquet as pq
 
-        pq.write_table(table, str(temp_input))
+        pq.write_table(_with_stated_type_crs(table), str(temp_input))
 
         # Call core function
         convert_to_geojson_impl(
@@ -1780,13 +1784,13 @@ def _file_round_trip(
     temp_output = Path(_scratch_path(prefix="gpio_out_"))
 
     try:
-        pq.write_table(table, str(temp_input))
+        pq.write_table(_with_stated_type_crs(table), str(temp_input))
         func(
             input_parquet=str(temp_input),
             output_parquet=str(temp_output),
             **kwargs,
         )
-        return pq.read_table(str(temp_output))
+        return _with_parquet_crs(pq.read_table(str(temp_output)), str(temp_output))
     finally:
         for f in (temp_input, temp_output):
             _unlink_released_file(f)
@@ -1818,7 +1822,7 @@ def _table_to_temp_parquet_and_convert(
     try:
         import pyarrow.parquet as pq
 
-        pq.write_table(table, str(temp_input))
+        pq.write_table(_with_stated_type_crs(table), str(temp_input))
 
         # Call writer function
         writer_func(

@@ -377,7 +377,7 @@ class TestTheTwoPointZeroFastPath:
         )
 
         types = {
-            "none": ga.wkb(),
+            "none": ga.wkb().with_crs("OGC:CRS84"),
             "id-only": ga.wkb().with_crs({"id": EPSG_3857}),
             "full": ga.wkb().with_crs(projjson(5070)),
             "unknown": ga.wkb().with_crs("srid:0"),

@@ -2129,6 +2129,8 @@ pq.write_table(table, 'output.parquet')
 ```
 
 > **Note:** `pq.write_table()` may not preserve all GeoParquet metadata (such as the `geo` key with CRS and geometry column info). For proper metadata preservation, wrap the result in `Table(table).write('output.parquet')` or use `write_parquet_with_metadata()` from `geoparquet_io.core.write_funnels`. The fluent API's `.write()` method is recommended.
+>
+> gpio reads a geometry type that names no CRS as OGC:CRS84. PyArrow 27 and later drop an unknown CRS (`srid:0`) from the type when `pq.read_table()` reads it, so read such a file with `gpio.read()`. They also write a type that names no CRS as `srid:0`.
 
 Partitioning is the exception to the `table in -> table out` shape: like the CLI it
 writes a *directory*, so `ops.partition_by_*` takes the table plus an output

@@ -13,6 +13,7 @@ import pyarrow as pa
 from geoparquet_io.core.column_selection import refuse_case_twins
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.crs_utils import (
+    PARQUET_UNKNOWN_CRS,
     crs_of,
     entry_crs_is_unknown,
     transform_source_crs,
@@ -35,6 +36,7 @@ from geoparquet_io.core.geo_metadata import (
     sanitized_carried_geo,
     strip_derived_stats,
 )
+from geoparquet_io.core.geoarrow_encoding import stated_crs, with_parquet_crs
 from geoparquet_io.core.geometry_detection import (
     _query_with_native_geometry,
     create_geometry_view,
@@ -181,6 +183,14 @@ def _open_file_input(
             lifetime.close()
 
 
+def file_stream_metadata(con, path: str) -> dict:
+    """The metadata of an IPC stream of the file at ``path``, for a command that opens it itself."""
+    import geoarrow.pyarrow  # noqa: F401 - retain native geo field descriptions
+
+    metadata, schema = get_parquet_metadata(path)
+    return _file_stream_metadata(con, build_read_parquet_expr(path), path, schema, metadata)
+
+
 def _file_stream_metadata(con, source, path, schema, metadata) -> dict:
     """Expose a file's field descriptions only when it becomes an IPC stream."""
     if isinstance(schema, pa.Schema):
@@ -191,6 +201,7 @@ def _file_stream_metadata(con, source, path, schema, metadata) -> dict:
         described = pa.Table.from_batches([], schema=query_schema(con, f"SELECT * FROM {source}"))
         for name, edges in collect_nonplanar_edges(path).items():
             described = apply_geoarrow_extension_type(described, name, edges=edges)
+        described = with_parquet_crs(described, path)
     return _stream_input_metadata(described.replace_schema_metadata(metadata))
 
 
@@ -323,7 +334,9 @@ def _write_stream_output(
                 continue
             crs = crs_of(table.replace_schema_metadata(original_metadata), geometry_column=name)
             if entry_crs_is_unknown(columns.get(name)):
-                crs = "srid:0"
+                crs = PARQUET_UNKNOWN_CRS
+            # State the default: a reader takes a GeoArrow type without a CRS as unknown.
+            crs = stated_crs(crs)
             entry = columns.get(name)
             edges = declared_edges(entry)
             column_models[name] = (crs, edges)

@@ -115,7 +115,7 @@ def _geometry_array(shape: Shape, points, crs: dict | None) -> pa.Array:
         return storage
     import geoarrow.pyarrow as ga
 
-    geo_type = ga.wkb().with_crs(json.dumps(crs)) if crs else ga.wkb()
+    geo_type = ga.wkb().with_crs(json.dumps(crs) if crs else "OGC:CRS84")
     return pa.ExtensionArray.from_storage(geo_type, storage)
 
 

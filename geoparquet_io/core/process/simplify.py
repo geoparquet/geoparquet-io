@@ -43,6 +43,7 @@ from geoparquet_io.core.geo_metadata import (
 from geoparquet_io.core.geoarrow_encoding import (
     is_geoarrow_extension_field,
     is_wkb_extension_field,
+    with_parquet_crs,
 )
 from geoparquet_io.core.geometry_detection import (
     resolve_geometry_column,
@@ -491,6 +492,7 @@ def _footer_kv_via_funnel(
 @uses_aws_profile
 def _simplify_file_streaming(
     pf: pq.ParquetFile,
+    input_parquet: str,
     output_parquet: str,
     tolerance: float,
     *,
@@ -506,7 +508,7 @@ def _simplify_file_streaming(
     """Stream-simplify batch by batch: memory is bounded by one row group."""
     from geoparquet_io.core.remote import remote_write_context, upload_if_remote
 
-    schema = pf.schema_arrow
+    schema = with_parquet_crs(pf.schema_arrow, input_parquet)
     if drop_columns:
         schema = pa.schema(
             [f for f in schema if f.name not in drop_columns], metadata=schema.metadata
@@ -645,7 +647,7 @@ def _simplify_file_in_memory(
 ) -> None:
     import geoarrow.pyarrow  # noqa: F401  -- without it pyarrow drops a native type's CRS
 
-    table = pq.read_table(input_parquet)
+    table = with_parquet_crs(pq.read_table(input_parquet), input_parquet)
     if drop_columns:
         table = table.drop_columns(drop_columns)
     result = simplify_table(
@@ -761,6 +763,7 @@ def _simplify_file(
         warn_planar_math_for_file("simplify", input_parquet, geom_col)
         _simplify_file_streaming(
             pf,
+            input_parquet,
             output_parquet,
             tolerance,
             preserve_topology=preserve_topology,

@@ -257,7 +257,9 @@ def _add_bbox_streaming(
 
     # Drive open_input/write_output directly: the pass-through decision needs the source
     # open and also decides the metadata, which execute_transform fixes too early.
-    with open_input(input_path, verbose=verbose) as (source, metadata, _is_stream, con):
+    stream_output = should_stream_output(output_path)
+    with open_input(input_path, verbose=verbose, stream_output=stream_output) as opened:
+        source, metadata, _is_stream, con = opened
         query, passed_through, bbox_column_name, custom_metadata = prepare_streaming_bbox(
             source,
             con,

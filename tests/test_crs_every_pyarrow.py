@@ -4,8 +4,11 @@ CI runs this file on pyarrow 26 and 27, which disagree on what a type without a 
 
 from __future__ import annotations
 
+import io
 import json
 import struct
+import subprocess
+import sys
 
 import geoarrow.pyarrow as ga
 import pyarrow as pa
@@ -14,8 +17,11 @@ import pytest
 from click.testing import CliRunner
 
 import geoparquet_io as gpio
+from geoparquet_io.api import ops
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.crs_utils import crs_of, source_crs_is_unknown
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+from geoparquet_io.core.stream_io import _file_stream_metadata
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 from tests.native_geo_probes import (
     CRS_NULL,
@@ -169,3 +175,63 @@ def test_every_table_operation_keeps_the_crs(source, tmp_path):
         if problems := _problems(out, "2.0", meaning):
             wrong[name] = problems
     assert not wrong, json.dumps(wrong, indent=1)
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_stream_states_the_crs(source, tmp_path):
+    """Another program may read the stream, and to GeoArrow a missing CRS is an unknown one."""
+    *stated, meaning = SOURCES[source]
+    src = _source(tmp_path / "in.parquet", *stated)
+    expected = {"default": "OGC:CRS84", "unknown": "srid:0", "epsg:5070": "EPSG:5070"}[meaning]
+    commands = {
+        "extract": expected,
+        "convert geoparquet --geoparquet-version parquet-geo-only": expected,
+        "add bbox": expected,
+        "add kdtree --partitions 2": expected,
+        "convert reproject --dst-crs EPSG:3857": "EPSG:3857",
+    }
+    if meaning == "unknown":
+        del commands["convert reproject --dst-crs EPSG:3857"]
+    for command, expected in commands.items():
+        stream = _run(*command.split(), src, "-")
+        field = pa.ipc.open_stream(io.BytesIO(stream)).schema.field("geometry")
+        crs = json.loads(field.type.__arrow_ext_serialize__()).get("crs")
+        crs = "{authority}:{code}".format(**crs["id"]) if isinstance(crs, dict) else crs
+        assert crs == expected, command
+
+
+def test_a_table_without_a_crs_is_the_default(tmp_path):
+    """The documented reading of a Table that names no CRS, through a scratch file and a pipe."""
+    bare = pa.table({"id": [1, 2, 3], "geometry": ga.wkb().wrap_array(pa.array(WKB, pa.binary()))})
+    sink = io.BytesIO()
+    with pa.ipc.new_stream(sink, bare.schema) as writer:
+        writer.write_table(bare)
+    _run("extract", "-", tmp_path / "pipe.parquet", stdin=sink.getvalue())
+    write_geoparquet_table(ops.add_kdtree(bare, iterations=1), str(tmp_path / "kdtree.parquet"))
+    gpio.Table(bare).write(tmp_path / "table.parquet")
+    for name in ("pipe", "kdtree", "table"):
+        path = tmp_path / f"{name}.parquet"
+        assert _problems(path, "2.0", "default") == [], name
+
+
+@pytest.mark.parametrize("source", ["type-srid0", "type-srid", "type-default"])
+def test_a_stream_of_a_remote_file_states_the_crs(source, tmp_path):
+    """A remote footer has no Arrow schema, so DuckDB describes the file and drops an srid CRS."""
+    *stated, meaning = SOURCES[source]
+    path = _source(tmp_path / "in.parquet", *stated)
+    con = get_duckdb_connection(load_spatial=True)
+    metadata = _file_stream_metadata(con, f"'{path}'", path, None, {})
+    crs = json.loads(metadata[b"geo"])["columns"]["geometry"].get("crs", "default")
+    named = {None: "unknown", "default": "default"}
+    assert (f"epsg:{crs['id']['code']}" if isinstance(crs, dict) else named[crs]) == meaning
+
+
+def test_a_stream_of_a_file_without_an_arrow_schema(tmp_path):
+    """DuckDB writes such a file. A new process has not registered the geometry types yet."""
+    typed = ga.wkb().with_crs("EPSG:5070").wrap_array(pa.array(WKB, pa.binary()))
+    pq.write_table(pa.table({"geometry": typed}), tmp_path / "in.parquet", store_schema=False)
+    code = "from geoparquet_io.cli.main import cli; cli()"
+    command = ["add", "kdtree", tmp_path / "in.parquet", "-", "--partitions", "2"]
+    result = subprocess.run([sys.executable, "-c", code, *command], capture_output=True, check=True)
+    field = pa.ipc.open_stream(io.BytesIO(result.stdout)).schema.field("geometry")
+    assert "5070" in str(field.type.crs)

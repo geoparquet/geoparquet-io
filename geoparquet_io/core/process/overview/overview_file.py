@@ -27,6 +27,7 @@ from geoparquet_io.core.geo_metadata import (
     merged_geometry_stats,
     sanitized_carried_geo,
 )
+from geoparquet_io.core.geoarrow_encoding import with_parquet_crs
 from geoparquet_io.core.geometry_detection import primary_geometry_column
 from geoparquet_io.core.hilbert_order import _hilbert_query
 from geoparquet_io.core.logging_config import debug
@@ -142,8 +143,9 @@ def _cast_plan(files: list[pq.ParquetFile], levels: list[LevelInput]) -> pa.Sche
     """The one schema every level is cast to: the coarsest level's columns, all nullable.
     Proven on an empty slice of each level, so a mismatch is reported before anything is written.
     """
+    schema = with_parquet_crs(files[0].schema_arrow, levels[0].path)
     # DuckDB 2.0 marks a column without nulls NOT NULL, and a finer level may have some.
-    target = pa.schema([field.with_nullable(True) for field in files[0].schema_arrow])
+    target = pa.schema([field.with_nullable(True) for field in schema])
     for pf, lv in zip(files, levels, strict=True):
         missing = set(target.names) - set(pf.schema_arrow.names)
         if missing:

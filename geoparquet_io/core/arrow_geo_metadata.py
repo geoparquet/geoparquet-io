@@ -5,6 +5,7 @@ import pyarrow as pa
 from geoparquet_io.core.arrow_types import _rebuild_array_with_type
 from geoparquet_io.core.bbox_structure import _bbox_column_from_covering, bbox_covering_column_for
 from geoparquet_io.core.crs_utils import (
+    PARQUET_UNKNOWN_CRS,
     UnresolvableCRSError,
     _crs_from_geoarrow_field,
     _format_crs_display,
@@ -16,7 +17,6 @@ from geoparquet_io.core.crs_utils import (
 from geoparquet_io.core.duckdb_utils import geoarrow_extension, planar_view
 from geoparquet_io.core.edges import (
     declares_edges,
-    geoarrow_edge_type,
     geoarrow_type_edges,
     is_nonplanar,
     set_edges,
@@ -38,8 +38,11 @@ from geoparquet_io.core.geo_metadata import (
     with_geo_key,
 )
 from geoparquet_io.core.geoarrow_encoding import (
+    bare_wkb_fields,
     is_geoarrow_extension_field,
     is_wkb_extension_field,
+    native_wkb_type,
+    with_field_crs,
 )
 from geoparquet_io.core.geometry_detection import primary_geometry_column
 from geoparquet_io.core.logging_config import debug
@@ -51,6 +54,7 @@ from geoparquet_io.core.parquet_writer import (
 from geoparquet_io.core.write_strategies.base import (
     native_geometry_crs,
     resolve_geometry_columns,
+    type_crs_for,
 )
 
 
@@ -145,17 +149,17 @@ def _strip_geoarrow_to_plain_wkb(table, geometry_column: str, verbose: bool):
         return table
 
 
-def _crs_as_projjson(crs):
-    """Normalize a geoarrow CRS object to a PROJJSON dict, or return it as-is."""
-    if crs is None:
-        return None
-    to_json_dict = getattr(crs, "to_json_dict", None)
-    if to_json_dict is None:
-        return crs
-    try:
-        return to_json_dict()
-    except (TypeError, ValueError):
-        return None
+def with_stated_type_crs(table, geo_meta: dict | None = None):
+    """The table with every bare ``geoarrow.wkb`` type naming its block entry's CRS, or OGC:CRS84.
+
+    For a table handed to pyarrow's writer as it is. ``geo_meta`` replaces the table's own block.
+    """
+    if geo_meta is None:
+        geo_meta = sanitized_carried_geo(table.schema.metadata)
+    columns = geo_meta.get("columns") or {}
+    return with_field_crs(
+        table, {name: type_crs_for(columns.get(name)) for name in bare_wkb_fields(table.schema)}
+    )
 
 
 def _secondary_crs_from_field(field) -> dict:
@@ -282,24 +286,19 @@ def _process_geometry_column_for_version(
             # For v2.0/parquet-geo-only: use geoarrow extension type with CRS
             wkb_arr = ga.as_wkb(geom_col)
 
-            # Set the CRS in both directions: a default CRS is cleared from the type, whatever the
-            # reader attached. The field's CRS counts only if unresolved, else it conflicts.
+            # The type states what the block says, whatever the reader attached. The field's own
+            # CRS counts only if unresolved, else it conflicts.
             resolved_crs = input_crs
-            if not crs_resolved:
-                resolved_crs = input_crs or _crs_as_projjson(getattr(wkb_arr.type, "crs", None))
-            if resolved_crs and not is_default_crs(resolved_crs):
-                if verbose:
-                    debug(
-                        "Applying CRS to geometry schema type: "
-                        f"{_format_crs_display(input_crs) if input_crs else resolved_crs}"
-                    )
-                new_type = wkb_arr.type.with_crs(resolved_crs)
-            else:
-                new_type = ga.wkb()
-            # Normalize the CRS, never the edges: a bare `ga.wkb()` would make the column planar.
-            type_edges = geoarrow_type_edges(wkb_arr.type)
-            if is_nonplanar(type_edges):
-                new_type = new_type.with_edge_type(geoarrow_edge_type(type_edges))
+            if not (crs_resolved or input_crs):
+                field = table.schema.field(geometry_column)
+                resolved_crs = (
+                    PARQUET_UNKNOWN_CRS
+                    if field_type_crs_is_unknown(field)
+                    else _crs_from_geoarrow_field(table, geometry_column)
+                )
+            if verbose:
+                debug(f"Applying CRS to geometry schema type: {_format_crs_display(resolved_crs)}")
+            new_type = native_wkb_type(resolved_crs, geoarrow_type_edges(wkb_arr.type))
             # Always rebuild: geoarrow's WkbType.__eq__ ignores the CRS, so an equality
             # shortcut would skip the case this normalizes.
             wkb_arr = _rebuild_array_with_type(wkb_arr, new_type)

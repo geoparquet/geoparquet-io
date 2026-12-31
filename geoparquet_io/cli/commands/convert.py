@@ -308,6 +308,7 @@ def _convert_streaming(
     import pyarrow.parquet as pq
 
     from geoparquet_io.core.exceptions import ValidationError
+    from geoparquet_io.core.geoarrow_encoding import with_parquet_crs
     from geoparquet_io.core.streaming import STREAM_BATCH_ROWS, write_arrow_stream
 
     # Convert to temp file first, then stream
@@ -342,11 +343,9 @@ def _convert_streaming(
         # Keep the file open while draining batches, and close it before the
         # scratch context deletes it (also required on Windows).
         with pq.ParquetFile(temp_path) as reader:
-            write_arrow_stream(
-                pa.RecordBatchReader.from_batches(
-                    reader.schema_arrow, reader.iter_batches(batch_size=STREAM_BATCH_ROWS)
-                )
-            )
+            batches = reader.iter_batches(batch_size=STREAM_BATCH_ROWS)
+            stream = pa.RecordBatchReader.from_batches(reader.schema_arrow, batches)
+            write_arrow_stream(with_parquet_crs(stream, str(temp_path)))
 
 
 def _reproject_impl_cli(

@@ -26,6 +26,7 @@ from geoparquet_io.core.check_options import (
 from geoparquet_io.core.check_parquet_structure import CheckProfile
 from geoparquet_io.core.edges import edges_of, state_edges
 from geoparquet_io.core.file_utils import get_all_parquet_files, scratch_path, unlink_released_file
+from geoparquet_io.core.geoarrow_encoding import with_parquet_crs
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.http_retry import DEFAULT_TIMEOUT
 from geoparquet_io.core.index_ops import get_index_spec, validate_partition_arguments
@@ -139,7 +140,7 @@ def read(path: str | Path, **kwargs) -> Table:
 
     from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version
 
-    arrow_table = pq.read_table(str(path), **kwargs)
+    arrow_table = with_parquet_crs(pq.read_table(str(path), **kwargs), str(path))
     table = Table(arrow_table)
     # Lets write() pick the version the CLI would for this file, even when pq.read_table demoted
     # native geometry columns to plain binary.
@@ -2539,7 +2540,7 @@ class Table:
             )
 
             # Read the output file
-            return pq.read_table(str(temp_output))
+            return with_parquet_crs(pq.read_table(str(temp_output)), str(temp_output))
         finally:
             unlink_released_file(temp_input)
             unlink_released_file(temp_output)
@@ -2778,7 +2779,8 @@ class Table:
             try:
                 self._run_on_one_file(repair, target)
                 # Read with pyarrow, not read(): the Table must not be a view of a scratch file.
-                return Table(pq.read_table(target), geometry_column=self._geometry_column)
+                repaired = with_parquet_crs(pq.read_table(target), target)
+                return Table(repaired, geometry_column=self._geometry_column)
             finally:
                 unlink_released_file(Path(target))
 

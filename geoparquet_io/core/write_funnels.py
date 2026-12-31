@@ -17,6 +17,7 @@ from geoparquet_io.core.arrow_geo_metadata import (
     _normalize_arrow_large_types,
     nonplanar_edges_from_schema,
     with_planar_edge_types,
+    with_stated_type_crs,
 )
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import (
@@ -1944,7 +1945,7 @@ def read_stdin_to_temp_file(verbose: bool = False) -> str:
     scratch_metadata = {k: v for k, v in metadata.items() if k not in (b"geo", "geo")}
 
     def prepare(table):
-        view, _ = planar_view(table)
+        view, _ = planar_view(with_stated_type_crs(table, sanitized_carried_geo(metadata)))
         return view.replace_schema_metadata(scratch_metadata)
 
     scratch_schema = prepare(schema.empty_table()).schema
