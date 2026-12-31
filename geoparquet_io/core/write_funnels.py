@@ -194,6 +194,30 @@ def _file_nonplanar_edges(input_file: str) -> dict[str, str]:
     return detect_edges(native, declared)
 
 
+def _edges_by_file(con, path: str) -> dict[str, dict[str, str]]:
+    """``{file: {root column: edges}}`` of every file ``path`` matches, planar columns included.
+    One query each for schemas and blocks: a remote partition can have thousands of footers.
+    """
+    located = sql_path(path)
+    described = con.execute(f"SELECT * FROM parquet_schema({located})")
+    keys = [column[0] for column in described.description]
+    schemas: dict[str, list[dict]] = {}
+    for row in described.fetchall():
+        info = dict(zip(keys, row, strict=True))
+        schemas.setdefault(info["file_name"], []).append(info)
+    blocks = con.execute(
+        f"SELECT file_name, value FROM parquet_kv_metadata({located}) WHERE key = 'geo'"
+    ).fetchall()
+    geo = {file: sanitized_carried_geo({b"geo": value}, source=file) for file, value in blocks}
+    return {
+        file: {
+            **{column["name"]: PLANAR for column in root_schema_columns(schema)},
+            **detect_edges(dict(_native_geography_edges(schema)), block_edges(geo.get(file, {}))),
+        }
+        for file, schema in schemas.items()
+    }
+
+
 def _collect_nonplanar_edges_from_metadata(original_metadata: dict | None) -> dict[str, str]:
     """Map geometry column -> non-planar edges declared in an input KV metadata dict.
 

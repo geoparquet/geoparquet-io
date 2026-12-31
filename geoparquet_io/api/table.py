@@ -182,20 +182,22 @@ def read_partition(
     Returns:
         Table containing all partition data combined
     """
-    from geoparquet_io.core.duckdb_metadata import get_column_names, resolve_rewrite_url
+    from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
     from geoparquet_io.core.duckdb_utils import (
         _wrap_query_with_wkb_conversion,
         describe_query,
-        duckdb_type_is_geometry,
         get_duckdb_connection,
+        parse_duckdb_geo_type,
         s3_config_scope,
     )
-    from geoparquet_io.core.file_utils import glob_matches, has_glob_pattern
+    from geoparquet_io.core.edges import agree_across_files
+    from geoparquet_io.core.geoarrow_encoding import stated_crs
     from geoparquet_io.core.geometry_detection import primary_geometry_column
     from geoparquet_io.core.parquet_writer import resolve_input_crs
     from geoparquet_io.core.partition.reader import build_read_parquet_expr, resolve_read_path
     from geoparquet_io.core.remote import needs_httpfs
     from geoparquet_io.core.streaming import apply_geoarrow_extension_type
+    from geoparquet_io.core.write_funnels import _edges_by_file
 
     remote = remote_options_from_keywords(
         "read_partition",
@@ -218,25 +220,32 @@ def read_partition(
         con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(path_str))
         try:
             query = f"SELECT * FROM {expr}"
-            bare = []
-            for name, type_ in describe_query(con, query):
-                # A CRS-typed GEOMETRY crosses Arrow with its CRS; only a bare one is wrapped.
-                if duckdb_type_is_geometry(type_, allow_crs=False):
-                    query = _wrap_query_with_wkb_conversion(query, name)
-                    bare.append(name)
-
+            geometries = {
+                name: parsed[1]
+                for name, type_ in describe_query(con, query)
+                if (parsed := parse_duckdb_geo_type(type_))
+            }
+            query = _wrap_query_with_wkb_conversion(query, geometries)
             arrow_table = con.sql(query).arrow().read_all()
+            files = (
+                _edges_by_file(con, resolve_read_path(path_str, hive_input)[0])
+                if geometries
+                else {}
+            )
         finally:
             con.close()
 
-        if bare:
-            # DuckDB drops a CRS it cannot name, such as srid:0. A file with the column states it.
-            read_path = resolve_read_path(path_str, hive_input)[0]
-            files = glob_matches(read_path) if has_glob_pattern(read_path) else [read_path]
-            for name in bare:
-                source = next((f for f in files if name in get_column_names(f)), None)
-                if crs := resolve_input_crs(None, input_file=source, geometry_column=name):
-                    arrow_table = apply_geoarrow_extension_type(arrow_table, name, crs)
+        # DuckDB's Arrow export drops edges and some CRSs. A file with the column states both.
+        for name, described_crs in geometries.items():
+            edges = {
+                file: {name: columns[name]} for file, columns in files.items() if name in columns
+            }
+            agreed = agree_across_files(edges).get(name)
+            crs = resolve_input_crs(None, input_file=next(iter(edges), None), geometry_column=name)
+            # A spelling of the default, such as EPSG:4326, resolves to None: keep it as it is.
+            arrow_table = apply_geoarrow_extension_type(
+                arrow_table, name, stated_crs(crs or described_crs), agreed
+            )
 
     # Detect geometry column from the combined table
     geometry_column = primary_geometry_column(arrow_table)
