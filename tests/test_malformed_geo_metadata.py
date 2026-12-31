@@ -16,7 +16,6 @@ import pytest
 from geoparquet_io.core.arrow_geo_metadata import _apply_geoparquet_metadata
 from geoparquet_io.core.duckdb_utils import fetch_one
 from geoparquet_io.core.geo_metadata import (
-    reset_malformed_geo_warnings,
     sanitize_geo_metadata,
     sanitized_carried_geo,
 )
@@ -68,7 +67,6 @@ def _assert_fresh_and_valid(geo: dict, col: str = "geometry") -> None:
 class TestSanitizeGeoMetadata:
     @pytest.mark.parametrize(("case", "columns", "_hint"), MALFORMED_COLUMNS)
     def test_drops_malformed_columns(self, case, columns, _hint):
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
             {"version": "1.1.0", "primary_column": "geometry", "columns": columns}
         )
@@ -76,14 +74,12 @@ class TestSanitizeGeoMetadata:
         assert cleaned.get("columns", {}) == {}
 
     def test_keeps_the_good_entries_beside_a_bad_one(self):
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
             {"columns": {"geometry": {"encoding": "WKB"}, "other": "WKB"}}
         )
         assert cleaned["columns"] == {"geometry": {"encoding": "WKB"}}
 
     def test_drops_a_non_string_primary_column(self):
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata({"primary_column": 123, "columns": {}})
         assert "primary_column" not in cleaned
 
@@ -92,7 +88,6 @@ class TestSanitizeGeoMetadata:
         """One column is an unambiguous primary: name it rather than leave a hole.
         Readers that fall back to ``"geometry"`` would miss a ``geom`` column and report no CRS.
         """
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
             {"version": "1.1.0", "primary_column": 123, "columns": {col: {"encoding": "WKB"}}}
         )
@@ -100,7 +95,6 @@ class TestSanitizeGeoMetadata:
 
     def test_does_not_invent_a_primary_column_when_two_could_be_meant(self):
         """Two columns and no declared primary is a guess; the callers ask the schema."""
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
             {
                 "primary_column": 123,
@@ -111,16 +105,13 @@ class TestSanitizeGeoMetadata:
 
     def test_repairs_from_the_kept_columns_not_the_dropped_ones(self):
         """A column entry that is itself malformed is not a candidate primary."""
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
             {"primary_column": 123, "columns": {"geom": {"encoding": "WKB"}, "bogus": "WKB"}}
         )
         assert cleaned["primary_column"] == "geom"
 
     def test_a_block_that_is_not_an_object_is_dropped_entirely(self):
-        reset_malformed_geo_warnings()
         assert sanitize_geo_metadata(["geometry"]) is None
-        reset_malformed_geo_warnings()
         assert sanitize_geo_metadata("geometry") is None
 
     def test_none_passes_through(self):
@@ -135,13 +126,11 @@ class TestSanitizeGeoMetadata:
         assert sanitize_geo_metadata(block) is block
 
     def test_does_not_mutate_the_caller_s_dict(self):
-        reset_malformed_geo_warnings()
         block = {"primary_column": "geometry", "columns": None}
         sanitize_geo_metadata(block)
         assert block["columns"] is None
 
     def test_names_the_offending_key_and_its_json_type(self, caplog):
-        reset_malformed_geo_warnings()
         with caplog.at_level(logging.WARNING):
             sanitize_geo_metadata({"columns": ["geometry"]})
         messages = _malformed_warnings(caplog.records)
@@ -151,7 +140,6 @@ class TestSanitizeGeoMetadata:
         assert "array" in messages[0]
 
     def test_warns_once_per_distinct_problem(self, caplog):
-        reset_malformed_geo_warnings()
         with caplog.at_level(logging.WARNING):
             sanitize_geo_metadata({"columns": None})
             sanitize_geo_metadata({"columns": None})
@@ -161,7 +149,6 @@ class TestSanitizeGeoMetadata:
 @pytest.mark.parametrize(("case", "columns", "hint"), MALFORMED_COLUMNS)
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_apply_metadata_survives_a_malformed_columns_block(case, columns, hint, version, caplog):
-    reset_malformed_geo_warnings()
     table = _malformed_table(columns)
 
     with caplog.at_level(logging.WARNING):
@@ -179,7 +166,6 @@ def test_apply_metadata_survives_a_malformed_columns_block(case, columns, hint, 
 
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_apply_metadata_rebuilds_a_non_string_primary_column(version):
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {"version": "1.1.0", "primary_column": 123, "columns": {"geometry": {"encoding": "WKB"}}}
     )
@@ -191,7 +177,6 @@ def test_apply_metadata_rebuilds_a_non_string_primary_column(version):
 
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_apply_metadata_survives_a_geo_block_that_is_not_an_object(version):
-    reset_malformed_geo_warnings()
     table = _table_with_geo(["geometry"])
     result = _apply_geoparquet_metadata(
         table, "geometry", version, original_metadata=table.schema.metadata
@@ -201,7 +186,6 @@ def test_apply_metadata_survives_a_geo_block_that_is_not_an_object(version):
 
 def test_a_well_formed_block_still_carries_through(caplog):
     """Regression: the shape check must not disturb a valid input block."""
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {
             "version": "1.1.0",
@@ -221,7 +205,6 @@ def test_a_well_formed_block_still_carries_through(caplog):
 
 
 def test_an_absent_geo_block_still_works(caplog):
-    reset_malformed_geo_warnings()
     table = pa.table({"id": [1], "geometry": pa.array([POINT_WKB], type=pa.binary())})
     with caplog.at_level(logging.WARNING):
         result = _apply_geoparquet_metadata(table, "geometry", "1.1", original_metadata=None)
@@ -236,7 +219,6 @@ def test_strategy_base_reader_sanitizes(case, columns, _hint):
 
     from geoparquet_io.core.geo_metadata import GeoBlockOptions, SchemaSource, compose_geo_block
 
-    reset_malformed_geo_warnings()
     raw = json.dumps({"primary_column": "geometry", "columns": columns}).encode("utf-8")
     schema = pa.schema([("geometry", pa.binary())])
     geo = compose_geo_block(
@@ -258,13 +240,11 @@ def test_strategy_base_reader_sanitizes(case, columns, _hint):
 )
 def test_strategy_base_reader_sanitizes_every_key_shape(metadata):
     """The shape check applies whichever way the ``geo`` key was handed over."""
-    reset_malformed_geo_warnings()
     assert sanitized_carried_geo(metadata) == {}
 
 
 def test_sanitized_carried_geo_drops_an_unusable_block():
     """``sanitized_carried_geo``, which the writers read through, drops an unusable block."""
-    reset_malformed_geo_warnings()
     raw = json.dumps({"primary_column": 1, "columns": ["geometry"]}).encode("utf-8")
     assert sanitized_carried_geo({b"geo": raw}) == {}
 
@@ -274,7 +254,6 @@ def test_declared_crs_of_a_table_survives_a_malformed_block():
 
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     for table in (_malformed_table({"geometry": "WKB"}), _malformed_table(None)):
         assert crs_of(table, geometry_column="geometry") is None
 
@@ -382,7 +361,6 @@ def test_crs_utils_crs_of_survives_a_malformed_block(col, case, block, tmp_path)
     """``convert``/``reproject``/``aggregate`` resolve the input CRS through here."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     assert crs_of(_file_with_geo(tmp_path, case, block, col=col)) is None
 
 
@@ -391,7 +369,6 @@ def test_crs_of_a_table_survives_a_malformed_block(col, case, block):
     """The aggregate grid-keying reader (distinct from ``streaming``'s)."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     assert crs_of(_table_with_geo(block, col=col), geometry_column=col) is None
 
 
@@ -400,7 +377,6 @@ def test_geoparquet_crs_is_null_survives_a_malformed_block(col, case, block, tmp
     """``convert reproject`` asks this before it decides how to read the input."""
     from geoparquet_io.core.crs_utils import geoparquet_crs_is_null
 
-    reset_malformed_geo_warnings()
     assert geoparquet_crs_is_null(_file_with_geo(tmp_path, case, block, col=col)) is False
 
 
@@ -409,7 +385,6 @@ def test_table_transform_source_survives_a_malformed_block(col, case, block):
     """The table transform source is resolved through ``crs_of``."""
     from geoparquet_io.core.crs_utils import crs_of, transform_source_crs
 
-    reset_malformed_geo_warnings()
     assert (
         transform_source_crs(crs_of(_table_with_geo(block, col=col), geometry_column=col)) is None
     )
@@ -418,7 +393,6 @@ def test_table_transform_source_survives_a_malformed_block(col, case, block):
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_geoparquet_crs_is_null_still_sees_an_explicit_null_crs(col, tmp_path):
     """Sanitizing must not swallow ``crs: null`` -- it is the spec's "unknown"."""
-    reset_malformed_geo_warnings()
     from geoparquet_io.core.crs_utils import geoparquet_crs_is_null
 
     path = _file_with_geo(
@@ -437,7 +411,6 @@ def test_geometry_detection_never_returns_a_non_string_column_name(col, tmp_path
     """
     from geoparquet_io.core.geometry_detection import primary_geometry_column
 
-    reset_malformed_geo_warnings()
     readable = _file_with_geo(
         tmp_path,
         "pc_number_only",
@@ -463,7 +436,6 @@ def test_geometry_detection_never_returns_a_non_string_column_name(col, tmp_path
 def test_geometry_detection_names_the_ignored_primary_column_key(tmp_path, caplog):
     """An ignored ``primary_column`` key gets named in a warning."""
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path,
         "pc_number_warn",
@@ -483,7 +455,6 @@ def test_geometry_detection_names_the_ignored_primary_column_key(tmp_path, caplo
 def test_geometry_detection_warns_once_per_file_not_once_per_process(tmp_path, caplog):
     """The warn-once cache keys on the message, so the message has to name the file."""
 
-    reset_malformed_geo_warnings()
     block = {
         "version": "1.1.0",
         "primary_column": 123,
@@ -511,7 +482,6 @@ def test_primary_geometry_column_guards_the_legacy_list_block(case, name, expect
     A block primary the schema lacks is not an answer.
     """
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path, f"legacy_{case}", [{"name": name, "primary": True}], col=expected
     )
@@ -525,7 +495,6 @@ def test_detect_all_geometry_columns_survives_a_malformed_block(col, case, block
     """
     from geoparquet_io.core.convert import detect_all_geometry_columns
 
-    reset_malformed_geo_warnings()
     info = detect_all_geometry_columns(_file_with_geo(tmp_path, case, block, col=col))
 
     assert info["primary"] is None or isinstance(info["primary"], str)
@@ -540,7 +509,6 @@ def test_detect_all_geometry_columns_falls_back_when_the_columns_are_unusable(co
     """Nothing left of ``columns`` means the block-less answer: detect from the schema."""
     from geoparquet_io.core.convert import detect_all_geometry_columns
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path,
         "cols_null",
@@ -558,7 +526,6 @@ def test_detect_all_geometry_columns_asks_the_schema_when_no_primary_is_left(tmp
     """Two columns and no usable ``primary_column``: the schema decides, not ``"geometry"``."""
     from geoparquet_io.core.convert import detect_all_geometry_columns
 
-    reset_malformed_geo_warnings()
     table = pa.table(
         {
             "id": [1],
@@ -584,7 +551,6 @@ def test_convert_geoparquet_recovers_from_a_non_string_primary_column(tmp_path, 
     """With ``primary_column: 123`` conversion names the schema's geometry column."""
     from geoparquet_io.core.convert import convert_to_geoparquet
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path,
         "pc_number",
@@ -613,7 +579,6 @@ def test_convert_geoparquet_never_fails_with_a_bare_type_error(col, case, block,
     from geoparquet_io.core.convert import convert_to_geoparquet
     from geoparquet_io.core.exceptions import GeoParquetError
 
-    reset_malformed_geo_warnings()
     out = tmp_path / f"{case}_out.parquet"
     with caplog.at_level(logging.WARNING):
         try:
@@ -636,7 +601,6 @@ def test_convert_geoparquet_names_the_malformed_key(tmp_path, caplog):
     from geoparquet_io.core.convert import convert_to_geoparquet
     from geoparquet_io.core.exceptions import GeoParquetError
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path, "warn", {"version": "1.1.0", "primary_column": "geometry", "columns": None}
     )
@@ -652,7 +616,6 @@ def test_convert_geoparquet_names_the_malformed_key(tmp_path, caplog):
 def test_table_write_survives_a_malformed_columns_block(case, columns, _hint, strategy, tmp_path):
     from geoparquet_io.api import Table
 
-    reset_malformed_geo_warnings()
     out = tmp_path / f"{case}_{strategy}.parquet"
     Table(_malformed_table(columns)).write(
         out, write_strategy=strategy, geoparquet_version="1.1", compression="SNAPPY"
@@ -710,7 +673,6 @@ def test_extract_survives_undecodable_geo_bytes(cause, version, tmp_path, caplog
     """
     from geoparquet_io.core.extract import extract
 
-    reset_malformed_geo_warnings()
     src = _corrupt_geo_file(tmp_path, cause)
     out = tmp_path / "out.parquet"
 
@@ -725,7 +687,6 @@ def test_extract_survives_undecodable_geo_bytes(cause, version, tmp_path, caplog
 @pytest.mark.parametrize(("case", "geo_bytes", "cause"), UNDECODABLE_GEO)
 def test_apply_metadata_survives_undecodable_geo_bytes(case, geo_bytes, cause, caplog):
     """Applying metadata survives undecodable ``geo`` bytes."""
-    reset_malformed_geo_warnings()
     table = pa.table({"id": [1], "geometry": pa.array([POINT_WKB], type=pa.binary())})
 
     with caplog.at_level(logging.WARNING):
@@ -748,7 +709,6 @@ def test_table_write_survives_undecodable_geo_bytes(
     """Undecodable bytes must not abort any strategy (2.0 also reads them pre-rewrite)."""
     from geoparquet_io.api import Table
 
-    reset_malformed_geo_warnings()
     table = pa.table({"id": [1], "geometry": pa.array([POINT_WKB], type=pa.binary())})
     table = table.replace_schema_metadata({b"geo": geo_bytes})
     out = tmp_path / f"{case}_{strategy}_{version}.parquet"
@@ -802,7 +762,6 @@ def _geo_of_file(path) -> dict:
 class TestSanitizeWrongTypedValues:
     @pytest.mark.parametrize(("key", "value", "type_name"), WRONG_TYPED_VALUES)
     def test_drops_and_names_the_key_and_type(self, key, value, type_name, caplog):
-        reset_malformed_geo_warnings()
         block = {
             "version": "1.1.0",
             "primary_column": "geometry",
@@ -823,7 +782,6 @@ class TestSanitizeWrongTypedValues:
 
     @pytest.mark.parametrize(("key", "value"), WELL_TYPED_VALUES)
     def test_keeps_well_typed_values_untouched(self, key, value, caplog):
-        reset_malformed_geo_warnings()
         block = {
             "version": "1.1.0",
             "primary_column": "geometry",
@@ -834,7 +792,6 @@ class TestSanitizeWrongTypedValues:
         assert _malformed_warnings(caplog.records) == []
 
     def test_does_not_mutate_the_carried_entry(self):
-        reset_malformed_geo_warnings()
         entry = {"encoding": "WKB", "crs": 42}
         block = {"columns": {"geometry": entry}}
         cleaned = sanitize_geo_metadata(block)
@@ -843,7 +800,6 @@ class TestSanitizeWrongTypedValues:
         assert "crs" not in cleaned["columns"]["geometry"]
 
     def test_keeps_the_rest_of_the_entry(self):
-        reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
             {"columns": {"geometry": {"encoding": "WKB", "crs": 42, "epoch": 2020.0}}}
         )
@@ -857,7 +813,6 @@ def test_table_write_drops_a_wrong_typed_crs(strategy, tmp_path, caplog):
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
     from geoparquet_io.core.validate import validate_geoparquet
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {
             "version": "1.1.0",
@@ -914,7 +869,6 @@ def test_reproject_still_refuses_an_explicit_null_crs_after_recovery(col, tmp_pa
 
     from geoparquet_io.cli.main import cli
 
-    reset_malformed_geo_warnings()
     src = _malformed_primary_file(
         tmp_path, "null_crs_bad_primary", col, {"encoding": "WKB", "crs": None}
     )
@@ -932,7 +886,6 @@ def test_reproject_table_still_refuses_an_explicit_null_crs_after_recovery(col):
     """The same guard on the table-centric API (``ops.reproject`` / ``Table.reproject``)."""
     from geoparquet_io.core.reproject import reproject_table
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {
             "version": "1.1.0",
@@ -968,7 +921,6 @@ def test_aggregate_h3_keys_a_projected_file_the_same_way_with_or_without_the_blo
             col=col,
         )
         out = tmp_path / f"h3_{label}_out.parquet"
-        reset_malformed_geo_warnings()
         result = CliRunner().invoke(
             cli, ["process", "aggregate", "h3", src, str(out), "--resolution", "5"]
         )
@@ -983,7 +935,6 @@ def test_crs_of_finds_a_projected_crs_after_recovery(col, tmp_path):
     """The unit under (b): the CRS is still found once ``primary_column`` is repaired."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     src = _malformed_primary_file(
         tmp_path, "proj_bad_primary", col, {"encoding": "WKB", "crs": _crs_5070()}
     )
@@ -999,7 +950,6 @@ def test_an_empty_primary_column_keeps_the_projected_crs_through_a_write(col, tm
 
     from geoparquet_io.cli.main import cli
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path,
         "empty_primary_projected",
@@ -1025,7 +975,6 @@ def test_crs_of_a_table_finds_a_projected_crs_after_recovery(col):
     """The table-centric sibling, used by ``process aggregate`` before grid keying."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {
             "version": "1.1.0",
@@ -1042,7 +991,6 @@ def test_ops_reproject_survives_a_non_string_primary_column(col):
     """``ops.reproject`` / ``Table.reproject`` survive ``primary_column: 123``."""
     from geoparquet_io.api import Table, ops
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {"version": "1.1.0", "primary_column": 123, "columns": {col: {"encoding": "WKB"}}},
         col=col,
@@ -1056,7 +1004,6 @@ def test_reproject_table_never_fails_with_a_bare_type_error(col, case, block, tm
     """``Table.reproject`` end to end: a domain error is fine, a bare TypeError is not."""
     from geoparquet_io.core.reproject import reproject_table
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(block, col=col)
     try:
         result = reproject_table(table, target_crs="EPSG:3857")
@@ -1070,7 +1017,6 @@ def test_carried_column_name_says_nothing_about_an_absent_key(caplog):
     """An absent ``primary_column`` is not malformed -- only a wrong-typed one warns."""
     from geoparquet_io.core.geo_metadata import carried_column_name
 
-    reset_malformed_geo_warnings()
     with caplog.at_level(logging.WARNING):
         assert carried_column_name(None) is None
         assert carried_column_name("") is None
@@ -1082,7 +1028,6 @@ def test_geoparquet_crs_is_null_says_false_when_no_column_can_be_named(tmp_path)
     """Nothing names a column and DuckDB will not describe the file: not a null CRS."""
     from geoparquet_io.core.crs_utils import geoparquet_crs_is_null
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path,
         "no_primary_no_columns",
@@ -1095,7 +1040,6 @@ def test_crs_of_a_table_says_none_when_no_column_can_be_named():
     """No usable ``primary_column`` and no standard name in the schema: no CRS."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     table = pa.table({"id": [1], "footprint": pa.array([POINT_WKB], type=pa.binary())})
     table = table.replace_schema_metadata(
         {
@@ -1164,7 +1108,6 @@ def test_write_geoparquet_table_survives_a_malformed_block(col, case, block, tmp
     """``write_geoparquet_table`` names the column and CRS safely from a malformed block."""
     from geoparquet_io.core.write_funnels import write_geoparquet_table
 
-    reset_malformed_geo_warnings()
     out = tmp_path / f"wgt_{col}_{case}.parquet"
     write_geoparquet_table(_table_with_geo(block, col=col), str(out))
 
@@ -1179,7 +1122,6 @@ def test_check_bbox_structure_survives_a_malformed_block(col, case, block, tmp_p
     """
     from geoparquet_io.core.bbox_structure import check_bbox_structure
 
-    reset_malformed_geo_warnings()
     path = tmp_path / f"checkbbox_{col}_{case}.parquet"
     pq.write_table(_table_with_geo_and_bbox(block, col=col), path)
 
@@ -1192,7 +1134,6 @@ def test_check_bbox_structure_survives_a_non_object_covering(tmp_path):
     """``covering`` itself can be the wrong type; ``.get('bbox')`` crashed on it."""
     from geoparquet_io.core.bbox_structure import check_bbox_structure
 
-    reset_malformed_geo_warnings()
     block = {
         "version": "1.1.0",
         "primary_column": "geometry",
@@ -1233,7 +1174,6 @@ def test_add_bbox_metadata_table_survives_a_malformed_block(col, case, block):
     from geoparquet_io.core.add.bbox_metadata import add_bbox_metadata_table
     from geoparquet_io.core.exceptions import GeoParquetError
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo_and_bbox(block, col=col)
     try:
         result = add_bbox_metadata_table(table, geometry_column=col)
@@ -1251,7 +1191,6 @@ def test_add_bbox_metadata_file_survives_a_malformed_block(col, case, block, tmp
     from geoparquet_io.core.exceptions import GeoParquetError
     from geoparquet_io.core.geo_metadata import raw_geo_of_file
 
-    reset_malformed_geo_warnings()
     path = tmp_path / f"addbboxmeta_{col}_{case}.parquet"
     pq.write_table(_table_with_geo_and_bbox(block, col=col), path)
     try:
@@ -1271,7 +1210,6 @@ def test_stream_crs_reader_survives_a_malformed_block(col, case, block):
     """The Arrow-stream write reads the output's CRS here, and a malformed block is safe."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     metadata = {b"geo": json.dumps(block).encode("utf-8")}
     assert (
         crs_of(pa.table({"geom": pa.array([], pa.binary())}).replace_schema_metadata(metadata))
@@ -1317,7 +1255,6 @@ def test_stac_projection_properties_survive_a_malformed_block(col, case, block, 
 
     from geoparquet_io.core.stac import _add_projection_properties
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"stac_{col}_{case}", block, col=col)
     item = pystac.Item(
         id="x",
@@ -1369,7 +1306,6 @@ def test_api_table_metadata_survives_a_malformed_block(col, case, block, tmp_pat
     """
     from geoparquet_io.api import read as gpio_read
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"apimeta_{col}_{case}", block, col=col)
     meta = gpio_read(path).metadata()
 
@@ -1417,7 +1353,6 @@ def test_inspect_and_table_metadata_read_a_wrong_typed_entry_through_one_seam(tm
         "columns": {"geometry": {"encoding": "WKB", "geometry_types": ["Point", 5]}},
     }
     path = _file_with_geo(tmp_path, "one_seam", block)
-    reset_malformed_geo_warnings()
     result = CliRunner().invoke(cli, ["inspect", "summary", path, "--json"])
     assert result.exit_code == 0, result.output
     summary = json.loads(result.stdout)
@@ -1460,7 +1395,6 @@ def test_prune_keeps_the_block_when_the_primary_column_is_malformed(col):
     """The pruner must not read `primary_column` raw."""
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
-    reset_malformed_geo_warnings()
     block = {
         "version": "1.1.0",
         "primary_column": 123,
@@ -1478,7 +1412,6 @@ def test_prune_still_drops_a_block_whose_primary_column_is_gone():
     """The pruner's real job is untouched: no surviving geometry column, no block."""
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
-    reset_malformed_geo_warnings()
     block = {
         "version": "1.1.0",
         "primary_column": "geometry",
@@ -1495,7 +1428,6 @@ def test_prune_passes_a_block_that_is_not_an_object_through_untouched(block):
     """
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
-    reset_malformed_geo_warnings()
     raw = json.dumps(block).encode("utf-8")
     assert prune_geo_metadata_to_columns({b"geo": raw}, ["id", "geometry"])[b"geo"] == raw
 
@@ -1504,7 +1436,6 @@ def test_prune_repairs_the_primary_from_the_column_pruning_leaves():
     """Two entries at sanitize time, one after pruning: an unambiguous primary."""
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
-    reset_malformed_geo_warnings()
     block = {
         "version": "1.1.0",
         "primary_column": 123,
@@ -1522,7 +1453,6 @@ def test_prune_leaves_no_primary_when_two_columns_could_be_meant():
     """Two survivors is a guess; the block keeps its columns and names no primary."""
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
-    reset_malformed_geo_warnings()
     block = {
         "version": "1.1.0",
         "primary_column": 123,
@@ -1546,7 +1476,6 @@ def test_projected_crs_survives_a_malformed_primary_column(command, col, tmp_pat
 
     from geoparquet_io.cli.main import cli
 
-    reset_malformed_geo_warnings()
     runner = CliRunner()
     codes = {}
     for label, primary in (("control", col), ("malformed", 123)):
@@ -1569,7 +1498,6 @@ def test_check_spec_reports_a_malformed_block_instead_of_crashing(col, case, blo
     """`check spec` is the command run to be *told* the file is malformed."""
     from geoparquet_io.core.validate import validate_geoparquet
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"spec_{col}_{case}", block, col=col)
     result = validate_geoparquet(path)
 
@@ -1588,7 +1516,6 @@ def test_check_spec_columns_guard_does_not_hide_a_declared_covering(bad, tmp_pat
     """The 1.1-only 'covering' check must survive a non-object `columns`."""
     from geoparquet_io.core.validate import validate_geoparquet
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(
         tmp_path,
         f"covering_{type(bad).__name__}",
@@ -1631,7 +1558,6 @@ def test_check_bbox_reports_a_malformed_block_instead_of_crashing(col, case, blo
 
     from geoparquet_io.cli.main import cli
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"ckbbox_{col}_{case}", block, col=col)
     result = CliRunner().invoke(cli, ["check", "bbox", path])
 
@@ -1668,7 +1594,6 @@ def test_primary_geometry_column_never_returns_a_non_name(bad):
     """
     from geoparquet_io.core.geo_metadata import sanitized_carried_geo
 
-    reset_malformed_geo_warnings()
     block = {"version": "1.1.0", "primary_column": bad, "columns": {"geom": {"encoding": "WKB"}}}
     geo = sanitized_carried_geo({b"geo": json.dumps(block).encode("utf-8")})
     assert primary_geometry_column(["id", "geom"], geo=geo) == "geom"
@@ -1682,7 +1607,6 @@ def test_primary_geometry_column_never_returns_a_non_name(bad):
 def test_primary_geometry_column_of_a_table_recovers_from_a_non_string_primary(col):
     """The table-level reader asks the schema, and must find the real column."""
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {"version": "1.1.0", "primary_column": 123, "columns": {col: {"encoding": "WKB"}}}, col=col
     )
@@ -1696,7 +1620,6 @@ def test_extract_to_stdout_survives_a_non_string_primary_column(col, tmp_path):
 
     from geoparquet_io.cli.main import cli
 
-    reset_malformed_geo_warnings()
     src = _file_with_geo(
         tmp_path,
         f"stdout_{col}",
@@ -1719,7 +1642,6 @@ def test_crs_of_a_table_reads_the_named_column_not_the_literal_one(col):
     """``Table.crs`` reads the named column, not a literal `"geometry"` default."""
     from geoparquet_io.core.crs_utils import crs_of
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(
         {
             "version": "1.1.0",
@@ -1740,7 +1662,6 @@ def test_crs_of_a_table_reads_the_named_column_not_the_literal_one(col):
 def test_carried_version_refuses_a_non_string(case, bad, caplog):
     from geoparquet_io.core.geo_metadata import carried_version
 
-    reset_malformed_geo_warnings()
     with caplog.at_level(logging.WARNING):
         assert carried_version(bad) is None
     assert any("'version'" in message for message in _malformed_warnings(caplog.records))
@@ -1750,7 +1671,6 @@ def test_carried_version_refuses_a_non_string(case, bad, caplog):
 def test_carried_version_passes_a_real_version_through(good, caplog):
     from geoparquet_io.core.geo_metadata import carried_version
 
-    reset_malformed_geo_warnings()
     with caplog.at_level(logging.WARNING):
         assert carried_version(good) == good
     assert not _malformed_warnings(caplog.records)
@@ -1761,7 +1681,6 @@ def test_carried_version_is_quiet_about_an_absent_version(absent, caplog):
     """An absent key is not malformed; an empty string is not a version either."""
     from geoparquet_io.core.geo_metadata import carried_version
 
-    reset_malformed_geo_warnings()
     with caplog.at_level(logging.WARNING):
         assert carried_version(absent) is None
     assert not _malformed_warnings(caplog.records)
@@ -1773,11 +1692,8 @@ def test_detect_file_type_survives_a_non_string_version(case, bad, col, tmp_path
     """`check spec`, `check bbox`, `check optimization` and `add bbox` all land here."""
     from geoparquet_io.core.file_type import (
         detect_geoparquet_file_type,
-        detect_geoparquet_file_type_cache_clear,
     )
 
-    reset_malformed_geo_warnings()
-    detect_geoparquet_file_type_cache_clear()
     path = _file_with_geo(tmp_path, f"ftype_{col}_{case}", _version_block(bad, col), col=col)
 
     info = detect_geoparquet_file_type(path)
@@ -1796,10 +1712,8 @@ def test_detect_file_type_still_reads_a_real_version(version, expected, tmp_path
     """The guard must not cost a well-formed file its version."""
     from geoparquet_io.core.file_type import (
         detect_geoparquet_file_type,
-        detect_geoparquet_file_type_cache_clear,
     )
 
-    detect_geoparquet_file_type_cache_clear()
     path = _file_with_geo(tmp_path, f"ftype_ok_{version}", _version_block(version))
 
     info = detect_geoparquet_file_type(path)
@@ -1812,7 +1726,6 @@ def test_carried_version_survives_a_non_string_version(case, bad):
     """`sort hilbert` resolves its output version through here."""
     from geoparquet_io.core.parquet_writer import carried_geoparquet_version
 
-    reset_malformed_geo_warnings()
     metadata = {b"geo": json.dumps(_version_block(bad)).encode("utf-8")}
     assert carried_geoparquet_version(metadata) is None
 
@@ -1832,7 +1745,6 @@ def test_table_version_survives_a_non_string_version(case, bad):
     """The API-side twin: `gpio.read(f).write(out)` resolves auto-mode through here."""
     from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version
 
-    reset_malformed_geo_warnings()
     table = _table_with_geo(_version_block(bad))
     assert resolve_output_geoparquet_version(None, table=table) == "1.1"
 
@@ -1850,7 +1762,6 @@ def test_check_bbox_survives_a_non_string_version(case, bad, tmp_path):
     """`_check_geoparquet_v1` compares `version < "1.1.0"`, which a number cannot do."""
     from geoparquet_io.core.check_parquet_structure import check_metadata_and_bbox
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"ckbboxver_{case}", _version_block(bad))
     results = check_metadata_and_bbox(path, verbose=False, return_results=True, quiet=True)
 
@@ -1865,7 +1776,6 @@ def test_check_spec_reports_a_non_string_version_as_a_finding(case, bad, tmp_pat
     """The whole point of the fix: a validation *finding*, not a traceback."""
     from geoparquet_io.core.validate import validate_geoparquet
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"specver_{case}", _version_block(bad))
     reported = {c.name: c.status.value for c in validate_geoparquet(path).checks}
 
@@ -1879,7 +1789,6 @@ def test_check_fix_version_resolution_survives_a_non_string_version(case, bad, t
     from geoparquet_io.core.check_parquet_structure import check_metadata_and_bbox
     from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version
 
-    reset_malformed_geo_warnings()
     path = _file_with_geo(tmp_path, f"fixver_{case}", _version_block(bad))
     bbox = check_metadata_and_bbox(path, verbose=False, return_results=True, quiet=True)
     assert resolve_output_geoparquet_version(
@@ -1933,7 +1842,6 @@ def test_no_command_dies_with_a_raw_exception_on_a_malformed_block(group, argv, 
     crashed: dict[str, str] = {}
     leaked_from_duckdb: dict[str, str] = {}
     for case, block in SWEEP_SHAPES:
-        reset_malformed_geo_warnings()
         src = _file_with_geo(tmp_path, f"sweep_{case}", block)
         args = [
             arg.format(

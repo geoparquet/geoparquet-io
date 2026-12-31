@@ -11,7 +11,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import pytest
 
-from geoparquet_io.core.crs_utils import crs_of, reset_crs_disagreement_warnings
+from geoparquet_io.core.crs_utils import crs_of
 from tests.native_geo_probes import (
     conus_wkb,
     geo_block_crs_id,
@@ -82,14 +82,6 @@ def geo_block_only(tmp_path, _native_rows) -> Path:
 
 def _disagreement_warnings(records) -> list[str]:
     return [r.message for r in records if "EPSG:3857" in r.message and "EPSG:5070" in r.message]
-
-
-@pytest.fixture(autouse=True)
-def _fresh_warning_cache():
-    """The warning is deduped per file; every test starts from an empty cache."""
-    reset_crs_disagreement_warnings()
-    yield
-    reset_crs_disagreement_warnings()
 
 
 def test_the_fixture_really_states_two_different_crss(disagreeing):

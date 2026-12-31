@@ -179,10 +179,6 @@ class TestDetectGeoparquetFileTypeCache:
         """Test that repeated calls are cached."""
         from geoparquet_io.core.file_type import detect_geoparquet_file_type
 
-        # Clear any existing cache
-        if hasattr(detect_geoparquet_file_type, "cache_clear"):
-            detect_geoparquet_file_type.cache_clear()
-
         # First call
         result1 = detect_geoparquet_file_type(places_test_file)
 
@@ -203,10 +199,6 @@ class TestDetectGeoparquetFileTypeCache:
         # Create initial file without geo metadata
         table = pa.table({"id": [1, 2, 3], "name": ["a", "b", "c"]})
         pq.write_table(table, output_file)
-
-        # Clear cache
-        if hasattr(detect_geoparquet_file_type, "cache_clear"):
-            detect_geoparquet_file_type.cache_clear()
 
         # First detection - should be "unknown" (no geo metadata)
         result1 = detect_geoparquet_file_type(str(output_file))
@@ -254,7 +246,6 @@ class TestDetectGeoparquetFileTypeCache:
 
         monkeypatch.setattr(file_type, "raw_geo_of_file", fake_raw_geo)
         monkeypatch.setattr(file_type, "detect_geometry_columns", lambda *a, **k: {})
-        file_type.detect_geoparquet_file_type.cache_clear()
 
         assert file_type.detect_geoparquet_file_type(url)["file_type"] == "unknown"
         geo["value"] = {"version": "1.1.0", "primary_column": "geometry", "columns": {}}
@@ -351,16 +342,11 @@ class TestPerformanceRegression:
         """Test that detect_geoparquet_file_type is fast."""
         from geoparquet_io.core.file_type import detect_geoparquet_file_type
 
-        # Clear cache to test uncached performance
-        if hasattr(detect_geoparquet_file_type, "cache_clear"):
-            detect_geoparquet_file_type.cache_clear()
-
         # Warm up imports
         detect_geoparquet_file_type(places_test_file)
 
-        # Clear again for clean timing
-        if hasattr(detect_geoparquet_file_type, "cache_clear"):
-            detect_geoparquet_file_type.cache_clear()
+        # Time the uncached call
+        detect_geoparquet_file_type.cache_clear()
 
         start = time.perf_counter()
         result = detect_geoparquet_file_type(places_test_file)
