@@ -658,6 +658,7 @@ def test_fresh_fix_outputs_inherit_private_input_mode(places_test_file, tmp_path
         fix_compression,
         fix_spatial_ordering,
     )
+    from geoparquet_io.core.file_utils import copy_file
 
     source = tmp_path / "private.parquet"
     source.write_bytes(Path(places_test_file).read_bytes())
@@ -687,6 +688,7 @@ def test_fresh_fix_outputs_inherit_private_input_mode(places_test_file, tmp_path
             ),
             ("bbox", lambda out: fix_bbox_all(str(source), str(out), True, True)),
             ("spatial", lambda out: fix_spatial_ordering(str(source), str(out))),
+            ("nothing to fix", lambda out: copy_file(str(source), str(out))),
         ):
             output = tmp_path / f"{name}.parquet"
             fix(output)
@@ -806,6 +808,20 @@ def test_all_fixes_share_one_data_rewrite(tmp_path, monkeypatch):
             "Optimized compression (ZSTD)",
             "Optimized row groups (49,152 rows/group)",
         ]
+
+        # Each step alone, too: what it and then a rewrite give, from one write.
+        fix_spatial_ordering(str(source), str(sorted_file))
+        as_is = {**checks["bbox"], "needs_bbox_column": False, "needs_bbox_metadata": False}
+        for step, only, writes in (
+            (sorted_file, {**checks, "bbox": as_is}, 1),
+            (bbox, {**checks, "spatial": {}}, 2 if version == "1.0" else 1),
+        ):
+            step_baseline = tmp_path / "step-baseline.parquet"
+            fix_compression(str(step), str(step_baseline), geoparquet_version=version)
+            with CallSpies() as counters:
+                check_fixes.apply_all_fixes(str(source), str(output), only)
+            assert output.read_bytes() == step_baseline.read_bytes()
+            assert counters.counts["parquet_writes"] == writes
 
         # Exercise final remote placement after the combined helper returns.
         from obstore.store import LocalStore
