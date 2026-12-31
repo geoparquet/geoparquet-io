@@ -10,7 +10,9 @@ from contextlib import contextmanager
 
 import duckdb
 import pytest
+from click.testing import CliRunner
 
+from geoparquet_io.cli.main import cli
 from geoparquet_io.core import duckdb_utils
 from geoparquet_io.core.duckdb_utils import (
     _s3_secret_sql,
@@ -236,33 +238,48 @@ def fake_aws_files(tmp_path, monkeypatch):
 
 
 class _S3Recorder(http.server.BaseHTTPRequestHandler):
-    """A loopback stand-in for S3 that records each request and answers 404."""
+    """A loopback S3 that records each request, serves ``files``, and answers 404 for the rest."""
 
     seen: list[dict] = []
+    files: dict[str, bytes] = {}
 
     def _record(self):
         type(self).seen.append(
             {
                 "path": self.path,
+                "method": self.command,
                 "authorization": self.headers.get("Authorization", ""),
                 "token": self.headers.get("x-amz-security-token"),
             }
         )
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
+        body = self.files.get(self.path.split("?")[0], b"")
+        self.send_response(206 if self.headers.get("Range") and body else 200 if body else 404)
+        if self.headers.get("Range") and body:
+            first, _, last = self.headers["Range"].removeprefix("bytes=").partition("-")
+            start, stop = int(first), int(last or len(body) - 1) + 1
+            self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{len(body)}")
+            body = body[start:stop]
+        self.send_header("ETag", '"x"')
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(body)
 
     do_GET = _record  # noqa: N815 - http.server API
     do_HEAD = _record  # noqa: N815 - http.server API
+
+    def do_PUT(self):  # noqa: N802 - http.server API
+        self.files[self.path.split("?")[0]] = self.rfile.read(int(self.headers["Content-Length"]))
+        self._record()
 
     def log_message(self, *args):  # pragma: no cover - silence stderr noise
         pass
 
 
 @contextmanager
-def _s3_recorder():
+def _s3_recorder(files=None):
     """Yield ``(host:port, seen)`` for a loopback S3 stand-in."""
-    handler = type("_Handler", (_S3Recorder,), {"seen": []})
+    handler = type("_Handler", (_S3Recorder,), {"seen": [], "files": dict(files or {})})
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -470,6 +487,19 @@ def fresh_shared_database(fake_aws_files):
     yield duckdb_utils._reset_shared_database_for_tests
     duckdb_utils._reset_shared_database_for_tests()
     _set_aws_env(None)
+
+
+def test_an_upload_with_a_profile_leaves_the_environments_token_out(
+    fake_aws_files, fake_s3_endpoint, monkeypatch
+):
+    endpoint, seen = fake_s3_endpoint
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "tokA")
+    source = fake_aws_files / "a.parquet"
+    source.write_bytes(b"x")
+    root = ["--aws-profile", "fakep", "--s3-endpoint", endpoint, "--s3-no-ssl"]
+    result = CliRunner().invoke(cli, [*root, "publish", "upload", str(source), "s3://mine/a"])
+    assert result.exit_code == 0, result.output
+    assert {_signer(request)[:2] for request in seen} == {(_FAKE_STATIC_KEY, None)}
 
 
 @pytest.mark.parametrize("profiled", [False, True])
