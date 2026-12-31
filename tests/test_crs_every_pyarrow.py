@@ -105,6 +105,20 @@ WRITE_PATHS = {
 }
 
 
+#: Operations on an in-memory table, which has no file left to ask about the CRS.
+OPERATIONS = {
+    "add_bbox": lambda t: t.add_bbox(),
+    "add_kdtree": lambda t: t.add_kdtree(iterations=1),
+    "add_quadkey": lambda t: t.add_quadkey(),
+    "extract": lambda t: t.extract(limit=3),
+    "simplify": lambda t: t.simplify(0.0),
+    "sort_column": lambda t: t.sort_column("id"),
+    "sort_hilbert": lambda t: t.sort_hilbert(),
+    "sort_quadkey": lambda t: t.sort_quadkey(),
+    "sort_str": lambda t: t.sort_str(),
+}
+
+
 def _problems(path, version: str, meaning: str) -> list[str]:
     """What the file at ``path`` says other than ``meaning``, in the block, the type or gpio."""
     problems = []
@@ -140,4 +154,18 @@ def test_every_write_path_keeps_the_crs(source, tmp_path):
             write(src, out, version)
             if problems := _problems(out, version, meaning):
                 wrong[f"{name} {version}"] = problems
+    assert not wrong, json.dumps(wrong, indent=1)
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_every_table_operation_keeps_the_crs(source, tmp_path):
+    *stated, meaning = SOURCES[source]
+    table = gpio.read(_source(tmp_path / "in.parquet", *stated))
+    operations = {**OPERATIONS, "read_partition": lambda _: gpio.read_partition(tmp_path / "in.*")}
+    wrong = {}
+    for name, operation in operations.items():
+        out = tmp_path / f"{name}.parquet"
+        operation(table).write(out, geoparquet_version="2.0")
+        if problems := _problems(out, "2.0", meaning):
+            wrong[name] = problems
     assert not wrong, json.dumps(wrong, indent=1)

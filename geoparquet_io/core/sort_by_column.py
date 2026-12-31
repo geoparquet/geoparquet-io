@@ -53,7 +53,7 @@ def sort_by_column_table(
         if table.schema.metadata:
             result = result.replace_schema_metadata(table.schema.metadata)
 
-        result = registered.restore_edges(result)
+        result = registered.restore_types(result)
         return result
     finally:
         con.close()

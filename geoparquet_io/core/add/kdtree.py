@@ -424,7 +424,7 @@ def add_kdtree_table(
             if table.schema.metadata:
                 result = result.replace_schema_metadata(table.schema.metadata)
 
-            return registered.restore_edges(result)
+            return registered.restore_types(result)
         finally:
             con.close()
 

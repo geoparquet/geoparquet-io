@@ -175,7 +175,7 @@ def conus_wkb(*projections: str) -> list[tuple]:
 
 def write_native_geo_only(path, rows, columns, compression="zstd", **write_options) -> Path:
     """Write a native-geo-only file: ``geo`` metadata absent, and the columns' types carrying the CRS.
-    A type without a CRS is stated as OGC:CRS84, which every pyarrow writes the same way.
+    ``columns`` maps a name to ``(row index, geoarrow type)``; a type without a CRS gets OGC:CRS84.
     """
     arrays = {
         "id": pa.array([row[0] for row in rows], type=pa.int64()),

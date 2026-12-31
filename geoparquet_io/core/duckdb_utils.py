@@ -2062,23 +2062,33 @@ def _planar_view(table, columns: Iterable[str] | None = None) -> tuple:
     return table, originals
 
 
+def _names_a_wkb_crs(name: str | None, extension_metadata: dict) -> bool:
+    return name == "geoarrow.wkb" and extension_metadata.get("crs") is not None
+
+
 class RegisteredArrow:
-    """What :func:`register_arrow` registered, and how to give the edges back.
+    """What :func:`register_arrow` registered, and how to give the edges and CRS back.
     Never restore edges on geometry computed in planar math: its shapes are not on the sphere.
     """
 
-    def __init__(self, name: str, fields: dict) -> None:
+    def __init__(self, name: str, fields: dict, view_schema=()) -> None:
         self.name = name
         self.fields = fields
+        # DuckDB drops a CRS it cannot name, such as srid:0, and an ST_AsWKB drops any CRS.
+        self.crs_fields = {
+            field.name: field
+            for field in view_schema
+            if _names_a_wkb_crs(*geoarrow_extension(field))
+        }
 
     def read_back(self, con, query: str, metadata: dict | None):
-        """``query``'s rows as an Arrow table with the input's ``metadata`` and edges restored.
+        """``query``'s rows as an Arrow table with the input's ``metadata``, edges and CRS restored.
         Only for a query that reorders or filters the registered rows and keeps their geometry.
         """
         result = con.sql(query).arrow().read_all()
         if metadata:
             result = result.replace_schema_metadata(metadata)
-        return self.restore_edges(result)
+        return self.restore_types(result)
 
     @property
     def edges(self) -> dict[str, str]:
@@ -2089,24 +2099,28 @@ class RegisteredArrow:
             if (edges := geoarrow_type_edges(field.type, geoarrow_extension(field)[1]))
         }
 
-    def restore_edges(self, result, columns: Iterable[str] | None = None):
-        """``result`` with each pass-through WKB column given its non-planar input field back.
-        Matches by name only: limit ``columns`` if a query puts other data under a registered name.
+    def restore_types(self, result, columns: Iterable[str] | None = None):
+        """``result`` with each pass-through WKB column given its input field back.
+        ``columns`` limits the non-planar edges to those still true of the data; the CRS always is.
         """
         import pyarrow as pa
 
+        from geoparquet_io.core.streaming import _rebatch_wkb_under_byte_limit
+
         names = self.fields if columns is None else [c for c in columns if c in self.fields]
-        for col in names:
+        for col, original in {**self.crs_fields, **{c: self.fields[c] for c in names}}.items():
             if col not in result.column_names:
                 continue
-            original = self.fields[col]
             index = result.schema.get_field_index(col)
             storage = _storage(result.column(index))
             if not (pa.types.is_binary(storage.type) or pa.types.is_large_binary(storage.type)):
                 continue
             target = original.type
             is_ext = isinstance(target, pa.ExtensionType)
-            storage = storage.cast(target.storage_type if is_ext else target)
+            storage_type = target.storage_type if is_ext else target
+            if pa.types.is_binary(storage_type):
+                storage = _rebatch_wkb_under_byte_limit(storage)  # 32-bit offsets hold 2 GiB
+            storage = storage.cast(storage_type)
             if is_ext:
                 storage = pa.chunked_array(
                     [pa.ExtensionArray.from_storage(target, c) for c in storage.chunks], target
@@ -2137,7 +2151,7 @@ def planar_view(table, name: str = "table", columns: Iterable[str] | None = None
     For paths that reach DuckDB without ``register``, such as a temp Parquet file.
     """
     view, fields = _planar_view(table, columns)
-    return view, RegisteredArrow(name, fields)
+    return view, RegisteredArrow(name, fields, view.schema)
 
 
 def computed_column_query(source, column_name, sql_expression, replace_column=None):

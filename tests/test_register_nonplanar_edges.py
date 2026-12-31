@@ -12,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 import geoparquet_io as gpio
+from geoparquet_io.core.crs_utils import crs_of
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     geoarrow_extension,
@@ -20,6 +21,7 @@ from geoparquet_io.core.duckdb_utils import (
     register_arrow,
 )
 from geoparquet_io.core.edges import geoarrow_type_edges
+from geoparquet_io.core.reproject import reproject_table
 from tests.native_geo_probes import conus_wkb, write_native_geo_only
 
 EXT_NAME = b"ARROW:extension:name"
@@ -84,7 +86,7 @@ def test_register_arrow_accepts_spherical_edges(carrier, table, rows):
     finally:
         con.close()
     assert _edges(source) == "spherical", "the caller's table must not change"
-    restored = registered.restore_edges(result)
+    restored = registered.restore_types(result)
     assert _edges(restored) == "spherical"
     assert restored.column("geometry").to_pylist() == source.column("geometry").to_pylist()
 
@@ -104,7 +106,7 @@ def test_register_arrow_leaves_a_planar_table_alone(rows):
     finally:
         con.close()
     assert registered.edges == {}
-    assert registered.restore_edges(result) is result
+    assert registered.restore_types(result) is result
 
 
 def test_planar_view_keeps_a_resolved_type_and_its_crs(rows):
@@ -120,6 +122,32 @@ def test_planar_view_keeps_a_resolved_type_and_its_crs(rows):
         view.column("geometry").chunk(0).storage.equals(source.column("geometry").chunk(0).storage)
     )
     assert registered.edges == {"geometry": "spherical"}
+
+
+@pytest.mark.parametrize("crs", ["srid:0", "EPSG:5070", "OGC:CRS84"])
+def test_reproject_keeps_the_type_of_a_column_it_does_not_move(rows, crs):
+    wkb = pa.array([bytes(r[2]) for r in rows], pa.binary())
+    other = ga.wkb().with_edge_type(ga.EdgeType.SPHERICAL).with_crs(crs)
+    moved = ga.wkb().with_crs("OGC:CRS84")
+    table = pa.table({"geometry": moved.wrap_array(wkb), "other": other.wrap_array(wkb)})
+    result = reproject_table(table, "EPSG:3857")
+    # Type equality ignores the CRS.
+    assert result.schema.field("other").type.__arrow_ext_serialize__() == (
+        other.__arrow_ext_serialize__()
+    )
+    assert crs_of(result)["id"]["code"] == 3857
+    assert result.column("other").to_pylist() == table.column("other").to_pylist()
+
+
+def test_restore_types_splits_wkb_past_the_32_bit_offset_limit(rows, monkeypatch):
+    monkeypatch.setattr("geoparquet_io.core.streaming._MAX_WKB_CHUNK_BYTES", 30)
+    wkb = pa.array([bytes(r[2]) for r in rows], pa.binary())
+    source = pa.table({"geometry": ga.wkb().with_crs("EPSG:5070").wrap_array(wkb)})
+    exported = pa.table({"geometry": wkb.cast(pa.large_binary())})
+    restored = planar_view(source)[1].restore_types(exported)
+    assert restored.schema == source.schema
+    assert restored.column("geometry").num_chunks == len(rows)
+    assert restored.column("geometry").to_pylist() == source.column("geometry").to_pylist()
 
 
 def test_planar_view_limits_to_the_named_columns(table):

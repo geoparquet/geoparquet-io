@@ -277,7 +277,7 @@ def reproject_table(
     con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
     try:
         warn_planar_math("reproject", table, geom_col)
-        register_arrow(con, "__input_table", table)
+        registered = register_arrow(con, "__input_table", table)
 
         source_table = create_geometry_view(con, "__input_table", geom_col, "__input_view")
 
@@ -293,6 +293,9 @@ def reproject_table(
 
         with _naming_the_target_crs(geom_col, target_crs):
             result = con.sql(query).arrow().read_all()
+        # Only the other columns keep what their type says: this one has moved.
+        registered.crs_fields.pop(geom_col, None)
+        result = registered.restore_types(result, registered.fields.keys() - {geom_col})
 
         metadata = dict(table.schema.metadata or {})
         if b"geo" not in metadata:

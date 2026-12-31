@@ -2186,6 +2186,31 @@ class TestReadPartition:
         assert table.num_rows > 0
         assert table.geometry_column == "geometry"
 
+    def test_read_partition_keeps_an_unknown_crs_on_every_geometry(self, tmp_path):
+        """DuckDB exports both columns as a type without a CRS."""
+        import geoarrow.pyarrow as ga
+
+        from geoparquet_io import read_partition
+        from geoparquet_io.core.crs_utils import field_type_crs_is_unknown
+
+        wkb = pa.array([bytes.fromhex("0101000000000000000000f03f000000000000f03f")])
+        typed = ga.wkb().with_crs("srid:0").wrap_array(wkb)
+        pq.write_table(pa.table({"footprint": typed, "label": typed}), tmp_path / "a.parquet")
+        table = read_partition(tmp_path)
+        assert table.geometry_column in ("footprint", "label")
+        for name in ("footprint", "label"):
+            assert field_type_crs_is_unknown(table.to_arrow().schema.field(name)), name
+
+        # The CRS comes from a file that was read, and that has the column.
+        projected = ga.wkb().with_crs("EPSG:5070").wrap_array(wkb)
+        (tmp_path / "a").mkdir()
+        pq.write_table(pa.table({"label": projected}), tmp_path / "a" / "old.parquet")
+        nested = pa.array([{"label": "x"}])
+        pq.write_table(pa.table({"footprint": projected, "m": nested}), tmp_path / "a.parquet")
+        pq.write_table(pa.table({"footprint": projected, "label": typed}), tmp_path / "b.parquet")
+        table = read_partition(tmp_path, allow_schema_diff=True)
+        assert field_type_crs_is_unknown(table.to_arrow().schema.field("label"))
+
     def test_read_partition_then_sort_hilbert(self, partition_dir):
         """Test reading a partitioned directory and then sorting it by Hilbert curve."""
         from geoparquet_io import read_partition
