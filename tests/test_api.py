@@ -3006,25 +3006,21 @@ class TestReadPartitionS3:
     """Test read_partition() S3 kwargs."""
 
     def test_read_partition_accepts_s3_kwargs(self, tmp_path):
-        """read_partition() accepts S3 kwargs without TypeError."""
+        """read_partition() takes the S3 kwargs and still reads a local file."""
         from geoparquet_io.api.table import read_partition
 
         table = pa.table({"id": [1, 2], "geometry": [b"\x01\x00", b"\x01\x00"]})
         path = tmp_path / "test.parquet"
         pq.write_table(table, path)
 
-        try:
-            read_partition(
-                str(path),
-                s3_endpoint="minio.local:9000",
-                s3_region="us-east-1",
-                s3_use_ssl=False,
-                aws_profile="test",
-            )
-        except TypeError:
-            raise
-        except Exception:
-            pass
+        result = read_partition(
+            str(path),
+            s3_endpoint="minio.local:9000",
+            s3_region="us-east-1",
+            s3_use_ssl=False,
+            aws_profile="test",
+        )
+        assert result.num_rows == 2
 
 
 class TestOpsPartition:

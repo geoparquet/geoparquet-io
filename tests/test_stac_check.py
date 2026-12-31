@@ -4,10 +4,10 @@ import json
 import os
 from datetime import UTC
 
-import click
 import pystac
 import pytest
 
+from geoparquet_io.core.check_verdict import Verdict
 from geoparquet_io.core.stac_check import check_stac, validate_stac_file
 
 
@@ -226,20 +226,13 @@ def test_validate_info_counts(valid_stac_item):
     assert results["info"]["link_count"] == 1
 
 
-def test_check_stac_valid_no_error(valid_stac_item):
-    """Test check_stac doesn't raise for valid STAC."""
-    # Should not raise an exception (may have warnings if jsonschema not available)
-    try:
-        check_stac(valid_stac_item, verbose=False)
-    except click.ClickException:
-        # If validation fails due to missing jsonschema, that's acceptable
-        # The function should handle this gracefully
-        pass
+def test_check_stac_valid_passes(valid_stac_item):
+    """A clean item passes, with no advice either."""
+    assert check_stac(valid_stac_item, verbose=False) is Verdict.PASS
 
 
 def test_check_stac_invalid_is_a_failure(temp_output_dir):
     """Test check_stac returns a failure verdict for invalid STAC."""
-    from geoparquet_io.core.check_verdict import Verdict
 
     # Create invalid STAC (missing required field)
     invalid_item = {
