@@ -4,6 +4,8 @@ Tests for geoparquet_io.core.geometry_detection module.
 Tests geometry column detection from GeoParquet metadata and schema.
 """
 
+import json
+
 import duckdb
 import pytest
 
@@ -157,10 +159,11 @@ class TestDetectGeometryFromQuery:
         """Prefers original metadata primary_column when present."""
         spatial_con.execute("""
             CREATE TABLE test_table AS
-            SELECT 1 as id, ST_Point(0, 0) as custom_geom
+            SELECT 1 as id, ST_Point(0, 0) as geometry, ST_Point(0, 0) as custom_geom
         """)
 
-        original_meta = {"primary_column": "custom_geom"}
+        geo = {"version": "2.0.0", "primary_column": "custom_geom", "columns": {"custom_geom": {}}}
+        original_meta = {b"geo": json.dumps(geo).encode()}
         query = "SELECT * FROM test_table"
         result = _detect_geometry_from_query(spatial_con, query, original_metadata=original_meta)
 

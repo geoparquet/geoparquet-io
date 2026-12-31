@@ -117,6 +117,16 @@ def test_a_2_0_write_keeps_the_declared_primary(command, source, request, tmp_pa
     assert geo["columns"]["centroid"]["geometry_types"] == ["Point"]
 
 
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_a_2_0_write_keeps_a_primary_with_an_unusual_name(command, tmp_path):
+    """The declared primary wins over a column named ``geometry``, wherever each one stands."""
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    declared = {**_declared_block("2.0.0", "WKB"), "primary_column": "centroid"}
+    _copy(src, f"SELECT id, geometry, centroid FROM ({_SELECT})", "NONE", declared)
+    _run(*_COMMANDS[command](src, out))
+    assert _geo(out)["primary_column"] == "centroid"
+
+
 def test_the_table_api_keeps_the_declared_primary(v2_input, tmp_path):
     import geoparquet_io as gpio
 

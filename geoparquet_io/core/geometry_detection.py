@@ -23,7 +23,7 @@ from geoparquet_io.core.duckdb_utils import (
 )
 from geoparquet_io.core.exceptions import GeometryError, InvalidParameterError
 from geoparquet_io.core.file_utils import resolve_file_url
-from geoparquet_io.core.geo_metadata import carried_column_name
+from geoparquet_io.core.geo_metadata import carried_column_name, sanitized_carried_geo
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.optional_deps import load_module
 from geoparquet_io.core.remote import needs_httpfs
@@ -256,8 +256,6 @@ def _source_schema(source, geo, con, verbose):
     if isinstance(source, (pa.Table, pa.Schema)):
         schema = source.schema if isinstance(source, pa.Table) else source
         if geo is None:
-            from geoparquet_io.core.geo_metadata import sanitized_carried_geo
-
             geo = sanitized_carried_geo(schema.metadata)
         return geo, None, _arrow_columns(schema)
     return geo, None, _described_columns(source)
@@ -394,8 +392,8 @@ def native_geometry_types_from_query(con, query: str, verbose: bool = False) -> 
 def _detect_geometry_from_query(
     con, query: str, original_metadata: dict | None = None, verbose: bool = False
 ) -> str | None:
-    """:func:`primary_geometry_column` of a query's output, ``original_metadata``
-    (the input's block) as the block. ``None`` when the query does not bind."""
+    """:func:`primary_geometry_column` of a query's output, its block read from the KV metadata
+    ``original_metadata``. ``None`` when the query does not bind."""
     try:
         described = describe_query(con, query)
     except Exception as e:
@@ -404,7 +402,8 @@ def _detect_geometry_from_query(
         if verbose:
             debug(f"Error detecting geometry from query: {e}")
         return None
-    return primary_geometry_column(described, geo=original_metadata, verbose=verbose)
+    geo = sanitized_carried_geo(original_metadata)
+    return primary_geometry_column(described, geo=geo, verbose=verbose)
 
 
 # A GeoArrow coordinate struct, bare (a point) or wrapped in one list level per
