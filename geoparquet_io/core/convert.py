@@ -90,6 +90,7 @@ from geoparquet_io.core.geometry_repair import (
     repair_arrow_table_geometry,
     repair_query_geometry,
 )
+from geoparquet_io.core.layers import require_layer
 from geoparquet_io.core.logging_config import configure_verbose, debug, progress, success, warn
 from geoparquet_io.core.memory_limits import _EAGER_BYTES_PER_THREAD, scoped_bounded_connection
 from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version, version_to_describe
@@ -301,7 +302,7 @@ def _build_st_read_expr(
 ) -> str:
     """Build an ST_Read expression from a RAW ``input_path``, which is escaped here.
 
-    DuckDB may segfault, not raise, on a layer name the file lacks: validate user input first.
+    ``layer`` must exist: see :func:`~geoparquet_io.core.layers.require_layer`.
     """
     # DuckDB uses := for named parameters
     params = ""
@@ -461,6 +462,8 @@ def _detect_spatial_geometry(con, input_file, verbose, layer, open_options, colu
 
     When ``aliases`` is not None the caller must read through it: the source binds no other way.
     """
+    if layer is not None:
+        require_layer(con, input_file, layer)
     try:
         return (
             _detect_geometry_column(
@@ -1310,7 +1313,13 @@ def _calculate_csv_bounds(con, geom_info, verbose):
 
 
 def _build_plain_select_query(
-    input_url, is_parquet=False, is_csv=False, delimiter=None, encoding=None, con=None
+    input_url,
+    is_parquet=False,
+    is_csv=False,
+    delimiter=None,
+    encoding=None,
+    con=None,
+    layer=None,
 ):
     """Build a SELECT * query for a file with no geometry to convert.
 
@@ -1322,7 +1331,7 @@ def _build_plain_select_query(
         csv_read = _build_csv_read_expr(input_url, delimiter, encoding=encoding)
         return f"SELECT * FROM {csv_read}"
     # Spatial formats (GeoJSON, Shapefile, GeoPackage, etc.) - use ST_Read
-    return f"SELECT * FROM {_plain_st_read_expr(input_url, encoding, con=con)}"
+    return f"SELECT * FROM {_plain_st_read_expr(input_url, encoding, layer, con)}"
 
 
 def _plain_st_read_expr(input_file, encoding, layer=None, con=None):
@@ -2768,6 +2777,7 @@ def convert_to_geoparquet(
                     delimiter=delimiter,
                     encoding=encoding,
                     con=con,
+                    layer=layer,
                 )
                 output_version = "parquet-geo-only"
                 output_crs = None

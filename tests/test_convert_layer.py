@@ -3,12 +3,14 @@ FileGDB fixture (MIT/X): https://github.com/OSGeo/gdal/tree/master/autotest/ogr/
 """
 
 import io
+import re
 import shutil
 import subprocess
 import sys
 import textwrap
 import time
 import zipfile
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
@@ -16,7 +18,9 @@ import requests
 from click.testing import CliRunner
 
 from geoparquet_io.api.table import convert
+from geoparquet_io.cli.main import cli
 from geoparquet_io.core.convert import _validate_layer_name, read_spatial_to_arrow
+from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.layers import list_layers
 
 
@@ -70,17 +74,30 @@ class TestConvertLayerAPI:
         assert arrow_table.num_rows == 42
         assert "geometry" in arrow_table.column_names
 
-    @pytest.mark.skip(reason="DuckDB segfaults on invalid layer names - upstream bug")
-    def test_convert_geopackage_invalid_layer_raises(self, multilayer_gpkg):
-        """Converting with non-existent layer should raise an error.
-        Skipped because DuckDB's ST_Read segfaults on an invalid layer name.
-        """
-        with pytest.raises(Exception) as exc_info:
-            convert(multilayer_gpkg, layer="nonexistent_layer")
+    @pytest.mark.parametrize(
+        ("source", "wrong", "available"),
+        [
+            ("multilayer_test.gpkg", "Roads", "buildings, roads"),
+            ("buildings_test.geojson", "nosuch", "buildings_test"),
+            ("curved_geometry_test.gdb", "GDB_Items", "curve"),
+            ("multilayer_test.gpkg", "", "buildings, roads"),
+        ],
+    )
+    def test_a_missing_layer_is_a_clean_error(self, source, wrong, available, tmp_path):
+        """Checked before the read: DuckDB 1.5 ends the process on a layer that is not there."""
+        source = str(Path(__file__).parent / "data" / source)
+        message = f"layer '{wrong}' not found in {source}. Available layers: {available}"
+        output = tmp_path / "out.parquet"
+        output.write_text("already here")
 
-        # Should mention the layer name or that layer doesn't exist
-        error_msg = str(exc_info.value).lower()
-        assert "nonexistent" in error_msg or "layer" in error_msg or "not found" in error_msg
+        with pytest.raises(InvalidParameterError, match=re.escape(message)):
+            convert(source, layer=wrong)
+        for extra in ([], ["--skip-hilbert"]):
+            args = ["convert", "geoparquet", source, str(output), "--overwrite", "--layer", wrong]
+            result = CliRunner().invoke(cli, [*args, *extra])
+            assert result.exit_code == 2, result.output
+            assert message in result.output
+        assert output.read_text() == "already here"
 
     def test_convert_layer_write_roundtrip(self, multilayer_gpkg, tmp_path):
         """Layer selection should work through full write roundtrip."""

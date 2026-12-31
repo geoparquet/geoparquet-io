@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import zipfile
 from pathlib import Path
 from urllib.parse import quote as url_quote
 
 import duckdb
 
 from geoparquet_io.core.duckdb_utils import sql_path
+from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.remote import is_remote_url
 
@@ -143,6 +145,39 @@ def _filegdb_layer_names(con, path: str) -> list[str]:
         if name not in hidden
         and not name.upper().startswith(("GDB_", "VAT_"))
         and readable(table_id)
+    )
+
+
+def require_layer(con, path: str, layer: str) -> None:
+    """Raise unless ``layer`` is in the dataset, matching case exactly.
+    Call it before ``ST_Read`` binds the name: DuckDB 1.5 ends the process on a missing layer.
+    """
+    if _is_filegdb(path):
+        # A path that is not there is ST_Read's own error to raise.
+        names = _filegdb_layer_names(con, path) if os.path.isdir(path) else None
+    elif path.lower().endswith((".shp", ".dbf")):
+        # One layer, named after the file. ST_Read_Meta refuses a field name that is not UTF-8.
+        names = [Path(path).stem]
+    else:
+        try:
+            rows = con.execute(f"SELECT layers FROM ST_Read_Meta({sql_path(path)})").fetchall()
+            names = [entry["name"] for entry in rows[0][0]] if rows else None
+        except duckdb.InvalidInputException as e:  # the same, in a zipped shapefile
+            if not zipfile.is_zipfile(path):
+                raise InvalidParameterError(
+                    "layer",
+                    f"cannot check for layer '{layer}' in {path}: {e} "
+                    "Leave the layer out, or download and unzip the file first.",
+                ) from e
+            with zipfile.ZipFile(path) as archive:
+                members = [Path(name) for name in archive.namelist()]
+            # GDAL shows a .dbf with no .shp as a layer too.
+            names = sorted({m.stem for m in members if m.suffix.lower() in (".shp", ".dbf")})
+    if names is None or layer in names:
+        return
+    raise InvalidParameterError(
+        "layer",
+        f"layer '{layer}' not found in {path}. Available layers: {', '.join(names) or '(none)'}",
     )
 
 

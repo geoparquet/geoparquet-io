@@ -570,13 +570,9 @@ GeoPackage and FileGDB files can contain multiple layers. By default, the first 
     gpio.convert('multilayer.gpkg').write('output.parquet')
     ```
 
-!!! warning "Invalid Layer Names"
-    Due to an upstream bug in DuckDB's spatial extension, specifying a non-existent layer name may cause a crash instead of raising an error. Ensure layer names are valid before conversion. You can inspect available layers using tools like `ogrinfo`:
-
-    <!-- doctest: skip="needs a multi-layer GeoPackage and the GDAL command line" -->
-    ```bash
-    ogrinfo multilayer.gpkg
-    ```
+A layer name must match exactly, case included. A name the file does not have is an
+error that lists the available layers: exit code 2 on the command line,
+`InvalidParameterError` in Python. `gpio inspect layers` lists them too.
 
 ## GeoParquet-to-GeoParquet Conversion
 
