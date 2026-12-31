@@ -6,6 +6,7 @@ gpio supports Unix-style command piping using Arrow IPC streaming. This allows y
 
 Use `-` as the input to read from stdin. Output is **auto-detected** - when stdout is piped to another command, gpio automatically streams Arrow IPC:
 
+<!-- doctest: menu -->
 ```bash
 # Add bbox, then sort by Hilbert curve
 gpio add bbox input.parquet | gpio sort hilbert - output.parquet
@@ -14,7 +15,7 @@ gpio add bbox input.parquet | gpio sort hilbert - output.parquet
 gpio extract --limit 1000 input.parquet | gpio add bbox - | gpio add quadkey - output.parquet
 ```
 
-Sorts reading from stdin refuse an existing output file unless you pass `--overwrite`; scripts relying on the old silent replacement need `--overwrite`.
+Commands reading from stdin refuse an existing output file unless you pass `--overwrite`. So does `gpio convert reproject` with a file input. To replace its default `<input>_<crs>.parquet` file, name that file as the output and add `--overwrite`: without an output, `--overwrite` replaces the input.
 
 You can also explicitly use `-` for output if preferred:
 

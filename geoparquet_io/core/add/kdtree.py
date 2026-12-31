@@ -462,6 +462,7 @@ def add_kdtree_column(
 
     write = WriteOptions.pick(locals())
     if is_streaming and not dry_run:
+        handle_output_overwrite(output_parquet, overwrite, input_parquet)
         _add_kdtree_streaming(
             input_parquet,
             output_parquet,

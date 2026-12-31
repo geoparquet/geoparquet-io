@@ -1058,7 +1058,7 @@ def _extract_impl(
     exclude_list = split_column_list(exclude_cols, "--exclude-cols")
     is_streaming = is_stdin(input_parquet) or should_stream_output(output_parquet)
 
-    if output_parquet and not is_streaming and not dry_run:
+    if output_parquet and not dry_run:
         handle_output_overwrite(output_parquet, overwrite, input_parquet)
 
     write = WriteOptions.pick(locals())

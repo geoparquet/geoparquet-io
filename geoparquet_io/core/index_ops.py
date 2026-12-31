@@ -256,6 +256,7 @@ def add_index_column(
     validate_index_resolution(spec, resolution)
     preflight_index(spec, "add")
     if (is_stdin(input_parquet) or should_stream_output(output_parquet)) and not dry_run:
+        handle_output_overwrite(output_parquet, overwrite, input_parquet)
         return add_index_streaming(
             spec,
             input_parquet,
