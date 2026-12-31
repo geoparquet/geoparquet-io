@@ -384,9 +384,9 @@ omit = [
 ]
 
 [tool.coverage.report]
-# Two points under the combined line+branch fast-suite figure (89.243% on 2026-09-13, rounded down).
+# Two points under the combined line+branch fast-suite figure (94.520% on 2026-12-31, rounded down).
 # `scripts/coverage_floor.py --apply` raises it and its echoes. Never lower it or pass --cov-fail-under.
-fail_under = 87
+fail_under = 92
 show_missing = true
 skip_covered = false
 exclude_lines = [

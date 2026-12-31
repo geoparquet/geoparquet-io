@@ -72,7 +72,7 @@ partial run can never clear a whole-suite floor, so the default invocation used 
 exit 1 on a gate that measured nothing. Both gates below still run in CI.
 
 Add `--cov-fail-under=0` when you opt in on a subset: `[tool.coverage.report]`
-sets `fail_under = 87`, so coverage re-arms the floor on any `--cov` run even
+sets `fail_under = 92`, so coverage re-arms the floor on any `--cov` run even
 though `addopts` no longer requests one.
 
 Branch coverage is on (`[tool.coverage.run] branch = true`), so that floor is
@@ -106,7 +106,7 @@ CI runs five test tiers:
 
 Coverage gates (both enforced in CI):
 
-- Global floor: `[tool.coverage.report] fail_under` in `pyproject.toml` (87 at the time of writing), measured as combined line+branch coverage.
+- Global floor: `[tool.coverage.report] fail_under` in `pyproject.toml` (92 at the time of writing), measured as combined line+branch coverage.
   It trails the measured figure by two points, rounded down, and is never lowered to admit a
   regression. `uv run python scripts/coverage_floor.py --apply` raises it.
 - **Changed lines: 90%** — `diff-cover` checks that the lines your PR touches
