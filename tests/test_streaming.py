@@ -9,6 +9,7 @@ import sys
 from contextlib import nullcontext
 from unittest import mock
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
@@ -1501,6 +1502,19 @@ class TestWkbByteRebatching:
         assert sum(len(s) for s in slices) == 3
         # The oversized value lands in a slice on its own.
         assert any(len(s) == 1 and _wkb_chunk_data_nbytes(s) == 5000 for s in slices)
+
+    def test_split_arrays_fit_32_bit_offsets(self):
+        """A slice past 2 GiB of its parent still casts; the parent's buffer is never touched."""
+        offsets = np.array([0, 40, 80], dtype=np.int64) + 2**31
+        # A view that starts 2 GiB before 80 real bytes, so the test reserves no memory.
+        values = pa.py_buffer(bytes(80))
+        data = pa.foreign_buffer(values.address - 2**31, 2**31 + 80, base=values)
+        buffers = [None, pa.py_buffer(offsets), data]
+        arr = pa.Array.from_buffers(pa.large_binary(), 2, buffers)
+
+        slices = _split_array_under_byte_limit(arr, max_bytes=50)
+
+        assert [s.cast(pa.binary()).to_pylist() for s in slices] == [[bytes(40)], [bytes(40)]]
 
     def test_rebatch_noop_when_under_limit(self):
         """Arrays already under the limit are returned unchanged (identity)."""

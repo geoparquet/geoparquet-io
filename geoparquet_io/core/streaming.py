@@ -202,8 +202,9 @@ def byte_limited_spans(arr: pa.Array, max_bytes: int) -> list[tuple[int, int]]:
 
 
 def _split_array_under_byte_limit(arr: pa.Array, max_bytes: int) -> list[pa.Array]:
-    """Split a binary array into slices whose cumulative value bytes stay under a limit."""
-    return [arr.slice(offset, length) for offset, length in byte_limited_spans(arr, max_bytes)]
+    """Split a binary array into arrays whose cumulative value bytes stay under a limit."""
+    # Copy each slice: it keeps the parent's 64-bit offsets, which a cast to 32-bit refuses.
+    return [pa.concat_arrays([arr.slice(*span)]) for span in byte_limited_spans(arr, max_bytes)]
 
 
 def _rebatch_wkb_under_byte_limit(

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -470,6 +471,25 @@ class TestOversizedBatchSplit:
         written = pq.read_table(out)
         assert written.column("geometry").to_pylist() == POINT_WKB
         assert _geometry_field(out).type == pa.binary()
+
+    def test_split_write_fits_32_bit_offsets(self, tmp_path, monkeypatch):
+        """Rows past 2 GiB of their batch are written; the batch's buffer is never touched."""
+        from geoparquet_io.core import streaming
+
+        monkeypatch.setattr(streaming, "_MAX_WKB_CHUNK_BYTES", 50)
+        offsets = np.array([0, 40, 80], dtype=np.int64) + 2**31
+        # A view that starts 2 GiB before 80 real bytes, so the test reserves no memory.
+        values = pa.py_buffer(bytes(80))
+        data = pa.foreign_buffer(values.address - 2**31, 2**31 + 80, base=values)
+        buffers = [None, pa.py_buffer(offsets), data]
+        wkb = pa.Array.from_buffers(pa.large_binary(), 2, buffers)
+        schema = pa.schema([pa.field("geometry", pa.binary())])
+        batch = pa.record_batch({"geometry": wkb})
+        with pq.ParquetWriter(tmp_path / "out.parquet", schema) as writer:
+            written = ArrowStreamingStrategy()._write_batch(
+                writer, batch, schema, "geometry", None, False, None
+            )
+        assert written == (2, 2)
 
     def test_split_measures_registered_extension_arrays(self, monkeypatch):
         """A registered geoarrow.wkb column is measurable too.
