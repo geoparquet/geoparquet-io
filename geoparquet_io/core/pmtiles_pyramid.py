@@ -20,6 +20,7 @@ from geoparquet_io.core.geo_metadata import (
     geoarrow_primary_encoding,
     geometry_types_of,
     raw_geo_of_file,
+    sanitized_carried_geo_of_file,
 )
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
 from geoparquet_io.core.geometry_detection import (
@@ -323,7 +324,7 @@ def _detect_and_plan(
 ) -> tuple[AggregateInfo, list[Band]]:
     """Detect the aggregate's shape and select zoom bands for the pyramid."""
     with aggregate_connection(input_path, verbose, memory_limit) as (con, relation):
-        info = detect_aggregate_info(con, relation)
+        info = detect_aggregate_info(con, relation, geo=sanitized_carried_geo_of_file(input_path))
         if info.out_geometry == "none":
             raise InvalidParameterError(
                 "input",

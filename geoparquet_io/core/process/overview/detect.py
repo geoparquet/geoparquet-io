@@ -8,17 +8,21 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+import pyarrow as pa
+
 from geoparquet_io.core.column_selection import fold
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_type_is_integer,
     fetch_one,
     fetch_row,
+    query_schema,
     quote_identifier,
     sql_path,
 )
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.file_utils import resolve_file_url
+from geoparquet_io.core.geo_metadata import bbox_column_to_declare
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.index_ops import get_index_spec, load_index
 from geoparquet_io.core.logging_config import warn
@@ -68,6 +72,7 @@ class AggregateInfo:
     rollup_columns: tuple[RollupColumn, ...]
     out_geometry: str  # "polygon" | "centroid" | "both" | "none"
     dropped_columns: tuple[str, ...] = ()
+    bbox_field: pa.Field | None = None  # rebuilt over each parent cell, so not dropped
 
     @property
     def num_attributes(self) -> int:
@@ -270,11 +275,15 @@ def _detect_admin_base_level(con, relation: str, cell_column: str) -> str:
 
 
 def detect_aggregate_info(
-    con, relation: str, cell_column: str | None = None, scheme: str | None = None
+    con,
+    relation: str,
+    cell_column: str | None = None,
+    scheme: str | None = None,
+    geo: dict | None = None,
 ) -> AggregateInfo:
     """Detect scheme, base level, column roles, and output geometry.
 
-    ``con`` needs spatial loaded. ``scheme`` skips inference, e.g. for H3 ids stored as integers.
+    ``con`` needs spatial loaded. ``scheme`` skips inference; ``geo`` may name a bbox column.
     """
     ordered = _describe_columns(con, relation)
     columns = dict(ordered)
@@ -285,6 +294,14 @@ def detect_aggregate_info(
             "input",
             "aggregate input must have a count column; re-run gpio process aggregate",
         )
+    out_geometry = _infer_out_geometry(con, relation, columns)
+    bbox_field = None
+    if out_geometry != "none":
+        schema = query_schema(con, f"SELECT * FROM {relation}")
+        bbox = bbox_column_to_declare(schema, geo)
+        if bbox:
+            bbox_field = schema.field(bbox)
+            ordered = [column for column in ordered if column[0] != bbox]
     rollups, dropped = _classify_columns(ordered, cell_col, scheme)
     if dropped:
         warn(f"Ignoring columns that cannot be rolled up: {', '.join(dropped)}")
@@ -294,7 +311,6 @@ def detect_aggregate_info(
     else:
         base_level = _detect_grid_base_level(con, relation, scheme, cell_col)
 
-    out_geometry = _infer_out_geometry(con, relation, columns)
     return AggregateInfo(
         scheme=scheme,
         cell_column=cell_col,
@@ -302,6 +318,7 @@ def detect_aggregate_info(
         rollup_columns=rollups,
         out_geometry=out_geometry,
         dropped_columns=dropped,
+        bbox_field=bbox_field,
     )
 
 

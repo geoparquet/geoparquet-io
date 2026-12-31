@@ -13,7 +13,6 @@ from geoparquet_io.core.admin_datasets import resolve_admin_dataset
 from geoparquet_io.core.duckdb_utils import as_wkb_sql, quote_identifier, register_arrow
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.geo_metadata import (
-    bbox_column_to_declare,
     bbox_struct_array,
     sanitized_carried_geo,
 )
@@ -211,19 +210,19 @@ def rollup_table(
         register_arrow(con, "__overview_input", table)
         # detect_aggregate_info installs/loads the grid extension while probing
         # the base level, so no extra ensure_grid_extension call is needed.
-        info = detect_aggregate_info(con, "__overview_input", cell_column, scheme)
+        info = detect_aggregate_info(
+            con,
+            "__overview_input",
+            cell_column,
+            scheme,
+            sanitized_carried_geo(table.schema.metadata),
+        )
         level = validate_level(info, level)
         sql = build_level_sql(
             con, info, "SELECT * FROM __overview_input", level, memory_limit=memory_limit
         )
         # The input's bbox column comes along, rebuilt over the parent cells.
-        bbox_field = None
-        if info.out_geometry != "none":
-            name = bbox_column_to_declare(
-                table.schema, sanitized_carried_geo(table.schema.metadata)
-            )
-            bbox_field = table.schema.field(name) if name else None
-        return with_input_bbox(con.sql(sql).arrow().read_all(), bbox_field)
+        return with_input_bbox(con.sql(sql).arrow().read_all(), info.bbox_field)
     finally:
         con.close()
         # Release GDAL/spatial native handles before the next spatial connection

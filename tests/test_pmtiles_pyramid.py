@@ -1,6 +1,7 @@
 """Tests for `gpio pmtiles pyramid` (banded multi-level PMTiles archives)."""
 
 import logging
+import os
 import random
 import shutil
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path as _Path
 import pytest
 from click.testing import CliRunner
 
+import geoparquet_io as gpio
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 from geoparquet_io.core.pmtiles_pyramid import (
@@ -435,13 +437,19 @@ class TestOrchestration:
             )
         assert "Ignoring --bytes-per-cell" in caplog.text
 
-    def test_existing_overview_sibling_is_reused(self, tmp_path, fake_tools):
+    @pytest.mark.parametrize("boxed", [None, "bounds"])
+    def test_existing_overview_sibling_is_reused(self, tmp_path, fake_tools, caplog, boxed):
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
         from geoparquet_io.core.process.overview import create_overviews
 
         src = tmp_path / "by_region.parquet"
         out = tmp_path / "pyramid.pmtiles"
         _write_admin_region_aggregate(src)
+        if boxed:
+            gpio.read(str(src)).add_bbox(column_name=boxed).write(str(src))
+        # A file replaced twice in a second is dated ahead of the clock (atomic_write).
+        ahead = src.stat().st_mtime + 2
+        os.utime(src, (ahead, ahead))
         # Pre-build the sibling like `gpio process overview` would.
         (sibling,) = [path for _, path in create_overviews(str(src), levels="country")]
         assert sibling == str(tmp_path / "by_region_country.parquet")
@@ -449,6 +457,7 @@ class TestOrchestration:
         create_pmtiles_pyramid(str(src), str(out), **_BAND_FORCING)
 
         assert fake_tools["tiles"][0]["input"] == sibling
+        assert "cannot be rolled up" not in caplog.text
 
     def test_stale_overview_sibling_is_rebuilt(self, tmp_path, fake_tools):
         """A sibling older than the input aggregate would bake stale data into

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -15,7 +16,6 @@ from geoparquet_io.core.column_selection import matching_columns
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
-    query_schema,
     quote_identifier,
     register_arrow,
     sql_path,
@@ -24,7 +24,6 @@ from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.file_utils import handle_output_overwrite, resolve_file_url
 from geoparquet_io.core.geo_metadata import (
     QuerySource,
-    bbox_column_to_declare,
     bounds_of,
     sanitized_carried_geo_of_file,
 )
@@ -208,6 +207,7 @@ def _write_overview(
     gpq_version: str | None,
     verbose: bool,
     geo_bbox: list[float] | None = None,
+    input_modified_ns: int = 0,
 ) -> None:
     write_aggregate_table(
         table,
@@ -219,6 +219,10 @@ def _write_overview(
         verbose=verbose,
         geo_bbox=geo_bbox,
     )
+    # atomic_write can date the input ahead of the clock; its overview must not look older.
+    written = os.stat(out_path)
+    if written.st_mtime_ns < input_modified_ns:
+        os.utime(out_path, ns=(written.st_atime_ns, input_modified_ns))
 
 
 def _overview_geo_bbox(con, table: pa.Table, info: AggregateInfo) -> list[float] | None:
@@ -267,7 +271,9 @@ def create_overviews(
     # runs but gets a planar answer.
     warn_planar_math_for_file("overview", input_parquet)
     with aggregate_connection(input_parquet, verbose, memory_limit) as (con, relation):
-        info = detect_aggregate_info(con, relation, cell_column, scheme)
+        info = detect_aggregate_info(
+            con, relation, cell_column, scheme, sanitized_carried_geo_of_file(input_parquet)
+        )
         target_levels = _plan_levels(
             con, relation, info, levels, max_tile_kb, bytes_per_cell, verbose
         )
@@ -290,7 +296,7 @@ def create_overviews(
             geoparquet_version=geoparquet_version,
             verbose=verbose,
             show_sql=show_sql,
-            input_parquet=input_parquet,
+            input_modified_ns=_modified_ns(input_parquet),
             memory_limit=memory_limit,
         )
 
@@ -313,17 +319,12 @@ def _refuse_existing(paths: list[str], force: bool) -> None:
         handle_output_overwrite(path, force, flag="--force")
 
 
-def _input_bbox_field(con, source_sql: str, input_parquet: str | None, info) -> pa.Field | None:
-    """The input's bbox column a rolled-up level carries too, or None.
-
-    It is the column the composer would declare as the input's covering.
-    """
-    if info.out_geometry == "none":
-        return None
-    schema = query_schema(con, source_sql)
-    geo = sanitized_carried_geo_of_file(input_parquet) if input_parquet else None
-    name = bbox_column_to_declare(schema, geo)
-    return schema.field(name) if name else None
+def _modified_ns(input_parquet: str) -> int:
+    """When the input was last modified; 0 for a URL or a glob. Ask before reading its rows."""
+    try:
+        return os.stat(input_parquet).st_mtime_ns
+    except OSError:
+        return 0
 
 
 def _build_levels(
@@ -338,12 +339,11 @@ def _build_levels(
     geoparquet_version: str | None,
     verbose: bool,
     show_sql: bool,
-    input_parquet: str | None = None,
+    input_modified_ns: int = 0,
     memory_limit: str | None = None,
 ) -> list[tuple[int | str, str]]:
     """Roll the input up to each level and write it as a sibling file."""
     source_sql = f"SELECT * FROM {relation}"
-    bbox_field = _input_bbox_field(con, source_sql, input_parquet, info)
     for out_path in outputs:
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     # Averages lack per-metric non-NULL counts: an intermediate count would
@@ -359,7 +359,7 @@ def _build_levels(
             sql = build_level_sql(con, info, source_sql, level, memory_limit=memory_limit)
             if show_sql or verbose:
                 debug(sql)
-            table = with_input_bbox(con.sql(sql).arrow().read_all(), bbox_field)
+            table = with_input_bbox(con.sql(sql).arrow().read_all(), info.bbox_field)
             _write_overview(
                 table,
                 out_path,
@@ -369,6 +369,7 @@ def _build_levels(
                 geoparquet_version,
                 verbose,
                 geo_bbox=_overview_geo_bbox(con, table, info),
+                input_modified_ns=input_modified_ns,
             )
             success(f"Wrote level {level} overview ({table.num_rows} rows) -> {out_path}")
             if composable and index + 1 < len(jobs):
@@ -419,7 +420,9 @@ def create_overview_file(
     _refuse_overview_out(input_parquet, overview_out, force)
 
     with aggregate_connection(input_parquet, verbose, memory_limit) as (con, relation):
-        info = detect_aggregate_info(con, relation, cell_column, scheme)
+        info = detect_aggregate_info(
+            con, relation, cell_column, scheme, sanitized_carried_geo_of_file(input_parquet)
+        )
         target_levels = _plan_levels(
             con, relation, info, levels, max_tile_kb, bytes_per_cell, verbose
         )
@@ -451,7 +454,7 @@ def create_overview_file(
             geoparquet_version=geoparquet_version,
             verbose=verbose,
             show_sql=show_sql,
-            input_parquet=input_parquet,
+            input_modified_ns=_modified_ns(input_parquet),
             memory_limit=memory_limit,
         )
         # Coarse first: the built ladder, then the base, which is the input
