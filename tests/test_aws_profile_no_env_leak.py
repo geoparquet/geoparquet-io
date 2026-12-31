@@ -6,6 +6,7 @@ import http.server
 import os
 import sys
 import threading
+from contextlib import contextmanager
 
 import duckdb
 import pytest
@@ -13,7 +14,6 @@ import pytest
 from geoparquet_io.core import duckdb_utils
 from geoparquet_io.core.duckdb_utils import (
     _s3_secret_sql,
-    fetch_one,
     get_active_s3_config,
     s3_config_scope,
     uses_aws_profile,
@@ -242,7 +242,11 @@ class _S3Recorder(http.server.BaseHTTPRequestHandler):
 
     def _record(self):
         type(self).seen.append(
-            {"path": self.path, "authorization": self.headers.get("Authorization", "")}
+            {
+                "path": self.path,
+                "authorization": self.headers.get("Authorization", ""),
+                "token": self.headers.get("x-amz-security-token"),
+            }
         )
         self.send_response(404)
         self.send_header("Content-Length", "0")
@@ -255,8 +259,8 @@ class _S3Recorder(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@pytest.fixture
-def fake_s3_endpoint():
+@contextmanager
+def _s3_recorder():
     """Yield ``(host:port, seen)`` for a loopback S3 stand-in."""
     handler = type("_Handler", (_S3Recorder,), {"seen": []})
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -270,13 +274,25 @@ def fake_s3_endpoint():
         thread.join(timeout=5)
 
 
-def _secret_string(con) -> str:
-    """The one secret gpio made on ``con``, as DuckDB prints it (key redacted).
+@pytest.fixture
+def fake_s3_endpoint():
+    with _s3_recorder() as recorder:
+        yield recorder
+
+
+def _credential_secrets(con) -> list:
+    """The secrets on ``con`` that hold AWS credentials, as DuckDB prints them (key redacted).
     DuckDB 2.0's aws extension registers its own ``lazy`` default secrets, which are left out.
     """
-    rows = con.execute(
-        "SELECT secret_string FROM duckdb_secrets() WHERE provider <> 'lazy'"
+    return con.execute(
+        "SELECT secret_string FROM duckdb_secrets() "
+        "WHERE provider <> 'lazy' AND name NOT LIKE 'gpio_%'"
     ).fetchall()
+
+
+def _secret_string(con) -> str:
+    """The one credential secret gpio made on ``con``."""
+    rows = _credential_secrets(con)
     assert len(rows) == 1, f"expected one secret, found {len(rows)}"
     return rows[0][0]
 
@@ -415,12 +431,77 @@ def test_anonymous_read_builds_no_secret_and_sends_no_signature(fake_s3_endpoint
     with s3_config_scope({"s3_endpoint": endpoint, "s3_use_ssl": False}):
         con = duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True)
     try:
-        assert fetch_one(con.execute("SELECT count(*) FROM duckdb_secrets()"))[0] == 0
+        assert _credential_secrets(con) == []
         _read_s3(con)
     finally:
         con.close()
     assert seen
     assert seen[0]["authorization"] == ""
+
+
+def _set_aws_env(identity):
+    """Export ``(key, token, region)``, or none of the ``AWS_*`` values for ``None``."""
+    key, token, region = identity or (None, None, None)
+    for name, value in {
+        "AWS_ACCESS_KEY_ID": key,
+        "AWS_SECRET_ACCESS_KEY": key and f"it's the secret of {key}",
+        "AWS_SESSION_TOKEN": token,
+        "AWS_DEFAULT_REGION": region,
+    }.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
+def _signer(request):
+    """The ``(key, token, region)`` a recorded request was signed with, or ``None``."""
+    if not request["authorization"]:
+        assert request["token"] is None
+        return None
+    key, _date, region, *_ = request["authorization"].split("Credential=")[1].split("/")
+    return key, request["token"], region or None
+
+
+@pytest.fixture
+def fresh_shared_database(fake_aws_files):
+    """Start each use with no httpfs loaded, and leave no test keys behind."""
+    duckdb_utils._reset_shared_database_for_tests()
+    yield duckdb_utils._reset_shared_database_for_tests
+    duckdb_utils._reset_shared_database_for_tests()
+    _set_aws_env(None)
+
+
+@pytest.mark.parametrize("profiled", [False, True])
+def test_the_curved_geometry_read_keeps_its_connections_endpoint_and_keys(
+    profiled, fresh_shared_database, fake_s3_endpoint, tmp_path
+):
+    """It streams from a second cursor, and DuckDB gives a new cursor no session settings."""
+    from geoparquet_io.core.convert import _LinearizedRead
+
+    fresh_shared_database()
+    endpoint, seen = fake_s3_endpoint
+    key, token, region = identity = ("KEY-A", "it's token A", "eu-west-1")
+    _set_aws_env(("KEY-B", None, None))
+    con = duckdb_utils.get_duckdb_connection(
+        load_httpfs=True, s3_endpoint=endpoint, s3_use_ssl=False
+    )
+    # Set on the session: on Windows, httpfs sees only the variables from before its first load.
+    for setting, value in {
+        "s3_access_key_id": key,
+        "s3_secret_access_key": "secret of KEY-A",
+        "s3_session_token": token,
+        "s3_region": region,
+    }.items():
+        con.execute(f"SET SESSION {setting} = {duckdb_utils.sql_literal(value)}")
+    if profiled:
+        con = duckdb_utils.ProfiledConnection(con, tmp_path / "profiles")
+    with pytest.raises(duckdb.Error):
+        _LinearizedRead(con, "s3://fakebucket/curved.gpkg", None, "geom")
+    con.close()
+    assert {_signer(request) for request in seen} == {identity}
+    profiles = "".join(file.read_text() for file in tmp_path.rglob("*.json"))
+    assert "secret of KEY-A" not in profiles and "token A" not in profiles
 
 
 class TestProfileOnlyAppliesToS3:
@@ -454,7 +535,7 @@ class TestProfileOnlyAppliesToS3:
         with s3_config_scope({"profile": "prod"}):
             con = duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True)
         try:
-            assert fetch_one(con.execute("SELECT count(*) FROM duckdb_secrets()"))[0] == 0
+            assert _credential_secrets(con) == []
         finally:
             con.close()
 
@@ -544,7 +625,7 @@ class TestExportedProfileFollowsSdkPrecedence:
         with s3_config_scope(resolve_s3_config()):
             con = duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True)
         try:
-            assert fetch_one(con.execute("SELECT count(*) FROM duckdb_secrets()"))[0] == 0
+            assert _credential_secrets(con) == []
         finally:
             con.close()
 

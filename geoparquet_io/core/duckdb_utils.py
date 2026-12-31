@@ -178,6 +178,41 @@ def _apply_s3_settings(con, settings: Mapping[str, Any]) -> None:
         con.execute(f"SET s3_region={sql_literal(region)};")
 
 
+#: The settings httpfs fills from the environment at LOAD, with the variables it reads for each.
+_AWS_ENV_SETTINGS = {
+    "s3_access_key_id": ("AWS_ACCESS_KEY_ID",),
+    "s3_secret_access_key": ("AWS_SECRET_ACCESS_KEY",),
+    "s3_session_token": ("AWS_SESSION_TOKEN",),
+    "s3_region": ("AWS_REGION", "AWS_DEFAULT_REGION"),
+}
+
+
+def _httpfs_loaded(con) -> bool:
+    """Whether httpfs is loaded, also when DuckDB autoloaded it: only httpfs has the s3 type."""
+    probe = "SELECT count(*) FROM duckdb_secret_types() WHERE type = 's3'"
+    return bool(fetch_one(con.execute(probe))[0])
+
+
+def _child_cursor(con):
+    """A second cursor on ``con``'s database, with the S3 endpoint and keys of ``con``.
+    DuckDB gives a plain ``con.cursor()`` none of the settings made for the session.
+    """
+    # Named one by one: DuckDB 2.0 leaves session values out of duckdb_settings().
+    names = ("s3_endpoint", "s3_url_style", "s3_use_ssl", *_AWS_ENV_SETTINGS)
+    cursor = con.cursor()
+    if _httpfs_loaded(con):
+        profiled = isinstance(con, ProfiledConnection) and con._enabled
+        if profiled:  # a DuckDB 2.0 profile would hold the keys that these queries return
+            con.execute("PRAGMA disable_profiling")
+        values = {name: _current_setting(con, name) for name in names}
+        if profiled:
+            con.execute("SET enable_profiling = 'json'")
+        for name, value in values.items():
+            literal = "NULL" if value is None else sql_literal(value)
+            cursor.execute(f"SET SESSION {name} = {literal}")
+    return cursor
+
+
 def get_active_s3_config() -> dict:
     """Return the ambient S3 config set by :func:`s3_config_scope`, or ``{}``."""
     return dict(_active_s3_config.get() or {})
