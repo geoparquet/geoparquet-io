@@ -664,6 +664,9 @@ GeoParquet files can have multiple geometry columns (e.g., `geometry` for point 
     `gpio check spec` would reject. Fix such a CRS in the source data, or
     re-export it from a tool that writes valid PROJJSON.
 
+    A secondary geometry column whose CRS is stated only by its Parquet type
+    gets the same check, from `gpio sort` and `gpio extract` as well.
+
 !!! note "An explicit default CRS is normalized, not preserved"
     GeoParquet writes its default CRS (OGC:CRS84, equivalently EPSG:4326) by
     *omitting* the `crs` key, so an input that spells that default out comes back
