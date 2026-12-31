@@ -9,6 +9,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import shapely
 
 import geoparquet_io.core.pmtiles_chunks as pc
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
@@ -354,6 +355,11 @@ class TestOrchestration:
         with pytest.raises(RuntimeError, match="contained any features"):
             _run(tmp_path, out)
         assert not os.path.exists(f"{out}.parts")
+        nowhere = tmp_path / "nowhere.parquet"
+        pq.write_table(pq.read_table(BUILDINGS).slice(0, 0).replace_schema_metadata(None), nowhere)
+        with pytest.raises(RuntimeError, match="Could not determine bounds"):
+            create_pmtiles_chunked(str(nowhere), str(out), "1x1", **_defaults(tmp_path))
+        assert not os.path.exists(f"{out}.parts")
 
     def test_manifest_records_what_the_parts_were_built_from(
         self, tmp_path, fake_tools, monkeypatch
@@ -428,7 +434,9 @@ class TestSplitDropsUnplaceableRows:
         path drops such rows in ``convert geojson`` and the split does too."""
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
-        src = tmp_path / "mixed.parquet"
+        # gpio's own copy, in a scratch directory whose name looks like a partition.
+        src = tmp_path / "scr=2" / "mixed.parquet"
+        src.parent.mkdir()
         con = get_duckdb_connection()
         con.execute(
             f"""COPY (
@@ -450,6 +458,7 @@ class TestSplitDropsUnplaceableRows:
             projection="*",
             scratch=str(tmp_path),
             verbose=False,
+            own_copy=True,
         )
         files = sorted(f.name for f in parts_dir.glob("chunk_*.parquet"))
         assert files == ["chunk_0_0.parquet", "chunk_1_1.parquet"]
@@ -457,7 +466,54 @@ class TestSplitDropsUnplaceableRows:
             v for f in parts_dir.glob("chunk_*.parquet") for v in pq.read_table(f)["id"].to_pylist()
         )
         assert ids == [1, 2]
+        assert pq.read_schema(parts_dir / files[0]).names == ["id", "geometry"]
         assert not any(p.name.startswith("__HIVE") for p in parts_dir.iterdir())
+
+
+class TestWhereWithSrcCrs:
+    """``--where`` sees the lon/lat geometry that ``--src-crs`` gives, as without ``--chunks``."""
+
+    @pytest.fixture
+    def tiled(self, monkeypatch):
+        """What each chunk holds when it reaches the tiler."""
+        found = {"ids": [], "xs": [], "src_crs": set()}
+
+        def fake_tiles(chunk, output, *, src_crs, **kwargs):
+            table = pq.read_table(chunk)
+            found["ids"] += table["id"].to_pylist()
+            found["xs"] += list(shapely.get_x(shapely.from_wkb(table["geometry"].to_pylist())))
+            found["src_crs"].add(src_crs)
+            Path(output).write_bytes(b"pmtiles")
+
+        monkeypatch.setattr(pc, "_check_tile_join", lambda: True)
+        monkeypatch.setattr(pc, "create_pmtiles_from_geoparquet", fake_tiles)
+        monkeypatch.setattr(
+            pc, "_run_tile_join", lambda cmd, *_: Path(cmd[2]).write_bytes(b"joined")
+        )
+        return found
+
+    def test_the_filter_reads_lonlat(self, tmp_path, tiled):
+        src, out = tmp_path / "metres.parquet", tmp_path / "out.pmtiles"
+        _write_points(src, [-2e7, -1e7, 1e7, 1.1e7, 1.9e7], [0.0] * 5)
+        options = _defaults(tmp_path)
+        options["tiling"] |= {"src_crs": "EPSG:3857", "precision": 6}
+        west = 'ST_X("geometry") < 0 OR id = 4'
+        create_pmtiles_chunked(str(src), str(out), "2x1", **{**options, "where": west})
+        assert sorted(tiled["ids"]) == [0, 1, 4]
+        tiled["ids"].clear()
+
+        # In degrees every point is below 1000; in metres only two are.
+        near = "ST_X(geometry) < 1000"
+        create_pmtiles_chunked(
+            str(src), str(out), "2x1", **{**options, "where": near, "force": True}
+        )
+        assert sorted(tiled["ids"]) == [0, 1, 2, 3, 4]
+        assert max(abs(x) for x in tiled["xs"]) <= 180 and tiled["src_crs"] == {None}
+
+        nothing = {**options, "where": "ST_X(geometry) > 1000", "force": True}
+        with pytest.raises(RuntimeError, match="metres.parquet contained any features"):
+            create_pmtiles_chunked(str(src), str(out), "2x1", **nothing)
+        assert not os.path.exists(f"{out}.parts")
 
 
 class TestProjection:

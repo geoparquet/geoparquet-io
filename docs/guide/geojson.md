@@ -260,7 +260,8 @@ centroid, and the grid index is clamped so a centroid that a rounded bbox
 covering places just outside the dataset bounds still tiles. For the same
 reason `--bbox` cannot be combined with `--chunks`: filter first with
 `gpio extract --bbox`, then chunk the result. `--where` and `--include-cols`
-are applied while splitting.
+are applied while splitting. With `--src-crs`, `--where` sees longitude and
+latitude, so the matching rows are first reprojected into a scratch file.
 
 **Failed runs resume.** These runs take hours; losing the last chunk should not
 cost the first eleven. A chunk's archive gets its final name only once

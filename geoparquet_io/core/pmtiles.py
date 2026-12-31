@@ -153,12 +153,14 @@ def _build_gpio_commands(
 
     if parquet_output is None:
         convert = ["convert", "geojson", "-", "--precision", str(precision)]
-        if not repair_geometry:
-            convert.append("--no-repair-geometry")
         stages.append(convert)
     else:
         stages = stages or [["extract", "geoparquet", "-", "-"]]
         stages[-1][3] = parquet_output
+    if not repair_geometry:
+        for stage in stages:
+            if stage[:2] != ["convert", "reproject"]:
+                stage.append("--no-repair-geometry")
 
     # Only the first stage opens the input; the others read the previous one's stdout.
     stages[0][2] = input_path

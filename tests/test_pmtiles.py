@@ -96,9 +96,16 @@ class TestBuildGpioCommands:
             verbose=True,
             profile="my-profile",
             src_crs=None,
+            repair_geometry=False,
         )
 
         assert len(commands) == 2
+        assert all("--no-repair-geometry" in command for command in commands)
+        # A directory is opened by one more extract, ahead of the reprojection.
+        partitioned = _build_gpio_commands(
+            "parts/*.parquet", None, "a > 1", None, 5, False, None, "EPSG:3857", False
+        )
+        assert ["--no-repair-geometry" in c for c in partitioned] == [True, False, True, True]
 
         extract_cmd = commands[0]
         assert "extract" in extract_cmd
