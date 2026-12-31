@@ -8,7 +8,9 @@ import sqlite3
 from pathlib import Path
 from urllib.parse import quote as url_quote
 
-from geoparquet_io.core.duckdb_utils import fetch_one, sql_path
+import duckdb
+
+from geoparquet_io.core.duckdb_utils import sql_path
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.remote import is_remote_url
 
@@ -81,10 +83,7 @@ def _list_filegdb_layers(path: str) -> list[str] | None:
     """List layers in a FileGDB directory (.gdb), or None if fewer than 2.
     Raises FileNotFoundError if it is missing and RuntimeError if DuckDB can't read it.
     """
-    # Normalize path
     path = os.path.normpath(path)
-    debug(f"Listing layers in FileGDB: {path}")
-
     if not os.path.isdir(path):
         raise FileNotFoundError(f"FileGDB directory not found: {path}")
 
@@ -92,99 +91,59 @@ def _list_filegdb_layers(path: str) -> list[str] | None:
 
     con = get_duckdb_connection(load_spatial=True)
     try:
-        layers = _list_filegdb_via_catalog(path, con)
-    except (FileNotFoundError, ValueError, RuntimeError) as e:
-        debug(f"Catalog approach failed ({e}), trying fallback method")
-        try:
-            layers = _list_filegdb_layers_fallback(path, con)
-        except RuntimeError:
-            raise  # Re-raise if fallback also fails
+        layers = _filegdb_layer_names(con, path)
     finally:
         con.close()
-
-    # Return None for 0 or 1 layers
-    if len(layers) <= 1:
-        debug(f"FileGDB has {len(layers)} layer(s), returning None")
-        return None
-
-    return layers
+    debug(f"Found {len(layers)} layer(s) in FileGDB")
+    return layers if len(layers) > 1 else None
 
 
-def _list_filegdb_via_catalog(path: str, con) -> list[str]:
-    """List FileGDB layers from the GDB_Items catalog table (a00000004.gdbtable); may be empty.
-    Raises FileNotFoundError if there is no catalog table and RuntimeError if the query fails.
+def _filegdb_layer_names(con, path: str) -> list[str]:
+    """The layers GDAL opens in a FileGDB; ``ST_Read_Meta`` returns nothing for a directory.
+    Raises RuntimeError if its catalog is missing or unreadable.
     """
-    # The catalog table is at a fixed location in FileGDB structure
-    # This is part of the ESRI FileGDB specification
-    gdb_items_path = os.path.join(path, "a00000004.gdbtable")
 
-    if not os.path.exists(gdb_items_path):
-        raise FileNotFoundError(f"FileGDB catalog table not found: {gdb_items_path}")
+    def table_file(table_id: int) -> str:
+        return os.path.join(path, f"a{table_id:08x}.gdbtable")
 
     try:
-        result = con.execute(
-            f"""
-            SELECT DISTINCT Name
-            FROM ST_Read({sql_path(gdb_items_path)})
-            WHERE Name IS NOT NULL
-              AND Name NOT LIKE 'GDB_%'
-              AND PhysicalName IS NOT NULL
-            ORDER BY Name
-            """
-        ).fetchall()
-
-        layers = [row[0] for row in result]
-        debug(f"Found {len(layers)} layer(s) via catalog table")
-        return layers
-
-    except Exception as e:
-        raise RuntimeError(f"Failed to query FileGDB catalog: {gdb_items_path}. Error: {e}") from e
-
-
-def _list_filegdb_layers_fallback(path: str, con) -> list[str]:
-    """List FileGDB layers by trying ST_Read_Meta on each .gdbtable file; may be empty.
-    Slower than the catalog, but works on non-standard files. Raises RuntimeError if none reads.
-    """
-    debug(f"Using fallback method to enumerate FileGDB layers: {path}")
-
-    gdbtable_files = sorted(
-        [f for f in os.listdir(path) if f.endswith(".gdbtable")],
-        reverse=True,  # Higher-numbered files are typically user tables
-    )
-
-    if not gdbtable_files:
-        raise RuntimeError(f"No .gdbtable files found in FileGDB: {path}")
-
-    layers = []
-    errors = []
-
-    for table_file in gdbtable_files:
-        table_path = os.path.join(path, table_file)
-        try:
-            result = fetch_one(con.execute(f"SELECT * FROM ST_Read_Meta({sql_path(table_path)})"))
-
-            if result and result[0]:  # layer_name is first column
-                layer_name = result[0]
-                # Skip internal GDB tables
-                if not layer_name.startswith("GDB_"):
-                    layers.append(layer_name)
-                    debug(f"Found layer: {layer_name}")
-
-        except Exception as e:
-            # Track errors but continue - some .gdbtable files are not spatial
-            errors.append(f"{table_file}: {e}")
-            continue
-
-    if not layers and errors:
-        # All .gdbtable reads failed - this indicates corruption, not empty GDB
-        error_summary = "; ".join(errors[:3])
-        if len(errors) > 3:
-            error_summary += f" (and {len(errors) - 3} more)"
-        raise RuntimeError(
-            f"Failed to read any layers from FileGDB: {path}. Errors: {error_summary}"
+        # Only the catalog's own ID is fixed; it maps every other table, GDB_Items included.
+        tables = dict(
+            con.execute(
+                f"SELECT Name, ID FROM ST_Read({sql_path(table_file(1))}) WHERE Name IS NOT NULL"
+            ).fetchall()
         )
+        # shortcut: a FileGDB 9 has no GDB_Items, so its rasters are listed too.
+        rasters = []
+        if "GDB_Items" in tables:
+            # GDAL's order: a table or feature class first, whatever else its XML mentions.
+            rasters = con.execute(
+                f"SELECT Name FROM ST_Read({sql_path(table_file(tables['GDB_Items']))}) "
+                "WHERE contains(Definition, 'DERasterDataset') "
+                "AND NOT regexp_matches(Definition, 'DEFeatureClassInfo|DETableInfo')"
+            ).fetchall()
+    except duckdb.Error as e:
+        raise RuntimeError(f"Failed to read the FileGDB catalog: {path}. Error: {e}") from e
 
-    return sorted(set(layers))
+    def readable(table_id: int) -> bool:
+        table = table_file(table_id)
+        compressed = os.path.exists(f"{table}.sdc") or os.path.exists(f"{table}.cdf")
+        return os.path.exists(table) and not compressed
+
+    # GDAL shows neither a raster nor its backing tables as layers.
+    hidden = {
+        prefix + name
+        for (name,) in rasters
+        if name in tables
+        for prefix in ("", "fras_ras_", "fras_aux_", "fras_bnd_", "fras_blk_")
+    }
+    return sorted(
+        name
+        for name, table_id in tables.items()
+        if name not in hidden
+        and not name.upper().startswith(("GDB_", "VAT_"))
+        and readable(table_id)
+    )
 
 
 def list_layers(path: str | os.PathLike) -> list[str] | None:
