@@ -41,6 +41,8 @@ from geoparquet_io.core.duckdb_metadata import (
 )
 from geoparquet_io.core.duckdb_utils import (
     _get_query_columns,
+    describe_query,
+    duckdb_type_is_geometry,
     get_duckdb_connection,
     sql_path,
     uses_aws_profile,
@@ -1014,6 +1016,38 @@ def _secondary_geo_columns(carried_geo_block: dict | None, geometry_info: dict |
     return (carried_geo_block or {}).get("columns") or (geometry_info or {}).get("metadata")
 
 
+def _types_duckdb_describes(
+    con, query: str, rewrite_needed: bool, carried_geo_block: dict | None
+) -> dict[str, str] | None:
+    """The query's column types when DuckDB's own ``geo`` block is what the write keeps."""
+    if rewrite_needed or carried_geo_block is not None:
+        return None
+    return dict(describe_query(con, query))
+
+
+def _secondaries_need_describing(
+    query_types: dict[str, str] | None,
+    geometry_column: str | None,
+    geometry_info: dict | None,
+    input_file: str | None,
+) -> bool:
+    """Whether the write must state secondaries itself: only DuckDB's own block needs no help.
+
+    Even that lacks a CRS that is just an id or ``srid:0``; the input's footer has it.
+    """
+    if query_types is None:
+        return True
+    if not input_file:
+        return False
+    declared = (geometry_info or {}).get("metadata") or {}
+    return any(
+        name != geometry_column
+        and "crs" not in (declared.get(name) or {})
+        and duckdb_type_is_geometry(type_, allow_crs=False)
+        for name, type_ in query_types.items()
+    )
+
+
 def _unknown_secondary_needs_rewrite(
     carried_geo_block: dict | None,
     secondary_geo_columns: dict | None,
@@ -1198,9 +1232,8 @@ def write_parquet_with_metadata(
     # The fast path replaces DuckDB's whole `geo` key, so a block it cannot write verbatim
     # needs the rewrite. Ask only while the fast path is still possible: it costs schema probes.
     carried_geo_block = None
-    carried_geo_needs_rewrite = False
     if not rewrite_needed:
-        carried_geo_block, carried_geo_needs_rewrite = _fast_path_geo_decision(
+        carried_geo_block, rewrite_needed = _fast_path_geo_decision(
             original_metadata,
             geometry_column,
             effective_version,
@@ -1211,12 +1244,11 @@ def write_parquet_with_metadata(
             input_file=input_file,
             output_columns=output_columns,
         )
-        if carried_geo_needs_rewrite:
-            rewrite_needed = True
 
     # Ask only where the answer is used: this may read a remote input's footer again. DuckDB's
-    # own V2 block already describes every geometry column.
-    if rewrite_needed or carried_geo_block is not None:
+    # own V2 block describes every geometry column, but only by the CRS that DuckDB could read.
+    query_types = _types_duckdb_describes(con, query, rewrite_needed, carried_geo_block)
+    if _secondaries_need_describing(query_types, geometry_column, geometry_info, input_file):
         geometry_info, output_columns = _resolve_geometry_info(
             con, query, geometry_info, geometry_column, input_file, output_columns, verbose
         )
@@ -1225,6 +1257,7 @@ def write_parquet_with_metadata(
         query,
         resolve_geometry_columns(geometry_column, geometry_info),
         native_output=effective_version in NATIVE_GEOMETRY_VERSIONS,
+        types=query_types,
     )
     if carried_geo_block is not None:
         # The carried block REPLACES DuckDB's, and 2.0 needs an entry per geometry column, so add

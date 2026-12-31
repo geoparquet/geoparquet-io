@@ -70,8 +70,9 @@ def logical_geo_types(path) -> dict[str, tuple[str, dict | None]]:
         if described.get("Type") not in ("Geometry", "Geography"):
             continue
         raw_crs = described.get("crs")
-        crs = json.loads(raw_crs) if raw_crs else None
-        native[column.name] = (described["Type"], (crs or {}).get("id"))
+        # An unknown CRS is the bare string ``srid:0``, not PROJJSON; it is its own id.
+        crs_id = json.loads(raw_crs).get("id") if (raw_crs or "").startswith("{") else raw_crs
+        native[column.name] = (described["Type"], crs_id or None)
     return native
 
 

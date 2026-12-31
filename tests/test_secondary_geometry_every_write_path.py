@@ -8,6 +8,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.derive_geo_from_file import derive_secondary_geometry_info
@@ -271,26 +273,14 @@ class TestTheTwoPointZeroFastPath:
         assert "centroid" in geo["columns"], "the fast path leaves the secondary undescribed"
         assert geo["columns"]["centroid"]["crs"]["id"] == EPSG_3857
 
-    def test_a_fast_path_with_no_block_to_carry_derives_nothing(self, native_pair, tmp_path):
-        """The input's footer is not re-read when DuckDB writes its own block.
+    def test_a_fast_path_with_every_crs_known_derives_nothing(self, native_pair, tmp_path):
+        """The input's footer is not re-read when DuckDB can write every CRS by itself.
         That read is an HTTP round trip for a remote input, and its answer would be discarded.
         """
         from unittest import mock
 
         from geoparquet_io.core import write_funnels
-        from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 
-        plain_v2 = tmp_path / "plain_v2.parquet"
-        con = get_duckdb_connection(load_spatial=True)
-        try:
-            con.execute(
-                f"""COPY (
-                    SELECT i AS id, ST_Point(i, 0) AS geometry, ST_Point(i, 1) AS centroid
-                    FROM range(50) t(i)
-                ) TO {sql_path(str(plain_v2))} (FORMAT PARQUET, GEOPARQUET_VERSION 'V2')"""
-            )
-        finally:
-            con.close()
         output = tmp_path / "out.parquet"
 
         with mock.patch.object(
@@ -298,10 +288,121 @@ class TestTheTwoPointZeroFastPath:
             "derive_secondary_geometry_info",
             wraps=write_funnels.derive_secondary_geometry_info,
         ) as derive:
-            _run_cli("extract", "geoparquet", plain_v2, output, "--geoparquet-version", "2.0")
+            _run_cli("extract", "geoparquet", native_pair, output, "--geoparquet-version", "2.0")
 
         assert derive.call_count == 0
         assert "centroid" in _geo(output)["columns"]
+
+    @pytest.mark.parametrize("crs_type", [["ProjectedCRS"], {"name": "ProjectedCRS"}])
+    def test_a_crs_type_that_is_no_name_is_a_plain_error(self, tmp_path, crs_type):
+        import geoarrow.pyarrow as ga
+
+        from tests._defrag_fixtures import point_wkb
+
+        source = tmp_path / "in.parquet"
+        bad = ga.wkb().with_crs(json.dumps({"type": crs_type, "id": EPSG_3857}))
+        columns = {"geometry": ga.wkb(), "secondary": bad}
+        rows = {name: pa.array([point_wkb(1, 1)], type=type_) for name, type_ in columns.items()}
+        pq.write_table(pa.table(rows), source)
+
+        result = CliRunner().invoke(cli, ["extract", str(source), str(tmp_path / "out.parquet")])
+
+        assert result.exit_code == 1
+        assert "has unknown PROJJSON type" in result.output
+
+    @pytest.mark.parametrize("version", ["1.1", "2.0"])
+    def test_reproject_labels_the_column_it_transformed(self, tmp_path, version):
+        """Without a block or a usual name, the transformed column moves behind the other one."""
+        from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
+        from tests.native_geo_probes import geo_block_crs_id
+
+        source, output = tmp_path / "in.parquet", tmp_path / "out.parquet"
+        point = "ST_SetCRS(ST_Point(500000, 1500000), 'EPSG:5070')"
+        with get_duckdb_connection() as con:
+            con.execute(
+                f"COPY (SELECT {point} AS footprint, {point} AS centroid) "
+                f"TO {sql_path(str(source))} (FORMAT PARQUET, GEOPARQUET_VERSION 'NONE')"
+            )
+
+        args = ("--dst-crs", "EPSG:3857", "--geoparquet-version", version)
+        _run_cli("convert", "reproject", source, output, *args)
+
+        assert geo_block_crs_id(output, "footprint") == EPSG_3857
+        assert geo_block_crs_id(output, "centroid") == EPSG_5070
+
+    def test_an_unknown_crs_only_the_type_states_survives(self, tmp_path):
+        """DuckDB's own 2.0 block lists a ``srid:0`` column with no ``crs``, which means lon/lat."""
+        from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
+
+        source, output = tmp_path / "in.parquet", tmp_path / "out.parquet"
+        with get_duckdb_connection() as con:
+            con.execute(
+                "COPY (SELECT ST_Point(0, 0) AS geometry, "
+                "ST_SetCRS(ST_Point(500000, 0), 'srid:0') AS centroid) "
+                f"TO {sql_path(str(source))} (FORMAT PARQUET, GEOPARQUET_VERSION 'V2')"
+            )
+        assert "crs" not in _geo(source)["columns"]["centroid"]
+
+        _run_cli("extract", "geoparquet", source, output, "--geoparquet-version", "2.0")
+
+        assert _geo(output)["columns"]["centroid"]["crs"] is None
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        crs=st.lists(
+            st.sampled_from(["none", "id-only", "full", "unknown"]), min_size=1, max_size=3
+        ),
+        version=st.sampled_from(["1.1", "2.0", "parquet-geo-only"]),
+        command=st.sampled_from([("convert",), ("sort", "hilbert"), ("extract",)]),
+    )
+    @example(crs=["id-only"], version="2.0", command=("convert",))
+    @example(crs=["unknown", "full"], version="2.0", command=("sort", "hilbert"))
+    @example(crs=["id-only", "none"], version="parquet-geo-only", command=("extract",))
+    def test_every_native_secondary_keeps_its_own_crs(self, crs, version, command):
+        """DuckDB reads an id-only or unknown CRS as no CRS, which would mean lon/lat."""
+        import tempfile
+        from pathlib import Path
+
+        import geoarrow.pyarrow as ga
+
+        from tests._defrag_fixtures import point_wkb
+        from tests.native_geo_probes import (
+            CRS_NULL,
+            NO_CRS_KEY,
+            NO_NATIVE_CRS,
+            geo_block_crs_id,
+            logical_crs_id,
+            projjson,
+            spec_failures,
+        )
+
+        types = {
+            "none": ga.wkb(),
+            "id-only": ga.wkb().with_crs({"id": EPSG_3857}),
+            "full": ga.wkb().with_crs(projjson(5070)),
+            "unknown": ga.wkb().with_crs("srid:0"),
+        }
+        in_block = {
+            "none": NO_CRS_KEY,
+            "unknown": CRS_NULL,
+            "id-only": EPSG_3857,
+            "full": EPSG_5070,
+        }
+        in_type = in_block | {"none": NO_NATIVE_CRS, "unknown": "srid:0"}
+        columns = {"geometry": pa.array([point_wkb(1, 1)], type=types["none"])}
+        for index, name in enumerate(crs):
+            columns[f"secondary_{index}"] = pa.array([point_wkb(2, 2)], type=types[name])
+        with tempfile.TemporaryDirectory() as work:
+            source, out = Path(work) / "in.parquet", Path(work) / "out.parquet"
+            pq.write_table(pa.table(columns), source)
+            _run_cli(*command, source, out, "--geoparquet-version", version)
+            for index, name in enumerate(crs):
+                column = f"secondary_{index}"
+                if version != "parquet-geo-only":
+                    assert geo_block_crs_id(out, column) == in_block[name]
+                if version != "1.1":
+                    assert logical_crs_id(out, column) == in_type[name]
+            assert not spec_failures(out)
 
 
 class TestTheTableApi:
