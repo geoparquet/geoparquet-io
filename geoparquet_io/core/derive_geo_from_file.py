@@ -34,6 +34,7 @@ from geoparquet_io.core.geo_metadata import (
     _file_footer_stats,
     _file_stats_many,
     compose_geo_block,
+    declared_write_metadata,
     read_raw_geo,
     row_group_geometry_stats,
     sanitized_carried_geo,
@@ -282,30 +283,36 @@ def derive_v2_geo_metadata(
 ) -> dict | None:
     """The 2.0 ``geo`` block a written file needs, or None if its own is right or none applies.
 
-    DuckDB's V2 writer omits it for M/ZM data, and names the FIRST geometry column as primary.
+    DuckDB's V2 writer omits M columns, adds nested fields and takes the first column as primary.
     """
     pf = pq.ParquetFile(output_path)
     try:
         kv = pf.metadata.metadata or {}
-        if b"geo" in kv:
+        schema = pf.metadata.schema
+        native = [
+            i for i in range(len(schema)) if native_geo_type(str(schema.column(i).logical_type))
+        ]
+        geo_cols = {
+            i: (schema.column(i).name, str(schema.column(i).logical_type))
+            for i in native
+            if schema.column(i).path == schema.column(i).name
+        }
+        carried = sanitized_carried_geo(kv)
+        described = set(carried.get("columns") or {})
+        complete = {name for name, _ in geo_cols.values()} <= described
+        nested = len(geo_cols) < len(native)
+        if b"geo" in kv and not (carried and (nested or not complete)):
             if not refresh_stats:
                 return _with_primary_column(kv[b"geo"], primary_column, pf.schema_arrow)
-            block = sanitized_carried_geo(kv)
-            if not block:
+            if not carried:
                 return None
-            primary = primary_column or block["primary_column"]
+            primary = primary_column or carried["primary_column"]
             return written_geo_block(
                 output_path,
                 kv,
                 GeoBlockOptions(geometry_column=primary, primary_column=primary, version="2.0"),
                 memory_limit=memory_limit,
             )
-        schema = pf.metadata.schema
-        geo_cols: dict[int, tuple[str, str]] = {}
-        for i in range(len(schema)):
-            logical = str(schema.column(i).logical_type)
-            if native_geo_type(logical) is not None:
-                geo_cols[i] = (schema.column(i).name, logical)
         if not geo_cols:
             return None
 
@@ -327,10 +334,13 @@ def derive_v2_geo_metadata(
             return None
         declared = columns[primary]
         secondary = [name for name in columns if name != primary]
+        # Only what a type and statistics cannot say is carried: an entry may be a nested field's.
+        metadata = declared_write_metadata(kv, only=columns) if carried else None
         return compose_geo_block(
-            SchemaSource(pf.schema_arrow),
+            SchemaSource(pf.schema_arrow, metadata),
             GeoBlockOptions(
                 geometry_column=primary,
+                primary_column=primary,
                 version="2.0",
                 covering=None,
                 column_edges={primary: declared_edge}

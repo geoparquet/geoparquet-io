@@ -541,6 +541,9 @@ def _plain_copy_to(
     # Map version to DuckDB GEOPARQUET_VERSION parameter
     version_config = GEOPARQUET_VERSIONS[geoparquet_version]
     duckdb_version = version_config["duckdb_param"]
+    if duckdb_version == "V2" and geometry_column is None:
+        # DuckDB would describe a geometry inside a STRUCT or LIST as if it were a column.
+        duckdb_version = "NONE"
 
     # DuckDB 1.5+: Apply CRS via ST_SetCRS so it's written natively into the
     # Parquet schema during COPY TO — no post-processing file rewrite needed.

@@ -1151,14 +1151,19 @@ GENERATED_COLUMN_FIELDS = frozenset({"encoding", "bbox", "geometry_types"})
 _STEP_KEYS = GENERATED_COLUMN_FIELDS | {"edges", "crs"}
 
 
-def declared_write_metadata(metadata: dict | None) -> dict | None:
-    """Carry declarations and sidecars; the composer rebuilds encoding, edges, CRS and stats."""
+def declared_write_metadata(
+    metadata: dict | None, only: Collection[str] | None = None
+) -> dict | None:
+    """Carry declarations and sidecars; the composer rebuilds encoding, edges, CRS and stats.
+    ``only`` limits the column entries to these names.
+    """
     if not metadata:
         return metadata
     carried = sanitized_carried_geo(metadata)
     columns = {
         name: {key: value for key, value in entry.items() if key not in _STEP_KEYS}
         for name, entry in (carried.get("columns") or {}).items()
+        if only is None or name in only
     }
     result = {key: value for key, value in metadata.items() if key not in ("geo", b"geo")}
     if not any(columns.values()) and not (
