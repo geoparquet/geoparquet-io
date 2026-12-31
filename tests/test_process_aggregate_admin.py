@@ -94,8 +94,7 @@ def local_admin(tmp_path, monkeypatch):
         get_level_column_mapping=lambda: {"country": "code"},
         get_geometry_column=lambda: "geometry",
         get_bbox_column=lambda: None,
-        get_s3_config=lambda: {"profile": None},
-        configure_s3=lambda con: None,
+        get_s3_config=dict,
     )
     monkeypatch.setattr(by_admin, "resolve_admin_dataset", lambda *a, **k: (dataset, None, None))
     monkeypatch.setattr(

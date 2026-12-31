@@ -502,6 +502,123 @@ def test_an_upload_with_a_profile_leaves_the_environments_token_out(
     assert {_signer(request)[:2] for request in seen} == {(_FAKE_STATIC_KEY, None)}
 
 
+def _serve_public_data_from(endpoint, monkeypatch):
+    monkeypatch.setattr(
+        duckdb_utils,
+        "_PUBLIC_DATA_SECRETS",
+        [
+            sql.replace("'data.source.coop'", f"'{endpoint}'")
+            .replace("'s3.amazonaws.com'", f"'{endpoint}'")
+            .replace("USE_SSL true", "USE_SSL false")
+            for sql in duckdb_utils._PUBLIC_DATA_SECRETS
+        ],
+    )
+
+
+@needs_aws_extension
+@needs_runtime_env_in_aws_sdk
+@pytest.mark.parametrize(
+    ("dataset_name", "url", "auth"),
+    [
+        ("gaul", "s3://nlebovits/gaul-l2-admin/by_country/*.parquet", {}),
+        ("gaul", "s3://nlebovits/gaul-l2-admin/by_country/*.parquet", {"use_s3_auth": True}),
+        ("overture", "s3://overturemaps-us-west-2/release/x.parquet", {}),
+    ],
+    ids=["gaul", "gaul-credential-secret", "overture"],
+)
+def test_boundary_reads_are_unsigned_and_leave_the_users_own_s3_alone(
+    dataset_name, url, auth, fresh_shared_database, monkeypatch
+):
+    """The user's input and output share the scope and connection of the boundaries."""
+    from geoparquet_io.core.admin_datasets import AdminDatasetFactory
+
+    with _s3_recorder() as (public_endpoint, public), _s3_recorder() as (own_endpoint, own):
+        _serve_public_data_from(public_endpoint, monkeypatch)
+        identity = ("KEY-A", "tokA", "eu-west-1")
+        _set_aws_env(identity)
+        boundaries = AdminDatasetFactory.create(dataset_name)
+        with (
+            s3_config_scope({"s3_endpoint": own_endpoint, "s3_use_ssl": False}),
+            s3_config_scope(boundaries.get_s3_config()),
+        ):
+            con = duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True, **auth)
+            assert get_active_s3_config()["s3_endpoint"] == own_endpoint  # an upload reads this
+        _read_s3(con, url)
+        _read_s3(con, "s3://mine/input.parquet")
+        con.close()
+    assert {_signer(request) for request in public} == {None}
+    assert {(_signer(request), request["path"]) for request in own} == {
+        (identity, "/mine/input.parquet")
+    }
+
+
+_BOUNDARIES_SQL = """
+    COPY (SELECT 'AF' AS continent, 'X' AS gaul0_name, 'Y' AS gaul2_name, 'FR' AS country,
+                 'FR-A' AS region, unnest(['country', 'region']) AS subtype, true AS is_land,
+                 'land' AS class, ST_MakeEnvelope(-1, -1, 9, 9) AS geometry,
+                 {'xmin': -1.0, 'ymin': -1.0, 'xmax': 9.0, 'ymax': 9.0} AS bbox,
+                 bbox AS geometry_bbox)
+    TO '%s' (FORMAT parquet)
+"""
+
+
+@needs_aws_extension
+@needs_runtime_env_in_aws_sdk
+@pytest.mark.parametrize(
+    "command",
+    [
+        "add admin-divisions s3://mine/in.parquet s3://mine/out.parquet --dataset gaul",
+        "add admin-divisions s3://mine/in.parquet s3://mine/out.parquet --dataset overture",
+        "partition admin s3://mine/in.parquet {tmp}/parts --levels country --force",
+        "process aggregate admin s3://mine/in.parquet s3://mine/out.parquet",
+    ],
+)
+def test_admin_commands_use_the_named_profile_for_all_of_the_users_files(
+    command, fresh_shared_database, monkeypatch, tmp_path
+):
+    """Its keys beat the environment's for input, join and output. The boundaries stay unsigned."""
+    from geoparquet_io.core import admin_datasets, overture
+
+    boundaries, points = tmp_path / "boundaries.parquet", tmp_path / "in.parquet"
+    with duckdb_utils.get_duckdb_connection() as con:
+        con.execute(_BOUNDARIES_SQL % boundaries.as_posix())
+        con.execute(
+            f"COPY (SELECT ST_Point(i % 8, 1) AS geometry FROM range(200) t(i)) "
+            f"TO '{points.as_posix()}' (FORMAT parquet)"
+        )
+    gaul, divisions = "nlebovits/gaul-l2-admin/a.parquet", "overturemaps-us-west-2/a.parquet"
+    monkeypatch.setattr(admin_datasets, "get_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(
+        admin_datasets.GAULAdminDataset, "get_default_source", lambda self: f"s3://{gaul}"
+    )
+    monkeypatch.setattr(overture, "get_overture_divisions_url", lambda **_: f"s3://{divisions}")
+
+    served = {f"/{path}": boundaries.read_bytes() for path in (gaul, divisions)}
+    with (
+        _s3_recorder(served) as (public_endpoint, public),
+        _s3_recorder({"/mine/in.parquet": points.read_bytes()}) as (own_endpoint, own),
+    ):
+        fresh_shared_database()
+        _serve_public_data_from(public_endpoint, monkeypatch)
+        _set_aws_env(("KEY-A", "tokA", "us-east-1"))
+        root = ["--aws-profile", "fakep", "--s3-endpoint", own_endpoint, "--s3-no-ssl"]
+        result = CliRunner().invoke(cli, [*root, *command.format(tmp=tmp_path).split()])
+    assert result.exit_code == 0, result.output
+    assert {_signer(request) for request in public} == {None}
+    assert {_signer(request)[:2] for request in own} == {(_FAKE_STATIC_KEY, None)}
+    assert ("s3://mine/out" in command) == ("PUT" in {request["method"] for request in own})
+
+
+def test_add_admin_divisions_reads_its_input_from_the_root_s3_endpoint(
+    fresh_shared_database, fake_s3_endpoint, tmp_path
+):
+    endpoint, seen = fake_s3_endpoint
+    root = ["--s3-endpoint", endpoint, "--s3-no-ssl"]
+    command = ["add", "admin-divisions", "s3://mine/in.parquet", str(tmp_path / "out.parquet")]
+    CliRunner().invoke(cli, [*root, *command, "--no-cache", "--dry-run"])
+    assert "/mine/in.parquet" in {request["path"] for request in seen}
+
+
 @pytest.mark.parametrize("profiled", [False, True])
 def test_the_curved_geometry_read_keeps_its_connections_endpoint_and_keys(
     profiled, fresh_shared_database, fake_s3_endpoint, tmp_path
@@ -579,17 +696,6 @@ class TestProfileOnlyAppliesToS3:
             duckdb_utils.get_duckdb_connection(
                 load_spatial=False, load_httpfs=True, use_s3_auth=True
             )
-
-
-@pytest.mark.parametrize("dataset_name", ["current", "gaul", "overture"])
-def test_public_admin_datasets_read_anonymously(dataset_name):
-    """A scoped profile must not sign reads of the public admin datasets."""
-    from geoparquet_io.core.admin_datasets import AdminDatasetFactory
-
-    dataset = AdminDatasetFactory.create(dataset_name)
-    with s3_config_scope({"profile": "prod"}):
-        with s3_config_scope(dataset.get_s3_config()):
-            assert not get_active_s3_config().get("profile")
 
 
 @needs_aws_extension

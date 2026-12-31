@@ -187,10 +187,31 @@ _AWS_ENV_SETTINGS = {
 }
 
 
+#: Public data that is read without the user's credentials. A secret applies to its scope alone,
+#: so the same connection still signs the user's own files, and sends them to their own endpoint.
+_PUBLIC_DATA_SECRETS = [
+    # The GAUL admin boundaries. data.source.coop is not AWS, and refuses AWS keys.
+    "CREATE SECRET IF NOT EXISTS gpio_gaul (TYPE s3, KEY_ID '', SECRET '', SESSION_TOKEN '', "
+    "ENDPOINT 'data.source.coop', URL_STYLE 'path', USE_SSL true, "
+    "SCOPE 's3://nlebovits/gaul-l2-admin/')",
+    # The Overture admin boundaries, which are on AWS also when the user's own files are not.
+    "CREATE SECRET IF NOT EXISTS gpio_overture (TYPE s3, KEY_ID '', SECRET '', SESSION_TOKEN '', "
+    "ENDPOINT 's3.amazonaws.com', URL_STYLE 'path', USE_SSL true, REGION 'us-west-2', "
+    "SCOPE 's3://overturemaps-us-west-2/')",
+]
+
+
 def _httpfs_loaded(con) -> bool:
     """Whether httpfs is loaded, also when DuckDB autoloaded it: only httpfs has the s3 type."""
     probe = "SELECT count(*) FROM duckdb_secret_types() WHERE type = 's3'"
     return bool(fetch_one(con.execute(probe))[0])
+
+
+def _load_httpfs(con) -> None:
+    """Load httpfs, and the secrets that keep the user's credentials out of public reads."""
+    _install_and_load_extension(con, "httpfs")
+    for secret in _PUBLIC_DATA_SECRETS:
+        con.execute(secret)
 
 
 def _child_cursor(con):
@@ -1253,7 +1274,7 @@ def get_duckdb_connection(
         if resolve_load_spatial(load_spatial):
             load_spatial_extension(con)
         if load_httpfs:
-            _install_and_load_extension(con, "httpfs")
+            _load_httpfs(con)
             if use_s3_auth or s3_settings["profile"]:
                 _create_s3_secret(con, s3_settings, required=use_s3_auth)
     else:
@@ -1276,8 +1297,9 @@ def _open_shared_cursor(load_spatial, load_httpfs):
             state.spill = _current_setting(state.root, "temp_directory")
         if resolve_load_spatial(load_spatial):
             _ensure_shared_extension(state, "spatial")
-        if load_httpfs:
-            _ensure_shared_extension(state, "httpfs")
+        if load_httpfs and "httpfs" not in state.loaded:
+            _load_httpfs(state.root)
+            state.loaded.add("httpfs")
         con = state.root.cursor()
         _shared_cursors[con] = state.root
         if "spatial" in state.loaded:

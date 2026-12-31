@@ -29,10 +29,6 @@ _.log_message  # unused method (tests/test_aws_profile_no_env_leak.py:253) -- dy
 _.log_message  # unused method (tests/test_carto.py:988) -- dynamic: override called by the base class or the code under test
 _.log_message  # unused method (tests/test_file_utils.py:580) -- dynamic: override called by the base class or the code under test
 _.log_message  # unused method (tests/test_file_utils.py:957) -- dynamic: override called by the base class or the code under test
-_.configure_s3  # unused method (tests/test_process_aggregate_breakdown_metric.py:333) -- dynamic: method of a stub, called by the code under test
-_.configure_s3  # unused method (tests/test_process_aggregate_bucket_point.py:737) -- dynamic: method of a stub, called by the code under test
-_.configure_s3  # unused method (tests/test_process_aggregate_column_validation.py:172) -- dynamic: method of a stub, called by the code under test
-_.configure_s3  # unused method (tests/test_process_aggregate_metric_nodata.py:514) -- dynamic: method of a stub, called by the code under test
 _.log_message  # unused method (tests/test_remote_url_encoding.py:140) -- dynamic: override called by the base class or the code under test
 _.iter_bytes  # unused method (tests/test_wfs.py:1766) -- dynamic: method of a stub, called by the code under test
 _.iter_bytes  # unused method (tests/test_wfs.py:3546) -- dynamic: method of a stub, called by the code under test
