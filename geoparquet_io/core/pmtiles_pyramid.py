@@ -438,7 +438,7 @@ def create_pmtiles_pyramid(
             raise TippecanoeNotFoundError()
         if not _check_tile_join():
             raise TileJoinNotFoundError()
-    elif not is_remote_url(output_path):
+    if not is_remote_url(output_path):
         # A killed run cannot remove its own stage beside the output.
         sweep_orphaned_staging_dirs(Path(output_path).resolve().parent)
 
@@ -539,8 +539,8 @@ def create_pmtiles_pyramid(
             band_files.append(features_file)
 
         pyramid = _pyramid_metadata(info, plan, base_max, layer_mode, stem, feat_min, feat_max)
-        if backend == "tylertoo":
-            with atomic_write(output_path, suffix=".pmtiles", reclaim_staging=True) as building:
+        with atomic_write(output_path, suffix=".pmtiles", reclaim_staging=True) as building:
+            if backend == "tylertoo":
                 command = ["pyramid", building, *band_specs, f"--work-dir={tmpdir}"]
                 command += [f"--name={stem}", f"--attribution={_attribution(attribution)}"]
                 if not verbose:
@@ -548,13 +548,12 @@ def create_pmtiles_pyramid(
                 _run_tylertoo(
                     command, building, output_path, env, names, verbose, _warn_about_bands
                 )
-                _merge_pyramid_metadata(building, pyramid)
-        else:
-            _run_tile_join(
-                _build_tile_join_command(
-                    output_path, band_files, name=stem, attribution=attribution, force=force
-                ),
-                verbose,
-            )
-            _merge_pyramid_metadata(output_path, pyramid)
+            else:
+                _run_tile_join(
+                    _build_tile_join_command(
+                        building, band_files, name=stem, attribution=attribution, force=True
+                    ),
+                    verbose,
+                )
+            _merge_pyramid_metadata(building, pyramid)
     success(f"Created {output_path} with {len(plan)} aggregate band(s)")
