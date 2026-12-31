@@ -276,8 +276,12 @@ def _setup_store_and_kwargs(
         # Build S3Store with appropriate configuration
         store_kwargs = {"region": region} if region else {}
 
-        if credentials:
+        if credentials and "session_token" in credentials:
             store_kwargs.update(credentials)
+        elif credentials:
+            # A provider, because S3Store would fill a missing token from the environment.
+            provided = {**credentials, "token": None, "expires_at": None}
+            store_kwargs["credential_provider"] = lambda: provided
 
         if s3_endpoint:
             protocol = "https" if s3_use_ssl else "http"
