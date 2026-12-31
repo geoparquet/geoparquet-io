@@ -164,6 +164,11 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["tests/data/geoparquet-testing"]  # a git submodule, not our code
+
+# The pre-commit hook formats Python only; newer ruff versions also format Markdown.
+[tool.ruff.format]
+exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = [
@@ -377,6 +382,7 @@ ignore-imports = true
 [tool.vulture]
 min_confidence = 60
 paths = ["geoparquet_io", "scripts/vulture_whitelist.py"]
+exclude = ["tests/data/geoparquet-testing"]
 sort_by_size = true
 verbose = false
 

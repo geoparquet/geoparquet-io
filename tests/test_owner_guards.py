@@ -3397,6 +3397,14 @@ def test_g4_vulture_runs_at_60_with_the_whitelist():
     assert vulture["paths"] == ["geoparquet_io", load_exemptions()["G4"]["whitelist"]]
 
 
+def test_linters_stay_out_of_the_corpus_submodule():
+    """A run over a directory must not report or reformat the submodule's own code."""
+    tool = _pyproject()["tool"]
+    corpus = "tests/data/geoparquet-testing"
+    assert corpus in tool["ruff"]["extend-exclude"]
+    assert corpus in tool["vulture"]["exclude"]
+
+
 def test_g4_the_tests_run_has_its_own_hook_and_whitelist():
     hook = hook_entry("vulture-tests")
     entry = hook["entry"]
