@@ -537,6 +537,26 @@ def test_a_geojson_page_becomes_an_arrow_table(monkeypatch):
     assert http.client_timeouts == [600]
 
 
+def test_extract_fid_reads_pages_with_missing_null_numeric_and_mixed_ids(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    ids = ["absent", "absent", "7", 7, 2**63, 2**63 + 1, None, "7b"]
+    document = _geojson(8)
+    for feature, fid in zip(document["features"], ids, strict=True):
+        feature["id"] = fid
+        if fid == "absent":
+            del feature["id"]
+    pages = [{**document, "features": document["features"][i : i + 2]} for i in range(0, 8, 2)]
+    http.respond(_is_getfeature, *map(geojson_reply, pages))
+
+    table = fetch_all_features_duckdb(
+        SERVICE, TYPENAME, "2.0.0", total_count=8, page_size=2, extract_fid=True
+    )
+
+    expected = [None, None, '"7"', "7", str(2**63), str(2**63 + 1), None, '"7b"']
+    assert table["_wfs_fid"].to_pylist() == expected
+    assert len(set(table["geometry"].to_pylist())) == 8
+
+
 def test_a_declared_server_crs_rides_along_on_the_table(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(SERVICE, geojson_reply(_geojson(2, crs="urn:ogc:def:crs:EPSG::3857")))

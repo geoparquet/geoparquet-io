@@ -1343,7 +1343,13 @@ def _build_wfs_feature_query(
 
     Without ``can_unnest_props`` the query returns geometry only.
     """
-    fid_col = "feature.id AS _wfs_fid," if extract_fid else ""
+    # COALESCE merges the two structs' fields, so a page without ids gives NULL, not a binder
+    # error. JSON text keeps 7 and "7" apart, whatever type each page infers.
+    fid_col = (
+        "CAST(to_json(COALESCE(feature, {'id': NULL}).id) AS VARCHAR) AS _wfs_fid,"
+        if extract_fid
+        else ""
+    )
     fid_select = "_wfs_fid," if extract_fid else ""
 
     if can_unnest_props:
@@ -1584,8 +1590,8 @@ def _parse_gml_response(
     select_parts = [
         f"{as_wkb_sql(quote_identifier(geometry_column))} AS {quote_identifier(BUILT_GEOMETRY_COLUMN)}"
     ]
-    # gml:id deduplicates features that straddle two tiles. GDAL writes '' (not NULL) when it is
-    # missing; NULLIF sends those to the geometry-bytes fallback, not onto one key.
+    # gml:id tells a row that came twice from an equal feature. GDAL writes '' (not NULL) when it
+    # is missing, and a shared '' must not count as an id.
     if extract_fid and "gml_id" in other_columns:
         select_parts.append("NULLIF(gml_id, '') AS _wfs_fid")
         excluded.append("gml_id")
@@ -1863,53 +1869,52 @@ def _refine_tiles_adaptive(
     return refined
 
 
-def _deduplicate_tiles(table: pa.Table) -> pa.Table:
-    """Deduplicate features that appear in multiple tiles, and drop the _wfs_fid column.
+def _deduplicate_tiles(tiles: list[pa.Table]) -> pa.Table:
+    """Combine same-schema tiles, keep each feature once, and drop the _wfs_fid column.
 
-    Uses _wfs_fid where present and geometry bytes where it is NULL.
+    Matches by content: features can share a point, and some servers number ids per response.
     """
-    if table.num_rows == 0:
-        if "_wfs_fid" in table.column_names:
-            return table.drop(["_wfs_fid"])
-        return table
+    # Equal rows inside one tile are separate features, so each tile's repeats are numbered.
+    # Columns go by position, because DuckDB cannot tell "Name" from "name".
+    names = [name for name in tiles[0].column_names if name != "_wfs_fid"]
+    positions = [f"c{i}" for i in range(len(names))]
+    if "_wfs_fid" not in tiles[0].column_names:
+        tiles = [t.append_column("_wfs_fid", pa.nulls(t.num_rows, pa.string())) for t in tiles]
+    table = pa.concat_tables(
+        t.select([*names, "_wfs_fid"])
+        .rename_columns([*positions, "_wfs_fid"])
+        .append_column("tile", pa.repeat(i, t.num_rows))
+        for i, t in enumerate(tiles)
+    )
+    columns = ", ".join(positions)
 
     con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
 
     try:
         con.register("tile_data", table)
-
-        if "_wfs_fid" in table.column_names:
-            all_cols = [c for c in table.column_names if c != "_wfs_fid"]
-            col_list = ", ".join(quote_identifier(c) for c in all_cols)
-            # Deduplicate by fid when present, fall back to geometry for NULL fids
-            query = f"""
-                SELECT {col_list}
+        return (
+            con.sql(f"""
+                SELECT {columns}
                 FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY "_wfs_fid") AS _rn
-                    FROM tile_data
-                    WHERE "_wfs_fid" IS NOT NULL
-                ) WHERE _rn = 1
-                UNION ALL
-                SELECT {col_list}
-                FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY geometry) AS _rn
-                    FROM tile_data
-                    WHERE "_wfs_fid" IS NULL
-                ) WHERE _rn = 1
-            """
-        else:
-            all_cols = table.column_names
-            col_list = ", ".join(quote_identifier(c) for c in all_cols)
-            query = f"""
-                SELECT {col_list}
-                FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY geometry) AS _rn
-                    FROM tile_data
-                ) WHERE _rn = 1
-            """
-
-        result = con.sql(query)
-        return result.arrow().read_all()
+                    SELECT DISTINCT {columns}, repeat_number
+                    FROM (
+                        SELECT {columns}, ROW_NUMBER() OVER (
+                            PARTITION BY tile, {columns}
+                        ) AS repeat_number
+                        FROM (
+                            -- A row with the same id came twice, in two pages of the tile.
+                            FROM tile_data
+                            QUALIFY _wfs_fid IS NULL OR ROW_NUMBER() OVER (
+                                PARTITION BY tile, _wfs_fid, {columns}
+                            ) = 1
+                        )
+                    )
+                )
+            """)
+            .arrow()
+            .read_all()
+            .rename_columns(names)
+        )
     finally:
         con.close()
 
@@ -1991,10 +1996,8 @@ def _fetch_with_spatial_tiles(
             for i, t in enumerate(all_tables)
         ]
 
-    combined = pa.concat_tables(all_tables)
-    before_dedup = combined.num_rows
-
-    combined = _deduplicate_tiles(combined)
+    before_dedup = sum(t.num_rows for t in all_tables)
+    combined = _deduplicate_tiles(all_tables)
     after_dedup = combined.num_rows
 
     if before_dedup != after_dedup:

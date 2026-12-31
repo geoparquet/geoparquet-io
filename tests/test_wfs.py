@@ -1931,7 +1931,7 @@ class TestGMLResponseParsing:
     def test_idless_features_get_null_fid(self):
         """Features without gml:id get a NULL _wfs_fid, not the '' GDAL synthesizes.
 
-        Tile deduplication would keep one row per ''; NULL uses the geometry-bytes fallback.
+        Tile deduplication would keep one row per ''; NULL matches as a whole row.
         """
         from geoparquet_io.core.wfs import _fetch_wfs_page
 
@@ -1949,7 +1949,7 @@ class TestGMLResponseParsing:
         with _mock_wfs_http_response(MOCK_GML_IDLESS_RESPONSE.encode(), "text/xml"):
             table = _fetch_wfs_page("http://mock.wfs/wfs?service=WFS", extract_fid=True)
 
-        result = _deduplicate_tiles(table)
+        result = _deduplicate_tiles([table])
         assert result.num_rows == 3
         assert sorted(result.column("name").to_pylist()) == ["London", "New York", "San Francisco"]
 
@@ -4991,92 +4991,54 @@ class TestSpeculativeCountProbeIsQuiet:
 class TestDeduplicateTiles:
     """Test deduplication of features across tile boundaries."""
 
-    def test_removes_duplicates_by_fid(self):
-        """Features with same _wfs_fid should be deduplicated."""
+    @staticmethod
+    def _tile(rows, with_ids=True):
         import pyarrow as pa
 
+        fids, names, points = zip(*rows, strict=True)
+        table = pa.table(
+            {"geometry": pa.array(points, pa.binary()), "name": pa.array(names, pa.string())}
+        )
+        return table.append_column("_wfs_fid", pa.array(fids, pa.string())) if with_ids else table
+
+    @pytest.mark.parametrize("with_ids", [False, True], ids=["no-id-column", "null-ids"])
+    def test_features_without_ids_match_by_row(self, with_ids):
+        """A shared point is not a repeat, nor are equal rows of one tile ("bench")."""
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array(["a", "b", "a", "c"]),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01", b"\x03"], type=pa.binary()),
-                "name": pa.array(["x", "y", "x", "z"]),
-            }
-        )
+        west = [(None, "park", b"a"), (None, "cafe", b"a"), (None, "bench", b"c")]
+        east = [(None, "park", b"a"), (None, "bench", b"c"), (None, "bench", b"c")]
 
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 3
+        result = _deduplicate_tiles([self._tile(west, with_ids), self._tile(east, with_ids)])
 
-    def test_drops_fid_column(self):
-        """_wfs_fid column should be removed from output."""
-        import pyarrow as pa
+        assert result.column_names == ["geometry", "name"]
+        assert sorted(result["name"].to_pylist()) == ["bench", "bench", "cafe", "park"]
 
+    def test_ids_numbered_per_response_drop_no_feature(self):
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array(["a", "b"]),
-                "geometry": pa.array([b"\x01", b"\x02"], type=pa.binary()),
-            }
-        )
+        west = self._tile([("t.0", "park", b"a"), ("t.1", "cafe", b"b")])
+        east = self._tile([("t.0", "cafe", b"b"), ("t.1", "bench", b"c")])
 
-        result = _deduplicate_tiles(table)
-        assert "_wfs_fid" not in result.column_names
+        names = _deduplicate_tiles([west, east])["name"].to_pylist()
 
-    def test_fallback_geometry_dedup_when_no_fid(self):
-        """When _wfs_fid is absent, deduplicate by geometry bytes."""
-        import pyarrow as pa
+        assert sorted(names) == ["bench", "cafe", "park"]
 
+    def test_a_feature_sent_twice_in_one_tile_is_kept_once(self):
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        table = pa.table(
-            {
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01"], type=pa.binary()),
-                "name": pa.array(["x", "y", "x"]),
-            }
-        )
+        tile = self._tile([("a", "park", b"a"), ("b", "park", b"a"), ("a", "park", b"a")])
 
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 2
+        assert _deduplicate_tiles([tile, tile])["name"].to_pylist() == ["park", "park"]
 
-    def test_null_fid_uses_geometry_dedup(self):
-        """Features with NULL _wfs_fid should be deduplicated by geometry."""
-        import pyarrow as pa
-
+    @pytest.mark.parametrize("name", ["_wfs_tile", "_WFS_REPEAT"])
+    def test_an_attribute_can_share_a_helper_column_name(self, name):
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        # Mix of valid fids and NULLs - NULLs should use geometry dedup
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array(["a", None, None, "b"], type=pa.string()),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x02", b"\x03"], type=pa.binary()),
-                "name": pa.array(["w", "x", "x", "z"]),
-            }
-        )
+        rows = [(None, "bench", b"c"), (None, "bench", b"c")]
+        tile = self._tile(rows, with_ids=False).append_column(name, [[7, 7]])
 
-        result = _deduplicate_tiles(table)
-        # "a" and "b" kept (unique fids), one of the two NULL rows kept (same geometry)
-        assert result.num_rows == 3
-        assert "_wfs_fid" not in result.column_names
-
-    def test_all_null_fids_uses_geometry_dedup(self):
-        """When all fids are NULL, deduplicate entirely by geometry."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _deduplicate_tiles
-
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array([None, None, None, None], type=pa.string()),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01", b"\x02"], type=pa.binary()),
-                "name": pa.array(["a", "b", "a", "b"]),
-            }
-        )
-
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 2
-        assert "_wfs_fid" not in result.column_names
+        assert _deduplicate_tiles([tile, tile]).to_pylist() == tile.to_pylist()
 
 
 class TestFetchWithSpatialTiles:
