@@ -210,11 +210,11 @@ def aggregate_by_admin(
     admin_geom_col = admin_dataset.get_geometry_column()
     admin_bbox_col = admin_dataset.get_bbox_column()
 
-    reads = None if where else (*needed, bucket_point, bbox_column)
-    input_url = resolve_rewrite_url(input_parquet, verbose, reads=reads)
     # None when the input has no geometry column: the bbox and point-column
     # keying modes never read it (bucket_point_expr refuses it in geometry mode).
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
+    reads = None if where else (*needed, geom_col, bucket_point, bbox_column)
+    input_url = resolve_rewrite_url(input_parquet, verbose, reads=reads)
 
     with s3_config_scope(admin_dataset.get_s3_config()):
         con = open_admin_join_connection(

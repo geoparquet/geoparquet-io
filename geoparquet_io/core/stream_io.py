@@ -10,13 +10,14 @@ from uuid import uuid4
 
 import pyarrow as pa
 
+from geoparquet_io.core.column_selection import refuse_case_twins
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.crs_utils import (
     crs_of,
     entry_crs_is_unknown,
     transform_source_crs,
 )
-from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
+from geoparquet_io.core.duckdb_metadata import get_column_names, input_label, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _wrap_query_with_wkb_conversion,
     describe_query,
@@ -138,6 +139,9 @@ def _open_file_input(
     if not reads:
         resolve_rewrite_url(path)
     file_metadata, schema = get_parquet_metadata(path, verbose=verbose)
+    if reads:
+        # Even two twins that are not read: such a file is refused whole, as for a file output.
+        refuse_case_twins(get_column_names(get_first_parquet_file(path) or path), input_label(path))
 
     lifetime = ExitStack()
     created_connection = con is None

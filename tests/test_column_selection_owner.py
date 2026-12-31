@@ -273,9 +273,31 @@ def _aggregate(source, out, *extra):
 def test_1109_metric_that_two_columns_fold_to_is_refused_not_bound_silently(
     case_variant_file, tmp_path
 ):
+    import geoparquet_io as gpio
+
     result = _aggregate(case_variant_file, tmp_path / "o.parquet", "--metric", "sum:HEIGHT")
     assert result.exit_code != 0
     assert "HEIGHT matches HEIGHT, height" in result.output
+
+    where = _aggregate(case_variant_file, tmp_path / "o.parquet", "--where", "HEIGHT > 20")
+    assert where.exit_code != 0
+    assert "differ only in case" in where.output
+
+    table = gpio.read(str(case_variant_file))
+    for reads_height in ({"metric": "sum:HEIGHT"}, {"where": "HEIGHT > 20"}):
+        with pytest.raises(InvalidParameterError, match="differ only in case"):
+            table.aggregate_h3(resolution=3, **reads_height)
+
+    # DuckDB calls the second twin ``height_1``, so the metric would sum that one instead.
+    names = ["HEIGHT", "height", "height_1", "geometry"]
+    numbered = gpio.Table(table.to_arrow().rename_columns(names), geometry_column="geometry")
+    with pytest.raises(InvalidParameterError, match="differ only in case"):
+        numbered.aggregate_h3(resolution=3, metric="sum:height_1")
+
+    # A number at the end of a name is no reason to look at twins the metric does not read.
+    names = ["HEIGHT", "height", "pop_2020", "geometry"]
+    yearly = gpio.Table(table.to_arrow().rename_columns(names), geometry_column="geometry")
+    assert yearly.aggregate_h3(resolution=3, metric="max:pop_2020").num_rows > 0
 
 
 def test_1109_bucket_point_is_matched_like_a_metric(case_variant_file, tmp_path):

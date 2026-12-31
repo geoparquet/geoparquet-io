@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import string
 from collections.abc import Iterable
 
@@ -15,6 +16,7 @@ __all__ = [
     "has_column",
     "join_column_list",
     "matching_columns",
+    "refuse_case_twins",
     "reject_blank_column_entries",
     "resolve_columns_against_schema",
     "same_column",
@@ -64,6 +66,30 @@ def has_column(columns: Iterable[str], name: str) -> bool:
 def same_column(left: str, right: str) -> bool:
     """Whether two spellings name one column to DuckDB's binder."""
     return fold(left) == fold(right)
+
+
+def refuse_case_twins(
+    names: Iterable[str], source: str = "the table", *, reads: Iterable[str | None] | None = None
+) -> None:
+    """Raise if DuckDB would rename one of ``names``, as stored, because another differs in case.
+
+    ``reads``: only these columns are used, so twins among the others do no harm.
+    """
+    used = {fold(name) for name in reads or () if name}
+    # DuckDB renames a twin to ``name_1``, so reading ``name_1`` may read ``name`` instead.
+    for name in list(used):
+        while (stem := re.sub(r"_\d+$", "", name)) != name:
+            used.add(stem)
+            name = stem
+    names = [name for name in names if reads is None or fold(name) in used]
+    if len({fold(name) for name in names}) == len(names):
+        return
+    twins = next(found for name in names if len(found := matching_columns(name, names)) > 1)
+    raise InvalidParameterError(
+        "input",
+        f"{source} has columns {' and '.join(repr(name) for name in twins)}, which differ only "
+        "in case. DuckDB would rename one of them; rename one yourself first.",
+    )
 
 
 def unique_name(base: str, taken: Iterable[str], *, start: int = 1) -> str:

@@ -2337,17 +2337,18 @@ class Table:
         con = None
         try:
             con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
-            register_arrow(con, "input_table", self._table)
+            # Under these names DuckDB cannot take one of two case twins for the other.
+            names = {f"{name}_{i}": name for i, name in enumerate(self._table.column_names)}
+            register_arrow(con, "input_table", self._table.rename_columns(list(names)))
             # The primary geometry column goes last; every other column,
             # secondary geometry included, gets the full four figures.
             columns_info = [
-                {"name": f.name, "is_geometry": False}
-                for f in self._table.schema
-                if f.name != self._geometry_column
+                {"name": key, "is_geometry": name == self._geometry_column}
+                for key, name in names.items()
             ]
-            if self._geometry_column in self._table.schema.names:
-                columns_info.append({"name": self._geometry_column, "is_geometry": True})
-            return compute_column_statistics(con, "input_table", columns_info)
+            columns_info.sort(key=lambda column: column["is_geometry"])
+            figures = compute_column_statistics(con, "input_table", columns_info)
+            return {names[key]: stats for key, stats in figures.items()}
 
         finally:
             if con is not None:

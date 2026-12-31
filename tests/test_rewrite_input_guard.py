@@ -1,9 +1,12 @@
 """A rewrite refuses an input that DuckDB would change, before it writes anything."""
 
+import contextlib
 import dataclasses
 import decimal
 import functools
+import io
 import json
+import tempfile
 
 import duckdb
 import numpy as np
@@ -12,13 +15,20 @@ import pyarrow.parquet as pq
 import pytest
 import shapely
 from click.testing import CliRunner
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import geoparquet_io as gpio
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core import duckdb_metadata
 from geoparquet_io.core.convert import convert_to_geoparquet
-from geoparquet_io.core.duckdb_utils import duckdb_capabilities
-from geoparquet_io.core.exceptions import GeoParquetError, RemoteAccessError
+from geoparquet_io.core.duckdb_utils import (
+    duckdb_capabilities,
+    file_relation,
+    get_duckdb_connection,
+    query_schema,
+)
+from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError, RemoteAccessError
 from geoparquet_io.core.pmtiles_chunks import _split_input, create_pmtiles_chunked
 
 ROWS = 300
@@ -235,3 +245,71 @@ def test_a_remote_file_that_cannot_be_read_keeps_its_remote_error(tmp_path, monk
     monkeypatch.setattr(duckdb_metadata, "_get_connection_for_file", not_parquet)
     with pytest.raises(GeoParquetError, match="is not a valid Parquet file"):
         convert_to_geoparquet(url, tmp_path / "o.parquet")
+
+
+def test_every_rewrite_refuses_columns_that_differ_only_in_case(tmp_path):
+    """DuckDB would write ``Name`` and ``name`` as ``Name`` and ``name_1``."""
+    up, low = ["up"] * ROWS, ["low"] * ROWS
+    source = _points(tmp_path / "in" / "twins.parquet", Name=up, name=low)
+    assert _accepted(source, "'Name' and 'name', which differ only in case", tmp_path) == {}
+
+    for output in (str(tmp_path / "x.parquet"), "-"):
+        args = ["extract", "geoparquet", str(source), output, "--include-cols", "id"]
+        left_out = CliRunner().invoke(cli, args)
+        assert "differ only in case" in left_out.output and left_out.exit_code != 0
+
+    stream = io.BytesIO()
+    with pa.ipc.new_stream(stream, pq.read_schema(source)) as writer:
+        writer.write_table(pq.read_table(source))
+    args = ["extract", "geoparquet", "-", str(tmp_path / "x.parquet")]
+    piped = CliRunner().invoke(cli, args, input=stream.getvalue())
+    assert "the input stream has columns 'Name' and 'name'" in piped.output
+
+    table = gpio.read(source)
+    for rewrite in (
+        lambda: table.sort_column("id"),
+        table.add_quadkey,
+        lambda: table.write(tmp_path / "table.parquet"),
+    ):
+        with pytest.raises(InvalidParameterError, match="differ only in case"):
+            rewrite()
+    assert not (tmp_path / "table.parquet").exists()
+
+    # kdtree reads a scratch copy of the table, where nested names and wide decimals change too.
+    fields = pa.StructArray.from_arrays([pa.array(up), pa.array(low)], ["Name", "name"])
+    nested = gpio.read(_points(tmp_path / "in" / "nested.parquet", s=fields))
+    with pytest.raises(InvalidParameterError, match="the table has columns 'Name' and 'name'"):
+        nested.add_kdtree(iterations=2)
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    names=st.lists(st.text("aAbBéÉ_1", min_size=1, max_size=3), min_size=1, max_size=5),
+    nested=st.booleans(),
+)
+def test_a_file_is_refused_exactly_when_duckdb_would_rename_one_of_its_fields(names, nested):
+    arrays = [pa.array([number]) for number in range(len(names))]
+    with tempfile.TemporaryDirectory() as folder:
+        path = f"{folder}/names.parquet"
+        if nested:
+            table = pa.table({"s": pa.StructArray.from_arrays(arrays, names)})
+        else:
+            table = pa.Table.from_arrays(arrays, names)
+        pq.write_table(table, path)
+        with contextlib.closing(get_duckdb_connection()) as con:
+            schema = query_schema(con, f"SELECT * FROM {file_relation(path)}")
+        read = [f.name for f in schema.field("s").type] if nested else schema.names
+        try:
+            duckdb_metadata.resolve_rewrite_url(path)
+            refused = False
+        except InvalidParameterError:
+            refused = True
+    assert refused == (read != names)
+
+
+def test_table_stats_keeps_columns_that_differ_only_in_case_apart():
+    table = pa.table({"Name": ["a", "b", "c"], "name": ["x", None, "z"]})
+    assert gpio.Table(table).stats() == {
+        "Name": {"nulls": 0, "min": "a", "max": "c", "unique": 3},
+        "name": {"nulls": 1, "min": "x", "max": "z", "unique": 2},
+    }

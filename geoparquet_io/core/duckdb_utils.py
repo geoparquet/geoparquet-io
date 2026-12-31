@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     import duckdb
     import pyarrow as pa
 
+from geoparquet_io.core.column_selection import refuse_case_twins
 from geoparquet_io.core.edges import (
     PLANAR,
     geoarrow_edge_type,
@@ -2114,10 +2115,13 @@ class RegisteredArrow:
         return result
 
 
-def register_arrow(con, name: str, table) -> RegisteredArrow:
-    """Register the Arrow ``table`` on ``con`` as ``name``, non-planar edges and all.
-    DuckDB 1.5 refuses any non-planar ``edges``, so a relabelled view is registered instead.
+def register_arrow(
+    con, name: str, table, *, reads: Iterable[str | None] | None = None
+) -> RegisteredArrow:
+    """Register the Arrow ``table`` on ``con``, non-planar ``edges`` relabelled for DuckDB 1.5.
+    Raises if DuckDB would rename one of the columns the query ``reads`` (default: all of them).
     """
+    refuse_case_twins(table.column_names, reads=reads)
     view, registered = planar_view(table, name)
     if registered.fields:
         debug(

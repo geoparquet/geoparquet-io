@@ -399,7 +399,7 @@ def add_kdtree_table(
         warn_planar_math("add_kdtree", table, geom_col)
         view, registered = planar_view(table, "kdtree_input")
         pq.write_table(view, temp_path)
-        resolve_rewrite_url(temp_path)
+        resolve_rewrite_url(temp_path, label="the table")
 
         if iterations is None:
             # An in-memory table has no file, so the temp copy's size stands in for the input's.

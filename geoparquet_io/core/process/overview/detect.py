@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import pyarrow as pa
 
 from geoparquet_io.core.column_selection import find_column, fold
-from geoparquet_io.core.duckdb_metadata import get_column_names, resolve_rewrite_url
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_type_is_integer,
@@ -318,15 +318,6 @@ def detect_aggregate_info(
     )
 
 
-def refuse_case_twins(names: list[str]) -> None:
-    """Raise on two names that differ only in case.
-    DuckDB renames the second one, so check a file's or table's own names, not a query's.
-    """
-    if len({fold(name) for name in names}) < len(names):
-        for name in names:
-            find_column(name, names, option_name="input")
-
-
 @contextmanager
 def aggregate_connection(
     input_parquet: str, verbose: bool = False, memory_limit: str | None = None
@@ -341,7 +332,6 @@ def aggregate_connection(
     )
     try:
         con.execute("SET geometry_always_xy = true")
-        refuse_case_twins(get_column_names(url, con))
         yield (
             con,
             f"read_parquet({sql_path(url)}, hive_partitioning=false, union_by_name=true)",

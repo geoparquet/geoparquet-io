@@ -19,12 +19,13 @@ from geoparquet_io.core.bbox_structure import (
 from geoparquet_io.core.column_selection import (
     exclude_columns,
     fold,
+    refuse_case_twins,
     resolve_columns_against_schema,
     split_column_list,
 )
 from geoparquet_io.core.common import get_parquet_metadata, should_skip_bbox
 from geoparquet_io.core.crs_utils import crs_of, get_crs_display_name, is_projected
-from geoparquet_io.core.duckdb_metadata import get_row_count, resolve_rewrite_url
+from geoparquet_io.core.duckdb_metadata import get_column_names, get_row_count, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _get_query_columns,
     as_wkb_sql,
@@ -1136,6 +1137,9 @@ def _extract_impl(
     # Every read below uses the first file's footer, so an empty dataset must be named here.
     require_parquet_files(input_parquet)
     all_columns = get_schema_columns(input_parquet)
+    # Even two twins the output leaves out: DuckDB has renamed one, so the options name another.
+    first_file = get_first_parquet_file(input_parquet) or input_parquet
+    refuse_case_twins(get_column_names(first_file), input_parquet)
     geometry_col = primary_geometry_column(input_parquet, verbose=verbose)
     bbox_info = check_bbox_structure(input_parquet, verbose=False)
     bbox_col = bbox_info.get("bbox_column_name")

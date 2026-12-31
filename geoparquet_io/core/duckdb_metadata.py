@@ -1,6 +1,7 @@
 """DuckDB-based Parquet metadata extraction."""
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal
@@ -8,7 +9,7 @@ from typing import Any, Literal
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from geoparquet_io.core.column_selection import fold
+from geoparquet_io.core.column_selection import fold, refuse_case_twins
 from geoparquet_io.core.crs_utils import (
     _GEOARROW_EXTENSION_NAMES,
     AUTHORITY_CODE_CRS,
@@ -36,6 +37,7 @@ from geoparquet_io.core.exceptions import (
     not_parquet_file_error,
 )
 from geoparquet_io.core.file_utils import (
+    STDIN_SPOOL_PREFIX,
     get_first_parquet_file,
     is_partition_path,
     resolve_file_url,
@@ -46,6 +48,7 @@ from geoparquet_io.core.geoarrow_compat import srid_crs_as_text
 from geoparquet_io.core.parquet_schema import (
     root_schema_columns,
     root_schema_index,
+    schema_direct_children,
     schema_root_offset,
     schema_subtree_end,
 )
@@ -418,17 +421,25 @@ def get_schema_info(parquet_file: str, con=None) -> list[dict]:
             connection.close()
 
 
+def input_label(parquet_file: str) -> str:
+    """How an error names an input: a spooled stdin has a scratch path the user never saw."""
+    spooled = os.path.basename(parquet_file).startswith(STDIN_SPOOL_PREFIX)
+    return "the input stream" if spooled else parquet_file
+
+
 def resolve_rewrite_url(
-    parquet_file: str, verbose: bool = False, *, reads: Iterable[str | None] | None = None
+    parquet_file: str,
+    verbose: bool = False,
+    *,
+    reads: Iterable[str | None] | None = None,
+    label: str | None = None,
 ) -> str:
-    """``resolve_file_url`` for an input whose rows are written out again.
-    Raises GeoParquetError if DuckDB would change a value in one of the columns it ``reads``.
+    """``resolve_file_url`` for an input whose rows are written out again; errors say ``label``.
+    Raises if DuckDB would change a value or a name in the columns it ``reads`` (default: all).
     """
     import duckdb
 
     url = resolve_file_url(parquet_file, verbose)
-    if duckdb_capabilities().wide_decimals:
-        return url
     files = resolve_partition_path(url)[0] if is_partition_path(url) else url
     con = None
     try:
@@ -458,18 +469,22 @@ def resolve_rewrite_url(
     finally:
         if con is not None:
             con.close()
-    wide = {
-        column
-        for (schema,) in rows
-        for column, fields in _column_subtrees(schema)
-        if any(field["wide"] for field in fields)
-    }
-    if reads is not None:
-        read = {fold(name) for name in reads if name}
-        wide = {name for name in wide if fold(name) in read}
-    if wide:
+    label = label or input_label(parquet_file)
+    read = None if reads is None else {fold(name) for name in reads if name}
+    wide = set()
+    for (schema,) in rows:
+        refuse_case_twins((c["name"] for c in root_schema_columns(schema)), label, reads=read)
+        for column, fields in _column_subtrees(schema):
+            if read is not None and fold(column) not in read:
+                continue
+            for index in range(len(fields)):
+                twins = [child["name"] for child in schema_direct_children(fields, index)]
+                refuse_case_twins(twins, label)
+            if any(field["wide"] for field in fields):
+                wide.add(column)
+    if wide and not duckdb_capabilities().wide_decimals:
         raise GeoParquetError(
-            f"Cannot rewrite {parquet_file}: {', '.join(sorted(wide))} holds decimals "
+            f"Cannot rewrite {label}: {', '.join(sorted(wide))} holds decimals "
             f"with more than 38 digits, which DuckDB {duckdb_capabilities().version} reads as "
             "wrong numbers. Store the column with 38 digits or fewer, or as text, first, or leave "
             f"it out with 'gpio extract --exclude-cols {','.join(sorted(wide))}' and no --where, "
