@@ -351,28 +351,8 @@ class TestCLI:
 class TestBenchmarkSuiteCLI:
     """Tests for benchmark suite CLI."""
 
-    @pytest.fixture
-    def test_parquet(self):
-        """Create a test parquet file."""
-        import tempfile
-
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            path = Path(tmpdir) / "test.parquet"
-            table = pa.table(
-                {
-                    "id": [1, 2, 3],
-                    "geometry": [b"point1", b"point2", b"point3"],
-                }
-            )
-            pq.write_table(table, path)
-            yield str(path)
-
-    @pytest.mark.slow
-    def test_benchmark_suite_runs(self, test_parquet):
-        """Test that benchmark suite runs with a local file."""
+    def test_benchmark_suite_runs(self, buildings_test_file):
+        """Every core operation runs or skips on 42 rows, too few to partition without force."""
         runner = CliRunner()
         result = runner.invoke(
             cli,
@@ -380,7 +360,7 @@ class TestBenchmarkSuiteCLI:
                 "benchmark",
                 "suite",
                 "--files",
-                test_parquet,
+                buildings_test_file,
                 "--operations",
                 "core",
                 "--iterations",
@@ -388,8 +368,8 @@ class TestBenchmarkSuiteCLI:
             ],
         )
 
-        # Should complete (may skip some operations)
-        assert result.exit_code == 0 or "not yet" in result.output.lower()
+        assert result.exit_code == 0, result.output
+        assert "Completed: 10/10 benchmarks" in result.output
 
 
 class TestGeopandasEngines:

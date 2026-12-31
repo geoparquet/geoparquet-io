@@ -14,7 +14,6 @@ slow_mark_sites = [
   "test_add_overwrite.py::TestAddCommandsOverwrite.test_add_quadkey_with_overwrite",
   "test_arcgis.py::TestAdaptiveBatchNetworkIntegration",
   "test_arcgis.py::TestArcgisOutputCrsLive",
-  "test_benchmark.py::TestBenchmarkSuiteCLI.test_benchmark_suite_runs",
   "test_benchmark_piping.py::TestExtractPerformance",
   "test_benchmark_piping.py::TestPipingPerformance",
   "test_benchmark_suite.py::TestChainOperationExecution",
