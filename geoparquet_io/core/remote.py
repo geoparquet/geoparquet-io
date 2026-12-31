@@ -81,14 +81,38 @@ def canonical_store_url(url: str) -> str:
 
 
 @contextmanager
-def open_url(path, mode: str = "rb"):
-    """Open a local path or a remote URL as a file object.
+def open_url(path, mode: str = "rb", *, s3_block_size: int | None = None):
+    """Open a local path or a remote URL as a file object; s3fs reads 50 MB ahead by default.
     The one place gpio hands a URL to fsspec.
     """
     import fsspec
 
-    with fsspec.open(path, mode) as handle:
+    options = _fsspec_s3_options(path)
+    if s3_block_size and remote_family(path) == "s3":
+        options["default_block_size"] = s3_block_size
+    with fsspec.open(path, mode, **options) as handle:
         yield handle
+
+
+def _fsspec_s3_options(path) -> dict:
+    """The active S3 profile, endpoint and region as s3fs options, if ``path`` is on S3."""
+    from geoparquet_io.core.aws_credentials import resolve_aws_credentials
+    from geoparquet_io.core.duckdb_utils import get_active_s3_config
+
+    if remote_family(path) != "s3":
+        return {}
+    s3 = get_active_s3_config()
+    options: dict = {}
+    if s3.get("profile") and not s3.get("profile_from_env"):
+        options["profile"] = s3["profile"]
+    elif resolve_aws_credentials() is None:
+        options["anon"] = True  # s3fs fails without credentials, even on a public bucket.
+    if s3.get("s3_endpoint"):
+        scheme = "http" if s3.get("s3_use_ssl") is False else "https"
+        options["endpoint_url"] = f"{scheme}://{s3['s3_endpoint']}"
+    if s3.get("s3_region"):
+        options["client_kwargs"] = {"region_name": s3["s3_region"]}
+    return options
 
 
 def has_http_scheme(url: str) -> bool:

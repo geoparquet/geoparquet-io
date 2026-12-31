@@ -225,7 +225,10 @@ def _simplify_values(
     # Scatter by index instead of walking the rows: nulls keep their None and
     # everything else takes its new WKB in one assignment.
     result = np.full(n_rows, None, dtype=object)
-    result[idx] = shapely.to_wkb(out) if out_wkb is None else out_wkb
+    # The coverage kernel writes Z and M as extended WKB, which GeoParquet does not allow.
+    if out_wkb is None or shapely.get_coordinate_dimension(out).max() > 2:
+        out_wkb = shapely.to_wkb(out, flavor="iso")
+    result[idx] = out_wkb
     empty_mask = np.zeros(n_rows, dtype=bool)
     empty_mask[idx] = out_empty
     return result, max(collapsed, 0), empty_mask, out, idx

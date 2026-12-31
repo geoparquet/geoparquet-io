@@ -834,6 +834,10 @@ Validates file structure and metadata against the GeoParquet specification:
   NULL geometry is allowed. The other data checks judge the values that do
   parse, so one bad value is reported once, not as a DuckDB error under every
   later check (#1064, #1082).
+  Extended WKB, the form PostGIS and some GDAL tools write for Z, M or SRID
+  values, fails too, because Parquet and GeoParquet require ISO WKB. `gpio convert
+  geoparquet` writes the values as ISO. It keeps the CRS that the file declares,
+  and warns when the values name another SRID.
 - **Dimension-aware geometry types** — `geometry_types` entries carry Z/M
   suffixes (`"Point Z"`, `"LineString ZM"`), and validation matches declared
   suffixes against the actual coordinate dimensions in both directions

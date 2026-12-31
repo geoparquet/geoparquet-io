@@ -39,6 +39,7 @@ from geoparquet_io.core.crs_utils import (
 from geoparquet_io.core.duckdb_metadata import (
     _get_column_ranges,
     count_kv_key,
+    detect_native_geometry_columns,
     is_geometry_column,
     is_native_geo_column,
     native_geo_type,
@@ -99,9 +100,12 @@ from geoparquet_io.core.geo_metadata import (
     split_zm_suffix,
 )
 from geoparquet_io.core.geometry_detection import (
+    ExtendedWkb,
     GeometryPresence,
     GeometryRead,
     count_geometry_presence,
+    find_extended_wkb,
+    open_stored_parquet,
     resolve_geometry_read,
 )
 from geoparquet_io.core.json_output import dumps_json
@@ -1114,6 +1118,13 @@ def _check_encoding_matches_data(
                 name=name, status=CheckStatus.FAILED, message=mismatch, category="data_validation"
             )
         presence = count_geometry_presence(con, raw_url, read, limit_clause)
+        shared = isinstance(con, _ReopeningConnection)
+        extended = find_extended_wkb(
+            raw_url,
+            read.column,
+            max(sample_size, 0),
+            open_reader=con.stored_reader if shared else open_stored_parquet,
+        )
     except Exception as e:
         return ValidationCheck(
             name=name,
@@ -1121,7 +1132,7 @@ def _check_encoding_matches_data(
             message=f"failed to validate encoding: {e}",
             category="data_validation",
         )
-    return _wkb_encoding_verdict(name, geom_col, encoding, presence)
+    return _wkb_encoding_verdict(name, geom_col, encoding, presence, extended)
 
 
 # How a column that declares WKB may be stored: WKB bytes, or a Parquet
@@ -1140,15 +1151,15 @@ def _declared_wkb_mismatch(read: GeometryRead, encoding: Any) -> str | None:
 
 
 def _wkb_encoding_verdict(
-    name: str, geom_col: str, encoding: Any, presence: GeometryPresence
+    name: str, geom_col: str, encoding: Any, presence: GeometryPresence, extended: ExtendedWkb
 ) -> ValidationCheck:
-    """Check 17's verdict from the counts of NULL, zero-length and unparsable values."""
+    """Check 17's verdict from the counts of NULL, zero-length, unparsable and extended values."""
     present = presence.total - presence.nulls
-    if presence.empties or presence.unparsable:
+    if presence.empties or presence.unparsable or extended.count:
         return ValidationCheck(
             name=name,
             status=CheckStatus.FAILED,
-            message=_bad_wkb_message(geom_col, encoding, presence, present),
+            message=_bad_wkb_message(geom_col, encoding, presence, extended, present),
             category="data_validation",
         )
     if not present:
@@ -1161,12 +1172,15 @@ def _wkb_encoding_verdict(
     return ValidationCheck(
         name=name,
         status=CheckStatus.PASSED,
-        message=f'all geometry values match "{encoding}" encoding ({present} checked)',
+        message=f'all geometry values match "{encoding}" encoding ({present} checked)'
+        + (f"; extended WKB was not looked for: {extended.unread}" if extended.unread else ""),
         category="data_validation",
     )
 
 
-def _bad_wkb_message(geom_col: str, encoding: Any, presence: GeometryPresence, present: int) -> str:
+def _bad_wkb_message(
+    geom_col: str, encoding: Any, presence: GeometryPresence, extended: ExtendedWkb, present: int
+) -> str:
     problems = []
     if presence.empties:
         problems.append(
@@ -1177,6 +1191,19 @@ def _bad_wkb_message(geom_col: str, encoding: Any, presence: GeometryPresence, p
         problems.append(
             f'{presence.unparsable} of {present} geometries do not match "{encoding}" '
             f"encoding, first at row {presence.first_unparsable_row} (counting from 0)"
+        )
+    if extended.count:
+        srids = ", ".join(map(str, extended.srids))
+        problems.append(
+            f'{extended.count} of {present} geometries in column "{geom_col}" are extended '
+            f"WKB (EWKB), first at row {extended.first_row} (counting from 0), and Parquet and "
+            "GeoParquet require ISO WKB. Rewrite the file with 'gpio convert geoparquet'"
+            + (
+                f". The values name SRID{'s' if len(extended.srids) > 1 else ''} {srids}; convert "
+                "keeps the CRS that the file declares and drops these"
+                if srids
+                else ""
+            )
         )
     if presence.empties:
         problems.append(
@@ -3690,6 +3717,15 @@ class _ReopeningConnection:
         self._con = _open_validation_connection(parquet_file)
         self._descriptions = {}
         self._sampled_facts = {}
+        self._readers = contextlib.ExitStack()
+        self._reader = None
+
+    @contextlib.contextmanager
+    def stored_reader(self, raw_url: str):
+        """One PyArrow reader for every geometry column, closed with this connection."""
+        if self._reader is None:
+            self._reader = self._readers.enter_context(open_stored_parquet(raw_url))
+        yield self._reader
 
     def sampled_geometry_facts(self, raw_url, column, limit_clause, sample):
         """Share successful type/bounds facts for the identical present-value sample.
@@ -3756,6 +3792,7 @@ class _ReopeningConnection:
         self._con = _open_validation_connection(self._parquet_file)
 
     def close(self) -> None:
+        self._readers.close()
         self._con.close()
 
 
@@ -4030,6 +4067,8 @@ def _run_parquet_geo_only_checks(
         )
         return checks
 
+    # A GeoArrow column passes for a native one, but is not WKB and declares nothing here.
+    native = detect_native_geometry_columns(parquet_file) if validate_data and con else {}
     for geom_col in geo_columns.keys():
         # Spec validation asks only for native GeospatialStatistics. A bbox *column*'s row-group
         # min/max is a best-practice question for `check optimization`.
@@ -4046,6 +4085,10 @@ def _run_parquet_geo_only_checks(
 
         # Data validation if requested
         if validate_data and con:
+            if geom_col in native:
+                checks.append(
+                    _check_encoding_matches_data(parquet_file, geom_col, "WKB", con, sample_size)
+                )
             checks.append(_check_native_geo_types_match(parquet_file, geom_col, sample_size, con))
             checks.append(
                 _check_native_geo_stats_contains_data(parquet_file, geom_col, con, sample_size, crs)

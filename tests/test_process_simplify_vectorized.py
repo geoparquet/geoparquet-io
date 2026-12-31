@@ -169,6 +169,17 @@ class TestFooterStats:
         geo, _ = self._geo_of_file(tmp_path, [shapely.to_wkb(z)] * 5)
         assert geo["geometry_types"] == ["Polygon Z"]
 
+    @pytest.mark.parametrize("coverage", [False, True])
+    def test_z_geometries_are_written_as_iso_wkb(self, tmp_path, coverage):
+        import pyarrow.parquet as pq
+
+        shapely = _shapely()
+        z = shapely.Polygon([(0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 0, 1)])
+        wkb = [shapely.to_wkb(z, flavor="iso"), None]
+        _, out = self._geo_of_file(tmp_path, wkb, coverage=coverage)
+        written = pq.read_table(str(out)).column("geometry").to_pylist()
+        assert written == [shapely.to_wkb(shapely.from_wkb(wkb[0]), flavor="iso"), None]
+
     def test_bbox_covers_every_geometry(self, tmp_path):
         shapely = _shapely()
         import pyarrow.parquet as pq

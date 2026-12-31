@@ -580,6 +580,7 @@
   ],
   "geoparquet_io.core.geometry_detection": [
     "BUILT_GEOMETRY_COLUMN",
+    "ExtendedWkb",
     "GEOGRAPHY_SOURCE_NAMES",
     "GeometryColumnNotFoundError",
     "GeometryPresence",
@@ -587,7 +588,9 @@
     "STANDARD_GEOMETRY_NAMES",
     "count_geometry_presence",
     "create_geometry_view",
+    "find_extended_wkb",
     "native_geometry_types_from_query",
+    "open_stored_parquet",
     "primary_geometry_column",
     "register_geometry_column",
     "require_geometry_column",
