@@ -344,10 +344,19 @@ class TestOrchestration:
         with _failing_join(monkeypatch), pytest.raises(RuntimeError):
             _run(tmp_path, out, force=True, chunks="2x1")
         for spec, tiling in [("3x1", {"max_zoom": 12}), ("2x1", {"max_zoom": 14})]:
-            with pytest.raises(InvalidParameterError, match="different input, grid"):
+            with pytest.raises(
+                InvalidParameterError, match="different input, grid, .*layer.*, or by an older gpio"
+            ):
                 _run(tmp_path, out, force=True, chunks=spec, tiling=tiling)
-        with pytest.raises(InvalidParameterError, match="different input, grid"):
+        with pytest.raises(
+            InvalidParameterError, match="different input, grid, .*layer.*, or by an older gpio"
+        ):
             _run(tmp_path, out, force=True, where="id = 1")
+        # Half of the archive would sit in one layer and half in the other.
+        with pytest.raises(
+            InvalidParameterError, match="different input, grid, .*layer.*, or by an older gpio"
+        ):
+            _run(tmp_path, out, force=True, layer="second")
 
     def test_all_chunks_empty_is_an_error_and_leaves_nothing(self, tmp_path, fake_tools):
         fake_tools["cells"].clear()

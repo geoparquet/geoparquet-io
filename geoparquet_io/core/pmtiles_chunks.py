@@ -138,6 +138,7 @@ def _manifest(
     *,
     where: str | None,
     include_cols: str | None,
+    layer: str | None,
     tiling: dict[str, Any],
 ) -> dict[str, Any]:
     """What the parts were built from; anything here changing invalidates them."""
@@ -146,6 +147,7 @@ def _manifest(
         "chunks": f"{nx}x{ny}",
         "where": where,
         "include_cols": include_cols,
+        "layer": layer,
         "tiling": {k: v for k, v in tiling.items() if k != "temporary_directory"},
     }
     if not is_remote_url(input_path):
@@ -175,9 +177,9 @@ def _prepare_parts_dir(parts_dir: str, manifest: dict[str, Any]) -> bool:
         if existing != manifest:
             raise InvalidParameterError(
                 "chunks",
-                f"{parts_dir} holds parts built from a different input, grid, filter or "
-                "tiling options. Re-run with the options they were built with, or delete "
-                "the directory to start over.",
+                f"{parts_dir} holds parts built from a different input, grid, filter, layer or "
+                "tiling options, or by an older gpio. Delete the directory to start over, or "
+                "resume with the options and the gpio version that made it.",
             )
         return split_complete
     os.makedirs(parts_dir)
@@ -371,7 +373,17 @@ def create_pmtiles_chunked(
     )
     # --where sees lon/lat geometry when --src-crs is given, so the split reads a lon/lat copy.
     lonlat_filter = bool(where and tiling.get("src_crs"))
-    manifest = _manifest(input_path, nx, ny, where=where, include_cols=include_cols, tiling=tiling)
+    stem = Path(output_path).stem
+    layer = None if layer_by_column else (layer or stem)
+    manifest = _manifest(
+        input_path,
+        nx,
+        ny,
+        where=where,
+        include_cols=include_cols,
+        layer=layer,
+        tiling=tiling,
+    )
     parts_dir = f"{output_path}.parts"
     bounds = None
     if not lonlat_filter:  # first, so a file without an extent leaves no parts directory
@@ -409,10 +421,9 @@ def create_pmtiles_chunked(
         shutil.rmtree(parts_dir, ignore_errors=True)
         raise RuntimeError(f"No chunk of {input_path} contained any features; nothing to tile")
 
-    stem = Path(output_path).stem
     parts = _tile_chunks(
         chunk_files,
-        layer=None if layer_by_column else (layer or stem),
+        layer=layer,
         tiling={**tiling, "src_crs": None} if lonlat_filter else tiling,
         verbose=verbose,
     )
