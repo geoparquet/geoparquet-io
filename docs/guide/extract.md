@@ -1717,10 +1717,14 @@ gpio automatically negotiates the coordinate reference system with the WFS serve
 
 <!-- doctest: skip="illustrative endpoint" -->
 ```bash
-# Request specific CRS from server
+# Write the output in a specific CRS
 gpio extract wfs https://geo.example.com/wfs cities output.parquet \
     --output-crs EPSG:3857
 ```
+
+When the layer does not offer the `--output-crs`, gpio downloads EPSG:4326 (or the
+layer's default CRS) and reprojects. `srsName` (WFS 1.1.0 and later) is sent in the
+spelling the layer's capabilities list, because some servers reject any other.
 
 When a server reports the CRS it actually used (GeoServer and most WFS servers
 echo it in the GeoJSON `crs` member, and a GML response carries an `srsName` on

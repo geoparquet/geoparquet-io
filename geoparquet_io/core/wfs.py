@@ -468,20 +468,16 @@ def _validate_crs_coordinates(
 
 
 def _reconcile_source_crs(
-    table: pa.Table,
     *,
     source_crs: str,
     requested_crs: str,
     output_crs: str | None,
     strict_crs: bool,
     origin: str,
-) -> tuple[pa.Table, str]:
-    """Reconcile the CRS the data is actually in against the requested CRS.
-
-    On a mismatch: reproject to ``output_crs``, raise under ``strict_crs``, else relabel.
-    """
+) -> str:
+    """The CRS the data is actually in; a mismatch with the request warns, or raises if strict."""
     if crs_equal(source_crs, requested_crs):
-        return table, requested_crs
+        return requested_crs
 
     lead = "Server declared" if origin == "server" else "Coordinates look like"
     base_msg = (
@@ -492,24 +488,16 @@ def _reconcile_source_crs(
         raise WFSError(base_msg)
 
     if output_crs:
-        info(f"{base_msg} Reprojecting from {source_crs} to {output_crs}.")
-        try:
-            table = reproject_table(table, target_crs=output_crs, source_crs=source_crs)
-        except Exception as e:
-            raise WFSError(f"Failed to reproject from {source_crs} to {output_crs}: {e}") from e
-        return table, output_crs
-
-    warn(f"{base_msg} Labeling output with {source_crs}.")
-    return table, source_crs
+        info(base_msg)
+    else:
+        warn(f"{base_msg} Labeling output with {source_crs}.")
+    return source_crs
 
 
-def _resolve_crs_for_output(
-    table: pa.Table,
-    requested_crs: str,
-    output_crs: str | None,
-    strict_crs: bool,
-) -> tuple[pa.Table, str]:
-    """Return ``(table, crs)`` for the output; ``table`` may have been reprojected.
+def _crs_of_response(
+    table: pa.Table, requested_crs: str, output_crs: str | None, strict_crs: bool
+) -> str:
+    """The CRS the fetched coordinates are in.
 
     The CRS the server declared is authoritative. Guess from coordinates only when it has none.
     """
@@ -517,7 +505,6 @@ def _resolve_crs_for_output(
     if server_crs:
         debug(f"Server declared CRS {server_crs} in its response")
         return _reconcile_source_crs(
-            table,
             source_crs=server_crs,
             requested_crs=requested_crs,
             output_crs=output_crs,
@@ -530,18 +517,50 @@ def _resolve_crs_for_output(
         f"coordinates and trusting the requested {requested_crs} unless they clearly disagree."
     )
     crs_valid, detected_crs = _validate_crs_coordinates(table, requested_crs, strict=strict_crs)
+    if (
+        not detected_crs
+        and output_crs
+        and not crs_equal(requested_crs, output_crs)
+        and is_geographic(requested_crs)
+        # Degrees can pass 180 by rounding, or run to 360.
+        and max(map(abs, bounds_of(table, BUILT_GEOMETRY_COLUMN) or [0])) > 361
+    ):
+        raise WFSError(
+            f"The coordinates are not in {requested_crs} and the server does not say which CRS they "
+            f"are in, so gpio cannot reproject them to {output_crs}."
+        )
     if crs_valid or not detected_crs:
-        return table, requested_crs
+        return requested_crs
     # Under strict_crs a real mismatch already raised in _validate_crs_coordinates, so only
     # non-strict mode gets here.
     return _reconcile_source_crs(
-        table,
         source_crs=detected_crs,
         requested_crs=requested_crs,
         output_crs=output_crs,
         strict_crs=False,
         origin="detected",
     )
+
+
+def _resolve_crs_for_output(
+    table: pa.Table,
+    requested_crs: str,
+    output_crs: str | None,
+    strict_crs: bool,
+) -> tuple[pa.Table, str]:
+    """Return ``(table, crs)`` for the output, reprojected to ``output_crs`` unless already in it."""
+    source_crs = _crs_of_response(table, requested_crs, output_crs, strict_crs)
+    if not output_crs or crs_equal(source_crs, output_crs):
+        return table, source_crs
+
+    info(f"Reprojecting from {source_crs} to {output_crs}.")
+    try:
+        table = reproject_table(
+            table, target_crs=_normalize_crs(output_crs), source_crs=_normalize_crs(source_crs)
+        )
+    except Exception as e:
+        raise WFSError(f"Failed to reproject from {source_crs} to {output_crs}: {e}") from e
+    return table, output_crs
 
 
 def _describe_schema(wfs, typename: str) -> dict | None:
@@ -780,7 +799,7 @@ def _negotiate_crs(layer_info: WFSLayerInfo, output_crs: str | None = None) -> s
             if crs_equal(crs, output_crs):
                 debug(f"Using requested CRS: {crs}")
                 return crs
-        warn(f"Requested CRS '{output_crs}' not in layer's CRS list. Using server default.")
+        info(f"The layer does not offer {output_crs}, so gpio reprojects to it after the download.")
 
     # Try EPSG:4326 variants
     for crs in crs_list:
@@ -2555,7 +2574,7 @@ def _output_crs_projjson(crs: str) -> dict:
     except UnresolvableCRSError as e:
         debug(f"pyproj could not read CRS {crs[:200]!r}: {e}")
         raise WFSError(
-            f"gpio could not resolve the layer CRS {crs[:200]!r}, so it cannot label the "
+            f"gpio could not resolve the CRS {crs[:200]!r}, so it cannot label the "
             "coordinates. Writing the file without a CRS would mark them as lon/lat "
             "(OGC:CRS84). Ask the service for an EPSG CRS it offers with --output-crs."
         ) from e
@@ -2587,6 +2606,8 @@ def wfs_to_table(
     # wrapped form (and a midpoint split cannot tile one), so it is refused by name.
     if bbox is not None:
         bbox = refuse_wrap(parse_bbox(bbox), "WFS")
+    if output_crs is not None:
+        _output_crs_projjson(output_crs)
 
     # Handle auto version negotiation
     if version == "auto":
@@ -2603,7 +2624,7 @@ def wfs_to_table(
 
     # Negotiate CRS
     crs = _negotiate_crs(layer_info, output_crs)
-    # Fail before any request when the CRS cannot label the output, not after
+    # Fail before any feature is requested when the CRS cannot label the output, not after
     # the whole layer is downloaded.
     _output_crs_projjson(crs)
 

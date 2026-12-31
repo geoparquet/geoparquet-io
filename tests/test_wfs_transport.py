@@ -957,6 +957,51 @@ def test_srsname_is_sent_as_listed_and_gml_axis_order_follows_it(monkeypatch, li
     assert bounds_of(table, "geometry")[:2] == pytest.approx((x, y))
 
 
+@pytest.mark.parametrize("declared", [None, "urn:ogc:def:crs:EPSG::4326"])
+def test_an_output_crs_the_layer_does_not_offer_is_reprojected_to(monkeypatch, tmp_path, declared):
+    wfs_capabilities(monkeypatch, CAPABILITIES.replace(b"EPSG::3857", b"EPSG::4258"), SCHEMA)
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=1)
+    http.routes[-1].replies = [geojson_reply(_geojson(1, crs=declared))]
+    out = tmp_path / "cities.parquet"
+
+    convert_wfs_to_geoparquet(SERVICE, TYPENAME, str(out), output_crs="EPSG:3857", strict_crs=True)
+
+    assert geo_block_crs_id(out) == {"authority": "EPSG", "code": 3857}
+    x, y = bounds_of(pq.read_table(out), "geometry")[:2]
+    assert (x, y) == pytest.approx((-13580977.88, 4509031.39), abs=0.01)
+
+
+@pytest.mark.parametrize("position", [(180.0000001, 40), (500_000, 400_000)])
+@pytest.mark.parametrize("listed", [b"EPSG::4326", b"EPSG::4258"])
+def test_only_coordinates_in_an_unknown_crs_are_not_reprojected(monkeypatch, position, listed):
+    wfs_capabilities(
+        monkeypatch,
+        CAPABILITIES.replace(b"EPSG::3857", listed).replace(b"EPSG::4326", listed),
+        SCHEMA,
+    )
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=1)
+    page = _geojson(1)
+    page["features"][0]["geometry"]["coordinates"] = position
+    http.routes[-1].replies = [geojson_reply(page)]
+
+    if position[0] < 200:
+        assert wfs_to_table(SERVICE, TYPENAME, output_crs="EPSG:3857").num_rows == 1
+        return
+    with pytest.raises(WFSError, match="does not say which CRS they are in"):
+        wfs_to_table(SERVICE, TYPENAME, output_crs="EPSG:3857")
+
+
+def test_an_unresolvable_output_crs_fails_before_any_request(monkeypatch):
+    asked = wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
+
+    for label in ("EPSG:999999", ""):
+        with pytest.raises(WFSError, match=f"could not resolve the CRS '{label}'"):
+            wfs_to_table(SERVICE, TYPENAME, output_crs=label)
+    assert asked == []
+
+
 def test_a_legacy_urn_layer_crs_is_written_as_its_epsg_code(monkeypatch, tmp_path):
     """The legacy geographicCRS URN is EPSG:25830, not a CRS84 default."""
     _stub_projected_layer(monkeypatch, "urn:EPSG:geographicCRS:25830")

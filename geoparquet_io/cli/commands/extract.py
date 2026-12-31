@@ -818,7 +818,8 @@ def _deprecated_version_callback(ctx, param, value):
 @limit_option(help="Maximum number of features to extract. Must be non-negative.")
 @click.option(
     "--output-crs",
-    help="Request specific CRS from server (e.g., EPSG:4326, urn:ogc:def:crs:EPSG::4326)",
+    help="CRS of the output (e.g., EPSG:4326, urn:ogc:def:crs:EPSG::4326). Requested from the "
+    "server when the layer offers it, else reprojected after the download.",
 )
 @click.option(
     "--workers",

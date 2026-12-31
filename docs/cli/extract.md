@@ -198,7 +198,7 @@ gpio extract wfs https://geo.example.com/wfs layer_name output.parquet
 - `--bbox` - Bounding box filter: `xmin,ymin,xmax,ymax` in the CRS gpio requests from the layer (`--output-crs` when offered, else EPSG:4326 when offered, else the layer's default CRS)
 - `--bbox-mode` - Filter mode: `auto` (default), `server`, or `local`
 - `--limit` - Maximum features to extract
-- `--output-crs` - Request specific CRS from server (e.g., `EPSG:4326`)
+- `--output-crs` - CRS of the output (e.g., `EPSG:4326`): requested from the server when the layer offers it, else reprojected after the download
 - `--workers` - Parallel requests for large datasets (1-10, default: 1)
 - `--page-size` - Features per page (default: 100000, max: 500000)
 - `--auto-tile/--no-auto-tile` - Auto-subdivide bbox when server caps response (default: enabled)
