@@ -11,6 +11,8 @@ from contextlib import contextmanager
 import duckdb
 import pytest
 from click.testing import CliRunner
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core import duckdb_utils
@@ -487,6 +489,114 @@ def fresh_shared_database(fake_aws_files):
     yield duckdb_utils._reset_shared_database_for_tests
     duckdb_utils._reset_shared_database_for_tests()
     _set_aws_env(None)
+
+
+_IDENTITIES = st.sampled_from(
+    [None, ("KEY-A", "it's token A", "eu-west-1"), ("KEY-B", None, None), ("KEY-C", "tokC", None)]
+)
+#: How a connection comes by httpfs: asked for, through its endpoint, privately, or not at all.
+_OPENINGS = {
+    "loaded": {"load_httpfs": True},
+    "endpoint": {},
+    "isolated": {"load_httpfs": True, "isolated": True},
+    "local": {"load_httpfs": False, "s3_endpoint": None, "s3_use_ssl": None},
+}
+
+
+@settings(
+    max_examples=40,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    steps=st.lists(
+        st.one_of(
+            st.tuples(st.just("env"), _IDENTITIES),
+            st.tuples(st.just("open"), st.sampled_from(sorted(_OPENINGS))),
+            st.tuples(st.just("read"), st.integers(0, 5)),
+        ),
+        max_size=12,
+    )
+)
+def test_each_connection_signs_with_the_keys_it_was_opened_under(
+    steps, fresh_shared_database, fake_s3_endpoint
+):
+    """httpfs copies AWS_* into the shared database once, at LOAD."""
+    endpoint, seen = fake_s3_endpoint
+    fresh_shared_database()
+    current = ("KEY-0", "tok0", "us-west-2")
+    _set_aws_env(current)
+    opened = []
+    for step, value in [("open", "local"), *steps, *(("read", i) for i in range(6))]:
+        if step == "env":
+            current = value
+            _set_aws_env(value)
+        elif step == "open":
+            if value == "local" and current is None:
+                continue  # its own first read may load httpfs, and only then has an identity
+            how = {"s3_endpoint": endpoint, "s3_use_ssl": False, **_OPENINGS[value]}
+            opened.append(
+                (duckdb_utils.get_duckdb_connection(load_spatial=False, **how), current, value)
+            )
+        elif value < len(opened):
+            con, identity, how = opened[value]
+            if how == "local":
+                con.execute(f"SET s3_endpoint='{endpoint}'; SET s3_use_ssl=false")
+                con.execute("SET s3_url_style='path'")
+            seen.clear()
+            _read_s3(con)
+            assert {_signer(request) for request in seen} == {identity}, how
+            secret = con.execute("SELECT current_setting('s3_secret_access_key')").fetchall()
+            assert secret == [(identity and f"it's the secret of {identity[0]}",)]
+    for con, *_ in opened:
+        con.close()
+
+
+def test_a_local_connection_loads_no_httpfs_and_later_borrows_no_keys(
+    fresh_shared_database, fake_s3_endpoint
+):
+    """Setting an s3_* option autoloads httpfs, so a local connection must not touch one."""
+    local = duckdb_utils.get_duckdb_connection(load_spatial=False)
+    assert "httpfs" not in {
+        name
+        for (name,) in local.execute(
+            "SELECT extension_name FROM duckdb_extensions() WHERE loaded"
+        ).fetchall()
+    }
+    endpoint, seen = fake_s3_endpoint
+    _set_aws_env(("KEY-A", "tokA", None))
+    duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True).close()
+    local.execute(f"SET s3_endpoint='{endpoint}'; SET s3_use_ssl=false; SET s3_url_style='path'")
+    _read_s3(local)
+    local.close()
+    assert {_signer(request) for request in seen} == {None}
+
+
+def test_keys_that_duckdb_copied_when_it_autoloaded_httpfs_are_cleared(
+    fresh_shared_database, fake_s3_endpoint
+):
+    first, second = (duckdb_utils.get_duckdb_connection(load_spatial=False) for _ in range(2))
+    endpoint, seen = fake_s3_endpoint
+    _set_aws_env(("KEY-A", "tokA", None))
+    first.execute("SET s3_use_ssl=false")  # autoloads httpfs
+    duckdb_utils.get_duckdb_connection(load_spatial=False, load_httpfs=True).close()
+    second.execute(f"SET s3_endpoint='{endpoint}'; SET s3_use_ssl=false; SET s3_url_style='path'")
+    _read_s3(second)
+    first.close()
+    second.close()
+    assert {_signer(request) for request in seen} == {None}
+
+
+def test_a_local_connection_with_keys_works_without_an_installed_httpfs(
+    fresh_shared_database, monkeypatch, tmp_path
+):
+    """The keys alone load httpfs to pin them, but never download it."""
+    for home in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(home, str(tmp_path))
+    _set_aws_env(("KEY-A", None, None))
+    with duckdb_utils.get_duckdb_connection(load_spatial=False) as con:
+        assert con.execute("SELECT 42").fetchall() == [(42,)]
+    assert not list(tmp_path.rglob("*.duckdb_extension"))
 
 
 def test_an_upload_with_a_profile_leaves_the_environments_token_out(

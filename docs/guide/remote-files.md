@@ -80,6 +80,8 @@ The region comes from `--s3-region` (or `remote=gpio.RemoteOptions(s3_region=...
 
 Credentials from SSO, assume-role and `credential_process` are short-lived. gpio resolves them once at the start of a command, which is fine for a single upload or copy; a run that outlives the credential lifetime needs to be restarted.
 
+In a long-running Python process, such as a notebook or a service, gpio reads the `AWS_*` variables again for each DuckDB connection it opens, so a read that starts after you change or remove the keys in `os.environ` uses the new ones. A read that is already running keeps the keys it started with.
+
 The GAUL and Overture admin boundaries are public, so gpio reads them without your AWS keys, from their own endpoints. Your own input and output keep using your own keys or `--aws-profile`, region and endpoint.
 
 **Known limit for assume-role profiles on DuckDB reads.** For a profile with `role_arn` and `source_profile`, the DuckDB `aws` extension signs the STS `AssumeRole` call with the default credential chain (environment keys or the `default` profile), not with the keys of `source_profile`. Uploads and copies (obstore) use `source_profile` as expected. Until this is fixed upstream, put the source keys in the `default` profile or in environment variables, or use a `credential_process` or SSO profile.

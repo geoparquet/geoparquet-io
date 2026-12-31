@@ -211,11 +211,40 @@ def _httpfs_loaded(con) -> bool:
     return bool(fetch_one(con.execute(probe))[0])
 
 
-def _load_httpfs(con) -> None:
-    """Load httpfs, and the secrets that keep the user's credentials out of public reads."""
-    _install_and_load_extension(con, "httpfs")
+def _load_httpfs(con, *, required: bool) -> bool:
+    """Load httpfs and clear the ``AWS_*`` copy it leaves in the database's global settings.
+    Once per database is enough: httpfs makes that copy only at LOAD. False if not installed.
+    """
+    import duckdb
+
+    if not _httpfs_loaded(con):
+        if required:
+            _install_and_load_extension(con, "httpfs")
+        else:
+            try:
+                con.execute("LOAD httpfs")
+            except duckdb.Error:  # not installed: a local connection must not download it
+                return False
+    for setting in _AWS_ENV_SETTINGS:  # also when DuckDB had autoloaded httpfs itself
+        con.execute(f"RESET GLOBAL {setting}")
     for secret in _PUBLIC_DATA_SECRETS:
         con.execute(secret)
+    return True
+
+
+def _pin_aws_identity(con) -> None:
+    """Give this session the ``AWS_*`` values the environment holds now, and no others.
+    shortcut: with no httpfs yet, a session takes them at its first remote read instead.
+    """
+    # All read before the first statement, so a concurrent rotation has little time to mix two.
+    identity = {
+        setting: next((value for name in names if (value := os.environ.get(name))), None)
+        for setting, names in _AWS_ENV_SETTINGS.items()
+    }
+    if not _httpfs_loaded(con):
+        return
+    for setting, value in identity.items():
+        con.execute(f"SET SESSION {setting} = {'NULL' if value is None else sql_literal(value)}")
 
 
 def _child_cursor(con):
@@ -1273,17 +1302,22 @@ def get_duckdb_connection(
         or temp_directory is not None
         or bool(load_httpfs and (use_s3_auth or s3_settings["profile"]))
     )
+    # A SET of the endpoint or region would autoload httpfs. Environment keys need it only so
+    # that they can be pinned below.
+    wants_httpfs = bool(load_httpfs or s3_settings["endpoint"] or s3_settings["region"])
+    pins_keys = wants_httpfs or bool(os.environ.get("AWS_ACCESS_KEY_ID"))
     if isolated:
         con = _open_isolated_database(temp_directory, memory_limit, threads)
         if resolve_load_spatial(load_spatial):
             load_spatial_extension(con)
-        if load_httpfs:
-            _load_httpfs(con)
-            if use_s3_auth or s3_settings["profile"]:
-                _create_s3_secret(con, s3_settings, required=use_s3_auth)
+        if pins_keys:
+            _load_httpfs(con, required=wants_httpfs)
+        if load_httpfs and (use_s3_auth or s3_settings["profile"]):
+            _create_s3_secret(con, s3_settings, required=use_s3_auth)
     else:
-        con = _open_shared_cursor(load_spatial, load_httpfs)
+        con = _open_shared_cursor(load_spatial, wants_httpfs, pins_keys)
     try:
+        _pin_aws_identity(con)
         _apply_s3_settings(con, s3_settings)
         profile_dir = _profile_directory()
         return ProfiledConnection(con, profile_dir) if profile_dir is not None else con
@@ -1292,7 +1326,7 @@ def get_duckdb_connection(
         raise
 
 
-def _open_shared_cursor(load_spatial, load_httpfs):
+def _open_shared_cursor(load_spatial, wants_httpfs, pins_keys):
     state = _shared_state()
     with state.lock:
         if state.root is None:
@@ -1301,9 +1335,9 @@ def _open_shared_cursor(load_spatial, load_httpfs):
             state.spill = _current_setting(state.root, "temp_directory")
         if resolve_load_spatial(load_spatial):
             _ensure_shared_extension(state, "spatial")
-        if load_httpfs and "httpfs" not in state.loaded:
-            _load_httpfs(state.root)
-            state.loaded.add("httpfs")
+        if pins_keys and "httpfs" not in state.loaded:
+            if _load_httpfs(state.root, required=wants_httpfs):
+                state.loaded.add("httpfs")
         con = state.root.cursor()
         _shared_cursors[con] = state.root
         if "spatial" in state.loaded:
