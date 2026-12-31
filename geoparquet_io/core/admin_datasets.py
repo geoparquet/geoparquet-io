@@ -264,9 +264,9 @@ def _cache_inventory(cache_dir: Path) -> dict[str, list[Path]]:
     }
 
 
-def clear_cache(confirm: bool = False) -> dict | None:
+def clear_cache(confirm: bool = False) -> dict:
     """Clear level caches, completed object parts, and abandoned cache scratch.
-    Returns deletion stats per group; if `confirm` is False, None or {"cancelled": True}.
+    Returns deletion stats per group; if `confirm` is False, {"cancelled": True}.
     """
     if not confirm:
         return {"cancelled": True}

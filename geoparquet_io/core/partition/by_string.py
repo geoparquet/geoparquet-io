@@ -60,7 +60,7 @@ def partition_by_string(
     geoparquet_version: str | None = None,
     compression: str | None = None,
     compression_level: int | None = None,
-    row_group_size_mb: int | None = None,
+    row_group_size_mb: float | None = None,
     row_group_rows: int | None = None,
     memory_limit: str | None = None,
 ):
