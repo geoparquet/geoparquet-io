@@ -124,16 +124,18 @@ def _fix_vecorel_schema(
     pf = pq.ParquetFile(parquet_file)
     schema = pf.schema_arrow
 
+    # The footer lists leaf columns, so a struct shifts them past the schema's own positions.
+    leaves = {pf.schema.column(i).path: i for i in range(len(pf.schema))}
     # Check nullability per-column using row-group-level statistics to avoid
     # loading the full file. Fall back to scanning only if stats are missing.
     safe_non_nullable = set()
     for col_name in non_nullable_columns:
-        if col_name not in schema.names:
+        if col_name not in schema.names or not schema.field(col_name).nullable:
             continue
-        col_idx = schema.get_field_index(col_name)
+        col_idx = leaves.get(col_name)
         has_nulls = False
-        stats_available = True
-        for rg_idx in range(pf.metadata.num_row_groups):
+        stats_available = col_idx is not None
+        for rg_idx in range(pf.metadata.num_row_groups) if stats_available else ():
             rg_col_meta = pf.metadata.row_group(rg_idx).column(col_idx)
             if not rg_col_meta.is_stats_set or rg_col_meta.statistics is None:
                 stats_available = False
@@ -142,8 +144,8 @@ def _fix_vecorel_schema(
                 has_nulls = True
                 break
         if not stats_available:
-            col = pf.read_row_groups(range(pf.metadata.num_row_groups), columns=[col_name])
-            has_nulls = col.column(col_name).null_count > 0
+            batches = pf.iter_batches(columns=[col_name])
+            has_nulls = any(batch.column(0).null_count for batch in batches)
         if not has_nulls:
             safe_non_nullable.add(col_name)
 

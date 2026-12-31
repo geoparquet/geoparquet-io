@@ -279,10 +279,10 @@ class TestExtraKvMetadata:
 
 
 def _nullable_id_after_a_struct(path):
-    """A Vecorel file whose nullable ``id`` holds a NULL and follows a struct column."""
+    """A Vecorel file whose ``id`` and ``geometry`` each hold a NULL and follow a struct."""
     corners = {"xmin": 1.0, "ymin": 2.0, "xmax": 1.0, "ymax": 2.0}
     table = pa.table(
-        {"bbox": [corners] * 2, "id": [None, "a"], "geometry": [point_wkb(1, 2)] * 2},
+        {"bbox": [corners] * 2, "id": [None, "a"], "geometry": [point_wkb(1, 2), None]},
     )
     return str(write_with_geo(path, table, geo_block(), extra_kv=SIDECAR_KEYS))
 
@@ -301,3 +301,16 @@ class TestVecorelSchemaFix:
         for output in (none, metrics):
             assert pq.read_metadata(output).num_rows == 0
             assert not pq.read_schema(output).field("id").nullable
+
+    def test_nulls_are_counted_in_the_column_itself(self, tmp_path):
+        """A struct column before ``id`` shifts the footer's leaf columns past the schema's."""
+        source = _nullable_id_after_a_struct(tmp_path / "in.parquet")
+        # A native geometry is a struct too, so its own column has no leaf to ask.
+        for version in ("1.1", "1.1-geoarrow"):
+            output = str(tmp_path / f"{version}.parquet")
+            args = ["extract", source, output, "--geoparquet-version", version]
+            result = CliRunner().invoke(cli, args)
+            assert result.exit_code == 0, (result.output, result.exception)
+            written = pq.read_table(output)
+            assert written["id"].to_pylist() == [None, "a"]
+            assert written["geometry"].null_count == 1
