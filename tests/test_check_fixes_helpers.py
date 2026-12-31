@@ -10,7 +10,6 @@ from geoparquet_io.core.check_fixes import (
     _apply_bbox_metadata_fix,
 )
 from tests.fix_output_oracle import (
-    PLACES_V11_FIXTURE_BASELINE,
     assert_buildings_output_is_sound,
     assert_places_output_is_sound,
 )
@@ -170,7 +169,6 @@ class TestFixBboxAll:
             output_file,
             version="1.1",
             covering=True,
-            known_spec_failures=PLACES_V11_FIXTURE_BASELINE,
         )
 
     def test_both_fixes(self, buildings_test_file, temp_output_dir):

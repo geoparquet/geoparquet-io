@@ -37,16 +37,6 @@ NO_GEO_BLOCK = "<no geo block>"
 PLACES_ROWS = 766  # tests/data/places_test.parquet: 1.0, CRS84, has a bbox column
 BUILDINGS_ROWS = 42  # tests/data/buildings_test.parquet: 1.0, CRS84, no bbox column
 
-#: ``places_v11_file`` declares 1.1.0 over a native GEOMETRY type, which is 2.0-only, so it fails
-#: ``check spec`` before any fix. An explicit baseline still catches any second failure.
-PLACES_V11_FIXTURE_BASELINE = {
-    "version_features_match": (
-        "tests/conftest.py::places_v11_file declares 1.1.0 while DuckDB gives it "
-        "a native Parquet GEOMETRY logical type -- a fixture defect, not a fix "
-        "defect (gpio #1037)"
-    )
-}
-
 
 def run_cli(*args: object) -> str:
     """Invoke ``gpio`` and insist it succeeded."""
@@ -233,13 +223,7 @@ def assert_bbox_column_matches_geometry(
     assert wrong == 0, f"{path}: {wrong} rows whose bbox is not their geometry's envelope"
 
 
-def assert_places_output_is_sound(
-    path: StrPath,
-    *,
-    version: str,
-    covering: bool,
-    known_spec_failures: Mapping[str, str] | None = None,
-) -> None:
+def assert_places_output_is_sound(path: StrPath, *, version: str, covering: bool) -> None:
     """The oracle for anything derived from ``places_test.parquet``."""
     assert_fix_output_is_sound(
         path,
@@ -247,7 +231,6 @@ def assert_places_output_is_sound(
         expected_crs=CRS84,
         expects_covering=covering,
         expected_version_prefix=version,
-        known_spec_failures=known_spec_failures,
     )
 
 
