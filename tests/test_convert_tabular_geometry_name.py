@@ -1,6 +1,6 @@
 """A tabular source honours the requested geometry column name.
 
-A spatial source cannot (its reads hard-code ``AS geometry``); the Table reports the name used.
+A spatial source cannot (its geometry is always ``geometry``); the Table reports the name used.
 """
 
 import json

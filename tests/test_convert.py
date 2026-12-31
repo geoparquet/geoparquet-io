@@ -27,7 +27,12 @@ from geoparquet_io.core.convert import (
     _st_read_layer_meta,
     convert_to_geoparquet,
 )
-from geoparquet_io.core.duckdb_utils import fetch_one, get_duckdb_connection, sql_path
+from geoparquet_io.core.duckdb_utils import (
+    describe_query,
+    fetch_one,
+    get_duckdb_connection,
+    sql_path,
+)
 from geoparquet_io.core.geo_metadata import read_raw_geo
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
@@ -1559,11 +1564,14 @@ class TestCollisionRescueGivesUp:
     def _con(self):
         return get_duckdb_connection(load_spatial=True)
 
-    def test_no_aliases_when_the_names_do_not_collide(self, plain_geojson):
-        """The ordinary file: the rescue must decline and change nothing."""
+    def test_names_that_do_not_collide_are_kept(self, plain_geojson):
+        """The rescue names every column, as ST_Read's own renaming can cause the collision."""
         con = self._con()
         try:
-            assert _case_collision_aliases(con, plain_geojson, None) is None
+            bound = [
+                name for name, _ in describe_query(con, f"SELECT * FROM ST_Read('{plain_geojson}')")
+            ]
+            assert _case_collision_aliases(con, plain_geojson, None) == bound
         finally:
             con.close()
 

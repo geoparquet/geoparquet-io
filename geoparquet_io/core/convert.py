@@ -40,6 +40,7 @@ from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     complete_without_fetch,
     describe_query,
+    duckdb_type_is_geometry,
     duckdb_type_is_numeric,
     fetch_one,
     geom_from_wkb_sql,
@@ -359,9 +360,9 @@ def _st_read_column_count(
 def _case_collision_aliases(
     con, input_path: str, layer: str | None, open_options: list[str] | None = None
 ) -> list[str] | None:
-    """Positional names that let a case-colliding source be read, or None if none are needed.
+    """Positional names that let a source with colliding names be read, or None if unknown.
 
-    DuckDB cannot bind a source with both ``id`` and ``Id``, so only an alias on the read works.
+    DuckDB cannot bind ``id`` beside ``Id``, nor ``wkb_geometry``, which it renames ``geom``.
     """
     meta = _st_read_layer_meta(con, input_path, layer)
     if meta is None:
@@ -377,13 +378,12 @@ def _case_collision_aliases(
     if prefix:
         names = [_DRIVER_FID_COLUMNS.get(driver, _DEFAULT_FID_COLUMN)] + names
 
-    # Suffix every later case-collision (['id', 'Id', 'ID'] -> ['id', 'Id_1', 'ID_2']) so
-    # no column is dropped: DuckDB's binder is case-insensitive.
+    # Suffix every later case-collision (['id', 'Id', 'ID'] -> ['id', 'Id_1', 'ID_2']), never
+    # to a name another column has: DuckDB's binder is case-insensitive and would drop one.
     unique: list[str] = []
     for name in names:
-        unique.append(unique_name(name, unique))
-    if unique == names:
-        return None
+        free = unique_name(name, unique) == name
+        unique.append(name if free else unique_name(name, [*unique, *names]))
     for before, after in zip(names, unique, strict=True):
         if before != after:
             warn(
@@ -451,7 +451,9 @@ def _detect_geometry_column(
     typed = [(col[0], str(col[1])) for col in description]
     if columns_out is not None:
         columns_out[:] = typed
-    return primary_geometry_column(typed, verbose=verbose)
+    # ST_Read types its geometry, so an attribute called `geometry` is never it.
+    geometries = [col for col in typed if duckdb_type_is_geometry(col[1])]
+    return primary_geometry_column(geometries, verbose=verbose)
 
 
 def _detect_spatial_geometry(con, input_file, verbose, layer, open_options, columns_out=None):
@@ -1166,7 +1168,7 @@ def _csv_carried_columns(geom_info):
 
 
 def _resolve_tabular_geometry_name(carried_columns, base=BUILT_GEOMETRY_COLUMN):
-    """The name for geometry built from WKT or lat/lon columns: ``base``, or a suffixed one.
+    """The name for a geometry column gpio builds: ``base``, or a suffixed one.
 
     A carried column named ``base`` keeps it: DuckDB would silently rename one of the two.
     """
@@ -1174,8 +1176,8 @@ def _resolve_tabular_geometry_name(carried_columns, base=BUILT_GEOMETRY_COLUMN):
     if geometry_name != base:
         taken = matching_columns(base, carried_columns)[0]
         warn(
-            f"Input already has a column named '{taken}' that is not geometry; "
-            f"writing the geometry built from the source columns as '{geometry_name}'"
+            f"Input already has another column named '{taken}'; "
+            f"writing the geometry as '{geometry_name}'"
         )
     return geometry_name
 
@@ -2079,7 +2081,9 @@ def read_spatial_to_arrow(
                 geometry_name=geometry_column or BUILT_GEOMETRY_COLUMN,
             )
         else:
-            arrow_table = _read_spatial_to_arrow(
+            # Reports the name it used, not the requested one: the repair below and the
+            # returned Table key off it.
+            arrow_table, geometry_column = _read_spatial_to_arrow(
                 con,
                 input_file,
                 verbose,
@@ -2091,9 +2095,6 @@ def read_spatial_to_arrow(
                 encoding=encoding,
                 force_2d=force_2d,
             )
-            # Both spatial reads emit `ST_AsWKB(...) AS geometry`, so report that name, not the
-            # requested one: the repair below and the returned Table key off it.
-            geometry_column = BUILT_GEOMETRY_COLUMN
 
         # No geometry found — read as plain table
         if arrow_table is None:
@@ -2238,7 +2239,7 @@ def _read_spatial_to_arrow(
     encoding=None,
     force_2d=False,
 ):
-    """Read a spatial file to an Arrow table with WKB geometry, or None if it has none.
+    """``(table, geometry column)`` with geometry as WKB; ``(None, None)`` if there is none.
 
     ``input_file`` is RAW; every helper escapes its own argument.
     """
@@ -2256,7 +2257,7 @@ def _read_spatial_to_arrow(
         )
     if geom_column is None:
         warn("No geometry column found in input file. Reading as plain table.")
-        return None
+        return None, None
     quoted_geom = quote_identifier(geom_column)
 
     if is_parquet:
@@ -2294,13 +2295,12 @@ def _read_spatial_to_arrow(
         geometry_expr = f"ST_Force2D({geometry_expr})"
     query = f"""
         SELECT * EXCLUDE ({quoted_geom}),
-               {as_wkb_sql(geometry_expr)} AS geometry
+               {as_wkb_sql(geometry_expr)} AS {quoted_geom}
         FROM {table_expr}
     """
 
     try:
-        result = con.sql(query)
-        return result.arrow().read_all()
+        return _name_built_geometry(con.sql(query).arrow().read_all())
     except duckdb.Error as e:
         # DuckDB's GEOMETRY type cannot hold curves, so linearize them at the WKB boundary. This
         # covers formats the pre-scan skips, such as FileGDB; Parquet has no keep_wkb read.
@@ -2319,6 +2319,13 @@ def _read_spatial_to_arrow(
             open_options=open_options,
             force_2d=force_2d,
         )
+
+
+def _name_built_geometry(table):
+    """``(table, name)``: the last column, the geometry, under the name gpio builds it with."""
+    *carried, _source_name = table.column_names
+    name = _resolve_tabular_geometry_name(carried)
+    return table.rename_columns([*carried, name]), name
 
 
 #: Rows per batch for the linearized read. Keep it small: stroking turns an arc into
@@ -2421,7 +2428,7 @@ def _read_spatial_linearized(
     open_options=None,
     force_2d=False,
 ):
-    """Linearized read shaped like the normal read path (WKB `geometry` column).
+    """Linearized read shaped like :func:`_read_spatial_to_arrow`'s normal path.
 
     ``input_file`` is a RAW path (see :class:`_LinearizedRead`).
     """
@@ -2433,7 +2440,7 @@ def _read_spatial_linearized(
     table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
 
     # Round-trip through DuckDB: validates the stroked WKB and yields the same
-    # WKB-encoded `geometry` column shape as the normal read path.
+    # WKB-encoded geometry column shape as the normal read path.
     con.register("_gpio_linearized_src", table)
     quoted_wkb = quote_identifier(read.wkb_col)
     geometry_expr = f"{geom_from_wkb_sql(quoted_wkb)}"
@@ -2441,10 +2448,10 @@ def _read_spatial_linearized(
         geometry_expr = f"ST_Force2D({geometry_expr})"
     result = con.sql(
         f"SELECT * EXCLUDE ({quoted_wkb}), "
-        f"{as_wkb_sql(geometry_expr)} AS geometry "
+        f"{as_wkb_sql(geometry_expr)} AS {quoted_wkb} "
         f"FROM _gpio_linearized_src"
     )
-    return result.arrow().read_all()
+    return _name_built_geometry(result.arrow().read_all())
 
 
 def _register_linearized_view(

@@ -696,7 +696,7 @@ detected. The returned `Table` carries the name actually used, so read it off
 | Source | `geometry_column='geom'` gives |
 |--------|-------------------------------|
 | CSV, or Parquet with WKT / lat-lon columns | `geom` — the geometry is *built* here, so it can take the name. A column the source carries through that already has that name keeps it, and the built one moves aside to `geom_1` with a warning. |
-| GeoPackage, Shapefile, GeoJSON, FlatGeobuf, FileGDB, GeoParquet | `geometry` — the read aliases `ST_AsWKB(...) AS geometry`, so the request cannot be honored and the actual name is reported instead. This is also why `gpio.convert()` on a `the_geom` GeoParquet hands back `geometry`, where the CLI above keeps the name. |
+| GeoPackage, Shapefile, GeoJSON, FlatGeobuf, FileGDB, GeoParquet | `geometry` — the read always uses that name, so the request cannot be honored and the actual name is reported instead. A source with an attribute called `geometry` keeps it, and the geometry becomes `geometry_1`, or the first free number, with a warning. This is also why `gpio.convert()` on a `the_geom` GeoParquet hands back `geometry`, where the CLI above keeps the name. |
 
 === "Python"
 
@@ -1446,7 +1446,9 @@ case-insensitive, so such a file cannot be read as it stands.
 `convert` keeps both columns: the first spelling it meets keeps its name, and
 each later collision is suffixed (`Id` becomes `Id_1`). Parquet field names are
 case-sensitive, so nothing is dropped, and every rename is logged. Sources
-without a collision are unaffected.
+without a collision are unaffected. An attribute with the geometry column's name,
+such as a GeoJSON property called `geom`, also keeps its name, and the geometry
+column is suffixed.
 
 === "CLI"
 

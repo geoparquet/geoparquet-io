@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import struct
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -164,6 +165,14 @@ def test_native_typed_column_without_a_standard_name():
     # A Parquet logical type (a root-column list) types the column too.
     assert primary_geometry_column([("id", None), ("g", "GeographyType(crs=OGC:CRS84)")]) == "g"
     assert primary_geometry_column([("id", "INTEGER"), ("blob", "BLOB")]) is None
+    # Text loses to a native column whatever its name; a WKB blob still wins by name.
+    assert primary_geometry_column([("geometry", "VARCHAR"), ("g", "GEOMETRY")]) == "g"
+    assert primary_geometry_column([("geometry", "BLOB"), ("g", "GEOMETRY")]) == "geometry"
+    assert primary_geometry_column([("geometry", "BLOB"), ("geom", "GEOMETRY")]) == "geom"
+    assert primary_geometry_column([("geometry", "VARCHAR")]) == "geometry"
+    wkb = pa.array([_wkb(1.0, 2.0)])
+    for label in ("text", Decimal("1.5")):
+        assert primary_geometry_column(pa.table({"geometry": [label], "geom": wkb})) == "geom"
 
 
 def test_the_shared_not_found_error_names_the_source():
