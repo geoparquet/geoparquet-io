@@ -640,7 +640,8 @@ def get_layer_info(service_url: str, typename: str, version: str = "1.1.0") -> W
     default_crs = None
 
     if hasattr(layer, "crsOptions") and layer.crsOptions:
-        crs_list = [str(crs) for crs in layer.crsOptions]
+        # The server's own spelling. str() is OWSLib's URN form, which some servers reject.
+        crs_list = [str(getattr(crs, "id", crs)).strip() for crs in layer.crsOptions]
         default_crs = crs_list[0] if crs_list else None
 
     # Extract bounding box

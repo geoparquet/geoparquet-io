@@ -112,3 +112,41 @@ MOCK_CAPABILITIES_XML = """<?xml version="1.0" encoding="UTF-8"?>
     </ogc:Filter_Capabilities>
 </wfs:WFS_Capabilities>
 """
+
+# GML3 response with 1 feature (WFS 1.1.0 default format)
+MOCK_GML_RESPONSE = """<?xml version="1.0" encoding="UTF-8"?>
+<wfs:FeatureCollection
+    xmlns:wfs="http://www.opengis.net/wfs"
+    xmlns:gml="http://www.opengis.net/gml"
+    xmlns:test="http://mock.wfs.server/test"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    numberOfFeatures="1"
+    timeStamp="2026-03-23T12:00:00Z">
+
+    <gml:boundedBy>
+        <gml:Envelope srsName="urn:ogc:def:crs:EPSG::4326">
+            <gml:lowerCorner>37.7749 -122.4194</gml:lowerCorner>
+            <gml:upperCorner>37.7749 -122.4194</gml:upperCorner>
+        </gml:Envelope>
+    </gml:boundedBy>
+
+    <gml:featureMember>
+        <test:cities gml:id="cities.1">
+            <gml:boundedBy>
+                <gml:Envelope srsName="urn:ogc:def:crs:EPSG::4326">
+                    <gml:lowerCorner>37.7749 -122.4194</gml:lowerCorner>
+                    <gml:upperCorner>37.7749 -122.4194</gml:upperCorner>
+                </gml:Envelope>
+            </gml:boundedBy>
+            <test:geometry>
+                <gml:Point srsName="urn:ogc:def:crs:EPSG::4326">
+                    <gml:pos>37.7749 -122.4194</gml:pos>
+                </gml:Point>
+            </test:geometry>
+            <test:name>San Francisco</test:name>
+            <test:population>884363</test:population>
+            <test:country>USA</test:country>
+        </test:cities>
+    </gml:featureMember>
+</wfs:FeatureCollection>
+"""

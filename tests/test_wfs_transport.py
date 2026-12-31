@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from geoparquet_io.core.exceptions import GeoParquetError, RemoteAccessError
+from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.http_retry import MAX_RETRY_AFTER, make_request_with_retry
 from geoparquet_io.core.wfs import (
     LayerNotFoundError,
@@ -23,6 +24,7 @@ from geoparquet_io.core.wfs import (
     get_wfs_capabilities,
     list_available_layers,
     negotiate_wfs_version,
+    wfs_to_table,
 )
 from tests.http_transport import (
     FakeTransport,
@@ -36,7 +38,7 @@ from tests.http_transport import (
     xml_reply,
 )
 from tests.native_geo_probes import geo_block, geo_block_crs_id, logical_crs_id, spec_problems
-from tests.wfs_documents import MOCK_CAPABILITIES_XML
+from tests.wfs_documents import MOCK_CAPABILITIES_XML, MOCK_GML_RESPONSE
 
 SERVICE = "https://geo.example.org/geoserver/wfs"
 TYPENAME = "test:cities"
@@ -920,6 +922,39 @@ def test_a_bbox_on_a_projected_layer_is_labelled_with_the_layer_crs(monkeypatch,
     assert {r.params["srsName"] for r in pages} == {"urn:ogc:def:crs:EPSG::25830"}
     assert spec_problems(out) == []
     assert geo_block_crs_id(out) == {"authority": "EPSG", "code": 25830}
+
+
+@pytest.mark.parametrize(
+    ("listed", "gml_position"),
+    [
+        ("EPSG:4326", None),
+        ("EPSG:4326", "-122.4194 37.7749"),
+        ("urn:ogc:def:crs:EPSG::4326", "37.7749 -122.4194"),
+    ],
+    ids=["geojson-short", "gml-short-is-lon-lat", "gml-urn-is-lat-lon"],
+)
+def test_srsname_is_sent_as_listed_and_gml_axis_order_follows_it(monkeypatch, listed, gml_position):
+    """QGIS Server answers 400 to the URN of a CRS it lists as EPSG:4326."""
+    urn = "urn:ogc:def:crs:EPSG::4326"
+    wfs_capabilities(monkeypatch, CAPABILITIES.replace(urn.encode(), listed.encode()), SCHEMA)
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=1)
+    page = geojson_reply(_geojson(1))
+    if gml_position:
+        gml = MOCK_GML_RESPONSE.replace(urn, listed).replace("37.7749 -122.4194", gml_position)
+        page = xml_reply(gml.encode())
+
+    def _only_the_listed_spelling(request):
+        if request.params.get("srsName") != listed:
+            return error_reply(400, body=b"srsName error: not valid.")(request)
+        return page(request)
+
+    http.routes[-1].replies = [_only_the_listed_spelling]
+
+    table = wfs_to_table(SERVICE, TYPENAME, version="1.1.0")
+
+    x, y = (-122.4194, 37.7749) if gml_position else (-122.0, 37.5)
+    assert bounds_of(table, "geometry")[:2] == pytest.approx((x, y))
 
 
 def test_a_legacy_urn_layer_crs_is_written_as_its_epsg_code(monkeypatch, tmp_path):
