@@ -2,6 +2,11 @@
 
 import json
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+from click.testing import CliRunner
+
+from geoparquet_io.cli.main import cli
 from geoparquet_io.core.admin_datasets import (
     CurrentAdminDataset,
     GAULAdminDataset,
@@ -12,6 +17,8 @@ from geoparquet_io.core.constants import (
     VECOREL_CORE_SCHEMA,
     VECOREL_METRICS_SCHEMA,
 )
+from geoparquet_io.core.extract import extract
+from tests._defrag_fixtures import SIDECAR_KEYS, geo_block, point_wkb, write_with_geo
 
 
 class TestVecorelColumnNaming:
@@ -269,3 +276,28 @@ class TestExtraKvMetadata:
         )
         kv_option = [o for o in options if "KV_METADATA" in o]
         assert len(kv_option) == 0
+
+
+def _nullable_id_after_a_struct(path):
+    """A Vecorel file whose nullable ``id`` holds a NULL and follows a struct column."""
+    corners = {"xmin": 1.0, "ymin": 2.0, "xmax": 1.0, "ymax": 2.0}
+    table = pa.table(
+        {"bbox": [corners] * 2, "id": [None, "a"], "geometry": [point_wkb(1, 2)] * 2},
+    )
+    return str(write_with_geo(path, table, geo_block(), extra_kv=SIDECAR_KEYS))
+
+
+class TestVecorelSchemaFix:
+    """The nullability pass that follows every write of a Vecorel file."""
+
+    def test_an_output_with_no_rows_is_written(self, tmp_path):
+        """No row group holds a codec to keep, and the columns are still marked."""
+        source = _nullable_id_after_a_struct(tmp_path / "in.parquet")
+        none, metrics = str(tmp_path / "none.parquet"), str(tmp_path / "metrics.parquet")
+        # SNAPPY takes no level, so 23 must not reach the codec used when none is recorded.
+        extract(source, none, where="id = 'absent'", compression="SNAPPY", compression_level=23)
+        result = CliRunner().invoke(cli, ["add", "geometry-metrics", none, metrics])
+        assert result.exit_code == 0, (result.output, result.exception)
+        for output in (none, metrics):
+            assert pq.read_metadata(output).num_rows == 0
+            assert not pq.read_schema(output).field("id").nullable
