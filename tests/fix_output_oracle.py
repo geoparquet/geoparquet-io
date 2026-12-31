@@ -115,15 +115,12 @@ def assert_fix_output_is_sound(
 ) -> None:
     """Assert gpio accepts a ``--fix`` output: spec checks, row count, CRS, covering, version.
 
-    ``known_spec_failures`` maps check name to reason and is compared as an exact set.
+    ``known_spec_failures`` maps each check that must fail to text its report must contain.
     """
     expected_failures = dict(known_spec_failures or {})
-    assert all(expected_failures.values()), (
-        "every entry in known_spec_failures needs a reason -- an unexplained "
-        "baseline is how an oracle gets quietly weakened"
-    )
+    assert all(expected_failures.values()), "an empty text would accept any message"
 
-    # 1. gpio's own validator, compared as a set.
+    # 1. gpio's own validator, compared as a set, then by what each known failure says.
     failures = spec_failures(path)
     unexpected = {name: text for name, text in failures.items() if name not in expected_failures}
     repaired = sorted(set(expected_failures) - set(failures))
@@ -132,6 +129,8 @@ def assert_fix_output_is_sound(
         f"  unexpected failures: {unexpected}\n"
         f"  expected but absent: {repaired}"
     )
+    for name, text in expected_failures.items():
+        assert text in failures[name], f"{path}: {name} failed for another reason: {failures[name]}"
 
     # 2. The rows.
     actual_rows = pq.read_metadata(str(path)).num_rows
