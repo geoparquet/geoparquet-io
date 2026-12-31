@@ -1977,6 +1977,20 @@ def _deduplicate_tiles(tiles: list[pa.Table]) -> pa.Table:
         con.close()
 
 
+def _warn_if_tiles_differ(held: int, expected: int) -> None:
+    """Warn when the tiles do not hold the features that the server's count promises."""
+    if held != expected:
+        reason = (
+            "Features without a geometry, or outside the extent the layer advertises, are in no tile."
+            if held < expected
+            else "The layer may have changed during the download."
+        )
+        warn(
+            f"By the server's count this download has {expected:,} features, and the tiles hold "
+            f"{held:,}. {reason}"
+        )
+
+
 def _fetch_with_spatial_tiles(
     service_url: str,
     typename: str,
@@ -2041,6 +2055,7 @@ def _fetch_with_spatial_tiles(
         progress(f"Tile {i + 1}/{len(tiles)}: {tile_table.num_rows:,} features")
 
     if not all_tables:
+        _warn_if_tiles_differ(0, total_count)
         raise EmptyLayerError(typename)
 
     # All tiles share one server CRS; capture before schema unification drops it.
@@ -2064,6 +2079,7 @@ def _fetch_with_spatial_tiles(
             f"Deduplicated: {before_dedup:,} → {after_dedup:,} ({before_dedup - after_dedup:,} duplicates)"
         )
 
+    _warn_if_tiles_differ(after_dedup, total_count)
     return _with_server_crs(_infer_column_types(combined), server_crs)
 
 

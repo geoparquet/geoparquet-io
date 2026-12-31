@@ -1440,6 +1440,55 @@ def test_every_tile_of_a_lat_lon_geographic_layer_is_sent_lat_lon(monkeypatch):
         assert 5.0 <= lon_min < lon_max <= 15.0
 
 
+def _tiled_download(monkeypatch, *, held, counted, limit=None):
+    """Tile a layer of ``held`` points on a west-east line, each tile capped at 40 features."""
+    http = FakeTransport.install(monkeypatch)
+
+    def _serve(request):
+        xmin, _, xmax, _ = map(float, request.params["bbox"].split(",")[:4])
+        inside = [i for i in range(held) if xmin <= i <= xmax]
+        if _is_hits(request):
+            reply = f'<wfs:FeatureCollection numberMatched="{len(inside)}"/>'
+            return xml_reply(reply.encode())(request)
+        start = int(request.params.get("startIndex", 0))
+        document = _geojson(held)
+        features = [document["features"][i] for i in inside[start:]]
+        for feature, index in zip(features, inside[start:], strict=True):
+            feature["geometry"]["coordinates"] = [index, 0.5]
+        asked = int(request.params.get("count", held))
+        return geojson_reply({**document, "features": features[:asked]})(request)
+
+    http.respond(lambda _request: True, _serve)
+    table = _fetch_with_spatial_tiles(
+        service_url=SERVICE,
+        typename=TYPENAME,
+        version="2.0.0",
+        total_count=counted,
+        startindex_limit=40,
+        layer_bbox=(0.0, 0.0, 200.0, 1.0),
+        crs="EPSG:3857",
+        max_features=limit,
+    )
+    return table, http
+
+
+def test_a_tiled_download_that_misses_features_warns_with_both_counts(monkeypatch, caplog):
+    """Features without a geometry are counted by the server and lie in no tile."""
+    table, _ = _tiled_download(monkeypatch, held=200, counted=200)
+    assert sorted(table["pop"].to_pylist()) == list(range(1000, 1200))
+    assert "the tiles hold" not in caplog.text
+
+    _tiled_download(monkeypatch, held=200, counted=207)
+    assert "has 207 features, and the tiles hold 200. Features without a geom" in caplog.text
+
+    _tiled_download(monkeypatch, held=200, counted=190)
+    assert "has 190 features, and the tiles hold 200. The layer may have changed" in caplog.text
+
+    with pytest.raises(EmptyLayerError):
+        _tiled_download(monkeypatch, held=0, counted=207)
+    assert "has 207 features, and the tiles hold 0" in caplog.text
+
+
 def test_an_unresolvable_layer_crs_fails_before_any_feature_is_requested(monkeypatch, tmp_path):
     """The request CRS is known after negotiation, so a large layer is not
     downloaded only to be refused at the end."""
