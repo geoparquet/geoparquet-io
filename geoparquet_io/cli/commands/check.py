@@ -30,7 +30,7 @@ from geoparquet_io.cli.decorators import (
     verbose_option,
 )
 from geoparquet_io.cli.exception_handler import error_text
-from geoparquet_io.cli.fix_helpers import NoBackupConfirmation, handle_fix_common
+from geoparquet_io.cli.fix_helpers import NoBackupConfirmation, failing_checks, handle_fix_common
 from geoparquet_io.core.check_bbox_values import DEFAULT_BBOX_SAMPLE_ROWS
 from geoparquet_io.core.check_options import DEFAULT_SPEC_SAMPLE_ROWS, CheckOptions
 from geoparquet_io.core.check_parquet_structure import check_all as check_structure_impl
@@ -118,9 +118,11 @@ class _VerifyCapture:
     This spares a third read of the fixed file.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, runner: "MultiFileCheckRunner") -> None:
+        self.runner = runner
         self.structure: dict = {}
         self.spatial: object = {}
+        self.spec: object = {}
 
     def check_structure(self, *args, **kwargs):
         self.structure = check_structure_impl(*args, **kwargs)
@@ -130,11 +132,26 @@ class _VerifyCapture:
         self.spatial = check_spatial_impl(*args, **kwargs)
         return self.spatial
 
-    def recheck(self, output_path: str) -> dict:
+    def check_spec(self, output_path: str):
         from geoparquet_io.core.validate import validate_geoparquet
 
-        spec = validate_geoparquet(output_path, validate_data=True, sample_size=1000, verbose=False)
-        return all_checks_result(self.structure, self.spatial, spec)
+        # A validator that fails is no reason to undo the fix, so it becomes a result here.
+        self.spec = self.runner.run_stage(
+            output_path,
+            partial(
+                validate_geoparquet,
+                output_path,
+                validate_data=True,
+                sample_size=1000,
+                verbose=False,
+            ),
+            "Spec validation",
+        )
+        return self.spec
+
+    def recheck(self, output_path: str) -> dict:
+        failing = [name for name, _ in failing_checks(self.structure, self.spatial, self.spec)]
+        return {**all_checks_result(self.structure, self.spatial, self.spec), "failing": failing}
 
 
 #: Width the progress line is blanked to before an issue or the summary prints.
@@ -163,8 +180,8 @@ class MultiFileCheckRunner:
         self.strict = strict
         #: Each file's verdict -- after its fix, when one was applied.
         self.verdicts: dict[str, Verdict] = {}
-        #: The re-check of each fixed file, behind its post-fix verdict.
-        self.rechecks: dict[str, dict] = {}
+        #: Each fixed file's output path and re-check, behind its post-fix verdict.
+        self.rechecks: dict[str, tuple[str, dict]] = {}
         self.verbose = verbose
         self.max_issues_shown = max_issues_shown
         self.fix_output = fix_output
@@ -269,7 +286,7 @@ class MultiFileCheckRunner:
             self._echo_could_not_run(file_path, line)
         verdict = result_verdict(result)
         self.verdicts[file_path] = Verdict.FAILURE if self.errored(file_path) else verdict
-        self.rechecks[file_path] = result
+        self.rechecks[file_path] = (output_path, result)
 
     def echo_fixed(
         self, file_path: str, applied: tuple[str, str | None], success: str, action: str
@@ -283,7 +300,7 @@ class MultiFileCheckRunner:
             click.echo(
                 click.style(f"\n{WARNING_GLYPH} {action}, but the file still fails:", fg="yellow")
             )
-            result = self.rechecks.get(file_path, {})
+            _, result = self.rechecks.get(file_path, ("", {}))
             for level, issue in labelled_issues(result):
                 if level is Verdict.FAILURE:
                     click.echo(click.style(f"  {FAILURE_GLYPH} {issue}", fg="red"))
@@ -482,6 +499,27 @@ class MultiFileCheckRunner:
         for output_path, backup_path in self.fixed:
             suffix = f" (backup: {backup_path})" if backup_path else ""
             click.echo(f"  - {output_path}{suffix}")
+        self._print_still_failing()
+
+    def _print_still_failing(self) -> None:
+        """One line per check that fixed files still do not pass, with the first few files."""
+        still_failing: dict[str, list[str]] = {}
+        for output_path, result in self.rechecks.values():
+            # A single-check run has no name to give: the command itself is the check.
+            unnamed = [] if result_verdict(result) is Verdict.PASS else [""]
+            for name in result.get("failing", unnamed):
+                still_failing.setdefault(name and f"{name} ", []).append(output_path)
+        for name, files in still_failing.items():
+            shown = files if self.verbose else files[: self.max_issues_shown]
+            more = f", ... and {len(files) - len(shown)} more" if len(files) > len(shown) else ""
+            click.echo(
+                click.style(
+                    f"{len(files)} {'files' if len(files) > 1 else 'file'} still "
+                    f"{'have' if len(files) > 1 else 'has'} {name}issues after fixes: "
+                    f"{', '.join(shown)}{more}",
+                    fg="yellow",
+                )
+            )
 
     def print_summary(self):
         """Print final summary after all files are checked."""
@@ -640,7 +678,14 @@ def begin_check_run(
         verbose=verbose,
         fix_output=check.fix_output,
         overwrite=bool(check.overwrite),
-        confirmation=NoBackupConfirmation(bool(check.no_backup), len(files_to_check)),
+        confirmation=NoBackupConfirmation(
+            bool(check.no_backup),
+            [
+                path
+                for path in files_to_check
+                if is_same_file_path(fix_output_for(check.fix_output, path) or path, path)
+            ],
+        ),
         strict=strict,
         matched=matched,
     )
@@ -869,7 +914,7 @@ def check_all(
                 from geoparquet_io.cli.fix_helpers import apply_check_all_fixes
 
                 per_file_output = fix_output_for(check.fix_output, file_path)
-                verified = _VerifyCapture()
+                verified = _VerifyCapture(runner)
 
                 all_results = {**structure_results, "spatial": spatial_result}
                 applied = runner.apply_fix(
@@ -884,6 +929,7 @@ def check_all(
                         profile=None,
                         check_structure_impl=verified.check_structure,
                         check_spatial_impl=verified.check_spatial,
+                        check_spec_impl=verified.check_spec,
                         random_sample_size=check.resolved_random_sample_size(),
                         limit_rows=check.resolved_limit_rows(),
                         confirmation=runner.confirmation,

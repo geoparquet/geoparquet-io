@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from geoparquet_io.cli.fix_helpers import (
+    NoBackupConfirmation,
     create_backup_if_needed,
     handle_fix_error,
     validate_remote_file_modification,
@@ -40,6 +41,18 @@ class TestValidateRemoteFileModification:
         """Test remote file with overwrite flag returns True."""
         result = validate_remote_file_modification("s3://bucket/file.parquet", None, True)
         assert result is True
+
+
+def test_the_no_backup_prompt_lists_the_files_still_to_come_and_caps_the_list(capsys, monkeypatch):
+    prompts = []
+    monkeypatch.setattr("click.confirm", lambda text, **_: prompts.append(text))
+    files = [f"d/{number}.parquet" for number in range(25)]
+
+    NoBackupConfirmation(True, files).ensure(files[2], files[2])
+
+    listed = capsys.readouterr().out.splitlines()
+    assert listed[2:] == [*(f"  - {path}" for path in files[2:22]), "  ... and 3 more"]
+    assert prompts == ["This will overwrite up to 23 original files without backup. Continue?"]
 
 
 class TestCreateBackupIfNeeded:
@@ -142,6 +155,7 @@ class TestVerifyFixes:
             output_path="test.parquet",
             check_structure_impl=mock_structure,
             check_spatial_impl=mock_spatial,
+            check_spec_impl=lambda path: {"passed": True},
             random_sample_size=50,
             limit_rows=500,
         )
@@ -163,6 +177,7 @@ class TestVerifyFixes:
             output_path="test.parquet",
             check_structure_impl=mock_structure,
             check_spatial_impl=mock_spatial,
+            check_spec_impl=lambda path: {"passed": True},
             random_sample_size=50,
             limit_rows=500,
         )
@@ -189,6 +204,7 @@ class TestVerifyFixes:
             output_path="test.parquet",
             check_structure_impl=mock_structure,
             check_spatial_impl=mock_spatial,
+            check_spec_impl=lambda path: {"passed": True},
             random_sample_size=50,
             limit_rows=500,
         )
@@ -210,6 +226,7 @@ class TestVerifyFixes:
             output_path="test.parquet",
             check_structure_impl=mock_structure,
             check_spatial_impl=mock_spatial,
+            check_spec_impl=lambda path: {"passed": True},
             random_sample_size=50,
             limit_rows=500,
         )

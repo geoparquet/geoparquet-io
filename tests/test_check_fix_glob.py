@@ -283,11 +283,24 @@ class TestNoBackupOverAGlob:
 
         assert result.exit_code == 0, result.output
         assert result.output.count("without backup. Continue?") == 1, result.output
-        assert "up to 3 original files under" in result.output
+        listed = "".join(f"  - {path}\n" for path in files)
+        assert f"Files this may overwrite:\n{listed}This will overwrite up to 3" in result.output
         for path in files:
             assert digest(path) != before[path], f"{path.name} was not rewritten"
             assert not Path(f"{path}.bak").exists(), "--no-backup still wrote a .bak"
             assert_austria_output_is_sound(path)
+
+    def test_the_confirmation_lists_only_files_that_are_fixed_in_place(
+        self, austria_bbox_covering_file, tmp_path
+    ):
+        """``--fix-output`` can be the folder of one input and elsewhere for another."""
+        data = tmp_path / "data"
+        (own,) = broken_files(COMPRESSION, austria_bbox_covering_file, data, ("a",))
+        broken_files(COMPRESSION, austria_bbox_covering_file, data / "sub", ("b",))
+        args = [data / "**" / "*.parquet", "--fix", "--fix-output", data, "--no-backup"]
+        result = invoke("check", "compression", *args, stdin="n\n")
+        assert f"This will overwrite the original file {own} without backup" in result.output
+        assert "Files this may overwrite" not in result.output and own.exists()
 
     def test_writing_elsewhere_is_never_confirmed(self, austria_bbox_covering_file, tmp_path):
         """``--no-backup`` with ``--fix-output`` has nothing to overwrite, so it asks nothing."""
@@ -446,11 +459,12 @@ class TestFilesThatNeedNothing:
         assert not Path(f"{healthy}.bak").exists()
         assert_austria_output_is_sound(broken)
 
-    def test_a_file_that_still_fails_after_its_fix_gets_one_line(
+    def test_files_that_still_fail_after_their_fix_share_one_line(
         self, austria_bbox_covering_file, tmp_path
     ):
-        """``check all`` re-checks each output; in a multi-file run a leftover is one line."""
-        files = broken_files(ALL, austria_bbox_covering_file, tmp_path / "data")
+        """``check all`` re-checks each output; the summary names each leftover check once."""
+        names = ("a", "b", "c", "d")
+        files = broken_files(ALL, austria_bbox_covering_file, tmp_path / "data", names)
 
         def never_sorted(*args, **kwargs):
             return {
@@ -460,12 +474,41 @@ class TestFilesThatNeedNothing:
                 "fix_available": True,
             }
 
-        with mock.patch.object(check_commands, "check_spatial_impl", never_sorted):
-            result = invoke("check", "all", tmp_path / "data" / "*.parquet", "--fix", *ALL.extra)
+        def invalid(*args, **kwargs):
+            return {"passed": False, "issues": ["bad ring"]}
+
+        fixed = tmp_path / "fixed"
+        fixed.mkdir()
+        args = [tmp_path / "data" / "*.parquet", "--fix", "--fix-output", fixed, *ALL.extra]
+        with (
+            mock.patch.object(check_commands, "check_spatial_impl", never_sorted),
+            mock.patch("geoparquet_io.core.validate.validate_geoparquet", invalid),
+        ):
+            result = invoke("check", "all", *args)
 
         assert result.exit_code == 0, result.output
-        assert result.output.count("issues remain after fixes (Spatial Ordering)") == len(files)
+        shown = ", ".join(str(fixed / path.name) for path in files[:3])
+        for check in ("Spatial Ordering", "Spec Validation"):
+            line = f"4 files still have {check} issues after fixes: {shown}, ... and 1 more"
+            assert line in result.output
+        assert result.output.count("after fixes") == 2
         assert "Some issues remain after fixes:" not in result.output
+
+    def test_a_single_check_names_the_files_its_exit_code_is_about(
+        self, austria_bbox_covering_file, tmp_path
+    ):
+        """A warning passes, but ``--strict`` exits 1 on it, so the summary must name the file."""
+        files = broken_files(ALL, austria_bbox_covering_file, tmp_path / "data", ("a", "b"))
+
+        def warned(*args, **kwargs):
+            return {"passed": True, "severity": "warning", "ratio": 1.0, "fix_available": True}
+
+        with mock.patch.object(check_commands, "check_spatial_impl", warned):
+            args = [tmp_path / "data" / "*.parquet", "--fix", "--no-backup", "--strict"]
+            result = invoke("check", "spatial", *args, stdin="y\n")
+        shown = ", ".join(str(path) for path in files)
+        assert f"2 files still have issues after fixes: {shown}" in result.output, result.output
+        assert result.exit_code == 1
 
     def test_a_multi_file_run_prints_one_line_per_file_not_a_banner(
         self, austria_bbox_covering_file, tmp_path
