@@ -1929,6 +1929,10 @@ Use `--geometry` / `--no-geometry` to override auto-detection:
     )
     ```
 
+### Column Types
+
+A column that Carto declares as a string stays text, in tabular and geometry extracts alike: `000123`, a 20-digit id and `2003/01/25` arrive as they were sent. Other columns get the type of their values.
+
 ### Output Optimization
 
 By default, Carto extracts include Hilbert spatial ordering and bbox columns:
@@ -2315,13 +2319,11 @@ refused with a warning, since GeoParquet output requires the column; on a
 geometry-less (tabular) table there is no such column, so naming it is an
 unknown-column error like any other.
 
-Because that check reads the fetched table, it needs no extra request and holds
-whatever else you pass — including `--geometry`/`--no-geometry`, which skip the
-shape probe. It does report after the fetch rather than before it. `--include-cols`
-is checked *before* the fetch instead, since it becomes the SELECT list: under
-`--geometry`/`--no-geometry` it issues one bounded `SELECT * … LIMIT 0` of its
-own to do so, and if that cannot be reached, extraction proceeds unchecked
-rather than failing.
+That check reports after the fetch. `--include-cols` is checked *before* the
+fetch instead, since it becomes the SELECT list. `gpio` reads the column names and
+types with one `SELECT * … LIMIT 0`, also under `--geometry`/`--no-geometry`. If
+that request fails, the extraction continues with a warning: the names are not
+checked, and the column types are guessed from the values.
 
 On `arcgis`, by contrast, excluding `geometry` is allowed and behaves like
 `gpio extract geoparquet`: the output is an attribute table — plain Parquet

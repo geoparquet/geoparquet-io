@@ -248,7 +248,7 @@ class TestCartoExcludeIsCheckedAgainstTheFetchedTable:
 
 class TestCartoForcedModeStillChecks:
     """``--geometry``/``--no-geometry`` does not skip the column check.
-    ``--include-cols`` buys its own ``LIMIT 0`` probe; ``--exclude-cols`` is checked on the fetch.
+    ``--include-cols`` is checked on the ``LIMIT 0`` probe, ``--exclude-cols`` on the fetch.
     """
 
     @pytest.mark.parametrize("geometry", [True, False])
@@ -258,37 +258,14 @@ class TestCartoForcedModeStillChecks:
                 ops.from_carto(CARTO_URL, "tbl", include_cols="nope", geometry=geometry)
         assert "nope" in str(exc.value)
 
-    def test_an_unknown_exclude_column_is_still_rejected_without_a_probe(self):
-        """No schema probe runs, yet the typo is still caught -- after the fetch."""
-        with mock.patch.object(
-            carto, "_carto_sql_json", side_effect=AssertionError("probed Carto")
-        ):
+    def test_an_unknown_exclude_column_is_still_rejected_without_a_schema(self):
+        """The schema probe fails, yet the typo is still caught -- after the fetch."""
+        with mock.patch.object(carto, "_carto_sql_json", side_effect=CartoError("boom")):
             with pytest.raises(InvalidParameterError) as exc:
                 _run_carto(_geo_fetch(), exclude_cols="Ownre", geometry=True, probes=False)
         assert "Ownre" in str(exc.value)
 
-    def test_exclude_alone_buys_no_probe(self):
-        """The cost of the check for --exclude-cols is zero requests, not one."""
-        with mock.patch.object(
-            carto, "_carto_sql_json", side_effect=AssertionError("probed Carto")
-        ):
-            table = _run_carto(_geo_fetch(), exclude_cols="owner", geometry=True, probes=False)
-        assert table.column_names == ["cartodb_id", "geometry"]
-
-    def test_no_column_option_means_no_probe(self):
-        """The flags' whole point is to skip the probe, so nothing else pays for it."""
-        with (
-            mock.patch.object(carto, "_carto_sql_json", side_effect=AssertionError("probed Carto")),
-            mock.patch.object(
-                carto, "_build_carto_query", side_effect=SystemExit("query built")
-            ) as build,
-            mock.patch.object(carto, "_get_row_count", return_value=1),
-        ):
-            with pytest.raises(SystemExit):
-                ops.from_carto(CARTO_URL, "tbl", geometry=True)
-        assert build.call_args.kwargs["columns"] is None
-
-    def test_a_failed_probe_does_not_fail_the_extraction(self):
+    def test_a_failed_probe_does_not_fail_the_extraction(self, caplog):
         """No schema in hand is "nothing to check against", as everywhere else."""
         with (
             mock.patch.object(carto, "_carto_sql_json", side_effect=CartoError("boom")),
@@ -300,6 +277,7 @@ class TestCartoForcedModeStillChecks:
             with pytest.raises(SystemExit):
                 ops.from_carto(CARTO_URL, "tbl", include_cols="whatever", geometry=True)
         assert build.call_args.kwargs["columns"] == ["whatever"]
+        assert "Column types are guessed" in caplog.text
 
     def test_a_blank_entry_is_still_rejected_before_the_probe(self):
         with mock.patch.object(
