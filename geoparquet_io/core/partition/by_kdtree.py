@@ -35,7 +35,7 @@ def _add_kdtree_column_to_temp(
     iterations: int | None,
     verbose: bool,
     force: bool,
-    sample_size: int,
+    sample_size: int | None,
     auto_target_rows: tuple | None,
 ) -> str:
     """Add KD-tree column to input and return path to temp file; raises PartitionError on failure.
@@ -121,7 +121,7 @@ def partition_by_kdtree(
     keep_kdtree_column: bool | None = None,
     force: bool = False,
     skip_analysis: bool = False,
-    sample_size: int = 100000,
+    sample_size: int | None = 100000,
     auto_target_rows: tuple | None = None,
     filename_prefix: str | None = None,
     profile: str | None = None,

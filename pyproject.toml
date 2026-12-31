@@ -312,24 +312,6 @@ module = [
 ]
 ignore_errors = true
 
-# Click passes `float | None` or `tuple[float, ...] | None` where the core annotations are
-# narrower than the implementations. Widening those annotations removes this override.
-[[tool.mypy.overrides]]
-module = [
-    "geoparquet_io.cli.commands.add",
-    "geoparquet_io.cli.commands.extract",
-    "geoparquet_io.cli.commands.partition",
-]
-disable_error_code = ["arg-type", "index"]
-
-# `check_spatial_order` is annotated `float | dict | None` but callers treat it as a dict,
-# and `check bbox --fix` defines `bbox_fix_func` once per branch with different defaults.
-[[tool.mypy.overrides]]
-module = [
-    "geoparquet_io.cli.commands.check",
-]
-disable_error_code = ["arg-type", "index", "misc", "union-attr"]
-
 # numpy's stubs use PEP 695 `type` statements, which mypy's 3.11 target cannot parse.
 # `follow_imports` alone does not cover .pyi stubs; follow_imports_for_stubs is needed too.
 [[tool.mypy.overrides]]
