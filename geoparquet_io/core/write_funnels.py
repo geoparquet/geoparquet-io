@@ -104,7 +104,7 @@ from geoparquet_io.core.logging_config import (
     progress,
     warn,
 )
-from geoparquet_io.core.memory_limits import scoped_write_memory_limit
+from geoparquet_io.core.memory_limits import scan_memory_limit, scoped_write_memory_limit
 from geoparquet_io.core.parquet_footer import patch_or_rewrite
 from geoparquet_io.core.parquet_schema import root_schema_columns
 from geoparquet_io.core.parquet_writer import (
@@ -471,13 +471,17 @@ def _ensure_v2_geo_metadata(
     primary_column: str | None = None,
     defer: bool = False,
     refresh_stats: bool = False,
+    memory_limit: str | None = None,
 ) -> dict | None:
     """Patch in the 2.0 geo metadata DuckDB 1.5.4 omits for M/ZM, or fix its ``primary_column``.
 
     With ``defer``, returns the pending block instead of patching, for the caller's edges patch.
     """
     geo_meta = derive_v2_geo_metadata(
-        output_path, primary_column=primary_column, refresh_stats=refresh_stats
+        output_path,
+        primary_column=primary_column,
+        refresh_stats=refresh_stats,
+        memory_limit=memory_limit,
     )
     if geo_meta is None:
         return None
@@ -580,6 +584,7 @@ def _plain_copy_to(
             primary_column=geometry_column,
             defer=defer_v2_geo_repair,
             refresh_stats=carry_geo_metadata is not None,
+            memory_limit=scan_memory_limit(con, memory_limit),
         )
 
     return pending_v2_geo
@@ -1054,6 +1059,7 @@ def _write_strategy_output(strategy, kwargs: dict) -> dict | None:
             crs=kwargs["input_crs"],
             geometry_info=kwargs["geometry_info"],
         ),
+        memory_limit=scan_memory_limit(kwargs["con"], kwargs["memory_limit"]),
     )
 
 
