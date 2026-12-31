@@ -180,10 +180,6 @@ reason = "permanent: extract_geo_info's result: the resolver's answer, not the b
 path = "geoparquet_io/core/inspect.py"
 name = "inspect_stats"
 reason = "permanent: extract_geo_info's result: the resolver's answer, not the block's claim"
-[[G1.geometry_identity]]
-path = "geoparquet_io/core/wfs.py"
-name = "_probe_properties_type"
-reason = "permanent: the GeoJSON properties column's type (unnest a STRUCT), not a geometry read kind"
 
 [[G1.schema_probe]]
 path = "geoparquet_io/core/carto.py"

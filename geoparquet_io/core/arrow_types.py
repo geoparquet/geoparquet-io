@@ -217,6 +217,9 @@ def _cast_table_to_schema(table, target_schema, *, page_info: str | None = None)
     for field in target_schema:
         if field.name in table.column_names:
             col = table.column(field.name)
+            if col.type != field.type and col.null_count == len(col):
+                # Arrow refuses some casts, such as string to list, even without a value.
+                col = pa.nulls(len(col), type=field.type)
             if col.type != field.type:
                 # Warn about precision loss for decimal → float64
                 if pa.types.is_decimal(col.type) and pa.types.is_floating(field.type):

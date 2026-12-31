@@ -1683,6 +1683,13 @@ If a service advertises formats but none is one gpio can read, gpio omits
 rather than demanding a format the service has just said it does not offer. If
 a service advertises nothing at all, gpio asks for GeoJSON as it always has.
 
+Many servers send every value as text. gpio gives such a column the type that
+`DescribeFeatureType` declares: a declared string stays text, even when each
+value looks like a number or a date. Without a declared type, a column becomes
+a number, a boolean, a date or a time only when that loses nothing, so codes
+such as `01` stay text. A timestamp column with offsets is
+stored as UTC, with that zone in its type.
+
 ### Axis Order
 
 Pass `--bbox` as x,y (lon,lat for a geographic layer). gpio then picks the

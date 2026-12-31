@@ -10,7 +10,7 @@ import re
 import time
 import xml.etree.ElementTree as ET  # nosec B405 - the one parse here (_is_empty_gml_collection) refuses any body declaring a DTD, so no entity expansion is possible; stdlib ET never resolves external entities regardless
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, cast
@@ -211,6 +211,8 @@ class WFSLayerInfo:
     bbox: tuple[float, float, float, float] | None
     available_formats: list[str]
     sortable_attribute: str | None = None
+    #: The XSD type of each attribute, as DescribeFeatureType gives it.
+    declared_types: dict[str, str] = field(default_factory=dict)
 
 
 # Pass both timeouts per request: the shared client keeps the timeout of whichever caller
@@ -608,29 +610,33 @@ def _describe_schema(wfs, typename: str) -> dict | None:
     return schema if isinstance(schema, dict) else None
 
 
-def _detect_sortable_attribute(wfs, typename: str) -> str | None:
-    """Return the first non-geometry attribute from DescribeFeatureType, or None.
+def _layer_schema(wfs, typename: str) -> dict:
+    """``_describe_schema``, or {} when it fails: the download works without a schema."""
+    try:
+        return _describe_schema(wfs, typename) or {}
+    except Exception as e:
+        debug(f"No DescribeFeatureType schema for '{typename}': {e}")
+        return {}
+
+
+def _detect_sortable_attribute(schema: dict) -> str | None:
+    """Return the first non-geometry attribute of a DescribeFeatureType schema, or None.
 
     GeoServer needs a sortBy for stable pagination on layers without a primary key.
     """
-    try:
-        schema = _describe_schema(wfs, typename)
-        if schema and "properties" in schema:
-            geometry_col = schema.get("geometry_column") or BUILT_GEOMETRY_COLUMN
-            for prop_name, prop_type in schema["properties"].items():
-                # Skip geometry columns
-                if prop_name == geometry_col:
-                    continue
-                prop_type_str = str(prop_type).lower()
-                if any(
-                    geom in prop_type_str
-                    for geom in ["geometry", "point", "line", "polygon", "multi", "curve"]
-                ):
-                    continue
-                # Found a non-geometry attribute
-                return str(prop_name)
-    except Exception:
-        pass
+    geometry_col = schema.get("geometry_column") or BUILT_GEOMETRY_COLUMN
+    for prop_name, prop_type in (schema.get("properties") or {}).items():
+        # Skip geometry columns
+        if prop_name == geometry_col:
+            continue
+        prop_type_str = str(prop_type).lower()
+        if any(
+            geom in prop_type_str
+            for geom in ["geometry", "point", "line", "polygon", "multi", "curve"]
+        ):
+            continue
+        # Found a non-geometry attribute
+        return str(prop_name)
     return None
 
 
@@ -718,8 +724,7 @@ def get_layer_info(service_url: str, typename: str, version: str = "1.1.0") -> W
         except Exception:
             pass
 
-    # Detect sortable attribute for stable pagination
-    sortable_attribute = _detect_sortable_attribute(wfs, matched_typename)
+    schema = _layer_schema(wfs, matched_typename)
 
     return WFSLayerInfo(
         typename=matched_typename,
@@ -728,7 +733,12 @@ def get_layer_info(service_url: str, typename: str, version: str = "1.1.0") -> W
         default_crs=default_crs,
         bbox=bbox,
         available_formats=available_formats,
-        sortable_attribute=sortable_attribute,
+        sortable_attribute=_detect_sortable_attribute(schema),
+        declared_types={
+            # OWSLib keeps a prefix it does not know, e.g. xs:string.
+            name: str(xsd_type).split(":")[-1]
+            for name, xsd_type in (schema.get("properties") or {}).items()
+        },
     )
 
 
@@ -1240,139 +1250,190 @@ def _get_feature_count(
     return None
 
 
-def _infer_column_types(table: pa.Table) -> pa.Table:
-    """Cast string columns to int64, float64 or bool where that is safe.
+_XSD_TEXT = {"string", "normalizedString", "token", "anyURI"}
+_XSD_NUMBER = {
+    *("decimal", "integer", "int", "long", "short", "byte"),
+    *("nonNegativeInteger", "positiveInteger", "nonPositiveInteger", "negativeInteger"),
+    *("unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte"),
+}
 
-    WFS servers often serialize every value as a quoted JSON string.
+_IS_TIMESTAMP = (
+    r"bool_and(regexp_full_match(c, '\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d{1,6})?"
+    r"(Z|[+-]\d\d(:?\d\d)?)?') AND TRY_CAST(c AS TIMESTAMP) IS NOT NULL)"
+)
+#: With an offset in the column, the instant is kept, in UTC, and a value without one is UTC.
+_TIMESTAMP_CASTS = (
+    (f"{_IS_TIMESTAMP} AND NOT bool_or(regexp_matches(c, ':.*[-+Z]'))", "CAST(c AS TIMESTAMP)"),
+    (
+        _IS_TIMESTAMP,
+        "CAST(CASE WHEN regexp_matches(c, ':.*[-+Z]') THEN c ELSE c || 'Z' END AS TIMESTAMPTZ)",
+    ),
+)
+
+#: (aggregate condition, cast) per type, for a text column ``c`` without a declared type. Each
+#: formats back to the text, so "01" stays text, except a timestamp, which is stored in UTC.
+_LOSSLESS_CASTS = (
+    (
+        "bool_and(CAST(TRY_CAST(c AS BIGINT) AS VARCHAR) IS NOT DISTINCT FROM c)",
+        "CAST(c AS BIGINT)",
+    ),
+    (
+        # 12.0 is written "12.0" by some servers and "12" by others, but not both in one column.
+        "bool_and(coalesce(isfinite(TRY_CAST(c AS DOUBLE)), false) AND c IN ("
+        "CAST(TRY_CAST(c AS DOUBLE) AS VARCHAR),"
+        " CAST(TRY_CAST(TRY_CAST(c AS DOUBLE) AS BIGINT) AS VARCHAR)) IS TRUE)"
+        " AND NOT (bool_or(c NOT LIKE '%.%') AND bool_or(c LIKE '%.0'))",
+        "CAST(c AS DOUBLE)",
+    ),
+    (
+        "bool_and(c IN ('true', 'false')) OR bool_and(c IN ('True', 'False'))"
+        " OR bool_and(c IN ('TRUE', 'FALSE'))",
+        "CAST(c AS BOOLEAN)",
+    ),
+    ("bool_and(CAST(TRY_CAST(c AS DATE) AS VARCHAR) IS NOT DISTINCT FROM c)", "CAST(c AS DATE)"),
+    ("bool_and(CAST(TRY_CAST(c AS TIME) AS VARCHAR) IS NOT DISTINCT FROM c)", "CAST(c AS TIME)"),
+    *_TIMESTAMP_CASTS,
+)
+
+#: The same for a declared number: any spelling is fine, but an integer may not lose digits.
+_NUMBER_CASTS = (
+    (
+        r"bool_and(regexp_full_match(trim(c), '[+-]?\d+') AND TRY_CAST(c AS BIGINT) IS NOT NULL)",
+        "CAST(c AS BIGINT)",
+    ),
+    (
+        r"bool_and(CASE WHEN regexp_full_match(trim(c), '[+-]?\d+')"
+        r" THEN TRY_CAST(TRY_CAST(c AS DOUBLE) AS HUGEINT) = TRY_CAST(c AS HUGEINT) IS TRUE"
+        r" ELSE regexp_full_match(trim(c), '[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|-?INF|NaN')"
+        r" AND TRY_CAST(c AS DOUBLE) IS NOT NULL END)",
+        "CAST(c AS DOUBLE)",
+    ),
+)
+
+#: XML dates and times can end in a zone. A date keeps its day; a time keeps a "Z" clock time.
+_DATE_CASTS = (
+    (
+        r"bool_and(regexp_full_match(c, '\d{4}-\d\d-\d\d(Z|[+-]\d\d:\d\d)?')"
+        " AND TRY_CAST(left(c, 10) AS DATE) IS NOT NULL)",
+        "CAST(left(c, 10) AS DATE)",
+    ),
+)
+_TIME_CASTS = (
+    (
+        r"bool_and(regexp_full_match(c, '\d\d:\d\d:\d\d(\.\d{1,6})?Z?')"
+        " AND TRY_CAST(rtrim(c, 'Z') AS TIME) IS NOT NULL)",
+        "CAST(rtrim(c, 'Z') AS TIME)",
+    ),
+)
+
+_BOOLEAN_CASTS = (
+    ("bool_and(lower(c) IN ('true', 'false', '1', '0'))", "lower(c) IN ('true', '1')"),
+)
+
+
+_DECLARED_CASTS: dict[str | None, tuple[tuple[str, str], ...]] = {
+    "float": _NUMBER_CASTS[1:],
+    "double": _NUMBER_CASTS[1:],
+    "date": _DATE_CASTS + _LOSSLESS_CASTS,
+    # Digits after the microseconds are cut: .NET servers send seven.
+    "dateTime": (
+        *((fits.replace("{1,6}", "+"), cast) for fits, cast in _TIMESTAMP_CASTS),
+        *_LOSSLESS_CASTS,
+    ),
+    "time": _TIME_CASTS + _LOSSLESS_CASTS,
+    "boolean": _BOOLEAN_CASTS,
+}
+
+
+def _casts_for(xsd_type: str | None) -> tuple[tuple[str, str], ...]:
+    """The casts to try, in order, on a text column that the schema declares as ``xsd_type``."""
+    if xsd_type in _XSD_TEXT:
+        return ()
+    if xsd_type in _XSD_NUMBER:
+        return _NUMBER_CASTS
+    return _DECLARED_CASTS.get(xsd_type, _LOSSLESS_CASTS)
+
+
+def _is_list(column: pa.ChunkedArray) -> bool:
+    return bool(pa.types.is_list(column.type) or pa.types.is_large_list(column.type))
+
+
+def _infer_column_types(table: pa.Table, declared_types: dict[str, str]) -> pa.Table:
+    """Give text columns the type the layer schema declares, or one that loses nothing.
+
+    WFS servers often serialize every value as a quoted JSON string, and GML is all text.
     """
-    if table.num_rows == 0:
-        return table
-
+    columns = {}
     con = get_duckdb_connection()
     try:
-        con.register("_wfs_data", table)
-
-        new_columns = []
-        for field in table.schema:
-            col_name = field.name
-
-            # Only process string/large_string columns
-            if field.type not in (pa.string(), pa.large_string()):
-                new_columns.append((col_name, table[col_name]))
+        for name, column in zip(table.column_names, table.columns, strict=True):
+            columns[name] = column
+            declared = declared_types.get(name)
+            casts = _casts_for(declared)
+            # A repeated GML element is a list. GDAL made lists of numbers, never of dates.
+            is_list = declared in _XSD_NUMBER | {"float", "double", "boolean"} and _is_list(column)
+            value_type = column.type.value_type if is_list else column.type
+            is_text = value_type in (pa.string(), pa.large_string())
+            if not casts or not is_text or column.null_count == len(column):
                 continue
-
-            # Check type compatibility using TRY_CAST
-            # Quote column name to handle reserved words/special chars
-            quoted_col = quote_identifier(col_name)
-
-            try:
-                stats = fetch_one(
-                    con.execute(f"""
-                    SELECT
-                        COUNT(*) AS total,
-                        COUNT({quoted_col}) AS non_null,
-                        SUM(CASE WHEN TRY_CAST({quoted_col} AS BIGINT)::VARCHAR = {quoted_col}
-                            THEN 1 ELSE 0 END) AS is_int,
-                        SUM(CASE WHEN TRY_CAST({quoted_col} AS DOUBLE) IS NOT NULL
-                            THEN 1 ELSE 0 END) AS is_float,
-                        SUM(CASE WHEN LOWER({quoted_col}) IN ('true', 'false', '1', '0')
-                            THEN 1 ELSE 0 END) AS is_bool
-                    FROM _wfs_data
-                """)
-                )
-
-                total, non_null, is_int, is_float, is_bool = stats
-
-                # Skip columns with all nulls
-                if non_null == 0:
-                    new_columns.append((col_name, table[col_name]))
-                    continue
-
-                # Determine target type (order matters: int > float > bool > string)
-                if is_int == non_null:
-                    # All non-null values are valid integers
-                    casted = (
-                        con.sql(f"""
-                        SELECT CAST({quoted_col} AS BIGINT) FROM _wfs_data
-                    """)
-                        .arrow()
-                        .read_all()
-                        .column(0)
-                    )
-                    new_columns.append((col_name, casted))
-                elif is_float == non_null and is_int < non_null:
-                    # All non-null values are valid floats (but not all integers)
-                    casted = (
-                        con.sql(f"""
-                        SELECT CAST({quoted_col} AS DOUBLE) FROM _wfs_data
-                    """)
-                        .arrow()
-                        .read_all()
-                        .column(0)
-                    )
-                    new_columns.append((col_name, casted))
-                elif is_bool == non_null:
-                    # All non-null values are valid booleans
-                    casted = (
-                        con.sql(f"""
-                        SELECT CASE
-                            WHEN LOWER({quoted_col}) IN ('true', '1') THEN TRUE
-                            WHEN LOWER({quoted_col}) IN ('false', '0') THEN FALSE
-                            ELSE NULL
-                        END
-                        FROM _wfs_data
-                    """)
-                        .arrow()
-                        .read_all()
-                        .column(0)
-                    )
-                    new_columns.append((col_name, casted))
-                else:
-                    # Keep as string
-                    new_columns.append((col_name, table[col_name]))
-
-            except Exception as e:
-                # On any error, keep original column
-                debug(f"Type inference failed for column '{col_name}': {e}")
-                new_columns.append((col_name, table[col_name]))
-
-        con.unregister("_wfs_data")
-        return pa.table(dict(new_columns))
+            values = "(SELECT unnest(c) AS c FROM _wfs_column)" if is_list else "_wfs_column"
+            con.register("_wfs_column", pa.table({"c": column}))
+            conditions = ", ".join(condition for condition, _ in casts)
+            fits = fetch_one(con.execute(f"SELECT {conditions} FROM {values} WHERE c IS NOT NULL"))
+            for fit, (_, cast_sql) in zip(fits, casts, strict=True):
+                if fit:
+                    if is_list:
+                        cast_sql = f"list_transform(c, lambda c: {cast_sql})"
+                    typed = con.sql(f"SELECT {cast_sql} FROM _wfs_column").arrow().read_all()
+                    columns[name] = typed.column(0)
+                    break
+            con.unregister("_wfs_column")
+        return pa.table(columns, metadata=table.schema.metadata)
     finally:
         con.close()
 
 
-def _probe_properties_type(
-    con: duckdb.DuckDBPyConnection, response_path: str, max_object_size: int
-) -> tuple[str, bool]:
-    """Return ``(props_type, can_unnest_props)`` for feature.properties; ``response_path`` is RAW.
+#: The types that the JSON reader cannot have guessed from text. Types are decided for the whole
+#: column in _infer_column_types, so a page keeps the text.
+_NOT_TEXT = ("BIGINT", "UBIGINT", "HUGEINT", "DOUBLE", "BOOLEAN", "MAP(")
 
-    Only STRUCT can be unnested: ``{}`` reads as MAP, null as JSON, and a missing key raises.
+
+def _type_with_text(sql_type: Any) -> str:
+    """The SQL type, with text in place of each type that the JSON reader guessed from text."""
+    if sql_type.id == "list":
+        return f"{_type_with_text(sql_type.children[0][1])}[]"
+    if sql_type.id == "struct":
+        fields = (f"{quote_identifier(n)} {_type_with_text(t)}" for n, t in sql_type.children)
+        return f"STRUCT({', '.join(fields)})"
+    return str(sql_type) if str(sql_type).startswith(_NOT_TEXT) else "VARCHAR"
+
+
+def _probe_properties(
+    con: duckdb.DuckDBPyConnection, response_path: str, max_object_size: int
+) -> list[tuple[str, str]] | None:
+    """The attributes in feature.properties with the types to read; ``response_path`` is RAW.
+
+    None unless it is a STRUCT: ``{}`` reads as MAP, null as JSON, and a missing key raises.
     """
     try:
-        # The bound type, from DESCRIBE: no feature is read, so a response with
-        # no features reports the type DuckDB inferred (JSON) instead of "NULL".
-        ((_, props_type),) = describe_query(
-            con,
+        (properties,) = con.sql(
             f"""
-            WITH features AS (
+            SELECT feature.properties
+            FROM (
                 SELECT unnest(features) AS feature
                 FROM read_json_auto({sql_path(response_path)}, maximum_object_size={max_object_size})
             )
-            SELECT feature.properties AS props_type
-            FROM features
-        """,
-        )
+        """
+        ).types
     except duckdb.BinderException as e:
         # Missing 'properties' key (malformed per RFC 7946). Match DuckDB's exact phrase, not any
         # binder error whose SQL excerpt happens to quote `.properties`.
         if 'Could not find key "properties" in struct' in str(e):
-            props_type = "MISSING"
-        else:
-            raise
-
-    can_unnest_props = props_type.startswith("STRUCT")
-    return props_type, can_unnest_props
+            return None
+        raise
+    if properties.id != "struct":
+        return None
+    return [(name, _type_with_text(sql_type)) for name, sql_type in properties.children]
 
 
 #: An empty id, as text or JSON, or the one GeoTools makes up for a feature of a table without a
@@ -1386,47 +1447,37 @@ def _fid_sql(expression: str) -> str:
 
 
 def _build_wfs_feature_query(
-    response_path: str, extract_fid: bool, can_unnest_props: bool, max_object_size: int
+    response_path: str,
+    extract_fid: bool,
+    properties: list[tuple[str, str]] | None,
+    max_object_size: int,
 ) -> str:
     """Build the SQL that extracts features from the GeoJSON at ``response_path`` (RAW).
 
-    Without ``can_unnest_props`` the query returns geometry only.
+    Without ``properties`` the query returns geometry only.
     """
-    # COALESCE merges the two structs' fields, so a page without ids gives NULL, not a binder
-    # error. JSON text keeps 7 and "7" apart, whatever type each page infers.
-    fid = _fid_sql("CAST(to_json(COALESCE(feature, {'id': NULL}).id) AS VARCHAR)")
-    fid_col = f"{fid} AS _wfs_fid," if extract_fid else ""
-    fid_select = "_wfs_fid," if extract_fid else ""
-
-    if can_unnest_props:
-        # Normal path: unnest properties into separate columns
-        return f"""
-            WITH features AS (
-                SELECT unnest(features) AS feature
-                FROM read_json_auto({sql_path(response_path)}, maximum_object_size={max_object_size})
-            ),
-            extracted AS (
-                SELECT
-                    {fid_col}
-                    {as_wkb_sql("ST_GeomFromGeoJSON(feature.geometry)")} AS {quote_identifier(BUILT_GEOMETRY_COLUMN)},
-                    feature.properties AS props
-                FROM features
+    feature_type = "id JSON, geometry JSON"
+    selected = f"{as_wkb_sql('ST_GeomFromGeoJSON(feature.geometry)')} AS {quote_identifier(BUILT_GEOMETRY_COLUMN)}"
+    if extract_fid:
+        # JSON text keeps 7 and "7" apart.
+        selected = f"{_fid_sql('CAST(feature.id AS VARCHAR)')} AS _wfs_fid, {selected}"
+    if properties:
+        attributes = ", ".join(
+            f"{quote_identifier(name)} {sql_type}" for name, sql_type in properties
+        )
+        feature_type += f", properties STRUCT({attributes})"
+        selected += ", unnest(feature.properties)"
+    columns = f"{{'features': {sql_literal(f'STRUCT({feature_type})[]')}}}"
+    return f"""
+        SELECT {selected}
+        FROM (
+            SELECT unnest(features) AS feature
+            FROM read_json(
+                {sql_path(response_path)}, columns={columns}, records=true,
+                maximum_object_size={max_object_size}
             )
-            SELECT {fid_select} {quote_identifier(BUILT_GEOMETRY_COLUMN)}, unnest(props) FROM extracted
-        """
-    else:
-        # Fallback: properties are empty/null/missing (MAP, JSON, or MISSING type),
-        # return geometry-only table
-        return f"""
-            WITH features AS (
-                SELECT unnest(features) AS feature
-                FROM read_json_auto({sql_path(response_path)}, maximum_object_size={max_object_size})
-            )
-            SELECT
-                {fid_col}
-                {as_wkb_sql("ST_GeomFromGeoJSON(feature.geometry)")} AS {quote_identifier(BUILT_GEOMETRY_COLUMN)}
-            FROM features
-        """
+        )
+    """
 
 
 def _read_count_and_server_crs(
@@ -1573,13 +1624,15 @@ def _is_empty_gml_collection(body: bytes) -> bool:
 
 def _gml_geometry_column(
     con: duckdb.DuckDBPyConnection, tmp_path: str, content_type: str
-) -> tuple[str, list[str], str | None] | None:
-    """Return (geometry column, other columns, CRS) of a GML file, or None if it has no layers.
+) -> tuple[str, dict[str, str], str | None] | None:
+    """Return (geometry column, types of the others, CRS) of a GML file, or None if it has no layers.
 
     A body GDAL cannot open, such as an ``ows:ExceptionReport``, raises the error-page WFSError.
     """
+    # At the next open GDAL reads the schema file it writes here, and prefers it to any other.
+    source = f"ST_Read({sql_path(tmp_path)}, open_options := ['WRITE_GFS=YES'])"
     try:
-        described = describe_query(con, f"SELECT * FROM ST_Read({sql_path(tmp_path)})")
+        described = describe_query(con, f"SELECT * FROM {source}")
     except duckdb.IOException as e:
         if "contains no layers" in str(e):
             return None
@@ -1587,19 +1640,42 @@ def _gml_geometry_column(
 
     geometry_column: str | None = None
     server_crs: str | None = None
-    other_columns: list[str] = []
+    other_columns: dict[str, str] = {}
     for name, column_type in described:
         parsed = parse_duckdb_geo_type(column_type)
         if geometry_column is None and parsed is not None and parsed[0] == "GEOMETRY":
             geometry_column = name
             server_crs = _normalize_crs(parsed[1]) if parsed[1] else None
         else:
-            other_columns.append(name)
+            other_columns[name] = column_type
 
     if geometry_column is None:
         raise _error_page_error(content_type, _read_body_preview(tmp_path))
 
     return geometry_column, other_columns, server_crs
+
+
+def _have_gml_fields_read_as_text(tmp_path: str) -> None:
+    """Take the types out of the schema file that GDAL wrote beside the body: it reads "01" as 1."""
+    # Not with GML_FIELDTYPES: GDAL on Windows does not see what Python puts in the environment,
+    # and GDAL ignores it for a response that names its schema.
+    path = Path(tmp_path).with_suffix(".gfs")
+    # A date is asked for as a list: if it repeats, GDAL in DuckDB 2.0 keeps one value.
+    date = rb"<Type>String(?=</Type>\s*<Subtype>(?:Date|Time|DateTime)<)"
+    schema = re.sub(date, rb"<Type>StringList", path.read_bytes())
+    schema = re.sub(rb"<Type>(?:Integer|Real)(List)?</Type>", rb"<Type>String\1</Type>", schema)
+    path.write_bytes(re.sub(rb"<Subtype>\w+</Subtype>", b"", schema))
+
+
+def _unwrap_single_values(table: pa.Table, names: list[str]) -> pa.Table:
+    """Undo the lists of :func:`_have_gml_fields_read_as_text` for fields that never repeat."""
+    # By position: an attribute can have the name of the geometry column.
+    for i, (name, column) in enumerate(zip(table.column_names, table.columns, strict=True)):
+        if name not in names or not _is_list(column):
+            continue
+        if (pc.max(pc.list_value_length(column)).as_py() or 0) <= 1:
+            table = table.set_column(i, name, pc.list_element(column, 0))
+    return table
 
 
 def _parse_gml_response(
@@ -1625,11 +1701,23 @@ def _parse_gml_response(
         debug("Empty GML response, returning empty table")
         return pa.table({BUILT_GEOMETRY_COLUMN: pa.array([], type=pa.binary())})
 
+    return _read_gml_features(con, tmp_path, extract_fid, content_type, keep_gml_id)
+
+
+def _read_gml_features(
+    con: duckdb.DuckDBPyConnection,
+    tmp_path: str,
+    extract_fid: bool,
+    content_type: str,
+    keep_gml_id: bool,
+) -> pa.Table:
+    """Read a non-empty GML FeatureCollection through GDAL."""
     described = _gml_geometry_column(con, tmp_path, content_type)
     if described is None:
         debug("Empty GML response, returning empty table")
         return pa.table({BUILT_GEOMETRY_COLUMN: pa.array([], type=pa.binary())})
     geometry_column, other_columns, server_crs = described
+    _have_gml_fields_read_as_text(tmp_path)
 
     # OGC_FID is synthesized by GDAL as a per-file row number, not server data.
     # Keeping it would give every page of a paginated fetch the same ids.
@@ -1652,7 +1740,10 @@ def _parse_gml_response(
 
     query = f"SELECT {', '.join(select_parts)} FROM ST_Read({sql_path(tmp_path)})"
     table = con.sql(query).arrow().read_all()
-    return _with_server_crs(table, server_crs)
+    dates = [
+        name for name, sql_type in other_columns.items() if sql_type.startswith(("DATE", "TIME"))
+    ]
+    return _with_server_crs(_unwrap_single_values(table, dates), server_crs)
 
 
 def _accept_header_for(output_format: str | None) -> str:
@@ -1722,6 +1813,16 @@ def _download_wfs_page(url: str, accept: str, tmp_dir: str) -> _WfsDownload:
     return _WfsDownload(tmp_path, content_type, body_kind, total_bytes)
 
 
+def _refuse_geometry_attribute(table: pa.Table) -> pa.Table:
+    """Refuse a page where an attribute has the name of the geometry column; one would be lost."""
+    if table.column_names.count(BUILT_GEOMETRY_COLUMN) > 1:
+        raise WFSError(
+            f"The layer has an attribute named '{BUILT_GEOMETRY_COLUMN}', "
+            "which is also the name of the output geometry column."
+        )
+    return table
+
+
 def _fetch_wfs_page(
     url: str,
     extract_fid: bool = False,
@@ -1784,7 +1885,7 @@ def _fetch_wfs_page(
                     f"Parsed {table.num_rows:,} GML rows in {time.time() - parse_start:.1f}s "
                     f"(total: {time.time() - start_time:.1f}s)"
                 )
-                return table
+                return _refuse_geometry_attribute(table)
 
             # One scan reads both the count (DuckDB can't UNNEST empty JSON arrays) and the
             # authoritative CRS the server reported, if any.
@@ -1795,18 +1896,13 @@ def _fetch_wfs_page(
                 empty = pa.table({BUILT_GEOMETRY_COLUMN: pa.array([], type=pa.binary())})
                 return _with_server_crs(empty, server_crs)
 
-            # Detect property type and build extraction query
-            props_type, can_unnest_props = _probe_properties_type(
-                con, tmp_path, _json_object_size_for(tmp_path)
-            )
-            if not can_unnest_props:
-                debug(
-                    f"Properties type is {props_type}, cannot unnest - returning geometry-only table"
-                )
+            properties = _probe_properties(con, tmp_path, _json_object_size_for(tmp_path))
+            if properties is None:
+                debug("The features have no attributes, returning a geometry-only table")
 
             parse_start = time.time()
             query = _build_wfs_feature_query(
-                tmp_path, extract_fid, can_unnest_props, _json_object_size_for(tmp_path)
+                tmp_path, extract_fid, properties, _json_object_size_for(tmp_path)
             )
 
             result = con.sql(query)
@@ -1815,7 +1911,7 @@ def _fetch_wfs_page(
             parse_time = time.time() - parse_start
             total_time = time.time() - start_time
             debug(f"Parsed {table.num_rows:,} rows in {parse_time:.1f}s (total: {total_time:.1f}s)")
-            return _with_server_crs(table, server_crs)
+            return _with_server_crs(_refuse_geometry_attribute(table), server_crs)
         except WFSError:
             raise
         except Exception as e:
@@ -1991,11 +2087,27 @@ def _warn_if_tiles_differ(held: int, expected: int) -> None:
         )
 
 
+def _shared_schema(tables: list[pa.Table]) -> pa.Schema:
+    """The schema that holds every table. A column without values, read as text, has no say."""
+    voting = [
+        pa.schema(
+            field.with_type(pa.null()) if column.null_count == len(column) else field
+            for field, column in zip(table.schema, table.columns, strict=True)
+        )
+        for table in tables
+    ]
+    as_read = _compute_unified_schema([table.schema for table in tables])
+    return pa.schema(
+        as_read.field(field.name) if pa.types.is_null(field.type) else field
+        for field in _compute_unified_schema(voting)
+    )
+
+
 def _merge_tiles(tables: list[pa.Table]) -> pa.Table:
     """The distinct features of the tiles, in one schema."""
     # Tiles can differ in types (e.g., int64 vs decimal128).
     if len(tables) > 1:
-        unified_schema = _compute_unified_schema([t.schema for t in tables])
+        unified_schema = _shared_schema(tables)
         tables = [
             _cast_table_to_schema(t, unified_schema, page_info=f"tile {i + 1}")
             for i, t in enumerate(tables)
@@ -2085,7 +2197,7 @@ def _fetch_with_spatial_tiles(
 
     combined = _merge_tiles(all_tables).slice(0, max_features)
     _warn_if_tiles_differ(combined.num_rows, total_count)
-    return _with_server_crs(_infer_column_types(combined), server_crs)
+    return _with_server_crs(combined, server_crs)
 
 
 def _rows_reachable(startindex_limit: int, page_size: int) -> int:
@@ -2244,12 +2356,7 @@ def _single_fetch_mode(
         axis_order=axis_order,
         output_format=output_format,
     )
-    table = _fetch_wfs_page(url, extract_fid=extract_fid, output_format=output_format)
-    if extract_fid:
-        return table
-    # _infer_column_types rebuilds the schema and drops metadata; re-attach the
-    # server-declared CRS captured by _fetch_wfs_page.
-    return _with_server_crs(_infer_column_types(table), _read_server_crs(table))
+    return _fetch_wfs_page(url, extract_fid=extract_fid, output_format=output_format)
 
 
 def _row_keys(table: pa.Table) -> tuple[list, bool]:
@@ -2510,8 +2617,7 @@ def fetch_all_features_duckdb(
 
     # Unify schemas to handle type mismatches across pages (e.g., int64 vs decimal128)
     if len(tables) > 1:
-        schemas = [t.schema for t in tables]
-        unified_schema = _compute_unified_schema(schemas)
+        unified_schema = _shared_schema(tables)
         tables = [
             _cast_table_to_schema(t, unified_schema, page_info=f"page {i + 1}")
             for i, t in enumerate(tables)
@@ -2520,10 +2626,7 @@ def fetch_all_features_duckdb(
     combined = pa.concat_tables(tables)
     debug(f"Combined {len(tables)} pages: {combined.num_rows:,} total features")
 
-    # Skip type inference for tile fetches — the tiling orchestrator handles it
-    if extract_fid:
-        return _with_server_crs(combined, server_crs)
-    return _with_server_crs(_infer_column_types(combined), server_crs)
+    return _with_server_crs(combined, server_crs)
 
 
 def _looks_like_server_cap(count: int) -> bool:
@@ -2638,6 +2741,17 @@ def _output_crs_projjson(crs: str) -> dict:
             "coordinates. Writing the file without a CRS would mark them as lon/lat "
             "(OGC:CRS84). Ask the service for an EPSG CRS it offers with --output-crs."
         ) from e
+
+
+def _label_timestamps_as_utc(table: pa.Table) -> pa.Table:
+    """DuckDB labels the timestamps that it returns with the zone of this machine."""
+    fields = [
+        field.with_type(pa.timestamp(field.type.unit, tz="UTC"))
+        if pa.types.is_timestamp(field.type) and field.type.tz
+        else field
+        for field in table.schema
+    ]
+    return table.cast(pa.schema(fields, metadata=table.schema.metadata))
 
 
 def _filter_locally(table: pa.Table, bbox: tuple[float, float, float, float], crs: str) -> pa.Table:
@@ -2879,6 +2993,9 @@ def wfs_to_table(
             # Empty results without bbox likely indicates a problem
             raise EmptyLayerError(typename)
 
+    # On the whole download, so that no page or tile decides a type of its own.
+    table = _infer_column_types(table, layer_info.declared_types)
+
     # Apply local bbox filter if needed
     if bbox and not use_server_bbox:
         table = _filter_locally(table, bbox, crs).slice(0, local_limit)
@@ -2891,6 +3008,7 @@ def wfs_to_table(
     # Resolve the CRS to label/reproject to. Trust the server's declared CRS
     # when it gave one; otherwise fall back to a coordinate-range guess.
     table, crs = _resolve_crs_for_output(table, crs, output_crs, strict_crs)
+    table = _label_timestamps_as_utc(table)
 
     # Drop the internal server-CRS marker unconditionally so it never leaks into
     # the output file, regardless of whether geo metadata is written below.

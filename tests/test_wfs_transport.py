@@ -6,11 +6,14 @@ The oracle is the request issued and the file written; OWSLib parses a canned Ge
 from __future__ import annotations
 
 import itertools
+from datetime import date
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from geoparquet_io.api import Table, ops
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 from geoparquet_io.core.exceptions import GeoParquetError, RemoteAccessError
 from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.http_retry import MAX_RETRY_AFTER, make_request_with_retry
@@ -21,6 +24,7 @@ from geoparquet_io.core.wfs import (
     _fetch_wfs_page,
     _fetch_with_spatial_tiles,
     _get_feature_count,
+    _parse_gml_response,
     _probe_startindex_limit,
     convert_wfs_to_geoparquet,
     fetch_all_features_duckdb,
@@ -979,6 +983,137 @@ def test_a_limit_reaches_past_a_count_that_is_too_low(monkeypatch):
     assert table.num_rows == 200
 
 
+@pytest.mark.parametrize("output_format", ["json", "gml"])
+def test_the_declared_schema_decides_what_stays_text(monkeypatch, output_format):
+    """Page by page: "01" and a long id look like numbers, and the rest like other types."""
+    row = {
+        "code": "01",
+        "long_id": "1234567890123456789012",
+        "note": "2020-01-02T03:04:05+02:00",
+        "guid": "123E4567-E89B-12D3-A456-426614174000",
+        "size": "1.10",
+        "undeclared": "2020-01-02",
+        "levels": ["1", "02"],
+        "codes": ["1", "02"],
+        "visits": ["2020-01-02T03:04:05+02:00", "2020-01-03T03:04:05+02:00"],
+    }
+    declared = dict.fromkeys(["code", "long_id", "note", "guid", "codes"], "string")
+    declared |= {"size": "decimal", "levels": "int", "visits": "dateTime"}
+    wfs_capabilities(monkeypatch, CAPABILITIES, {"geometry_column": "g", "properties": declared})
+    http = FakeTransport.install(monkeypatch)
+    http.respond(_is_hits, xml_reply(b'<wfs:FeatureCollection numberOfFeatures="4"/>'))
+    http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
+
+    def _serve(request):
+        start = int(request.params.get("startIndex", 0))
+        if output_format == "json":
+            page = _geojson(2, start=start)
+            for feature in page["features"]:
+                feature["properties"] = row
+            return geojson_reply(page)(request)
+        members = "".join(
+            f'<gml:featureMember><t:a gml:id="a.{start + i}">'
+            + "".join(
+                f"<t:{name}>{value}</t:{name}>"
+                for name, values in row.items()
+                for value in ([values] if isinstance(values, str) else values)
+            )
+            + f"<t:g><gml:Point><gml:pos>{i} 1</gml:pos></gml:Point></t:g></t:a></gml:featureMember>"
+            for i in range(2)
+        )
+        return xml_reply(
+            '<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" '
+            f'xmlns:gml="http://www.opengis.net/gml" xmlns:t="urn:t">{members}'
+            "</wfs:FeatureCollection>".encode()
+        )(request)
+
+    http.respond(_is_getfeature, _serve)
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=2, max_workers=2)
+
+    expected = row | {"size": 1.1, "undeclared": date(2020, 1, 2), "levels": [1, 2]}
+    assert table.select(list(row)).to_pylist() == [expected] * 4
+
+
+def test_a_gml_page_with_a_schema_keeps_its_text_and_its_empty_columns(tmp_path):
+    """GDAL takes the types from the schema that a response names, and drops the offset of a time."""
+    (tmp_path / "response.xsd").write_text(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" '
+        'xmlns:gml="http://www.opengis.net/gml" xmlns:t="urn:t" elementFormDefault="qualified">'
+        '<xs:element name="a" type="t:aType" substitutionGroup="gml:_Feature"/>'
+        '<xs:complexType name="aType"><xs:complexContent>'
+        '<xs:extension base="gml:AbstractFeatureType"><xs:sequence>'
+        '<xs:element name="seen" type="xs:dateTime"/><xs:element name="code" type="xs:int"/>'
+        '<xs:element name="never" type="xs:double"/>'
+        '<xs:element name="g" type="gml:PointPropertyType"/>'
+        "</xs:sequence></xs:extension></xs:complexContent></xs:complexType></xs:schema>"
+    )
+    body = tmp_path / "response.gml"
+    body.write_text(
+        '<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" xmlns:t="urn:t" '
+        'xmlns:gml="http://www.opengis.net/gml"><gml:featureMember><t:a>'
+        "<t:seen>2020-01-02T03:04:05+02:00</t:seen><t:code>01</t:code>"
+        "<t:g><gml:Point><gml:pos>1 1</gml:pos></gml:Point></t:g>"
+        "</t:a></gml:featureMember><gml:featureMember><t:a><t:code>02</t:code></t:a>"
+        "</gml:featureMember></wfs:FeatureCollection>"
+    )
+
+    con = get_duckdb_connection(load_spatial=True)
+    table = _parse_gml_response(con, str(body), False, "text/xml")
+
+    # The second feature has no geometry, which crashed the process when GDAL used the schema.
+    assert table.select(["seen", "code", "never"]).to_pylist() == [
+        {"seen": "2020-01-02T03:04:05+02:00", "code": "01", "never": None},
+        {"seen": None, "code": "02", "never": None},
+    ]
+    assert table["geometry"].null_count == 1
+
+
+def test_a_page_without_values_does_not_turn_numbers_into_text(monkeypatch):
+    def _page(count, start=0):
+        document = _geojson(count, start=start)
+        for feature in document["features"]:
+            values = {"level": None, "tags": None} if start == 0 else {"level": 1e-7, "tags": ["a"]}
+            feature["properties"] = {**values, "empty": None}
+        return document
+
+    _stub_short_layer(monkeypatch, counted=4, held=4, page=_page)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, page_size=2)
+
+    assert table["level"].to_pylist() == [None, None, 1e-7, 1e-7]
+    assert table["tags"].to_pylist() == [None, None, ["a"], ["a"]]
+    assert table["empty"].null_count == 4
+
+
+def test_an_attribute_named_geometry_is_refused(monkeypatch):
+    def _page(count, start=0):
+        document = _geojson(count, start=start)
+        for feature in document["features"]:
+            feature["properties"]["geometry"] = "stone"
+        return document
+
+    _stub_short_layer(monkeypatch, counted=4, held=4, page=_page)
+
+    with pytest.raises(WFSError, match="attribute named 'geometry'"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=2)
+
+
+def test_text_beside_numbers_in_one_property_is_not_quoted(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=3)
+    page = _geojson(3)
+    for feature, value in zip(page["features"], ["park", 5, {"a": 1}], strict=True):
+        feature["properties"]["mixed"] = value
+    page["features"][0]["geometry"] = None
+    http.routes[-1].replies = [geojson_reply(page)]
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0")
+
+    assert [value is None for value in table["geometry"].to_pylist()] == [True, False, False]
+    assert table["mixed"].to_pylist() == ["park", "5", '{"a":1}']
+
+
 @pytest.mark.parametrize(
     ("held", "counted", "limit", "rows"),
     [
@@ -1496,6 +1631,25 @@ def test_a_tiled_download_that_misses_features_warns_with_both_counts(monkeypatc
     assert "has 207 features, and the tiles hold 0" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"output_crs": "EPSG:4258"}, {"bbox": (0.0, 0.0, 99.0, 99.0), "bbox_mode": "local"}],
+    ids=["plain", "reprojected", "local-bbox"],
+)
+def test_timestamps_are_in_utc_whatever_the_zone_of_this_machine(monkeypatch, options):
+    document = _points_on_a_line(1)
+    document["features"][0]["properties"]["seen"] = "2020-01-02T03:04:05+02:00"
+    _stub_short_layer(monkeypatch, counted=1, held=1, page=lambda *_, **__: document)
+    con = get_duckdb_connection()
+    con.execute("SET GLOBAL TimeZone = 'America/New_York'")
+    try:
+        table = wfs_to_table(SERVICE, TYPENAME, **options)
+    finally:
+        con.execute("RESET GLOBAL TimeZone")
+
+    assert table.schema.field("seen").type == pa.timestamp("us", tz="UTC")
+
+
 def test_a_limit_counts_only_the_features_a_local_bbox_keeps(monkeypatch):
     _stub_short_layer(monkeypatch, counted=5, held=5, page=_points_on_a_line)
 
@@ -1567,18 +1721,18 @@ def test_json_object_limit_is_sized_per_response_not_one_gibibyte(monkeypatch):
     from geoparquet_io.core import wfs as wfs_module
 
     seen = []
-    real_probe = wfs_module._probe_properties_type
+    real_probe = wfs_module._probe_properties
     real_query = wfs_module._build_wfs_feature_query
 
     def probe(con, path, size):
         seen.append(size)
         return real_probe(con, path, size)
 
-    def query(path, fid, unnest, size):
+    def query(path, fid, properties, size):
         seen.append(size)
-        return real_query(path, fid, unnest, size)
+        return real_query(path, fid, properties, size)
 
-    monkeypatch.setattr(wfs_module, "_probe_properties_type", probe)
+    monkeypatch.setattr(wfs_module, "_probe_properties", probe)
     monkeypatch.setattr(wfs_module, "_build_wfs_feature_query", query)
     http = FakeTransport.install(monkeypatch)
     wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
@@ -1619,7 +1773,7 @@ def test_the_hits_probe_warning_does_not_suggest_arcgis_flags(monkeypatch, caplo
 def test_properties_probe_only_swallows_the_missing_key_error():
     import duckdb
 
-    from geoparquet_io.core.wfs import _probe_properties_type
+    from geoparquet_io.core.wfs import _probe_properties
 
     class _Con:
         def __init__(self, message):
@@ -1631,7 +1785,7 @@ def test_properties_probe_only_swallows_the_missing_key_error():
         sql = execute
 
     missing = 'Binder Error: Could not find key "properties" in struct'
-    assert _probe_properties_type(_Con(missing), "/x.json", 1024) == ("MISSING", False)
+    assert _probe_properties(_Con(missing), "/x.json", 1024) is None
     other = "Binder Error: Referenced column x not found\nLINE 3: typeof(feature.properties)"
     with pytest.raises(duckdb.BinderException):
-        _probe_properties_type(_Con(other), "/x.json", 1024)
+        _probe_properties(_Con(other), "/x.json", 1024)
