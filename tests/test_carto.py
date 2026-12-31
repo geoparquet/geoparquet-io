@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
+import pyarrow as pa
 import pytest
 from click.testing import CliRunner
 
@@ -31,7 +32,7 @@ from geoparquet_io.core.carto import (
     carto_to_table,
 )
 from geoparquet_io.core.duckdb_utils import fetch_one
-from geoparquet_io.core.exceptions import InvalidParameterError
+from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 
 
 class TestValidateCartoUrl:
@@ -1076,6 +1077,34 @@ class TestDeclaredTypes:
 
         expected = {name: value for name, (_, _, value) in self.VALUES.items()}
         assert table.select(list(self.VALUES)).to_pylist() == [expected] * 2
+
+
+class TestCompleteness:
+    """The rows are compared with the count of the same query, as for ArcGIS and WFS."""
+
+    def _extract(self, geometry, counts, rows, **options):
+        table = pa.table({"id": range(rows), "geom": [None] * rows})
+        with (
+            mock.patch.object(carto_module, "_probe_schema", return_value=None),
+            mock.patch.object(carto_module, "_resolve_table_crs", return_value=None),
+            mock.patch.object(carto_module, "_fetch_with_retry", return_value=table),
+            mock.patch.object(carto_module, "_get_row_count", side_effect=counts),
+        ):
+            return carto_to_table("https://x.carto.com", "t", geometry=geometry, **options)
+
+    @pytest.mark.parametrize("geometry", [True, False])
+    def test_missing_rows_fail_after_a_second_count(self, geometry, caplog):
+        with pytest.raises(GeoParquetError, match="counted 100 features but sent 10.*--limit 10 "):
+            self._extract(geometry, [100, 100], 10)
+
+        assert self._extract(geometry, [100], 10, limit=10).num_rows == 10
+        assert self._extract(geometry, [100], 0, limit=0).num_rows == 0
+        assert self._extract(geometry, [100], 101, limit=101).num_rows == 101
+        assert self._extract(geometry, [100, 10], 10).num_rows == 10
+        with pytest.raises(GeoParquetError, match="counted 100 features but sent 10"):
+            self._extract(geometry, [100, OSError("the second count fails")], 10)
+        assert self._extract(geometry, [OSError("no count")], 10).num_rows == 10
+        assert "cannot check that the download is complete" in caplog.text
 
 
 class TestFatalStatusError:

@@ -69,6 +69,7 @@ from geoparquet_io.core.logging_config import (
     success,
     warn,
 )
+from geoparquet_io.core.paging import check_row_count
 from geoparquet_io.core.parquet_writer import version_to_describe
 from geoparquet_io.core.remote import has_http_scheme
 from geoparquet_io.core.write_funnels import write_geoparquet_table
@@ -894,6 +895,27 @@ def carto_to_table(
     )
 
 
+def _check_complete(received: int, total: int | None, limit: int | None, recount) -> None:
+    """Raise when Carto sent other than the ``total`` rows it counted, up to ``limit``."""
+    if received == limit:
+        return
+    if total is None:
+        warn("Carto gives no row count, so gpio cannot check that the download is complete.")
+        return
+
+    def _capped(count: int) -> int:
+        return count if limit is None else min(count, limit)
+
+    def _recount() -> int | None:
+        try:
+            return _capped(recount())
+        except Exception as e:
+            debug(f"Could not get the second row count: {e}")
+            return None
+
+    check_row_count(received, _capped(total), _recount)
+
+
 def _carto_geo_table(
     url: str,
     table_name: str,
@@ -946,6 +968,12 @@ def _carto_geo_table(
         timeout=timeout,
         max_retries=max_retries,
         fields=fields,
+    )
+    _check_complete(
+        table.num_rows,
+        total_count,
+        limit,
+        lambda: _get_row_count(url, table_name, where, bbox, api_key, timeout),
     )
 
     # Probed after the fetch, so a missing table or a rejected key still gets
@@ -1010,6 +1038,7 @@ def _carto_plain_table(
         info(f"Total rows matching filter: {total_count:,}")
     except Exception as e:
         debug(f"Could not get row count: {e}")
+        total_count = None
 
     # Build query without geometry/bbox
     sql = _build_carto_query(
@@ -1032,6 +1061,12 @@ def _carto_plain_table(
         timeout=timeout,
         max_retries=max_retries,
         fields=fields,
+    )
+    _check_complete(
+        table.num_rows,
+        total_count,
+        limit,
+        lambda: _get_row_count(url, table_name, where, None, api_key, timeout),
     )
 
     if table.num_rows == 0:

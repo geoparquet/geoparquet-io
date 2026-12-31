@@ -1937,6 +1937,10 @@ Use `--geometry` / `--no-geometry` to override auto-detection:
 
 A column that Carto declares as a string stays text, in tabular and geometry extracts alike: `000123`, a 20-digit id and `2003/01/25` arrive as they were sent. Other columns get the type of their values.
 
+### Incomplete Downloads
+
+gpio compares the rows it received with Carto's count for the same query. On a mismatch it counts once more, and fails with both numbers if they still differ. If the count is wrong, `--limit` with the number of rows Carto sent accepts them.
+
 ### Output Optimization
 
 By default, Carto extracts include Hilbert spatial ordering and bbox columns:
