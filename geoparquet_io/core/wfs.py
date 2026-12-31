@@ -1991,6 +1991,22 @@ def _warn_if_tiles_differ(held: int, expected: int) -> None:
         )
 
 
+def _merge_tiles(tables: list[pa.Table]) -> pa.Table:
+    """The distinct features of the tiles, in one schema."""
+    # Tiles can differ in types (e.g., int64 vs decimal128).
+    if len(tables) > 1:
+        unified_schema = _compute_unified_schema([t.schema for t in tables])
+        tables = [
+            _cast_table_to_schema(t, unified_schema, page_info=f"tile {i + 1}")
+            for i, t in enumerate(tables)
+        ]
+    before_dedup = sum(t.num_rows for t in tables)
+    combined = _deduplicate_tiles(tables)
+    if before_dedup != combined.num_rows:
+        debug(f"Deduplicated: {before_dedup:,} → {combined.num_rows:,}")
+    return combined
+
+
 def _fetch_with_spatial_tiles(
     service_url: str,
     typename: str,
@@ -2053,6 +2069,12 @@ def _fetch_with_spatial_tiles(
         if tile_table.num_rows > 0:
             all_tables.append(tile_table)
         progress(f"Tile {i + 1}/{len(tiles)}: {tile_table.num_rows:,} features")
+        if (
+            max_features
+            and sum(t.num_rows for t in all_tables) >= max_features
+            and _merge_tiles(all_tables).num_rows >= max_features
+        ):
+            break
 
     if not all_tables:
         _warn_if_tiles_differ(0, total_count)
@@ -2061,25 +2083,8 @@ def _fetch_with_spatial_tiles(
     # All tiles share one server CRS; capture before schema unification drops it.
     server_crs = _read_server_crs(all_tables[0])
 
-    # Unify schemas to handle type mismatches across tiles (e.g., int64 vs decimal128)
-    if len(all_tables) > 1:
-        schemas = [t.schema for t in all_tables]
-        unified_schema = _compute_unified_schema(schemas)
-        all_tables = [
-            _cast_table_to_schema(t, unified_schema, page_info=f"tile {i + 1}")
-            for i, t in enumerate(all_tables)
-        ]
-
-    before_dedup = sum(t.num_rows for t in all_tables)
-    combined = _deduplicate_tiles(all_tables)
-    after_dedup = combined.num_rows
-
-    if before_dedup != after_dedup:
-        debug(
-            f"Deduplicated: {before_dedup:,} → {after_dedup:,} ({before_dedup - after_dedup:,} duplicates)"
-        )
-
-    _warn_if_tiles_differ(after_dedup, total_count)
+    combined = _merge_tiles(all_tables).slice(0, max_features)
+    _warn_if_tiles_differ(combined.num_rows, total_count)
     return _with_server_crs(_infer_column_types(combined), server_crs)
 
 
@@ -2095,7 +2100,7 @@ def _startindex_error(startindex_limit: int, reachable: int, total: int) -> WFSE
         f"Options:\n"
         f"  1. Use --auto-tile to subdivide into spatial tiles, with a --page-size that the "
         f"server sends in full\n"
-        f"  2. Use --limit {reachable} to fetch only what's reachable\n"
+        f"  2. Use --limit {reachable}, and no --bbox-mode local, to fetch only what's reachable\n"
         f"  3. Use --bbox with --bbox-mode server to filter to a smaller region\n"
         f"  4. Download the dataset directly from the provider's bulk download service"
     )
@@ -2738,9 +2743,13 @@ def wfs_to_table(
 
     # Determine bbox strategy
     use_server_bbox = True
+    local_limit = limit
     bbox_hint_shown = False
     if bbox:
         use_server_bbox = _determine_bbox_strategy(bbox_mode, layer_info)
+        if not use_server_bbox:
+            # The filter runs after the download, so the limit has to wait for it.
+            limit = None
         bbox_hint_shown = _warn_if_bbox_looks_lon_lat(bbox, crs, layer_info.bbox)
         _warn_if_axis_order_ignored(version, axis_order)
 
@@ -2872,7 +2881,7 @@ def wfs_to_table(
 
     # Apply local bbox filter if needed
     if bbox and not use_server_bbox:
-        table = _filter_locally(table, bbox, crs)
+        table = _filter_locally(table, bbox, crs).slice(0, local_limit)
 
     # Repair before CRS resolution, so the rest of the pipeline sees valid geometry. The
     # helper restores the table's schema metadata, including the server-CRS marker.

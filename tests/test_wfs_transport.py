@@ -1440,6 +1440,13 @@ def test_every_tile_of_a_lat_lon_geographic_layer_is_sent_lat_lon(monkeypatch):
         assert 5.0 <= lon_min < lon_max <= 15.0
 
 
+def _points_on_a_line(count, start=0):
+    document = _geojson(count, start=start)
+    for index, feature in enumerate(document["features"], start):
+        feature["geometry"]["coordinates"] = [index, 0.5]
+    return document
+
+
 def _tiled_download(monkeypatch, *, held, counted, limit=None):
     """Tile a layer of ``held`` points on a west-east line, each tile capped at 40 features."""
     http = FakeTransport.install(monkeypatch)
@@ -1487,6 +1494,24 @@ def test_a_tiled_download_that_misses_features_warns_with_both_counts(monkeypatc
     with pytest.raises(EmptyLayerError):
         _tiled_download(monkeypatch, held=0, counted=207)
     assert "has 207 features, and the tiles hold 0" in caplog.text
+
+
+def test_a_limit_counts_only_the_features_a_local_bbox_keeps(monkeypatch):
+    _stub_short_layer(monkeypatch, counted=5, held=5, page=_points_on_a_line)
+
+    table = wfs_to_table(
+        SERVICE, TYPENAME, bbox=(2.5, 0.0, 9.0, 1.0), bbox_mode="local", limit=1, page_size=2
+    )
+
+    assert table["pop"].to_pylist() == [1003]
+
+
+def test_a_limit_covers_all_tiles_together(monkeypatch):
+    table, http = _tiled_download(monkeypatch, held=200, counted=50, limit=50)
+
+    assert table.num_rows == len(set(table["pop"].to_pylist())) == 50
+    west_edges = [float(r.params["bbox"].split(",")[0]) for r in http.matching(_is_getfeature)]
+    assert max(west_edges) < 150, "tiles past the limit were downloaded"
 
 
 def test_an_unresolvable_layer_crs_fails_before_any_feature_is_requested(monkeypatch, tmp_path):
