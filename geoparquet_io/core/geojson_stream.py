@@ -33,6 +33,7 @@ from geoparquet_io.core.crs_utils import (
     transform_source_label,
     warn_null_crs_once,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_capabilities,
@@ -44,7 +45,6 @@ from geoparquet_io.core.duckdb_utils import (
     uses_aws_profile,
 )
 from geoparquet_io.core.exceptions import GeometryError, GeoParquetError
-from geoparquet_io.core.file_utils import resolve_file_url
 from geoparquet_io.core.geo_metadata import (
     sanitized_carried_geo,
     sanitized_carried_geo_of_file,
@@ -609,7 +609,7 @@ def convert_to_geojson_stream(
         )
 
     # Get safe URL for input
-    input_url = resolve_file_url(input_path, verbose)
+    input_url = resolve_rewrite_url(input_path, verbose)
 
     # --keep-crs writes the input coordinates, so the CRS is never resolved. Otherwise a CRS
     # that cannot be resolved raises rather than being written as lon/lat.

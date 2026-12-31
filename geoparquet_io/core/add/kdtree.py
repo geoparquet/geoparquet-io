@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 
 from geoparquet_io.core.column_selection import unique_name
 from geoparquet_io.core.common import get_parquet_metadata
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
@@ -398,6 +399,7 @@ def add_kdtree_table(
         warn_planar_math("add_kdtree", table, geom_col)
         view, registered = planar_view(table, "kdtree_input")
         pq.write_table(view, temp_path)
+        resolve_rewrite_url(temp_path)
 
         if iterations is None:
             # An in-memory table has no file, so the temp copy's size stands in for the input's.
@@ -480,7 +482,7 @@ def add_kdtree_column(
     require_single_file(input_parquet, "add kdtree")
 
     # RAW path: shown to the user in the dry-run header, and escaped at each SQL boundary.
-    input_path = resolve_file_url(input_parquet, verbose)
+    input_path = resolve_rewrite_url(input_parquet, verbose)
 
     con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(input_parquet))
 
@@ -605,7 +607,7 @@ def _add_kdtree_streaming(
             working_file = input_path
 
         # Process the file
-        working_path = resolve_file_url(working_file, verbose)
+        working_path = resolve_rewrite_url(working_file, verbose)
         con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(working_file))
 
         try:

@@ -155,7 +155,7 @@ PRIVATE_NAMES_CEILING: frozenset[str] = frozenset()
 
 #: Pins, not ceilings: growth fails, and so does shrinking until the number here is lowered to
 #: match.
-LINE_PIN = 278
+LINE_PIN = 277
 DEF_PIN = 4
 
 

@@ -15,7 +15,7 @@ from geoparquet_io.core.bbox_structure import dataset_bounds
 from geoparquet_io.core.column_selection import has_column
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.compression import resolve_codec
-from geoparquet_io.core.duckdb_metadata import get_row_count
+from geoparquet_io.core.duckdb_metadata import get_row_count, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     file_relation,
     get_duckdb_connection,
@@ -29,7 +29,6 @@ from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.file_utils import (
     atomic_write,
     handle_output_overwrite,
-    resolve_file_url,
     scratch_dir,
     unlink_released_file,
 )
@@ -193,16 +192,18 @@ def _write_manifest(parts_dir: str, manifest: dict[str, Any], *, split_complete:
         json.dump({**manifest, "split_complete": split_complete}, fh, indent=1)
 
 
-def _projection_sql(include_cols: str | None, geometry_column: str, layer_by_column: str | None):
-    """Columns the chunk files carry: everything, or ``--include-cols`` plus
+def _projected_columns(
+    include_cols: str | None, geometry_column: str, layer_by_column: str | None
+) -> list[str] | None:
+    """Columns the chunk files carry: everything (None), or ``--include-cols`` plus
     the geometry and the layer column, which tiling cannot do without."""
     if not include_cols:
-        return "*"
+        return None
     names = [c.strip() for c in include_cols.split(",") if c.strip()]
     for required in (geometry_column, layer_by_column):
         if required and not has_column(names, required):
             names.append(required)
-    return ", ".join(quote_identifier(n) for n in names)
+    return names
 
 
 def _split_input(
@@ -212,7 +213,7 @@ def _split_input(
     geometry_column: str,
     key_sql: str,
     where: str | None,
-    projection: str,
+    columns: list[str] | None,
     scratch: str,
     verbose: bool,
     own_copy: bool = False,
@@ -220,7 +221,8 @@ def _split_input(
     """One partitioned COPY of the input into ``<parts_dir>/chunk_<iy>_<ix>.parquet``.
     Each cell is rewritten with the input's metadata, because ``--src-crs`` tiling needs its CRS.
     """
-    input_url = resolve_file_url(input_path, verbose)
+    projection = ", ".join(quote_identifier(name) for name in columns) if columns else "*"
+    input_url = resolve_rewrite_url(input_path, verbose, reads=None if where else columns)
     # A ``key=value`` directory in gpio's own scratch path is not a partition of the data.
     relation = file_relation(input_url) if own_copy else sql_path(input_url)
     metadata, _ = get_parquet_metadata(input_path, verbose)
@@ -385,6 +387,8 @@ def create_pmtiles_chunked(
         layer=layer,
         tiling=tiling,
     )
+    columns = _projected_columns(include_cols, geometry_column, layer_by_column)
+    resolve_rewrite_url(input_path, verbose, reads=None if where else columns)
     parts_dir = f"{output_path}.parts"
     bounds = None
     if not lonlat_filter:  # first, so a file without an extent leaves no parts directory
@@ -410,7 +414,7 @@ def create_pmtiles_chunked(
                     geometry_column=geometry_column,
                     key_sql=chunk_key_sql(geometry_column, bounds, nx, ny),
                     where=rest,
-                    projection=_projection_sql(include_cols, geometry_column, layer_by_column),
+                    columns=columns,
                     scratch=scratch,
                     verbose=verbose,
                     own_copy=lonlat_filter,

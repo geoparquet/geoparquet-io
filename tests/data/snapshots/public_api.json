@@ -293,7 +293,9 @@
     "native_geo_type",
     "parse_geometry_logical_type",
     "resolve_authority_code_crs",
-    "resolve_crs_reference"
+    "resolve_crs_reference",
+    "resolve_rewrite_url",
+    "wide_decimal_columns"
   ],
   "geoparquet_io.core.duckdb_utils": [
     "DANGEROUS_SQL_KEYWORDS",

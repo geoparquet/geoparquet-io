@@ -25,7 +25,11 @@ from geoparquet_io.core.crs_utils import (
     unknown_crs_error,
     unknown_crs_reason,
 )
-from geoparquet_io.core.duckdb_metadata import get_kv_metadata, get_schema_info
+from geoparquet_io.core.duckdb_metadata import (
+    get_kv_metadata,
+    get_schema_info,
+    resolve_rewrite_url,
+)
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     fetch_one,
@@ -41,7 +45,6 @@ from geoparquet_io.core.edges import PLANAR, edges_of, is_geodesic
 from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.file_utils import (
     atomic_write,
-    resolve_file_url,
     scratch_file,
     unlink_released_file,
 )
@@ -451,7 +454,7 @@ def reproject_impl(
         )
 
         # Safe URL for SQL interpolation, computed from the (possibly sanitized) path.
-        input_url = resolve_file_url(read_source, verbose=verbose)
+        input_url = resolve_rewrite_url(read_source, verbose=verbose)
 
         # Create DuckDB connection with spatial extension
         con = get_duckdb_connection(
@@ -615,7 +618,7 @@ def _reproject_streaming(
         )
 
         # Get safe URL for SQL interpolation
-        working_url = resolve_file_url(working_file, verbose=False)
+        working_url = resolve_rewrite_url(working_file, verbose=False)
 
         # Create connection
         con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(working_file))

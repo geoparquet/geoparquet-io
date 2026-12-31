@@ -3,7 +3,7 @@
 import pyarrow.parquet as pq
 
 from geoparquet_io.core.column_selection import has_column
-from geoparquet_io.core.duckdb_metadata import get_usable_column_names
+from geoparquet_io.core.duckdb_metadata import get_usable_column_names, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _DuckDBSchemaWrapper,
     computed_column_query,
@@ -21,7 +21,6 @@ from geoparquet_io.core.file_utils import (
     atomic_write,
     get_first_parquet_file,
     is_partition_path,
-    resolve_file_url,
 )
 from geoparquet_io.core.geo_metadata import bbox_struct_sql, build_bbox_covering
 from geoparquet_io.core.geometry_detection import primary_geometry_column, require_geometry_column
@@ -120,7 +119,7 @@ def add_computed_column(
     ``replace_column`` is excluded from the copy. A dry run prints the SQL without writing.
     """
     # RAW path: the dry-run header shows it, and all SQL escapes it through sql_path.
-    input_path = resolve_file_url(input_parquet, verbose)
+    input_path = resolve_rewrite_url(input_parquet, verbose)
 
     # For the dry-run header only (no SQL here reads it), so None stays None.
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)

@@ -17,6 +17,7 @@ from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import (
     crs_of,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     describe_query,
@@ -750,12 +751,9 @@ def aggregate_grid_file(
             options,
             bbox_column=_resolve_bbox_column_for_file(input_parquet, options.bbox_column, verbose),
         )
+    needed = needed_source_columns(metrics, options.breakdown, breakdown_spec)
     _validate_keying_columns_for_file(
-        input_parquet,
-        options.bucket_point,
-        options.bbox_column,
-        verbose,
-        needed_source_columns(metrics, options.breakdown, breakdown_spec),
+        input_parquet, options.bucket_point, options.bbox_column, verbose, needed
     )
     resolution = _resolve_resolution(
         scheme,
@@ -768,7 +766,8 @@ def aggregate_grid_file(
         where=options.where,
     )
 
-    input_url = resolve_file_url(input_parquet, verbose)
+    reads = None if options.where else (*needed, options.bucket_point, options.bbox_column)
+    input_url = resolve_rewrite_url(input_parquet, verbose, reads=reads)
     # None when the input has no geometry column: the bbox and point-column
     # keying modes never read it (bucket_point_expr refuses it in geometry mode).
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
@@ -799,7 +798,7 @@ def aggregate_grid_file(
             where=options.where,
             bucket_point=options.bucket_point,
             bbox_column=options.bbox_column,
-            keep_columns=needed_source_columns(metrics, options.breakdown, breakdown_spec),
+            keep_columns=needed,
             edges=edges,
         )
         final_sql = build_grid_query(

@@ -397,7 +397,7 @@ class TestSplit:
             geometry_column="geometry",
             key_sql=chunk_key_sql("geometry", tuple(_bounds(BUILDINGS)), 2, 2),
             where=None,
-            projection="*",
+            columns=None,
             scratch=str(tmp_path),
             verbose=False,
         )
@@ -420,7 +420,7 @@ class TestSplit:
             geometry_column="geometry",
             key_sql=chunk_key_sql("geometry", tuple(_bounds(BUILDINGS)), 1, 1),
             where="id LIKE '6%'",
-            projection=pc._projection_sql("id", "geometry", None),
+            columns=pc._projected_columns("id", "geometry", None),
             scratch=str(tmp_path),
             verbose=False,
         )
@@ -464,7 +464,7 @@ class TestSplitDropsUnplaceableRows:
             geometry_column="geometry",
             key_sql=chunk_key_sql("geometry", (0.0, 0.0, 10.0, 10.0), 2, 2),
             where=None,
-            projection="*",
+            columns=None,
             scratch=str(tmp_path),
             verbose=False,
             own_copy=True,
@@ -527,9 +527,9 @@ class TestWhereWithSrcCrs:
 
 class TestProjection:
     def test_include_cols_always_keep_geometry_and_the_layer_column(self):
-        assert pc._projection_sql(None, "geometry", None) == "*"
-        assert pc._projection_sql("id,name", "geom", "name") == '"id", "name", "geom"'
-        assert pc._projection_sql("id", "geometry", "kind") == '"id", "geometry", "kind"'
+        assert pc._projected_columns(None, "geometry", None) is None
+        assert pc._projected_columns("id,name", "geom", "name") == ["id", "name", "geom"]
+        assert pc._projected_columns("id", "geometry", "kind") == ["id", "geometry", "kind"]
 
 
 def _feature_ids(pmtiles_path):

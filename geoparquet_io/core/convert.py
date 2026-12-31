@@ -31,6 +31,7 @@ from geoparquet_io.core.crs_utils import (
     note_default_crs_normalized,
     projjson_for_label,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _child_cursor,
     _geoarrow_coord_exprs,
@@ -599,6 +600,12 @@ def _is_csv_file(input_file):
     """Check if input file is CSV/TSV format."""
     ext = os.path.splitext(input_file)[1].lower()
     return ext in [".csv", ".tsv", ".txt"]
+
+
+def _input_url(input_file, verbose):
+    """The RAW path or URL to read, once a Parquet input is known to survive the rewrite."""
+    resolve = resolve_rewrite_url if _is_parquet_file(input_file) else resolve_file_url
+    return resolve(input_file, verbose)
 
 
 def _is_parquet_file(input_file):
@@ -1981,7 +1988,7 @@ def read_spatial_to_arrow(
     show_remote_read_message(input_file, verbose=False)
 
     # RAW path: every SQL interpolation escapes it through sql_path.
-    input_url = resolve_file_url(input_file, verbose)
+    input_url = _input_url(input_file, verbose)
 
     # Check input file type
     is_csv = _is_csv_file(input_file)
@@ -2666,7 +2673,7 @@ def convert_to_geoparquet(
 
     validate_profile_for_urls(profile, input_file, output_file)
     show_remote_read_message(input_file, verbose=False)
-    input_url = resolve_file_url(input_file, verbose)
+    input_url = _input_url(input_file, verbose)
     validate_output_path(output_file, verbose)
     # The write facade sees the staged path, so it cannot tell.
     if is_same_file_path(input_file, output_file):

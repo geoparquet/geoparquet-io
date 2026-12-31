@@ -15,6 +15,7 @@ from geoparquet_io.core.crs_utils import (
     crs_of,
     is_default_crs,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
@@ -363,7 +364,7 @@ def write_gdal_format(
 
     try:
         # Raw (validated) URL for direct reads; SQL-escaped only where interpolated.
-        input_url = resolve_file_url(input_path, verbose)
+        input_url = resolve_rewrite_url(input_path, verbose)
 
         # Extract CRS for SRS parameter
         srs_param = _get_srs_parameter(input_path, verbose)
@@ -530,7 +531,7 @@ def write_csv(
     con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(input_path))
 
     try:
-        input_url = resolve_file_url(input_path, verbose)
+        input_url = resolve_rewrite_url(input_path, verbose)
 
         # Read parquet to inspect schema (local or remote)
         with open_url(input_url) as f:

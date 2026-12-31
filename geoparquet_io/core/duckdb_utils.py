@@ -402,6 +402,7 @@ class DuckDBCapabilities:
     core_geometry: bool
     native_geojson_writer: bool
     a5_from_query_farm: bool
+    wide_decimals: bool
 
 
 def _capabilities_for(version: str) -> DuckDBCapabilities:
@@ -416,6 +417,7 @@ def _capabilities_for(version: str) -> DuckDBCapabilities:
         core_geometry=is_v2,
         native_geojson_writer=is_v2,
         a5_from_query_farm=is_v2,
+        wide_decimals=is_v2,
     )
 
 

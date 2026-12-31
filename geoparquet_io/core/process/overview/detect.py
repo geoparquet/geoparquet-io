@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import pyarrow as pa
 
 from geoparquet_io.core.column_selection import find_column, fold
-from geoparquet_io.core.duckdb_metadata import get_column_names
+from geoparquet_io.core.duckdb_metadata import get_column_names, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_type_is_integer,
@@ -22,7 +22,6 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
 )
 from geoparquet_io.core.exceptions import InvalidParameterError
-from geoparquet_io.core.file_utils import resolve_file_url
 from geoparquet_io.core.geo_metadata import bbox_column_to_declare
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.index_ops import get_index_spec, load_index
@@ -336,7 +335,7 @@ def aggregate_connection(
 
     The memory limit is on the connection: a rollup has no COPY to scope it to.
     """
-    url = resolve_file_url(input_parquet, verbose)
+    url = resolve_rewrite_url(input_parquet, verbose)
     con = open_bounded_connection(
         load_spatial=True, load_httpfs=True, memory_limit=memory_limit, verbose=verbose
     )

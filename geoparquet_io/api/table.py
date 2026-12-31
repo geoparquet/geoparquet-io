@@ -181,6 +181,7 @@ def read_partition(
     Returns:
         Table containing all partition data combined
     """
+    from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
     from geoparquet_io.core.duckdb_utils import (
         _wrap_query_with_wkb_conversion,
         describe_query,
@@ -209,6 +210,7 @@ def read_partition(
     )
 
     with s3_config_scope(s3_config):
+        resolve_rewrite_url(path_str)
         con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(path_str))
         try:
             query = f"SELECT * FROM {expr}"

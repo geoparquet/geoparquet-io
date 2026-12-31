@@ -24,9 +24,7 @@ from geoparquet_io.core.column_selection import (
 )
 from geoparquet_io.core.common import get_parquet_metadata, should_skip_bbox
 from geoparquet_io.core.crs_utils import crs_of, get_crs_display_name, is_projected
-from geoparquet_io.core.duckdb_metadata import (
-    get_row_count,
-)
+from geoparquet_io.core.duckdb_metadata import get_row_count, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _get_query_columns,
     as_wkb_sql,
@@ -708,8 +706,17 @@ def _extract_streaming(
     if should_stream_output(output_path):
         verbose = False
 
+    def bbox_name(names: list[str]) -> str | None:
+        return next((name for name in ("bbox", "bounds") if name in names), None)
+
+    def reads(names: list[str]) -> list[str]:
+        return build_column_selection(names, include_cols, exclude_cols, None, bbox_name(names))
+
     with open_input(
-        input_path, verbose=verbose, stream_output=should_stream_output(output_path)
+        input_path,
+        verbose=verbose,
+        stream_output=should_stream_output(output_path),
+        reads=None if where else reads,  # A filter can read any column.
     ) as (source, metadata, is_stream, con):
         # Get column names from query result (works with both table names and read_parquet)
         # One relation: its reader has already de-duplicated the names.
@@ -1151,6 +1158,8 @@ def _extract_impl(
         selected_columns, custom_metadata = _leave_out_orphaned_bbox(
             input_parquet, selected_columns, include_list
         )
+    # A filter can read any column.
+    resolve_rewrite_url(input_parquet, reads=None if where else selected_columns)
     bbox_tuple = bbox_parse.parse_bbox(bbox) if bbox else None
     if bbox_tuple and not dry_run:
         _warn_if_crs_mismatch(bbox_tuple, input_parquet, geometry_col)

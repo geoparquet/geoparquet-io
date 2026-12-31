@@ -16,6 +16,7 @@ from geoparquet_io.core.crs_utils import (
     entry_crs_is_unknown,
     transform_source_crs,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _wrap_query_with_wkb_conversion,
     describe_query,
@@ -78,15 +79,21 @@ def open_input(
     stream_output: bool = False,
     preserve_wkb: bool = False,
     allow_schema_diff: bool = False,
+    reads: Callable[[list[str]], list[str]] | None = None,
 ) -> Iterator[tuple[str, dict | None, bool, duckdb.DuckDBPyConnection]]:
     """Open a file or stdin ("-"), yielding (source_reference, metadata, is_streaming, connection).
-    A stream is spooled to scratch Parquet so DuckDB can read it more than once.
+    A stream is spooled to scratch Parquet. ``reads`` picks the used columns (default: all).
     """
     if is_stdin(path):
-        yield from _open_stdin_input(con, verbose, preserve_wkb=preserve_wkb)
+        yield from _open_stdin_input(con, verbose, preserve_wkb=preserve_wkb, reads=reads)
     else:
         yield from _open_file_input(
-            path, con, verbose, stream_output=stream_output, allow_schema_diff=allow_schema_diff
+            path,
+            con,
+            verbose,
+            stream_output=stream_output,
+            allow_schema_diff=allow_schema_diff,
+            reads=reads,
         )
 
 
@@ -95,6 +102,7 @@ def _open_stdin_input(
     verbose: bool,
     *,
     preserve_wkb: bool = False,
+    reads: Callable[[list[str]], list[str]] | None = None,
 ) -> Iterator[tuple[str, dict | None, bool, duckdb.DuckDBPyConnection]]:
     """Handle streaming input from stdin."""
     from geoparquet_io.core.file_utils import unlink_released_file
@@ -102,7 +110,7 @@ def _open_stdin_input(
     path = read_stdin_to_temp_file(verbose)
     try:
         for source, metadata, _, connection in _open_file_input(
-            path, con, verbose, stream_output=True
+            path, con, verbose, stream_output=True, reads=reads
         ):
             geom_col = primary_geometry_column(
                 describe_query(connection, f"SELECT * FROM {source}"),
@@ -122,10 +130,13 @@ def _open_file_input(
     *,
     stream_output: bool = False,
     allow_schema_diff: bool = False,
+    reads: Callable[[list[str]], list[str]] | None = None,
 ) -> Iterator[tuple[str, dict | None, bool, duckdb.DuckDBPyConnection]]:
     """Handle file-based input."""
     import geoarrow.pyarrow  # noqa: F401 - retain native geo field descriptions
 
+    if not reads:
+        resolve_rewrite_url(path)
     file_metadata, schema = get_parquet_metadata(path, verbose=verbose)
 
     lifetime = ExitStack()
@@ -152,6 +163,9 @@ def _open_file_input(
 
     try:
         source = build_read_parquet_expr(path, allow_schema_diff=allow_schema_diff, verbose=verbose)
+        if reads:
+            described = describe_query(con, f"SELECT * FROM {source}")
+            resolve_rewrite_url(path, reads=reads([name for name, _ in described]))
         if stream_output:
             witness = get_first_parquet_file(path) if is_partition_path(path) else path
             file_metadata = _file_stream_metadata(con, source, witness, schema, file_metadata)

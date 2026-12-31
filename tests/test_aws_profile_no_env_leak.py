@@ -53,7 +53,7 @@ def test_core_fix_keeps_aws_profile_env_and_passes_profile(previous_profile, mon
     from geoparquet_io.core import check_fixes
 
     seen: list = []
-    monkeypatch.setattr(check_fixes, "resolve_file_url", _recorder(seen))
+    monkeypatch.setattr(check_fixes, "resolve_rewrite_url", _recorder(seen))
 
     with pytest.raises(_Stop):
         check_fixes.fix_compression(

@@ -13,6 +13,7 @@ from geoparquet_io.core.admin_datasets import (
 )
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import crs_of
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     describe_query,
@@ -24,7 +25,6 @@ from geoparquet_io.core.duckdb_utils import (
 )
 from geoparquet_io.core.edges import PLANAR, representative_point_sql
 from geoparquet_io.core.exceptions import InvalidParameterError
-from geoparquet_io.core.file_utils import resolve_file_url
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
 )
@@ -196,13 +196,8 @@ def aggregate_by_admin(
     if bucket_point == "bbox":
         bbox_column = _resolve_bbox_column_for_file(input_parquet, bbox_column, verbose)
     # Fail on a bad keying column before the (possibly network-bound) dataset setup.
-    _validate_keying_columns_for_file(
-        input_parquet,
-        bucket_point,
-        bbox_column,
-        verbose,
-        needed_source_columns(metrics, breakdown, bd_metric),
-    )
+    needed = needed_source_columns(metrics, breakdown, bd_metric)
+    _validate_keying_columns_for_file(input_parquet, bucket_point, bbox_column, verbose, needed)
 
     admin_dataset, _boundary_columns, _ = resolve_admin_dataset(
         dataset, [level], cache=False, memory_limit=memory_limit, verbose=verbose
@@ -215,7 +210,8 @@ def aggregate_by_admin(
     admin_geom_col = admin_dataset.get_geometry_column()
     admin_bbox_col = admin_dataset.get_bbox_column()
 
-    input_url = resolve_file_url(input_parquet, verbose)
+    reads = None if where else (*needed, bucket_point, bbox_column)
+    input_url = resolve_rewrite_url(input_parquet, verbose, reads=reads)
     # None when the input has no geometry column: the bbox and point-column
     # keying modes never read it (bucket_point_expr refuses it in geometry mode).
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
@@ -268,7 +264,7 @@ def aggregate_by_admin(
             select_list=source_select_list(
                 con,
                 read_rel,
-                needed_source_columns(metrics, breakdown, bd_metric),
+                needed,
                 (*exclude_cols, *_RESERVED_INTERNAL),
             ),
         )
