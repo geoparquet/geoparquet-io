@@ -576,6 +576,24 @@ class TestKdtreeAutoSizing:
 
         assert cells(streamed) == cells(pq.read_table(to_file))
 
+    def test_exact_keeps_every_row_of_a_file_with_a_row_id_column(
+        self, buildings_test_file, tmp_path
+    ):
+        """The query numbers rows itself, and must not join on the user's own `row_id`."""
+        from geoparquet_io.core.add.kdtree import add_kdtree_column
+
+        table = pq.read_table(buildings_test_file)
+        zeros = pa.array([0] * table.num_rows)
+        source, output = tmp_path / "in.parquet", tmp_path / "out.parquet"
+        pq.write_table(table.append_column("row_id", zeros), source)
+
+        add_kdtree_column(str(source), str(output), iterations=2, sample_size=None)
+
+        result = pq.read_table(output)
+        assert result.column_names == ["id", "geometry", "row_id", "kdtree_cell"]
+        assert sorted(result["id"].to_pylist()) == sorted(table["id"].to_pylist())
+        assert result["row_id"].to_pylist() == zeros.to_pylist()
+
     def test_partition_reads_stdin_input(self, buildings_test_file, tmp_path, monkeypatch):
         """`partition_by_kdtree("-", ...)` spools the piped stream to a temp file."""
         from geoparquet_io.core.partition.by_kdtree import partition_by_kdtree
