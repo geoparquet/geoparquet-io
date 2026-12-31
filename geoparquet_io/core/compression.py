@@ -53,8 +53,8 @@ _PROCESS_DEFAULTS = {"ZSTD": PROCESS_ZSTD_LEVEL}
 #: command, so it takes the same speed-for-size trade as :data:`PROCESS_ZSTD_LEVEL`.
 ICEBERG_ZSTD_LEVEL = PROCESS_ZSTD_LEVEL
 
-WriteContext = Literal["write", "process", "pmtiles-chunk", "iceberg"]
-_CONTEXTS = ("write", "process", "pmtiles-chunk", "iceberg")
+WriteContext = Literal["write", "process", "pmtiles-chunk", "overview-level", "iceberg"]
+_CONTEXTS = ("write", "process", "pmtiles-chunk", "overview-level", "iceberg")
 
 
 def _invalid_codec(name) -> InvalidParameterError:
@@ -158,8 +158,8 @@ def _canonical_codec(name: str | None) -> str:
 def _default_level(codec: str, context: WriteContext) -> int | None:
     if codec not in COMPRESSION_RANGES:
         return None
-    if context == "pmtiles-chunk" and codec == "ZSTD":
-        # Transient chunks are read once by tippecanoe.
+    if context in ("pmtiles-chunk", "overview-level") and codec == "ZSTD":
+        # Transient files: tippecanoe reads a chunk once, the overview writer a sorted level.
         return 3
     if context in ("process", "iceberg"):
         # ICEBERG_ZSTD_LEVEL *is* PROCESS_ZSTD_LEVEL, so one branch serves both.

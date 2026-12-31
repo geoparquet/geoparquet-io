@@ -1,6 +1,4 @@
-"""Assemble a level ladder into one overview GeoParquet (tylertoo's OVERVIEWS_SPEC).
-Not yet met: the 1.1 bbox covering (4.4) and a spatial order within a level (5.1).
-"""
+"""Assemble a level ladder into one overview GeoParquet (tylertoo's OVERVIEWS_SPEC)."""
 
 from __future__ import annotations
 
@@ -8,28 +6,37 @@ import json
 import math
 import os
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from geoparquet_io.core.arrow_geo_metadata import _apply_geoparquet_metadata
-from geoparquet_io.core.column_selection import matching_columns
+from geoparquet_io.core.column_selection import matching_columns, unique_name
 from geoparquet_io.core.compression import resolve_codec
-from geoparquet_io.core.crs_utils import crs_of
-from geoparquet_io.core.file_utils import atomic_write
+from geoparquet_io.core.crs_utils import crs_of, is_geographic
+from geoparquet_io.core.file_utils import atomic_write, scratch_dir
 from geoparquet_io.core.geo_metadata import (
     OVERVIEW_LEVEL_COLUMN,
     OVERVIEWS_KEY,
+    GeometryStats,
+    bbox_column_to_declare,
+    bbox_xy_or_none,
+    merged_geometry_stats,
     sanitized_carried_geo,
 )
 from geoparquet_io.core.geometry_detection import primary_geometry_column
+from geoparquet_io.core.hilbert_order import _hilbert_query
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.parquet_writer import (
+    WriteOptions,
     apply_output_kv_metadata,
     resolve_output_geoparquet_version,
     resolve_row_group_rows,
 )
+from geoparquet_io.core.sort_common import run_sort
 from geoparquet_io.core.write_funnels import extract_preserved_kv_metadata, open_parquet_writer
 
 __all__ = [
@@ -106,17 +113,17 @@ def _validate(levels: list[LevelInput], output_path: str) -> None:
             raise ValueError(f"the output {output_path} is also a level of the ladder")
 
 
-def _check_level_schemas(files: list[pq.ParquetFile], levels: list[LevelInput]) -> None:
+def _check_level_schemas(levels: list[LevelInput]) -> None:
     """Every level non-empty (7.3) and free of a column named ``level`` (4.1), in any case.
     SQL engines fold case, so a collision would win in a reader's ``WHERE level = k``.
     """
-    for pf, lv in zip(files, levels, strict=True):
-        if pf.metadata.num_rows == 0:
+    for lv in levels:
+        if pq.read_metadata(lv.path).num_rows == 0:
             raise ValueError(
                 f"{lv.path} has no rows; an overview file must not carry an empty level "
                 "(OVERVIEWS_SPEC 7.3)"
             )
-        collisions = matching_columns(OVERVIEW_LEVEL_COLUMN, pf.schema_arrow.names)
+        collisions = matching_columns(OVERVIEW_LEVEL_COLUMN, pq.read_schema(lv.path).names)
         if collisions:
             raise ValueError(
                 f"{lv.path} already has a column named {collisions[0]!r}; an overview file's "
@@ -132,10 +139,11 @@ def _empty(schema: pa.Schema) -> pa.Table:
 
 
 def _cast_plan(files: list[pq.ParquetFile], levels: list[LevelInput]) -> pa.Schema:
-    """The one schema every level is cast to: the coarsest level's columns.
+    """The one schema every level is cast to: the coarsest level's columns, all nullable.
     Proven on an empty slice of each level, so a mismatch is reported before anything is written.
     """
-    target = pa.schema([files[0].schema_arrow.field(n) for n in files[0].schema_arrow.names])
+    # DuckDB 2.0 marks a column without nulls NOT NULL, and a finer level may have some.
+    target = pa.schema([field.with_nullable(True) for field in files[0].schema_arrow])
     for pf, lv in zip(files, levels, strict=True):
         missing = set(target.names) - set(pf.schema_arrow.names)
         if missing:
@@ -152,33 +160,27 @@ def _cast_plan(files: list[pq.ParquetFile], levels: list[LevelInput]) -> pa.Sche
 
 
 def _union_geo(
-    files: list[pq.ParquetFile], geometry_column: str
-) -> tuple[list[float] | None, list[str]]:
-    """The bbox and geometry types over every level, from each level's own ``geo``.
+    files: list[pq.ParquetFile], levels: list[LevelInput], geometry_column: str, geographic: bool
+) -> GeometryStats:
+    """The bbox and geometry types over every level, from the levels' ``geo`` blocks.
     Level 0's block is not enough: H3 children can poke outside their parent.
     """
-    bbox: list[float] | None = None
-    types: set[str] = set()
-    for pf in files:
-        col = (
-            sanitized_carried_geo(pf.schema_arrow.metadata)
-            .get("columns", {})
-            .get(geometry_column, {})
-        )
-        types.update(col.get("geometry_types") or [])
-        b = col.get("bbox")
-        if isinstance(b, list) and len(b) == 4 and all(isinstance(v, int | float) for v in b):
-            bbox = (
-                [float(v) for v in b]
-                if bbox is None
-                else [
-                    min(bbox[0], b[0]),
-                    min(bbox[1], b[1]),
-                    max(bbox[2], b[2]),
-                    max(bbox[3], b[3]),
-                ]
+
+    def entry(schema: pa.Schema) -> dict:
+        geo = sanitized_carried_geo(schema.metadata)
+        return dict(geo.get("columns", {}).get(geometry_column, {}))
+
+    parts = []
+    for pf, level in zip(files, levels, strict=True):
+        measured = entry(pf.schema_arrow)
+        # The level's own bbox first: only it can wrap the antimeridian.
+        bbox = entry(pq.read_schema(level.path)).get("bbox") or measured.get("bbox")
+        parts.append(
+            GeometryStats(
+                bbox if bbox_xy_or_none(bbox) else None, measured.get("geometry_types") or []
             )
-    return bbox, sorted(types)
+        )
+    return merged_geometry_stats(parts, geographic=geographic)
 
 
 def _row_group_ends(counts: list[int], rows_per_group: int) -> list[int]:
@@ -207,7 +209,7 @@ def _footer(levels: list[LevelInput], ends: list[int]) -> dict:
 
 def _output_schema(
     files: list[pq.ParquetFile],
-    base_path: str,
+    levels: list[LevelInput],
     data_schema: pa.Schema,
     footer: dict,
     geoparquet_version: str | None,
@@ -216,8 +218,8 @@ def _output_schema(
     """The written schema: ``level`` appended, the ``geo`` block and footer decided by the facade.
     CRS and sidecar keys come from the base (finest) level, the user's file.
     """
-    base = files[-1]
-    base_meta = base.schema_arrow.metadata or {}
+    base_path = levels[-1].path
+    base_meta = files[-1].schema_arrow.metadata or {}
     version = resolve_output_geoparquet_version(
         geoparquet_version, input_file=base_path, verbose=verbose
     )
@@ -227,16 +229,17 @@ def _output_schema(
     geo_meta = sanitized_carried_geo(base_meta, source=str(base_path))
     geometry_column = primary_geometry_column(data_schema, geo=geo_meta)
     if geometry_column is not None:
-        bbox, types = _union_geo(files, geometry_column)
+        crs = crs_of(base_path, geometry_column=geometry_column, quiet=True)
+        stats = _union_geo(files, levels, geometry_column, is_geographic(crs))
         empty = _apply_geoparquet_metadata(
             empty,
             geometry_column=geometry_column,
             geoparquet_version=version,
             original_metadata=base_meta,
-            input_crs=crs_of(base_path, geometry_column=geometry_column, quiet=True),
+            input_crs=crs,
             verbose=verbose,
-            geo_bbox=bbox,
-            geo_types=types or None,
+            geo_bbox=stats.bbox,
+            geo_types=stats.geometry_types or None,
         )
     else:
         empty = empty.replace_schema_metadata(base_meta)
@@ -244,6 +247,46 @@ def _output_schema(
     extras = extract_preserved_kv_metadata(base_meta)
     extras[OVERVIEWS_KEY] = json.dumps(footer)
     return apply_output_kv_metadata(empty, version, extra_kv_metadata=extras).schema
+
+
+def _bbox_column(levels: list[LevelInput]) -> str:
+    """The covering column every level gets: the one the finest level declares, else a new name."""
+    names: list[str] = []
+    for level in reversed(levels):
+        schema = pq.read_schema(level.path)
+        declared = bbox_column_to_declare(schema, sanitized_carried_geo(schema.metadata))
+        if declared:
+            return declared
+        names += schema.names
+    return unique_name("bbox", names)
+
+
+def _located_level(
+    level: LevelInput, located: str, bbox_column: str, memory_limit: str | None
+) -> str:
+    """The level in Hilbert order (5.1) with a bbox covering (4.4), or as it is without geometry."""
+    if primary_geometry_column(level.path) is None:
+        return level.path
+    run_sort(
+        level.path,
+        located,
+        command="process overview",
+        label="Hilbert curve",
+        # Its advice to sort for 2.0 is about files a user asked to sort.
+        effective_version=None,
+        build_query=partial(_hilbert_query, advise=False),
+        geometry_column=None,
+        add_bbox_flag=True,
+        verbose=False,
+        write=WriteOptions(
+            compression_level=resolve_codec(None, None, context="overview-level").level,
+            memory_limit=memory_limit,
+        ),
+        overwrite=False,
+        report=False,
+        bbox_column_name=bbox_column,
+    )
+    return located
 
 
 def _slices(pf: pq.ParquetFile, rows: int) -> Iterator[pa.Table]:
@@ -281,20 +324,28 @@ def write_overview_file(
     compression: str | None = None,
     compression_level: int | None = None,
     verbose: bool = False,
+    memory_limit: str | None = None,
 ) -> str:
     """Write ``levels`` (coarse first) as one overview GeoParquet; returns the output path.
     Each level ends on a row-group boundary (OVERVIEWS_SPEC 4.2). A failure leaves no output.
     """
     codec = resolve_codec(compression, compression_level, context="process")
     _validate(levels, output_path)
-    files = [pq.ParquetFile(lv.path) for lv in levels]
-    try:
-        _check_level_schemas(files, levels)
+    _check_level_schemas(levels)
+    with ExitStack() as stack:
+        scratch = stack.enter_context(scratch_dir())
+        bbox_column = _bbox_column(levels)
+        files = []
+        for i, lv in enumerate(levels):
+            located = _located_level(
+                lv, os.path.join(scratch, f"{i}.parquet"), bbox_column, memory_limit
+            )
+            files.append(stack.enter_context(pq.ParquetFile(located)))
         data_schema = _cast_plan(files, levels)
         rows_per_group = resolve_row_group_rows(None, None)
         ends = _row_group_ends([pf.metadata.num_rows for pf in files], rows_per_group)
         schema = _output_schema(
-            files, levels[-1].path, data_schema, _footer(levels, ends), geoparquet_version, verbose
+            files, levels, data_schema, _footer(levels, ends), geoparquet_version, verbose
         )
         data_schema = pa.schema(
             [schema.field(n) for n in data_schema.names]
@@ -318,7 +369,4 @@ def write_overview_file(
                     f"wrote {written} row groups but the footer describes {ends[-1] + 1}; "
                     "the level boundaries would be wrong, so nothing was kept"
                 )
-    finally:
-        for pf in files:
-            pf.close()
     return output_path

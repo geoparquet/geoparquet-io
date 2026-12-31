@@ -417,7 +417,7 @@ def create_overview_file(
     if not (math.isfinite(cell_detail) and cell_detail > 0):
         raise InvalidParameterError("cell_detail", f"must be a positive number, got {cell_detail}")
     gsds_wanted = _parse_explicit_gsd(explicit_gsd)
-    _refuse_overview_out(input_parquet, overview_out, force)
+    _refuse_overview_out(input_parquet, overview_out, force, geoparquet_version)
 
     with aggregate_connection(input_parquet, verbose, memory_limit) as (con, relation):
         info = detect_aggregate_info(
@@ -469,13 +469,24 @@ def create_overview_file(
         compression=compression,
         compression_level=compression_level,
         verbose=verbose,
+        memory_limit=memory_limit,
     )
     success(f"Wrote {overview_out} with {len(paths)} level(s)")
     return overview_out
 
 
-def _refuse_overview_out(input_parquet: str, overview_out: str, force: bool) -> None:
-    """Refuse output that is the input, exists without ``force``, or shadows a ``level`` column."""
+def _refuse_overview_out(
+    input_parquet: str, overview_out: str, force: bool, geoparquet_version: str | None
+) -> None:
+    """Refuse output that is the input, exists without ``force``, or shadows a ``level`` column.
+    Also a version with no place for the bbox covering the format requires.
+    """
+    if geoparquet_version in ("1.0", "parquet-geo-only"):
+        raise InvalidParameterError(
+            "geoparquet_version",
+            f"{geoparquet_version} cannot declare the bbox covering an overview file needs; "
+            "use 1.1 or 2.0",
+        )
     handle_output_overwrite(overview_out, force, input_parquet, flag="--force")
     names = matching_columns("level", pq.read_schema(input_parquet).names)
     if names:
