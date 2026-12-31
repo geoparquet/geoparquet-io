@@ -1071,7 +1071,7 @@ def _check_null_wkt_rows(con, csv_read, wkt_col):
 def _check_invalid_wkt_rows(con, csv_read, wkt_col):
     """Count WKT rows that do not parse and warn about them, for ``skip_invalid``.
 
-    DuckDB 1.5+ needs TRY(ST_GeomFromText(...)), not TRY_CAST(... AS GEOMETRY).
+    DuckDB 1.5+ needs TRY(ST_GeomFromText(...)), not a TRY_CAST to GEOMETRY.
     """
     quoted_wkt = quote_identifier(wkt_col)
     try:

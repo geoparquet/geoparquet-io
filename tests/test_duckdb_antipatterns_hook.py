@@ -238,5 +238,32 @@ class TestManualQuoteRuleHasNoPathExemptions:
         assert "allow-manual-quote" not in source
 
 
+# One banned call per arm that must exempt a commented-out line and nothing else.
+CRASHING_CALLS = (
+    'con.execute("SELECT 1").fetch_arrow_table()',
+    'con.execute("SELECT 1").to_arrow_table()',
+    'con.execute("SELECT 1").fetch_record_batch(10)',
+    'con.sql("SELECT TRY_CAST(wkt AS GEOMETRY) FROM t")',
+)
+
+
+@_NEEDS_BASH
+def test_only_a_commented_out_crashing_call_is_exempt(tmp_path):
+    """A trailing comment must not hide the call in front of it, whatever it says."""
+    calls = [f"{call}  # ok under DuckDB 1.5 instead of 2.0" for call in CRASHING_CALLS]
+    commented_out = [f"    # {call}" for call in CRASHING_CALLS]
+    source = "\n".join([*calls, *commented_out, ""])
+
+    result = run_hook_script(_hook_script(), core_tree(tmp_path, {"some_module.py": source}))
+
+    reported = [
+        line.split(":", 2)[2]
+        for line in result.stdout.splitlines()
+        if line.startswith("geoparquet_io/")
+    ]
+    assert sorted(reported) == sorted(calls), result.stdout + result.stderr
+    assert result.returncode != 0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
