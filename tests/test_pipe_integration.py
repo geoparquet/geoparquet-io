@@ -592,20 +592,6 @@ class TestStdinWithoutGeometryTypes:
                     timeout=120,
                 )
 
-        # These file-based paths also reject untyped WKB on the reference build.
-        if not carry_geo and (
-            command[:2] == ["convert", "reproject"]
-            or command[:2]
-            in (
-                ["partition", "h3"],
-                ["partition", "s2"],
-                ["partition", "a5"],
-                ["partition", "admin"],
-            )
-        ):
-            assert result.returncode != 0
-            assert "BLOB" in result.stderr
-            return
         assert result.returncode == 0, result.stderr
         assert "Traceback (most recent call last)" not in result.stderr
         if command == ["convert", "geojson"]:

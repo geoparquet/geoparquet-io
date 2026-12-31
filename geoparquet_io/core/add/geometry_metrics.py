@@ -23,6 +23,8 @@ from geoparquet_io.core.duckdb_utils import describe_query, quote_identifier, us
 from geoparquet_io.core.file_utils import atomic_write, handle_output_overwrite, scratch_file
 from geoparquet_io.core.geo_metadata import sanitized_carried_geo
 from geoparquet_io.core.geometry_detection import (
+    file_geometry_value_sql,
+    geometry_value_sql,
     primary_geometry_column,
     require_geometry_column,
 )
@@ -121,7 +123,9 @@ def _add_metrics_streaming(
 
         # `source_crs` is the input's CRS as an AUTH:CODE string, read by
         # execute_transform from the file or the stream's geo metadata.
-        area, perimeter = _metric_exprs(transform_geom_sql(quote_identifier(geom_col), source_crs))
+        area, perimeter = _metric_exprs(
+            transform_geom_sql(geometry_value_sql(con, source, geom_col), source_crs)
+        )
         return (
             f"SELECT *, {area} AS {quote_identifier(AREA_COLUMN)}, "
             f"{perimeter} AS {quote_identifier(PERIMETER_COLUMN)} "
@@ -166,9 +170,13 @@ def _add_metrics_file_based(
 
     # RAW path: crs_of escapes its own argument.
     source_crs = crs_of(input_parquet, verbose, geometry_column=geom_col)
-    area_expr, perimeter_expr = _metric_exprs(
-        transform_geom_sql(quote_identifier(geom_col), source_crs)
-    )
+
+    def exprs(path):
+        return _metric_exprs(
+            transform_geom_sql(file_geometry_value_sql(path, geom_col), source_crs)
+        )
+
+    area_expr, perimeter_expr = exprs(input_parquet)
 
     if dry_run:
         from geoparquet_io.core.logging_config import info
@@ -193,7 +201,7 @@ def _add_metrics_file_based(
             temp_file,
             staged,
             column_name=PERIMETER_COLUMN,
-            sql_expression=perimeter_expr,
+            sql_expression=exprs(temp_file)[1],
             verbose=verbose,
             **write.funnel_kwargs(),
         )

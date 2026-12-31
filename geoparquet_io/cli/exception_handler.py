@@ -40,12 +40,19 @@ def error_text(exc: BaseException) -> str:
     return text
 
 
+def _known_fix(exc: BaseException) -> str | None:
+    """The advice DuckDB's own message lacks: on spill space, extensions and unreadable WKB."""
+    from geoparquet_io.core.duckdb_utils import spill_space_hint
+    from geoparquet_io.core.exceptions import unpublished_extension_hint, unreadable_wkb_hint
+
+    return spill_space_hint(exc) or unpublished_extension_hint(exc) or unreadable_wkb_hint(exc)
+
+
 def cli_error_for(exc: BaseException, *, path: str | None = None) -> click.ClickException | None:
     """The CLI's answer to an exception, sanitized, or ``None`` when it is not one gpio claims.
     On ``None`` the caller must re-raise. *path* names the input in a not-Parquet answer.
     """
-    from geoparquet_io.core.duckdb_utils import is_input_file_duckdb_error, spill_space_hint
-    from geoparquet_io.core.exceptions import unpublished_extension_hint
+    from geoparquet_io.core.duckdb_utils import is_input_file_duckdb_error
 
     # Click's own exceptions are already the final word (and `Exit`/`Abort` are
     # control flow): translating one again would re-run the taxonomy on its cause.
@@ -54,9 +61,7 @@ def cli_error_for(exc: BaseException, *, path: str | None = None) -> click.Click
 
     message = error_text(exc)
 
-    # These two hints name a fix DuckDB's own message lacks: TMPDIR when spill space runs out, and
-    # an extension the community registry does not publish.
-    extra = spill_space_hint(exc) or unpublished_extension_hint(exc)
+    extra = _known_fix(exc)
     if extra is not None:
         return click.ClickException(f"{message}\n\n{extra}")
 
@@ -88,14 +93,10 @@ def _answer(
     """
     import duckdb
 
-    from geoparquet_io.core.duckdb_utils import spill_space_hint
-    from geoparquet_io.core.exceptions import unpublished_extension_hint
     from geoparquet_io.core.logging_config import get_logger
 
     already_explained = (
-        spill_space_hint(exc) is not None
-        or unpublished_extension_hint(exc) is not None
-        or classify_failure(exc).kind is FailureKind.NOT_PARQUET
+        _known_fix(exc) is not None or classify_failure(exc).kind is FailureKind.NOT_PARQUET
     )
     if (
         hint

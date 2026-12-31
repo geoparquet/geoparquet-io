@@ -10,7 +10,6 @@ from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
     load_community_extension,
-    quote_identifier,
     sql_path,
 )
 from geoparquet_io.core.exceptions import (
@@ -23,7 +22,11 @@ from geoparquet_io.core.file_utils import (
     is_partition_path,
 )
 from geoparquet_io.core.geo_metadata import bbox_struct_sql, build_bbox_covering
-from geoparquet_io.core.geometry_detection import primary_geometry_column, require_geometry_column
+from geoparquet_io.core.geometry_detection import (
+    file_geometry_value_sql,
+    primary_geometry_column,
+    require_geometry_column,
+)
 from geoparquet_io.core.logging_config import (
     debug,
     info,
@@ -240,10 +243,7 @@ def add_bbox(parquet_file, bbox_column_name="bbox", verbose=False):
 
     if verbose:
         debug(f"Adding bbox column for geometry column: {geom_col}")
-
-    # Define SQL expression
-    quoted_geom_col = quote_identifier(geom_col)
-    sql_expression = bbox_struct_sql(quoted_geom_col, geom_col)
+    sql_expression = bbox_struct_sql(file_geometry_value_sql(parquet_file, geom_col), geom_col)
 
     try:
         # Declare the covering explicitly: this statement computed the column from the geometry,

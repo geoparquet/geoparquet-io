@@ -426,7 +426,8 @@
     "redact_credentials",
     "sanitize_url_for_logging",
     "status_message",
-    "unpublished_extension_hint"
+    "unpublished_extension_hint",
+    "unreadable_wkb_hint"
   ],
   "geoparquet_io.core.extract": [
     "build_column_selection",
@@ -588,7 +589,9 @@
     "STANDARD_GEOMETRY_NAMES",
     "count_geometry_presence",
     "create_geometry_view",
+    "file_geometry_value_sql",
     "find_extended_wkb",
+    "geometry_value_sql",
     "native_geometry_types_from_query",
     "numbered_rows",
     "open_stored_parquet",

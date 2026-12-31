@@ -29,6 +29,7 @@ from geoparquet_io.core.duckdb_metadata import (
 from geoparquet_io.core.duckdb_utils import (
     _type_contains_variant,
     describe_query,
+    disable_geoparquet_conversion,
     fetch_one,
     fetch_row,
     geom_from_wkb_sql,
@@ -481,6 +482,8 @@ def get_preview_data(
     # the connection and the preview below act on the same answer.
     load_spatial = resolve_load_spatial(None)
     con = get_duckdb_connection(load_spatial=load_spatial, load_httpfs=needs_httpfs(parquet_file))
+    # Read stored bytes: DuckDB's own decoding fails the whole preview on one damaged value.
+    disable_geoparquet_conversion(con)
 
     try:
         # Detect geometry columns from native Parquet types
@@ -512,7 +515,11 @@ def get_preview_data(
             quoted_col = quote_identifier(col)
             if col in geo_columns and col not in native_geo_columns:
                 # Convert serialized geometry to WKT for display
-                column_expressions.append(f"ST_AsText({quoted_col}) AS {quoted_col}")
+                read = GeometryRead.for_type(col, col_types.get(col))
+                column_expressions.append(
+                    f"CASE WHEN {read.present_sql} THEN ST_AsText({read.expr}) "
+                    f"WHEN {quoted_col} IS NOT NULL THEN 'unreadable WKB' END AS {quoted_col}"
+                )
             elif col in wide_columns:
                 column_expressions.append(
                     f"CASE WHEN {quoted_col} IS NOT NULL THEN {sql_literal(_WIDE_DECIMAL)} END "

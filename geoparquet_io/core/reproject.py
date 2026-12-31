@@ -70,6 +70,7 @@ from geoparquet_io.core.geo_metadata import (
 from geoparquet_io.core.geoarrow_encoding import is_wkb_extension_field
 from geoparquet_io.core.geometry_detection import (
     create_geometry_view,
+    geometry_value_sql,
     primary_geometry_column,
     require_geometry_column,
     resolve_geometry_column,
@@ -206,13 +207,14 @@ def _naming_the_target_crs(geom_col: str, target_crs: str) -> Iterator[None]:
 
 
 def _reproject_query(
-    source: str, geom_col: str, source_crs: str, target_crs: str, bbox_col: str | None
+    con, source: str, geom_col: str, source_crs: str, target_crs: str, bbox_col: str | None
 ) -> str:
     """The one reprojection query: ``source`` (SQL) with ``geom_col``, then ``bbox_col``, last.
 
     Run it inside :func:`_naming_the_target_crs`. The CTE transforms each geometry once.
     """
     geom = quote_identifier(geom_col)
+    value = geometry_value_sql(con, source, geom_col)
     replaced = geom
     bbox = ""
     if bbox_col is not None:
@@ -225,7 +227,7 @@ def _reproject_query(
         WITH transformed AS (
             SELECT
                 * EXCLUDE ({replaced}),
-                ST_Transform({geom}, {sql_literal(source_crs)}, {sql_literal(target_crs)}) AS {geom}
+                ST_Transform({value}, {sql_literal(source_crs)}, {sql_literal(target_crs)}) AS {geom}
             FROM {source}
         ), reprojected AS (
             SELECT * REPLACE (CASE WHEN {outside} THEN error({message}) ELSE {geom} END AS {geom})
@@ -284,7 +286,7 @@ def reproject_table(
         if geom_col == primary:
             _warn_carried_table_boxes(table, bbox_col)
         reprojected = _reproject_query(
-            source_table, geom_col, effective_source_crs, target_crs, bbox_col
+            con, source_table, geom_col, effective_source_crs, target_crs, bbox_col
         )
         quoted = quote_identifier(geom_col)
         query = f"SELECT * REPLACE ({as_wkb_sql(quoted)} AS {quoted}) FROM ({reprojected})"
@@ -494,7 +496,7 @@ def reproject_impl(
 
             log("Reprojecting...")
             query = _reproject_query(
-                sql_path(input_url), geom_col, effective_source_crs, target_crs, bbox_col
+                con, sql_path(input_url), geom_col, effective_source_crs, target_crs, bbox_col
             )
 
             # Determine output path
@@ -640,7 +642,7 @@ def _reproject_streaming(
             bbox_col = _get_bbox_column_name(working_file, verbose=False)
             _warn_carried_bbox_structs(working_file, bbox_col)
             query = _reproject_query(
-                sql_path(working_url), geom_col, effective_source_crs, target_crs, bbox_col
+                con, sql_path(working_url), geom_col, effective_source_crs, target_crs, bbox_col
             )
 
             # Get original metadata for preservation

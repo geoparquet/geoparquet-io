@@ -41,6 +41,8 @@ from geoparquet_io.core.file_utils import (
 from geoparquet_io.core.geo_metadata import sanitized_carried_geo
 from geoparquet_io.core.geometry_detection import (
     create_geometry_view,
+    file_geometry_value_sql,
+    geometry_value_sql,
     primary_geometry_column,
     require_geometry_column,
     resolve_geometry_column,
@@ -174,9 +176,9 @@ def index_point(geom_sql, source_crs=None, bbox_col=None, edges=None) -> str:
     return representative_point_sql(transform_geom_sql(geom_sql, source_crs), edges)
 
 
-def index_expression(spec, geom_col, resolution, source_crs=None, bbox_col=None, edges=None):
+def index_expression(spec, geom_sql, resolution, source_crs=None, bbox_col=None, edges=None):
     """The one cell expression: ``spec.expression`` keyed from :func:`index_point`."""
-    point = index_point(quote_identifier(geom_col), source_crs, bbox_col, edges)
+    point = index_point(geom_sql, source_crs, bbox_col, edges)
     return spec.expression(f"ST_X({point})", f"ST_Y({point})", resolution)
 
 
@@ -224,7 +226,7 @@ def add_index_table(spec, table, column_name, resolution, geometry_column=None, 
         source = create_geometry_view(con, "__input_table", geom_col, "__input_view")
         columns = other_cols + [
             f"{as_wkb_sql(quote_identifier(geom_col))} AS {quote_identifier(geom_col)}",
-            f"{index_expression(spec, geom_col, resolution, source_crs, bbox_col, edges)} AS {quote_identifier(column_name)}",
+            f"{index_expression(spec, quote_identifier(geom_col), resolution, source_crs, bbox_col, edges)} AS {quote_identifier(column_name)}",
         ]
         result = con.sql(f"SELECT {', '.join(columns)} FROM {source}").arrow().read_all()
         if table.schema.metadata:
@@ -291,11 +293,12 @@ def add_index_column(
         method = "bbox midpoint" if bbox_col else "geometry centroid"
         description += f"\n-- Calculation method: {method}"
     source = _index_from_clause(input_path, allow_schema_diff, hive_input)
+    geom_sql = file_geometry_value_sql(input_parquet, geom_col, source)
     add_computed_column(
         input_parquet,
         output_parquet,
         column_name,
-        index_expression(spec, geom_col, resolution, source_crs, bbox_col, edges),
+        index_expression(spec, geom_sql, resolution, source_crs, bbox_col, edges),
         dry_run=dry_run,
         verbose=verbose,
         custom_metadata={"covering": {spec.name: {"column": column_name, spec.unit: resolution}}},
@@ -357,7 +360,14 @@ def add_index_streaming(
         return computed_column_query(
             source,
             column_name,
-            index_expression(spec, geom_col, resolution, source_crs, bbox_col, column_edges),
+            index_expression(
+                spec,
+                geometry_value_sql(con, source, geom_col),
+                resolution,
+                source_crs,
+                bbox_col,
+                column_edges,
+            ),
         )
 
     execute_transform(

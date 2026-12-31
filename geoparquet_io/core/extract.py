@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 import pyarrow as pa
@@ -65,6 +65,8 @@ from geoparquet_io.core.geo_metadata import (
 from geoparquet_io.core.geometry_detection import (
     _source_schema,
     create_geometry_view,
+    file_geometry_value_sql,
+    geometry_value_sql,
     primary_geometry_column,
     resolve_geometry_column,
 )
@@ -413,12 +415,16 @@ def build_spatial_filter(
     geometry_wkt: str | None,
     bbox_info: dict,
     geometry_col: str,
+    geometry_sql: Callable[[], str] | None = None,
 ) -> str | None:
     """Build the WHERE clause for spatial filtering.
 
-    Filters on the bbox column first when there is one, then on precise intersection.
+    ``geometry_sql`` gives the SQL for the GEOMETRY value where it is not the bare column. Filters on the bbox column first when there is one, then on precise intersection.
     """
     conditions = []
+
+    def geometry() -> str:
+        return geometry_sql() if geometry_sql else quote_identifier(geometry_col)
 
     if bbox:
         # A wrapped bbox (xmin > xmax) is its two lobes, ORed (bbox_parse.any_piece).
@@ -434,7 +440,7 @@ def build_spatial_filter(
                 )
             )
         else:
-            geom = quote_identifier(geometry_col)
+            geom = geometry()
             conditions.append(
                 bbox_parse.any_piece(
                     bbox_parse.BBox(*bbox),
@@ -447,9 +453,7 @@ def build_spatial_filter(
 
     if geometry_wkt:
         wkt_literal = sql_literal(geometry_wkt)
-        conditions.append(
-            f"ST_Intersects({quote_identifier(geometry_col)}, ST_GeomFromText({wkt_literal}))"
-        )
+        conditions.append(f"ST_Intersects({geometry()}, ST_GeomFromText({wkt_literal}))")
 
     return " AND ".join(conditions) if conditions else None
 
@@ -742,7 +746,13 @@ def _extract_streaming(
         )
 
         # Build spatial filter
-        spatial_filter = build_spatial_filter(bbox_tuple, geometry_wkt, bbox_info, geom_col)
+        spatial_filter = build_spatial_filter(
+            bbox_tuple,
+            geometry_wkt,
+            bbox_info,
+            geom_col,
+            lambda: geometry_value_sql(con, source, geom_col),
+        )
 
         # Build query
         query = _build_query_for_source(source, selected_columns, spatial_filter, where, limit)
@@ -1169,7 +1179,13 @@ def _extract_impl(
         _warn_if_crs_mismatch(bbox_tuple, input_parquet, geometry_col)
 
     geometry_wkt = parse_geometry_input(geometry, use_first_geometry) if geometry else None
-    spatial_filter = build_spatial_filter(bbox_tuple, geometry_wkt, bbox_info, geometry_col)
+    spatial_filter = build_spatial_filter(
+        bbox_tuple,
+        geometry_wkt,
+        bbox_info,
+        geometry_col,
+        lambda: file_geometry_value_sql(first_file, geometry_col),
+    )
 
     query = build_extract_query(
         input_parquet,
