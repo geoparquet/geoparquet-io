@@ -284,6 +284,49 @@ def test_1109_bucket_point_is_matched_like_a_metric(case_variant_file, tmp_path)
     assert result.exit_code == 0, result.output
 
 
+def test_1109_table_bbox_column_and_overview_cell_column_are_matched_like_a_metric(
+    case_variant_file, tmp_path
+):
+    import geoparquet_io as gpio
+
+    boxed = gpio.read(str(case_variant_file)).add_bbox()
+    keyed = {"resolution": 3, "bucket_point": "bbox"}
+    cells = boxed.aggregate_h3(**keyed, bbox_column="BBOX")
+    exact = boxed.aggregate_h3(**keyed, bbox_column="bbox")
+    assert sorted(cells.to_arrow()["h3_cell"].to_pylist()) == sorted(
+        exact.to_arrow()["h3_cell"].to_pylist()
+    )
+    source = tmp_path / "cells.parquet"
+    cells.write(str(source))
+    upper = tmp_path / "upper.parquet"
+    table = cells.to_arrow()
+    pq.write_table(table.rename_columns({"h3_cell": "H3_CELL"}), upper)
+    by_name = ["--cell-column", "H3_CELL"]
+    for path, extra in (
+        (source, by_name),
+        (source, [*by_name, "--scheme", "h3"]),
+        (upper, []),
+    ):
+        args = ["process", "overview", str(path), "--levels", "2", "--force", *extra]
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 0, result.output
+
+
+def test_1109_overviews_refuse_an_aggregate_with_case_twins(case_variant_file, tmp_path):
+    """DuckDB would rename one of the two, and the rollup could then read the wrong one."""
+    import geoparquet_io as gpio
+
+    cells = gpio.read(str(case_variant_file)).aggregate_h3(resolution=3)
+    table = cells.to_arrow()
+    table = table.append_column("H3_CELL", table["h3_cell"])
+    source = tmp_path / "cells.parquet"
+    pq.write_table(table, source)
+    with pytest.raises(InvalidParameterError, match="differ only in case"):
+        gpio.Table(table, geometry_column="geometry").create_overviews(2)
+    result = CliRunner().invoke(cli, ["process", "overview", str(source), "--levels", "2"])
+    assert "differ only in case" in result.output
+
+
 def test_1109_reserved_internal_names_are_reserved_in_any_case(tmp_path):
     from geoparquet_io.core.process.aggregate.grid_common import build_exclude_clause
 

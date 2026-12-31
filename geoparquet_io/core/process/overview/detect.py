@@ -10,7 +10,8 @@ from dataclasses import dataclass
 
 import pyarrow as pa
 
-from geoparquet_io.core.column_selection import fold
+from geoparquet_io.core.column_selection import find_column, fold
+from geoparquet_io.core.duckdb_metadata import get_column_names
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_type_is_integer,
@@ -99,30 +100,26 @@ def _detect_scheme(
     scheme: str | None = None,
 ):
     """Return (cell_column, scheme)."""
-    if scheme is not None:
-        if scheme not in VALID_SCHEMES:
+    if scheme is not None and scheme not in VALID_SCHEMES:
+        raise InvalidParameterError(
+            "scheme", f"invalid scheme '{scheme}'. Valid: {', '.join(VALID_SCHEMES)}"
+        )
+    requested = (cell_column or DEFAULT_CELL_COLUMNS[scheme]) if scheme else cell_column
+    if requested is not None:
+        found = find_column(requested, columns, option_name="cell_column")
+        if found is None:
             raise InvalidParameterError(
-                "scheme", f"invalid scheme '{scheme}'. Valid: {', '.join(VALID_SCHEMES)}"
+                "cell_column", f"column '{requested}' not found in the input"
             )
-        cell_col = cell_column or DEFAULT_CELL_COLUMNS[scheme]
-        if cell_col not in columns:
-            raise InvalidParameterError(
-                "cell_column", f"column '{cell_col}' not found in the input"
-            )
-        return cell_col, scheme
-    if cell_column is not None:
-        if cell_column not in columns:
-            raise InvalidParameterError(
-                "cell_column", f"column '{cell_column}' not found in the input"
-            )
-        return cell_column, _scheme_for_column(con, relation, cell_column, columns[cell_column])
+        return found, scheme or _scheme_for_column(con, relation, found, columns[found])
     for name, grid in GRID_SCHEMES.items():
-        dtype = columns.get(grid.default_column)
-        if dtype is not None and _stores_cells(grid.spec, dtype):
-            return grid.default_column, name
+        found = find_column(grid.default_column, columns)
+        if found is not None and _stores_cells(grid.spec, columns[found]):
+            return found, name
     admin_column = DEFAULT_CELL_COLUMNS[ADMIN_SCHEME]
-    if admin_column in columns:
-        return admin_column, ADMIN_SCHEME
+    found = find_column(admin_column, columns)
+    if found is not None:
+        return found, ADMIN_SCHEME
     expected = ", ".join([*(g.default_column for g in GRID_SCHEMES.values()), admin_column])
     expected = expected.replace(", " + admin_column, ", or " + admin_column)
     raise InvalidParameterError(
@@ -322,6 +319,15 @@ def detect_aggregate_info(
     )
 
 
+def refuse_case_twins(names: list[str]) -> None:
+    """Raise on two names that differ only in case.
+    DuckDB renames the second one, so check a file's or table's own names, not a query's.
+    """
+    if len({fold(name) for name in names}) < len(names):
+        for name in names:
+            find_column(name, names, option_name="input")
+
+
 @contextmanager
 def aggregate_connection(
     input_parquet: str, verbose: bool = False, memory_limit: str | None = None
@@ -336,6 +342,7 @@ def aggregate_connection(
     )
     try:
         con.execute("SET geometry_always_xy = true")
+        refuse_case_twins(get_column_names(url, con))
         yield (
             con,
             f"read_parquet({sql_path(url)}, hive_partitioning=false, union_by_name=true)",

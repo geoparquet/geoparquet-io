@@ -28,6 +28,7 @@ from geoparquet_io.core.process.overview.detect import (
     GRID_SCHEMES,
     AggregateInfo,
     detect_aggregate_info,
+    refuse_case_twins,
 )
 
 
@@ -204,6 +205,7 @@ def rollup_table(
     """Roll an in-memory aggregate Arrow table up to ``level``, returning a new table.
     ``memory_limit`` bounds the DuckDB work (default: half the process's memory ceiling).
     """
+    refuse_case_twins(table.column_names)
     con = open_bounded_connection(load_spatial=True, load_httpfs=True, memory_limit=memory_limit)
     try:
         con.execute("SET geometry_always_xy = true")
