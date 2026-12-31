@@ -126,7 +126,6 @@ class DiskRewriteStrategy(BaseWriteStrategy):
         """
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         # DuckDB COPY TO sizes row groups by row count, so translate an MB target into rows. That
         # samples the query, which must be memory-bounded too.
@@ -253,7 +252,6 @@ class DiskRewriteStrategy(BaseWriteStrategy):
         """Write Arrow table to GeoParquet using temporary file and rewrite."""
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         # Read before the facade below, which drops `geo` under parquet-geo-only: this is what
         # says which columns are geometry. The facade must run before the non-geo early return.

@@ -1263,7 +1263,7 @@ def write_parquet_with_metadata(
 
     # Do not mutate AWS_PROFILE here: this block writes a local temp file, and upload() takes
     # profile= directly.
-    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+    with _staged_output(output_file, verbose=verbose) as (
         actual_output,
         is_remote,
     ):
@@ -1320,6 +1320,9 @@ def write_parquet_with_metadata(
                 "duckdb-kv" if write_strategy in (None, "auto") else write_strategy
             )
             strategy = WriteStrategyFactory.get_strategy(strategy_enum)
+            if not is_remote:
+                # The caller's path: the staged one is absolute and hides a "..".
+                strategy.validate_output_path(output_file)
 
             debug(f"Writing GeoParquet version: {effective_version}")
             debug(f"Using write strategy: {strategy.name}")
@@ -1505,6 +1508,20 @@ def ensure_located_row_groups(
         )
 
 
+@contextlib.contextmanager
+def _staged_output(output_file: str, *, verbose: bool) -> Iterator[tuple[str, bool]]:
+    """``(path to write, is_remote)``, published only when the whole block succeeds.
+
+    A write is not finished at the COPY: the ``geo`` block, layout and edges are patched after it.
+    """
+    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+        local,
+        is_remote,
+    ):
+        with contextlib.nullcontext(local) if is_remote else atomic_write(local) as staged:
+            yield staged, is_remote
+
+
 def _write_table_with_strategy(strategy, **kwargs) -> None:
     """Give every table strategy the same declared block and surviving KV keys.
 
@@ -1519,7 +1536,9 @@ def _write_table_with_strategy(strategy, **kwargs) -> None:
     )
     destination = kwargs["output_path"]
     profile = kwargs.pop("profile", None)
-    with remote_write_context(destination, verbose=kwargs["verbose"]) as (local, _):
+    with _staged_output(destination, verbose=kwargs["verbose"]) as (local, is_remote):
+        if not is_remote:
+            strategy.validate_output_path(destination)
         kwargs["output_path"] = local
         strategy.write_from_table(**kwargs)
         ensure_located_row_groups(
@@ -1642,7 +1661,7 @@ def write_geoparquet_table(
 
     # Do not mutate AWS_PROFILE here: this block writes a local temp file, and upload() takes
     # profile= directly.
-    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+    with _staged_output(output_file, verbose=verbose) as (
         actual_output,
         is_remote,
     ):
@@ -1726,7 +1745,7 @@ def write_plain_parquet_table(
     # Validated before any staging, so a bad value fails the same way it does
     # on every other write.
     resolve_row_group_rows(row_group_rows, row_group_size_mb)
-    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+    with _staged_output(output_file, verbose=verbose) as (
         actual_output,
         is_remote,
     ):

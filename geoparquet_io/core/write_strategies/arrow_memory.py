@@ -59,7 +59,6 @@ class ArrowMemoryStrategy(BaseWriteStrategy):
         """
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         query_columns = _get_query_columns(con, query)
         has_geometry = geometry_column in query_columns
@@ -150,7 +149,6 @@ class ArrowMemoryStrategy(BaseWriteStrategy):
         """
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         codec = resolve_codec(compression, compression_level, context="write", verbose=verbose)
         compression, compression_level, compression_desc = (

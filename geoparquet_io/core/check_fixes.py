@@ -17,7 +17,6 @@ from geoparquet_io.core.duckdb_utils import (
     file_schema,
     get_duckdb_connection,
     quote_identifier,
-    sql_path,
     uses_aws_profile,
 )
 from geoparquet_io.core.exceptions import GeoParquetError
@@ -420,7 +419,7 @@ def _fix_bbox_and_spatial_ordering(parquet_file, output_file, verbose, profile, 
     ) as con:
         read = resolve_geometry_read(con, raw_url, primary)
         bbox_name = resolve_bbox_name(get_usable_column_names(raw_url, con), None, requested="bbox")
-        source = sql_path(raw_url)
+        source = file_relation(raw_url)
         ordered = hilbert_order_query(
             source,
             read.expr,

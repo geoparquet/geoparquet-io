@@ -84,7 +84,7 @@ def _file_source(input_path, verbose, allow_schema_diff, *, advise):
                 info(f"Tip: {suggestion}")
     show_remote_read_message(input_path, verbose)
     source = (
-        sql_path(resolve_file_url(input_path, verbose))
+        f"read_parquet({sql_path(resolve_file_url(input_path, verbose))})"
         if allow_schema_diff is None
         else build_read_parquet_expr(
             input_path, allow_schema_diff=allow_schema_diff, verbose=verbose
