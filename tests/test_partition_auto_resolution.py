@@ -369,7 +369,7 @@ def _count_distinct_cells(parquet_file, index_type, resolution):
     """Count distinct non-empty cells at a resolution without the code under test."""
     import mercantile
 
-    from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+    from geoparquet_io.core.duckdb_utils import get_duckdb_connection, register_shared_function
 
     con = get_duckdb_connection(load_spatial=True)
     try:
@@ -388,13 +388,15 @@ def _count_distinct_cells(parquet_file, index_type, resolution):
             con.execute("LOAD h3")
             expr = f"h3_latlng_to_cell_string({lat}, {lon}, {resolution})"
         elif index_type == "quadkey":
-            con.create_function(
-                "lat_lon_to_quadkey",
+            # Its own name: gpio's function may already be on the shared database.
+            register_shared_function(
+                con,
+                "test_mercantile_quadkey",
                 lambda la, lo, lv: mercantile.quadkey(mercantile.tile(lo, la, lv)),
                 ["DOUBLE", "DOUBLE", "INTEGER"],
                 "VARCHAR",
             )
-            expr = f"lat_lon_to_quadkey({lat}, {lon}, {resolution})"
+            expr = f"test_mercantile_quadkey({lat}, {lon}, {resolution})"
         else:
             raise ValueError(index_type)
         row = fetch_one(con.execute(f"SELECT COUNT(DISTINCT {expr}) FROM '{parquet_file}'"))

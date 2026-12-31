@@ -559,19 +559,28 @@ jobs:
       - name: Install tippecanoe
         run: sudo apt-get install -y tippecanoe
 
-      - name: Run network tests (serial, forked)
+      - name: Run network tests (one worker)
         id: nettests
         continue-on-error: true
         run: |
-          # Serial, because a segfault kills an xdist worker and its sibling tests; --forked
-          # confines it to one test. pipefail keeps pytest's exit status through tee.
+          # A crash or hang costs one worker, and xdist stops after four unless told otherwise.
+          # The interrupt lets pytest name its failures before the job is cancelled.
           set -o pipefail
-          uv run pytest -p no:xdist --forked -m network \
+          timeout --foreground --signal=INT --kill-after=60 35m \
+            uv run pytest -n 1 --max-worker-restart=1000 -m network \
             --ignore=tests/test_security.py \
             --timeout=180 --timeout-method=thread \
             --reruns 2 --reruns-delay 10 \
             -v --tb=short --no-cov -rfE \
-            2>&1 | tee network-test-output.txt
+            2>&1 | tee network-test-output.txt || {
+              code=$?
+              # 124 and 137 mean the time limit; pytest does not list the test it stopped in.
+              if [ "$code" = 124 ] || [ "$code" = 137 ]; then
+                running=$(grep -E '^(tests|docs)/.*::' network-test-output.txt | tail -n 1 || true)
+                echo "ERROR stopped by the 35-minute limit in: $running" >> network-test-output.txt
+              fi
+              exit "$code"
+            }
 
       - name: Surface network-test failure in run summary
         # continue-on-error keeps the job green when the tests failed, so report the

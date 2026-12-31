@@ -259,7 +259,7 @@ local way to check it.
 `uv run pytest --markers` lists them. They are defined in `pyproject.toml`.
 
 Run the docs lane as `uv run pytest docs/guide -n 4 -m "not network"`. The bare
-form also collects the 29 `network` blocks, which each download hundreds of MB
+form also collects the `network` blocks, which each download hundreds of MB
 of administrative boundaries from a live service — they belong to the network CI
 lane, and locally they time out and read as a flaky docs lane.
 

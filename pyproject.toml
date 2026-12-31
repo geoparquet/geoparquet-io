@@ -78,7 +78,6 @@ dev = [
     "pytest-xdist>=3.5.0",
     "pytest-timeout>=2.3",  # per-test caps for live-network tests in CI
     "pytest-rerunfailures>=14",  # retry transient network failures in CI
-    "pytest-forked>=1.6",  # isolate segfault-prone live-service tests
     "hypothesis>=6.179",  # property-based tests
     "diff-cover>=9.0",  # changed-lines coverage gate in CI
     "nbmake>=1.5.0",
