@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -66,13 +66,40 @@ def validate_output(output_path: str | None) -> None:
         warn("Writing binary Arrow IPC data to terminal...")
 
 
+class _EndCheckedStream:
+    """An input stream that warns when it ends where Arrow expects a message or the end mark.
+
+    Arrow takes that as a complete stream, and so does a reader of a killed command's output.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._started = False
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        # Four bytes open every message. An input with no bytes at all is refused elsewhere.
+        if not data and size == 4 and self._started:
+            from geoparquet_io.core.logging_config import warn
+
+            warn(
+                "The input stream has no end mark. The upstream command may have been cut off, "
+                "and rows may be missing."
+            )
+        self._started = True
+        return data
+
+
 def read_arrow_stream() -> pa.RecordBatchReader:
     """Read an Arrow IPC stream from stdin as a single-use reader the caller drains and closes.
     Raises StreamingError if stdin is a terminal or the stream is invalid.
     """
     validate_stdin()
     with _arrow_stream_errors():
-        return ipc.RecordBatchStreamReader(sys.stdin.buffer)
+        return ipc.RecordBatchStreamReader(_EndCheckedStream(sys.stdin.buffer))
 
 
 def _arrow_stream_batches(reader):
@@ -98,22 +125,44 @@ def _arrow_stream_errors():
                 "                             ^               ^\n"
                 "              (auto-streams when piped)  (read from stdin)"
             ) from e
+        if "read 16 metadata bytes, but only read 0" in error_msg:  # _BROKEN_STREAM
+            raise StreamingError(
+                "Invalid Arrow IPC stream on stdin: the upstream command stopped before it "
+                f"finished. Check its messages above.\n\nError: {e}"
+            ) from e
         raise StreamingError(
-            f"Invalid Arrow IPC stream on stdin. Ensure input is from a gpio command.\n\nError: {e}"
+            f"Invalid Arrow IPC stream on stdin. Ensure input is from a gpio command that finished.\n\nError: {e}"
         ) from e
 
 
+# The header of a 16-byte message that never comes. Readers take a bare end of file, like the
+# end-of-stream mark, as a complete stream; they refuse a message cut short.
+_BROKEN_STREAM = b"\xff\xff\xff\xff\x10\x00\x00\x00"
+
+
 def write_arrow_stream(table: pa.Table | pa.RecordBatchReader) -> None:
-    """Write a PyArrow Table as Arrow IPC stream to stdout."""
+    """Write an Arrow IPC stream to stdout; if it fails part-way, no reader accepts the stream."""
     writer = ipc.RecordBatchStreamWriter(sys.stdout.buffer, table.schema)
+    sending = None
     try:
-        if isinstance(table, pa.Table):
-            writer.write_table(table)
-        else:
-            for batch in table:
-                writer.write_batch(batch)
-    finally:
+        for batch in table.to_batches() if isinstance(table, pa.Table) else table:
+            sending = batch
+            writer.write_batch(batch)
+            sending = None
         writer.close()
+    except BaseException:
+        cut_short = 0
+        # Enough marks to outlast the message cut short: one could complete it instead. A batch
+        # that Arrow cannot measure is one it refused before sending anything.
+        with suppress(pa.ArrowException):
+            if sending is not None:
+                batch_size = sending.nbytes + ipc.get_record_batch_size(sending)
+                cut_short = len(table.schema.serialize()) + batch_size
+        # A reader that is already gone needs no mark, and must not hide the failure.
+        with suppress(OSError):
+            sys.stdout.buffer.write(_BROKEN_STREAM * (cut_short // len(_BROKEN_STREAM) + 1))
+            sys.stdout.buffer.flush()
+        raise
 
 
 def apply_metadata_to_table(table: pa.Table, metadata: dict | None) -> pa.Table:
