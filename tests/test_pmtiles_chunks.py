@@ -506,7 +506,7 @@ class TestEndToEnd:
 
         real_join = pc._run_tile_join
         monkeypatch.setattr(
-            pc, "_run_tile_join", lambda cmd, v: (_ for _ in ()).throw(RuntimeError("boom"))
+            pc, "_run_tile_join", lambda *_: (_ for _ in ()).throw(RuntimeError("boom"))
         )
         with pytest.raises(RuntimeError, match="boom"):
             create_pmtiles_from_geoparquet(

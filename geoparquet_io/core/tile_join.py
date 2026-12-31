@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from typing import Any
 
+from geoparquet_io.core.file_utils import scratch_dir
 from geoparquet_io.core.logging_config import debug
 
 
@@ -27,6 +32,40 @@ def _check_tile_join() -> bool:
     return shutil.which("tile-join") is not None
 
 
+@contextmanager
+def tiler_without_paths(
+    cmd: list[str], inputs: Iterable[str] = (), scratch: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """``subprocess`` arguments that run ``cmd`` with links standing in for its local directories.
+
+    Both tilers record argv in the archive. ``scratch`` is ``tmp`` to the tiler, for ``-t``.
+    """
+    # Resolved before the change of directory, for a relative entry in PATH.
+    binary = shutil.which(cmd[0])
+    argv = cmd.copy()
+    # Not in ``scratch``, which may be a volume without links, such as exFAT.
+    with scratch_dir() as work:
+
+        def link(target: str, name: str) -> None:
+            os.symlink(os.path.realpath(target), os.path.join(work, name))
+
+        output = argv.index("-o") + 1
+        directory, name = os.path.split(argv[output])
+        link(directory or os.curdir, "out")
+        argv[output] = os.path.join("out", name)
+        if scratch:
+            link(scratch, "tmp")
+        for path in inputs:
+            name = os.path.basename(path)
+            link(path, name)
+            argv[argv.index(path, output)] = name
+        yield {
+            "args": argv,
+            "cwd": work,
+            "executable": os.path.abspath(binary) if binary else None,
+        }
+
+
 def _build_tile_join_command(
     output_path: str,
     band_files: list[str],
@@ -42,7 +81,8 @@ def _build_tile_join_command(
     cmd = ["tile-join", "-o", output_path, "-pk"]
     if force:
         cmd.append("--force")
-    cmd.append(f"--name={name}")
+    # Without a description, tile-join copies the one of its first input.
+    cmd += [f"--name={name}", f"--description={name}"]
     if attribution:
         cmd.append(f"--attribution={attribution}")
     cmd.extend(band_files)
@@ -52,7 +92,9 @@ def _build_tile_join_command(
 def _run_tile_join(cmd: list[str], verbose: bool) -> None:
     if verbose:
         debug(f"Running: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    archives = [arg for arg in cmd[cmd.index("-o") + 2 :] if not arg.startswith("-")]
+    with tiler_without_paths(cmd, archives) as run:
+        proc = subprocess.run(**run, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         stderr = proc.stderr.strip()
         raise RuntimeError(

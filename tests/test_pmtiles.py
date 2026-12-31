@@ -719,7 +719,7 @@ class TestScratchDirectory:
 
         scratch = str(tmp_path)
         archive = tmp_path / "map exports" / "places.pmtiles"
-        command = ["tippecanoe", "-o", str(archive), "-t", scratch]
+        command = ["tippecanoe", "-o", str(archive), "-t", "tmp"]
         proc = MagicMock(returncode=0)
         proc.stdout = BytesIO(b'{"type":"Feature","properties":{"group":"roads"}}\n')
         tiler = MagicMock(returncode=0)
@@ -736,9 +736,10 @@ class TestScratchDirectory:
         env = gpio.kwargs["env"]
         assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(tmp_path)
         assert gpio.kwargs.get("cwd") is None
-        assert tippecanoe.kwargs["cwd"] == str(archive.parent)
+        assert not Path(tippecanoe.kwargs["cwd"]).exists()  # private, and removed
         assert tippecanoe.kwargs["executable"] == str(Path("bin/tippecanoe").absolute())
-        assert tippecanoe.args[0] == ["tippecanoe", "-o", archive.name, "-t", scratch]
+        recorded = str(Path("out", archive.name))
+        assert tippecanoe.kwargs["args"] == ["tippecanoe", "-o", recorded, "-t", "tmp"]
         assert command[2] == str(archive)
 
     def test_create_threads_the_resolved_directory_to_tippecanoe_and_children(self, tmp_path):
@@ -755,7 +756,8 @@ class TestScratchDirectory:
             )
 
         _gpio_cmds, tippecanoe_cmd, _verbose, _layer, scratch = run.call_args.args
-        assert tippecanoe_cmd[tippecanoe_cmd.index("-t") + 1] == str(tmp_path)
+        # The tiler's own link to ``scratch``.
+        assert tippecanoe_cmd[tippecanoe_cmd.index("-t") + 1] == "tmp"
         assert scratch == str(tmp_path)
 
     def test_create_rejects_a_missing_directory_before_probing_tippecanoe(self, tmp_path):

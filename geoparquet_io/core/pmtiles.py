@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 from geoparquet_io.core.column_selection import split_column_list
 from geoparquet_io.core.duckdb_metadata import get_kv_metadata
@@ -36,6 +36,7 @@ from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import debug, info, success, warn
 from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.streaming import is_stdin
+from geoparquet_io.core.tile_join import tiler_without_paths
 
 
 class TippecanoeNotFoundError(Exception):
@@ -484,33 +485,23 @@ def _run_pipeline(
     if verbose:
         _log_pipeline(gpio_commands, tippecanoe_cmd, layer_by_column)
 
-    # tippecanoe records argv (including -o) in generator_options, so only the tiler runs beside
-    # the archive. Resolve the executable first in case PATH has relative entries.
-    output_directory = None
-    executable = None
-    if "-o" in tippecanoe_cmd:
-        index = tippecanoe_cmd.index("-o") + 1
-        directory, filename = os.path.split(tippecanoe_cmd[index])
-        if directory:
-            binary = shutil.which(tippecanoe_cmd[0])
-            if not binary:
+    with ExitStack() as stack:
+        run: dict[str, Any] = {"args": tippecanoe_cmd}
+        if "-o" in tippecanoe_cmd:
+            run = stack.enter_context(tiler_without_paths(tippecanoe_cmd, scratch=scratch))
+            if not run["executable"]:
                 raise TippecanoeNotFoundError()
-            executable = os.path.abspath(binary)
-            output_directory = directory
-            tippecanoe_cmd = tippecanoe_cmd.copy()
-            tippecanoe_cmd[index] = filename
-    start_tiler = partial(
-        subprocess.Popen, tippecanoe_cmd, cwd=output_directory, executable=executable
-    )
-    processes = _spawn_gpio_chain(gpio_commands, verbose, scratch_env(scratch) if scratch else None)
-
-    try:
-        if layer_by_column:
-            _run_with_layer_injection(processes, start_tiler, layer_by_column)
-        else:
-            _run_simple(processes, start_tiler, verbose)
-    finally:
-        _terminate_processes(processes)
+        start_tiler = partial(subprocess.Popen, **run)
+        processes = _spawn_gpio_chain(
+            gpio_commands, verbose, scratch_env(scratch) if scratch else None
+        )
+        try:
+            if layer_by_column:
+                _run_with_layer_injection(processes, start_tiler, layer_by_column)
+            else:
+                _run_simple(processes, start_tiler, verbose)
+        finally:
+            _terminate_processes(processes)
 
 
 def _addressed_tiles(archive_path: str) -> int | None:
@@ -986,7 +977,8 @@ def create_pmtiles_from_geoparquet(
             drop_densest_as_needed=drop_densest_as_needed,
             maximum_tile_bytes=maximum_tile_bytes,
             force=force,
-            temporary_directory=scratch,
+            # The link to ``scratch`` that _run_pipeline gives tippecanoe.
+            temporary_directory="tmp",
         )
 
         # Only the file is staged: the layer and tileset names are the output's.

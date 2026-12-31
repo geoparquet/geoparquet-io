@@ -1,10 +1,13 @@
 """`gpio pmtiles pyramid` with its default tiler, read back from real archives."""
 
 import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import pyarrow.parquet as pq
 import pytest
@@ -31,6 +34,13 @@ COUNTRIES = {"US", "FR"}
 # Two country cells fit the 500 KB budget at z0, three region cells do not; at z1
 # the fullest tile holds the two US regions, which fit.
 AUTO = {"bytes_per_cell": 200000.0}
+tippecanoe_param = pytest.param(
+    "tippecanoe",
+    marks=pytest.mark.skipif(
+        not (shutil.which("tippecanoe") and shutil.which("tile-join")),
+        reason="needs tippecanoe and tile-join",
+    ),
+)
 STATED = {"bands": "country:0,region:1", "max_zoom": 2}
 
 
@@ -70,6 +80,55 @@ def bands(archive):
         (band["level"], band["layer"], band["minzoom"], band["maxzoom"])
         for band in metadata(archive)["gpio:pyramid"]["bands"]
     ]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("backend", ["tylertoo", tippecanoe_param])
+def test_no_archive_names_a_local_path(regions, features, tmp_path, backend):
+    """Every way gpio makes an archive, with absolute and relative output paths."""
+    private = tmp_path / "SECRET o'dir"
+    scratch = private / "scratch"
+    scratch.mkdir(parents=True)
+    options = {"backend": backend, "temporary_directory": str(scratch), "max_zoom": 3}
+    create = {
+        "plain": {},
+        "filtered": {"where": "count > 1"},
+        "layers": {"layer_by_column": "admin_code"},
+    }
+    if backend == "tippecanoe":
+        create |= {"chunks": {"chunks": "2x1"}, "one_chunk": {"chunks": "1x1"}}
+    pyramids = {
+        "bands": {"bands": "country:0,region:1"},
+        "one_band": {"bands": "region:0"},
+        "features": {"include_features": True, "features_source": str(features)}
+        | {"bands": "country:0,region:1"},
+    }
+    # Windows may have no relative path to it: another drive.
+    relative = [] if sys.platform == "win32" else [os.path.relpath(private)]
+
+    def check(stem):
+        archive = private / f"{stem}.pmtiles"
+        found = metadata(archive)
+        archive.unlink()
+        text = json.dumps(found)
+        for part in ("SECRET", "scratch", str(tmp_path), tempfile.gettempdir(), "gpio-stage"):
+            assert part not in text, (stem, part)
+        assert found["name"] == stem
+        if backend == "tippecanoe":
+            assert found["description"] == stem
+            assert "--simplify-only-low-zooms" in found["generator_options"]
+
+    for directory in (private, *relative):
+        for stem, extra in create.items():
+            if directory != private and "chunks" in extra:
+                continue  # its parts directory cannot have ".." in its path
+            out = f"{directory}/{stem}.pmtiles"
+            ops.create_pmtiles(str(regions), out, force=True, **options, **extra)
+            check(stem)
+        for stem, extra in pyramids.items():
+            out = f"{directory}/{stem}.pmtiles"
+            ops.create_pmtiles_pyramid(str(regions), out, force=True, **options, **extra)
+            check(stem)
 
 
 @pytest.mark.parametrize(

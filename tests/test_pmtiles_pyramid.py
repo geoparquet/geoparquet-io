@@ -268,7 +268,7 @@ class TestOrchestration:
         _write_admin_region_aggregate(src)
         out.write_bytes(b"previous archive")
 
-        def half_join(cmd, verbose):
+        def half_join(cmd, *_):
             _Path(cmd[cmd.index("-o") + 1]).write_bytes(b"stub")
             raise RuntimeError("tile-join failed with exit code 101")
 

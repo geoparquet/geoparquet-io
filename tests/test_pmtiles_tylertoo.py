@@ -616,10 +616,10 @@ def test_tippecanoe_defaults_are_the_historical_ones(points, tmp_path, fake_tipp
     assert result.exit_code == 0, result.output
     # fmt: off
     assert fake_tippecanoe() == [
-        "-P", "-o", "map.pmtiles", "--name=map", "-l", "map",
+        "-P", "-o", str(Path("out/map.pmtiles")), "--name=map", "-l", "map",
         '--attribution=<a href="https://geoparquet.io/" target="_blank">geoparquet-io</a>',
         "-zg", "--simplify-only-low-zooms", "--no-simplification-of-shared-nodes",
-        "--no-tile-size-limit", "--drop-densest-as-needed", "-t", str(tmp_path),
+        "--no-tile-size-limit", "--drop-densest-as-needed", "-t", "tmp",
     ]
     # fmt: on
 

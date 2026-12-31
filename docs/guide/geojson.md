@@ -220,8 +220,7 @@ against; use `--tile-size-limit` or an explicit byte cap for dense data.
     ```
 
 Tippecanoe uses the output stem as the tileset name and description. Its recorded
-command excludes the output directory, but may include other paths, such as its
-scratch directory. Check archive metadata before publishing.
+command keeps the tiling options but names no local directory.
 
 #### Chunking very large inputs (`--chunks`)
 
