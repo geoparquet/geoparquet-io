@@ -6,6 +6,7 @@ Every example must be reachable; ratchets hold the skipped and the executed coun
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -13,8 +14,10 @@ import pytest
 from tests.docs_examples.parser import (
     EXECUTABLE_LANGUAGES,
     INERT_LANGUAGES,
+    Block,
     DirectiveSyntaxError,
     iter_fences,
+    strip_prompts,
 )
 
 GUIDE_DIR = Path(__file__).resolve().parent.parent / "docs" / "guide"
@@ -40,23 +43,37 @@ _MUTATES_ENVIRONMENT = re.compile(
     r"|rm\s+-[a-z]*rf?\s+[~/])"
 )
 
-#: Commands that need the internet; the largest fetches 724 MB, so an unmarked one times out.
-#: Matched per line of a bash fence.
+#: Lines that need the internet, per fence language; the largest downloads 724 MB. Installing a
+#: DuckDB extension (h3, s2, a5) is not listed: it is small, happens once, and CI does it first.
+_SOURCE_COOP = re.compile(r"\bdata\.source\.coop\b")
+# `gpio` at the start of a line or after a pipe, past any VAR=value and global options.
+_GPIO = r"(?:^|[|;&])\s*(?:\w+=\S*\s+)*gpio\s+(?:--?[\w-]+(?:[= ]\S+)?\s+)*"
 _NEEDS_NETWORK = {
-    # Downloads GAUL/Overture administrative boundaries to tag each row.
-    "gpio add admin-divisions": re.compile(r"^\s*gpio\s+add\s+admin-divisions\b"),
-    # Same download, then splits the file by the boundaries it fetched.
-    "gpio partition admin": re.compile(r"^\s*gpio\s+partition\s+admin\b"),
-    # Aggregates into Overture administrative regions; fetches them first.
-    "gpio process aggregate admin": re.compile(r"^\s*gpio\s+process\s+aggregate\s+admin\b"),
-    # Resolves ISO country codes against the remote boundary dataset.
-    "--country-codes": re.compile(r"--country-codes\b"),
-    # Names the remote boundary dataset for any of the commands above.
-    "--dataset gaul/overture": re.compile(r"--dataset[= ]\s*(gaul|overture)\b"),
-    # Reads a hosted GeoParquet over https/S3 (Source Cooperative).
-    "source.coop": re.compile(r"\bdata\.source\.coop\b"),
-    # The upstream Overture CLI, which streams from their S3 bucket.
-    "overturemaps": re.compile(r"\boverturemaps\b"),
+    "bash": {
+        # Downloads GAUL/Overture administrative boundaries to tag each row.
+        "gpio add admin-divisions": re.compile(_GPIO + r"add\s+admin-divisions\b"),
+        # Same download, then splits the file by the boundaries it fetched.
+        "gpio partition admin": re.compile(_GPIO + r"partition\s+admin\b"),
+        # Aggregates into Overture administrative regions; fetches them first.
+        "gpio process aggregate admin": re.compile(_GPIO + r"process\s+aggregate\s+admin\b"),
+        # Names the remote boundary dataset for any of the commands above.
+        "--dataset gaul/overture": re.compile(r"--dataset[= ]\s*(gaul|overture)\b"),
+        "gpio extract <service>": re.compile(
+            _GPIO + r"extract\s+(arcgis|bigquery|carto|wfs)(\s|$)"
+        ),
+        "source.coop": _SOURCE_COOP,
+        # The upstream Overture CLI, which streams from their S3 bucket.
+        "overturemaps": re.compile(r"\boverturemaps\b"),
+    },
+    "python": {
+        "add_admin_divisions": re.compile(r"\badd_admin_divisions\s*\("),
+        "partition_by_admin": re.compile(r"\bpartition_by_admin\s*\("),
+        "aggregate_admin": re.compile(r"\baggregate_admin\s*\("),
+        "from_<service>": re.compile(
+            r"\b(extract_arcgis|read_bigquery|from_(arcgis|bigquery|carto|wfs|wfs_layers))\s*\("
+        ),
+        "source.coop": _SOURCE_COOP,
+    },
 }
 
 GUIDE_PAGES = sorted(GUIDE_DIR.glob("*.md"))
@@ -171,17 +188,31 @@ def test_no_runnable_fence_mutates_the_real_environment(page: Path):
     )
 
 
-@pytest.mark.parametrize("page", GUIDE_PAGES, ids=lambda p: p.name)
-def test_network_fences_carry_the_network_directive(page: Path):
-    """A fence that downloads boundaries must be deselected by ``-m "not network"``, or skipped."""
-    offenders = [
+def _lines_that_run(block: Block) -> Iterator[tuple[str, str]]:
+    """``(language, line)`` for the fence and what its directives add to it."""
+    for command in block.directives.setup:
+        yield "bash", command
+    for source in (block.directives.prelude, strip_prompts(block.source)):
+        for line in source.split("\n"):
+            yield block.lang, line
+
+
+def _unmarked_network_lines(page: Path) -> list[str]:
+    """Lines that need the internet in a fence marked neither ``network`` nor ``skip``."""
+    return [
         f"{block.path.name}:{block.line}: matched {name!r} in {line.strip()!r}"
         for block in iter_fences(page, DOCS_ROOT)
-        if block.lang == "bash" and not (block.directives.network or block.directives.skip)
-        for line in block.source.split("\n")
-        for name, pattern in _NEEDS_NETWORK.items()
+        if block.executable and not (block.directives.network or block.directives.skip)
+        for lang, line in _lines_that_run(block)
+        for name, pattern in _NEEDS_NETWORK[lang].items()
         if pattern.search(line)
     ]
+
+
+@pytest.mark.parametrize("page", GUIDE_PAGES, ids=lambda p: p.name)
+def test_network_fences_carry_the_network_directive(page: Path):
+    """A fence that needs the internet must be deselected by ``-m "not network"``, or skipped."""
+    offenders = _unmarked_network_lines(page)
     assert not offenders, (
         "Fence(s) needing the network but not marked for the network lane:\n  "
         + "\n  ".join(offenders)
@@ -189,6 +220,30 @@ def test_network_fences_carry_the_network_directive(page: Path):
         ' only in the network CI lane, or <!-- doctest: skip="why" --> if it'
         " cannot run at all."
     )
+
+
+@pytest.mark.parametrize(
+    ("fence", "name"),
+    [
+        ("python\ntable.partition_by_admin('out/', dataset='gaul')", "partition_by_admin"),
+        ("python\ngpio.extract_arcgis('https://example.com/FeatureServer/0')", "from_<service>"),
+        (
+            "bash\n$ gpio add bbox in.parquet | TMPDIR=/tmp gpio -v add admin-divisions - out.parquet",
+            "gpio add admin-divisions",
+        ),
+    ],
+)
+def test_the_network_guard_sees_an_unmarked_fence(tmp_path: Path, fence: str, name: str):
+    page = tmp_path / "page.md"
+    page.write_text(f"```{fence}\n```\n", encoding="utf-8")
+    assert [f"matched {name!r}" in line for line in _unmarked_network_lines(page)] == [True]
+
+    page.write_text(f"<!-- doctest: network -->\n```{fence}\n```\n", encoding="utf-8")
+    assert _unmarked_network_lines(page) == []
+
+    setup = '<!-- doctest: setup="gpio extract carto URL t in.parquet" -->'
+    page.write_text(f"{setup}\n```python\nread('in.parquet')\n```\n", encoding="utf-8")
+    assert ["gpio extract" in line for line in _unmarked_network_lines(page)] == [True]
 
 
 def test_opt_outs_do_not_creep():

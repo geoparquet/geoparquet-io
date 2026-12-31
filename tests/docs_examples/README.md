@@ -9,7 +9,7 @@ uv run pytest "docs/guide/sort.md"               # one page
 uv run pytest "docs/guide/sort.md::guide/sort.md:L14[bash]"   # one block
 ```
 
-**Keep the `-m "not network"`.** Dropping it adds 29 blocks that download
+**Keep the `-m "not network"`.** Dropping it adds the blocks that download
 hundreds of megabytes of administrative boundaries from live services. Those
 belong to the network CI lane; run without the filter and you get a dozen or so
 timeouts whose count drifts with the state of your boundary cache, which looks
@@ -62,9 +62,11 @@ Combine with commas: `<!-- doctest: network, setup="gpio add bbox in.parquet out
 - a directive is misspelled or malformed;
 - a block is skipped without a reason;
 - a command-shaped snippet hides in a prose fence with no directive;
-- a fence runs a command that cannot work without the internet (`gpio add
-  admin-divisions`, `gpio partition admin`, `gpio process aggregate admin`,
-  `--dataset gaul`, a `source.coop` URL, …) without `network` or `skip`;
+- a fence cannot work without the internet (`gpio add admin-divisions`,
+  `partition_by_admin(...)`, `--dataset gaul`, `gpio extract carto`, a
+  `source.coop` URL, …) and carries neither `network` nor `skip`. Installing a
+  DuckDB extension does not count: the h3, s2 and a5 examples fetch a small
+  file once per machine, and CI installs the extensions first;
 - the number of opted-out blocks drifts past the agreed ceiling.
 
 `tests/test_docs_examples_coverage.py` (slow lane) adds the expensive one: it
