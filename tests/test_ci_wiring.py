@@ -213,6 +213,16 @@ class TestLanes:
         ]
         assert errors == ["ERROR stopped by the 35-minute limit in: tests/a.py::two "]
 
+    def test_the_meta_lane_blocks_a_pull_request(self, tests_jobs: dict[str, Any]):
+        """A job outside SKIPPABLE_JOBS runs it, so a change to scripts/ is tested before merge."""
+        steps = [
+            step
+            for job in tests_jobs.keys() - SKIPPABLE_JOBS
+            for step in tests_jobs[job]["steps"]
+            if '-m "meta and not' in step.get("run", "")
+        ]
+        assert [step.keys() & {"if", "continue-on-error"} for step in steps] == [set()]
+
 
 class TestTriggers:
     def test_a_pr_branch_runs_the_workflow_once(self):

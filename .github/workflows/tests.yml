@@ -53,6 +53,10 @@ jobs:
           uv run pre-commit run --all-files --hook-stage pre-push
           --show-diff-on-failure
 
+      # Covers what no hook does, such as scripts/release_notes.py and the commit-message rules.
+      - name: Run repo-tooling tests (meta lane)
+        run: uv run pytest -n 4 -m "meta and not network" --timeout=600 --no-cov --tb=short
+
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -483,8 +487,7 @@ jobs:
             && '--cov=geoparquet_io --cov-report=xml --cov-report=term-missing --cov-fail-under=0'
             || '--no-cov' }}
         run: |
-          # `meta` is the repo-tooling lane, and this is the only job that runs it.
-          # Do not exclude tests/test_security.py: its `meta` checks run nowhere else.
+          # `meta` is the repo-tooling lane; `lint` runs it on Ubuntu, and this job on every OS.
 
           # Word-splitting intended. The directive binds to the next command, so keep it here.
           # shellcheck disable=SC2086

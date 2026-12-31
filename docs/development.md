@@ -78,7 +78,7 @@ though `addopts` no longer requests one.
 Branch coverage is on (`[tool.coverage.run] branch = true`), so that floor is
 measured against the combined line+branch figure, not the line figure.
 
-CI runs four test tiers:
+CI runs five test tiers:
 
 - **Fast tests** (`not slow and not network and not meta`) — **block
   merging**. A PR runs three cells: Ubuntu on Python 3.11 (with coverage),
@@ -87,18 +87,17 @@ CI runs four test tiers:
 - **Docs examples** (`docs_example and not network`) — the guide's fenced
   examples, run on every PR on one ubuntu runner with GDAL and tippecanoe
   installed so the `needs-ogr`/`needs-tippecanoe` fences execute instead of
-  skipping. Advisory for now (not a required check). Network-marked fences
-  stay in the network tier below, so a docs fence marked `slow` or `network`
-  still waits for its tier despite this pre-merge lane.
+  skipping. It blocks merging, through `all-checks`. Network-marked fences
+  stay in the network tier below.
 - **Slow tests** (`(slow or meta) and not network`) — run on Ubuntu and
   Windows after merge to main, and on macOS too nightly; opt in on a PR by
-  adding the `run-slow-tests` label. This tier
-  also carries the `meta` lane: repo-tooling checks (codespell, commitizen,
-  mypy, validate-claude-md, security tool availability) that shell
-  out to subprocesses. Most re-check something the lint job already runs via
-  pre-commit, so `uv run pytest -m meta` is mainly for when you skip
-  pre-commit — except commitizen (a `commit-msg`-stage hook, which
-  `pre-commit run --all-files` never runs), where it is the only local check.
+  adding the `run-slow-tests` label.
+- **Repo-tooling tests** (`meta`) — **block merging**. The `lint` job runs them
+  on every PR, and the slow tier runs them on every system. They cover
+  codespell, commitizen, mypy, validate-claude-md, the release notes and the
+  security tools. Most re-check something pre-commit runs, except commitizen (a
+  `commit-msg`-stage hook, which `pre-commit run --all-files` never runs),
+  where `uv run pytest -m meta` is the only local check.
 - **Network tests** (`network`) — hit live third-party services (ArcGIS, WFS,
   Carto, ...). They are **non-blocking**: failures open/update a tracking issue
   instead of failing CI, because a remote server's behavior is not something a

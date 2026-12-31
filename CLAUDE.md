@@ -249,10 +249,10 @@ echoes together (the floor trails the measured figure by two points and is never
 uncovered there too.
 
 The `meta` lane (codespell, commitizen, mypy, validate-claude-md,
-security tool checks) is excluded from the fast suite and runs in the
-slow/nightly job instead. Pre-commit covers most of it locally, but not all:
-commitizen is a `commit-msg`-stage hook, so `uv run pytest -m meta` is the only
-local way to check it.
+security tool checks) is excluded from the fast suite. The required `lint` job
+runs it on every PR, and the slow job on every system. Pre-commit covers most of
+it locally, but not all: commitizen is a `commit-msg`-stage hook, so
+`uv run pytest -m meta` is the only local way to check it.
 
 ### Test Markers
 
