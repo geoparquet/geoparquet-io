@@ -7,11 +7,13 @@ import os
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from geoparquet_io.core.column_selection import unique_name
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
     planar_view,
+    query_schema,
     quote_identifier,
     sql_path,
 )
@@ -304,6 +306,8 @@ def _build_exact_query(input_path, geom_col, kdtree_column_name, iterations, con
     ``input_path`` and ``kdtree_column_name`` are RAW: they are escaped here, exactly once.
     """
     centroid = _centroid_sql(con, input_path, geom_col)
+    columns = query_schema(con, f"SELECT * FROM {sql_path(input_path)}").names
+    row_id = quote_identifier(unique_name("_kdtree_row_id", columns))
     return f"""
         WITH RECURSIVE kdtree(iteration, x, y, partition_id, row_id) AS (
             SELECT
@@ -341,13 +345,13 @@ def _build_exact_query(input_path, geom_col, kdtree_column_name, iterations, con
             WHERE iteration = {iterations}
         ),
         original_with_rownum AS (
-            SELECT *, ROW_NUMBER() OVER () AS row_id
+            SELECT *, ROW_NUMBER() OVER () AS {row_id}
             FROM {sql_path(input_path)}
         )
-        SELECT original_with_rownum.* EXCLUDE (row_id),
+        SELECT original_with_rownum.* EXCLUDE ({row_id}),
             kdtree_final.partition_id AS {quote_identifier(kdtree_column_name)}
         FROM original_with_rownum
-        JOIN kdtree_final ON original_with_rownum.row_id = kdtree_final.row_id
+        JOIN kdtree_final ON original_with_rownum.{row_id} = kdtree_final.row_id
     """
 
 
