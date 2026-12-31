@@ -453,6 +453,29 @@ class TestCheckAllFixOutput:
         assert_no_unexpected_residue(spec, output)
         assert_shape_output(spec, fixed, rewrite=False)
 
+    @pytest.mark.parametrize("first", ["bbox-removal", "bboxless-covering-and-bbox"])
+    def test_a_repair_before_the_sort_hands_it_a_readable_file(
+        self, austria_bbox_covering_file, tmp_path, first
+    ):
+        """The sort reads the scratch file of the step before it, not the user's file."""
+        from geoparquet_io.core.check_fixes import apply_all_fixes
+
+        broken, fixed = tmp_path / "broken.parquet", tmp_path / "fixed.parquet"
+        if first == "bbox-removal":
+            shutil.copy(austria_bbox_covering_file, broken)
+            defects = {"bbox": {"needs_bbox_removal": True, "bbox_column_name": "geometry_bbox"}}
+        else:
+            make_without_bbox(Path(austria_bbox_covering_file), broken, "geometry_bbox")
+            make_bboxless_covering(broken, broken)
+            defects = {"covering": {"fix_available": True}, "bbox": {"needs_bbox_column": True}}
+
+        done = apply_all_fixes(
+            str(broken), str(fixed), defects | {"spatial": {"fix_available": True}}
+        )
+
+        assert "Applied Hilbert spatial ordering" in done["fixes_applied"]
+        assert pq.read_metadata(fixed).num_rows == 30
+
     @pytest.mark.parametrize("shape_name", ["v2_0_crs84"], ids=["v2_0_crs84"])
     def test_in_place_output_is_sound(self, shape_name, shape, tmp_path):
         spec, source = shape

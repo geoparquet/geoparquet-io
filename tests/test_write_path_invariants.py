@@ -111,7 +111,8 @@ def _run_cli(name: str, src: Path, out_dir: Path) -> Path:
     elif name == "partition_h3":
         part = out_dir / "partition_h3"
         previous_versions = []
-        from geoparquet_io.core import parquet_footer
+        published_as = {}
+        from geoparquet_io.core import parquet_footer, write_funnels
 
         atomic_write = parquet_footer.atomic_write
 
@@ -127,12 +128,21 @@ def _run_cli(name: str, src: Path, out_dir: Path) -> Path:
                     os.utime(staged, ns=(pinned, pinned))
                     previous_versions.append((destination, previous))
 
+        @contextlib.contextmanager
+        def record_final_name(destination, **kwargs):
+            """The funnel patches its staged file, then moves it to *destination*."""
+            with atomic_write(destination, **kwargs) as staged:
+                published_as[Path(staged)] = Path(destination)
+                yield staged
+
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(parquet_footer, "atomic_write", record_publication)
+            mp.setattr(write_funnels, "atomic_write", record_final_name)
             _invoke("partition", "h3", src, part, "--resolution", "1", "--skip-analysis")
         assert previous_versions, "H3 must publish its spherical-edge footer over COPY output"
         for destination, previous in previous_versions:
-            assert destination.stat().st_mtime_ns // 1_000_000_000 > previous
+            final = published_as[destination]
+            assert final.stat().st_mtime_ns // 1_000_000_000 > previous
         out = sorted(part.rglob("*.parquet"))[0]
     return out
 

@@ -271,7 +271,6 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         """
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         # One owner validates and resolves the codec; the writers take its kwargs.
         codec = resolve_codec(compression, compression_level, context="write", verbose=verbose)
@@ -388,7 +387,7 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
                 schema = reader.schema
 
                 if verbose:
-                    progress(f"Streaming to {output_path}...")
+                    progress("Streaming to the output file...")
 
                 # Pass secondary geometry columns explicitly: parquet-geo-only writes no geo
                 # metadata, so nothing else names them when the schema is built.
@@ -685,7 +684,6 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         """
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         # Read before the facade below, which drops `geo` under parquet-geo-only: this is what
         # says which columns are geometry. The facade must run before the non-geo early return.

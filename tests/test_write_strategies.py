@@ -330,21 +330,21 @@ class TestDuckDBKVStrategy:
         strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DUCKDB_KV)
 
         with pytest.raises(ValueError, match="directory traversal"):
-            strategy._validate_output_path("../../../etc/passwd")
+            strategy.validate_output_path("../../../etc/passwd")
 
     def test_null_byte_rejected(self):
         """Null bytes in paths are rejected."""
         strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DUCKDB_KV)
 
         with pytest.raises(ValueError, match="Invalid characters"):
-            strategy._validate_output_path("file\x00.parquet")
+            strategy.validate_output_path("file\x00.parquet")
 
     def test_semicolon_rejected(self):
         """Semicolons in paths are rejected (SQL injection prevention)."""
         strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DUCKDB_KV)
 
         with pytest.raises(ValueError, match="Invalid characters"):
-            strategy._validate_output_path("file;DROP TABLE users;--.parquet")
+            strategy.validate_output_path("file;DROP TABLE users;--.parquet")
 
 
 # SQL constructs the ORDER BY scanner cannot track: each hides text from a quote-state walker.

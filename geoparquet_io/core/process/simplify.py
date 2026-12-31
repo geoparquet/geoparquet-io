@@ -535,28 +535,28 @@ def _simplify_file_streaming(
                         write,
                     )
                 )
-        # This loop cuts its own row groups, so no group may hold only NULL/EMPTY geometry while
-        # the file has located rows. Must run before apply_nonplanar_edges patches statistics.
-        ensure_located_row_groups(
-            actual_output,
-            geom_col,
-            write.compression,
-            write.compression_level,
-            row_group_rows=write.row_group_rows,
-            row_group_size_mb=write.row_group_size_mb,
-        )
-        # A non-planar column's bbox is the geodesic bound over the written rows, which the
-        # zero-row footer table cannot give.
-        nonplanar = table_nonplanar_edges(schema.empty_table(), geom_col, None)
-        if nonplanar:
-            apply_nonplanar_edges(
-                nonplanar,
-                actual_output,
-                compression=write.compression,
-                compression_level=write.compression_level,
+            # This loop cuts its own row groups, so no group may hold only NULL/EMPTY geometry while
+            # the file has located rows. Must run before apply_nonplanar_edges patches statistics.
+            ensure_located_row_groups(
+                write_target,
+                geom_col,
+                write.compression,
+                write.compression_level,
                 row_group_rows=write.row_group_rows,
-                verbose=verbose,
+                row_group_size_mb=write.row_group_size_mb,
             )
+            # A non-planar column's bbox is the geodesic bound over the written rows, which the
+            # zero-row footer table cannot give.
+            nonplanar = table_nonplanar_edges(schema.empty_table(), geom_col, None)
+            if nonplanar:
+                apply_nonplanar_edges(
+                    nonplanar,
+                    write_target,
+                    compression=write.compression,
+                    compression_level=write.compression_level,
+                    row_group_rows=write.row_group_rows,
+                    verbose=verbose,
+                )
         if is_remote:
             upload_if_remote(actual_output, output_parquet, is_directory=False, verbose=verbose)
     if collapsed:
