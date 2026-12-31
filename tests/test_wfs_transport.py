@@ -83,20 +83,23 @@ def _is_getfeature(request) -> bool:
     return not _is_hits(request) and not _is_startindex_probe(request)
 
 
-def _pages(total: int, page_size: int):
+def _pages(total: int, page_size: int, startindex_limit: int | None = None):
     """Serve the window the ``startIndex``/``count`` pair asks for."""
 
     def _serve(request):
         start = int(request.params.get("startIndex", 0))
+        if startindex_limit is not None and start > startindex_limit:
+            return error_reply(400)(request)
         asked = int(request.params.get("count", request.params.get("maxFeatures", total)))
         return geojson_reply(_geojson(min(asked, page_size, total - start), start=start))(request)
 
     return _serve
 
 
-def stub_service(http, *, total, page_size=100_000, startindex_limit=None):
+def stub_service(http, *, total, page_size=100_000, startindex_limit=None, counted=None):
     """Route a whole WFS layer: the hits probe, the startIndex probe, the pages."""
-    http.respond(_is_hits, xml_reply(f'<wfs:FeatureCollection numberMatched="{total}"/>'.encode()))
+    count = total if counted is None else counted
+    http.respond(_is_hits, xml_reply(f'<wfs:FeatureCollection numberMatched="{count}"/>'.encode()))
     if startindex_limit is None:
         http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     else:
@@ -108,7 +111,7 @@ def stub_service(http, *, total, page_size=100_000, startindex_limit=None):
                 content_type="text/plain",
             ),
         )
-    http.respond(_is_getfeature, _pages(total, page_size))
+    http.respond(_is_getfeature, _pages(total, page_size, startindex_limit))
     return http
 
 
@@ -726,6 +729,43 @@ def test_a_startindex_cap_beyond_reach_is_an_actionable_error(monkeypatch):
     message = str(excinfo.value)
     assert "limits startIndex to 50,000" in message
     assert "--auto-tile" in message
+
+
+@pytest.mark.parametrize(
+    ("held", "counted", "limit", "rows"),
+    [
+        pytest.param(550, 550, 5000, 550, id="limit-above-the-layer-size"),
+        pytest.param(1000, 550, 590, 590, id="server-counts-too-few"),
+        pytest.param(550, "unknown", 5000, 550, id="no-count"),
+        pytest.param(0, 0, 5000, 0, id="nothing-matches"),
+    ],
+)
+def test_a_limit_with_a_startindex_cap(monkeypatch, held, counted, limit, rows):
+    """The stub refuses a page that starts past the cap of 500."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=held, page_size=100, startindex_limit=500, counted=counted)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=100, max_features=limit)
+
+    assert table.num_rows == rows
+
+
+def test_short_pages_that_end_past_the_startindex_cap_say_why(monkeypatch):
+    """Full pages of 300 reach all 600 rows, but the server sends 90 at a time."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=600, page_size=90, startindex_limit=500)
+
+    with pytest.raises(WFSError, match="only 540 of 600 features are reachable"):
+        fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=300)
+
+
+def test_the_startindex_cap_is_checked_against_the_last_page_start(monkeypatch):
+    """Pages of 200 start at 400 and then at 600, which is past the cap of 500."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=650, startindex_limit=500)
+
+    with pytest.raises(WFSError, match="only 600 of 650 features are reachable"):
+        fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=200)
 
 
 def test_a_sortby_attribute_reaches_every_page(monkeypatch):

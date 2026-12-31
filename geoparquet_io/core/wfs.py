@@ -2029,6 +2029,24 @@ def _fetch_with_spatial_tiles(
     return _with_server_crs(_infer_column_types(combined), server_crs)
 
 
+def _rows_reachable(startindex_limit: int, page_size: int) -> int:
+    """How many rows pages that start at multiples of ``page_size`` can reach."""
+    return startindex_limit // page_size * page_size + page_size
+
+
+def _startindex_error(startindex_limit: int, reachable: int, total: int) -> WFSError:
+    return WFSError(
+        f"Server limits startIndex to {startindex_limit:,}, so only "
+        f"{reachable:,} of {total:,} features are reachable via pagination.\n\n"
+        f"Options:\n"
+        f"  1. Use --auto-tile to subdivide into spatial tiles, with a --page-size that the "
+        f"server sends in full\n"
+        f"  2. Use --limit {reachable} to fetch only what's reachable\n"
+        f"  3. Use --bbox with --bbox-mode server to filter to a smaller region\n"
+        f"  4. Download the dataset directly from the provider's bulk download service"
+    )
+
+
 def _probe_startindex_limit(
     service_url: str,
     typename: str,
@@ -2204,7 +2222,7 @@ def fetch_all_features_duckdb(
 
     # Single request for small datasets or when count is unknown
     needs_pagination = (
-        total_count is not None and version != "1.0.0" and (max_features or total_count) > page_size
+        bool(total_count) and version != "1.0.0" and (max_features or total_count or 0) > page_size
     )
 
     if not needs_pagination:
@@ -2227,6 +2245,8 @@ def fetch_all_features_duckdb(
         # total_count is already capped at max_features. A --limit above what
         # the layer holds is not a shortfall to page for.
         expected = total_count or max_features
+        if total_count == 0 and table.num_rows == 0:
+            return table
         if expected and table.num_rows < expected and version != "1.0.0":
             # Server returned fewer than expected — likely has a maxFeatures cap.
             # Fall through to adaptive pagination to fetch the rest.
@@ -2254,6 +2274,7 @@ def fetch_all_features_duckdb(
         )
 
     # Probe for server-side startIndex limit (skip for tile fetches)
+    startindex_limit = None
     if not extract_fid:
         startindex_limit = _probe_startindex_limit(
             service_url,
@@ -2264,17 +2285,10 @@ def fetch_all_features_duckdb(
             output_format=output_format,
         )
         if startindex_limit is not None:
-            max_reachable = startindex_limit + page_size
-            if effective_total > max_reachable:
-                raise WFSError(
-                    f"Server limits startIndex to {startindex_limit:,}, so only "
-                    f"{max_reachable:,} of {effective_total:,} features are reachable via pagination.\n\n"
-                    f"Options:\n"
-                    f"  1. Use --auto-tile to automatically subdivide into spatial tiles\n"
-                    f"  2. Use --limit {max_reachable} to fetch only what's reachable\n"
-                    f"  3. Use --bbox to spatially filter to a smaller region\n"
-                    f"  4. Download the dataset directly from the provider's bulk download service"
-                )
+            # A --limit can be above what the layer holds, so it is not compared.
+            max_reachable = _rows_reachable(startindex_limit, page_size)
+            if total_count and total_count > max_reachable:
+                raise _startindex_error(startindex_limit, max_reachable, total_count)
 
     num_pages = (effective_total + page_size - 1) // page_size
     actual_workers = min(max_workers, num_pages)
@@ -2285,6 +2299,10 @@ def fetch_all_features_duckdb(
     )
 
     def _fetch(offset: int, count: int) -> Page:
+        if startindex_limit is not None and offset > startindex_limit:
+            if total_count and offset < total_count:
+                raise _startindex_error(startindex_limit, offset, total_count)
+            return Page(None, 0)
         url = _build_wfs_url(
             service_url,
             typename,
@@ -2551,7 +2569,7 @@ def wfs_to_table(
         )
         if startindex_limit:
             effective = min(limit, expected_count) if limit else expected_count
-            if effective > startindex_limit + page_size:
+            if effective > _rows_reachable(startindex_limit, page_size):
                 tiling_bbox = _get_tiling_bbox(bbox, use_server_bbox, layer_info, crs)
                 if tiling_bbox:
                     use_tiling = True
