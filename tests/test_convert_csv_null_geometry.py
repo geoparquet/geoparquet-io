@@ -4,11 +4,18 @@
 """
 
 import re
+import tempfile
+from pathlib import Path
 
 import duckdb
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
+import geoparquet_io as gpio
 from geoparquet_io.cli.main import cli
 
 
@@ -299,17 +306,18 @@ class TestAllNullLatLon:
 
 class TestSentinelFreeSkipInvalid:
     def test_column_named_like_the_old_sentinel_converts(self, tmp_path):
-        """A column named __gpio_wkt_missing converts under skip_invalid."""
+        """A column with a name the query uses internally converts under skip_invalid."""
         source = _write(
             tmp_path / "wkt.csv",
-            "id,geom,__gpio_wkt_missing\n1,POINT(1 1),x\n2,,y\n",
+            "id,geom,__gpio_wkt_missing,_gpio_parsed_geom\n1,POINT(1 1),x,8\n2,,y,9\n",
         )
         output = tmp_path / "out.parquet"
 
         result = _convert(source, output, "--wkt-column", "geom", "--skip-invalid")
 
         assert result.exit_code == 0, result.output
-        assert len(_rows(output)) == 2
+        assert _rows(output) == [(1, False), (2, True)]
+        assert pq.read_table(output)["_gpio_parsed_geom"].to_pylist() == [8, 9]
 
 
 class TestPerAxisRangeValidation:
@@ -345,3 +353,49 @@ class TestPerAxisRangeValidation:
 
         assert result.exit_code == 0, result.output
         assert len(_rows(output)) == 2
+
+
+class TestPythonApiKeepsTheSameRows:
+    """``gpio.convert()`` runs the CLI's query, so it keeps and drops the same rows."""
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        points=st.lists(
+            st.tuples(st.none() | st.integers(-90, 90), st.none() | st.integers(-180, 180)),
+            min_size=1,
+            max_size=6,
+        ),
+        kind=st.sampled_from(["latlon.csv", "latlon.parquet", "wkt.csv", "wkt.parquet"]),
+    )
+    def test_every_row_survives_any_mix_of_missing_geometry(self, points, kind):
+        missing = [lat is None or lon is None for lat, lon in points]
+        if kind.startswith("latlon"):
+            header, columns = "id,lat,lon", {"lat_column": "lat", "lon_column": "lon"}
+            cells = [",".join("" if v is None else str(v) for v in point) for point in points]
+        else:
+            header, columns = "id,wkt", {"wkt_column": "wkt"}
+            cells = [
+                "" if gone else f"POINT({lon} {lat})"
+                for gone, (lat, lon) in zip(missing, points, strict=True)
+            ]
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "in.csv"
+            _write(source, "\n".join([header, *(f"{i},{c}" for i, c in enumerate(cells)), ""]))
+            if kind.endswith(".parquet"):
+                options = pacsv.ConvertOptions(strings_can_be_null=True)
+                table = pacsv.read_csv(source, convert_options=options)
+                source = source.with_suffix(".parquet")
+                pq.write_table(table, source)
+
+            table = gpio.convert(source, **columns).to_arrow()
+
+        assert table["id"].to_pylist() == list(range(len(points)))
+        assert table["geometry"].is_null().to_pylist() == missing
+
+    def test_skip_invalid_drops_unparsable_but_keeps_null_and_writes(self, tmp_path):
+        source = _write(tmp_path / "wkt.csv", "id,wkt\n1,POINT(1 1)\n2,\n3,NOT WKT\n")
+        output = tmp_path / "out.parquet"
+
+        gpio.convert(source, skip_invalid=True).write(str(output))
+
+        assert sorted(_rows(output)) == [(1, False), (2, True)]

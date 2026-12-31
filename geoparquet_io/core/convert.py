@@ -1213,8 +1213,8 @@ def _build_csv_conversion_query(
         # attributes, so only rows that failed to parse are filtered out.
         if skip_invalid:
             # The WKT column stays in the CTE so the outer WHERE can tell "not given" from "did not
-            # parse". The private name avoids a clash with a WKT column called `geometry`.
-            parsed = "_gpio_parsed_geom"
+            # parse", under a name no source column has.
+            parsed = unique_name("_gpio_parsed_geom", geom_info.get("source_columns", []))
             query = f"""
                 WITH parsed_geoms AS (
                     SELECT
@@ -2207,46 +2207,20 @@ def _tabular_geometry_to_arrow(
             con, geom_info["csv_read"], geom_info["lat_column"], geom_info["lon_column"], verbose
         )
 
-    csv_read = geom_info["csv_read"]
     geometry_name = _resolve_tabular_geometry_name(
         _csv_carried_columns(geom_info), base=geometry_name
     )
+    # The CLI's own query, so both keep a row that has no coordinates.
+    query, _ = _build_csv_conversion_query(
+        geom_info,
+        skip_hilbert=True,
+        bounds=None,
+        skip_invalid=skip_invalid,
+        skip_bbox=True,
+        geometry_name=geometry_name,
+    )
     quoted_geometry = quote_identifier(geometry_name)
-
-    # Build query based on geometry type
-    if geom_info["type"] == "wkt":
-        wkt_col = quote_identifier(geom_info["wkt_column"])
-        if skip_invalid:
-            # Use a CTE to evaluate TRY(ST_GeomFromText(...)) once, avoiding
-            # repeated re-evaluation that can segfault in DuckDB <= 1.5.1.
-            query = f"""
-                WITH _parsed AS (
-                    SELECT * EXCLUDE ({wkt_col}),
-                           {_csv_wkt_geom_expr(wkt_col, geom_info, try_parse=True)} AS _geom
-                    FROM {csv_read}
-                )
-                SELECT * EXCLUDE (_geom),
-                       {as_wkb_sql("_geom")} AS {quoted_geometry}
-                FROM _parsed
-                WHERE _geom IS NOT NULL
-            """
-        else:
-            query = f"""
-                SELECT * EXCLUDE ({wkt_col}),
-                       {as_wkb_sql(_csv_wkt_geom_expr(wkt_col, geom_info))} AS {quoted_geometry}
-                FROM {csv_read}
-                WHERE {wkt_col} IS NOT NULL
-            """
-    else:  # latlon
-        lat_col = quote_identifier(geom_info["lat_column"])
-        lon_col = quote_identifier(geom_info["lon_column"])
-        query = f"""
-            SELECT * EXCLUDE ({lat_col}, {lon_col}),
-                   {as_wkb_sql(f"ST_Point(CAST({lon_col} AS DOUBLE), CAST({lat_col} AS DOUBLE))")}
-                       AS {quoted_geometry}
-            FROM {csv_read}
-            WHERE {lat_col} IS NOT NULL AND {lon_col} IS NOT NULL
-        """
+    query = f"SELECT * REPLACE ({as_wkb_sql(quoted_geometry)} AS {quoted_geometry}) FROM ({query})"
 
     result = con.sql(query)
     return result.arrow().read_all(), geometry_name
