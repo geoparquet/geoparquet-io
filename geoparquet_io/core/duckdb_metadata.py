@@ -925,6 +925,27 @@ def get_row_group_sizes(
     ]
 
 
+def _get_column_ranges(parquet_file: str, column: str, con=None) -> list[dict]:
+    """Per-row-group ``row_group_id``, ``low`` and ``high`` of one root column, in id order.
+    The bounds are text, and None where the file has no statistics or no such column.
+    """
+    return _parquet_metadata_rows(
+        parquet_file,
+        con,
+        lambda source: (
+            f"""
+            SELECT row_group_id,
+                MAX(stats_min_value) FILTER (path_in_schema = {sql_literal(column)}) AS low,
+                MAX(stats_max_value) FILTER (path_in_schema = {sql_literal(column)}) AS high
+            FROM {source}
+            GROUP BY row_group_id
+            ORDER BY row_group_id
+        """
+        ),
+        load_spatial=False,
+    )
+
+
 def get_bloom_filter_info(parquet_file: str, con=None) -> list[dict]:
     """Get bloom filter coverage and total bytes per column, filtered columns first."""
     return _parquet_metadata_rows(

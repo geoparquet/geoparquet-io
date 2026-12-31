@@ -3,8 +3,10 @@
 import contextlib
 import math
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from enum import Enum
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,7 @@ from geoparquet_io.core.crs_utils import (
     source_crs_is_unknown,
 )
 from geoparquet_io.core.duckdb_metadata import (
+    _get_column_ranges,
     count_kv_key,
     is_geometry_column,
     is_native_geo_column,
@@ -50,6 +53,7 @@ from geoparquet_io.core.duckdb_utils import (
     disable_geoparquet_conversion,
     fetch_one,
     geom_from_wkb_sql,
+    get_duckdb_connection_for_s3,
     is_interrupt,
     quote_identifier,
     sql_path,
@@ -73,6 +77,8 @@ from geoparquet_io.core.geo_metadata import (
     BBOX_COVERING_FIELD_ORDERS,
     GEOARROW_ENCODINGS,
     GEOPARQUET_VERSIONS,
+    OVERVIEW_LEVEL_COLUMN,
+    OVERVIEWS_KEY,
     ColumnMeta,
     QuerySource,
     RawGeo,
@@ -3908,6 +3914,9 @@ def validate_geoparquet(
         if con:
             con.close()
 
+    raw_overviews = read_raw_geo(kv_metadata, OVERVIEWS_KEY)
+    if raw_overviews.present and target_version != "parquet-geo-only":
+        result.checks.extend(_overview_checks(parquet_file, raw_overviews, schema_info))
     return result
 
 
@@ -4202,6 +4211,138 @@ def _v2_checks(
     return checks
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _overview_levels_problem(levels: Any, row_groups: int) -> str | None:
+    """Why ``levels`` breaks OVERVIEWS_SPEC 3.3, or None."""
+    if not isinstance(levels, list) or not levels:
+        return "must be a non-empty array"
+    if not all(isinstance(level, dict) for level in levels):
+        return "must hold only objects"
+    ends = [level.get("row_group_end") for level in levels]
+    if not all(_is_int(end) and end >= 0 for end in ends):
+        return f"row_group_end must be a row-group index (found: {short_repr(ends)})"
+    if any(b <= a for a, b in pairwise(ends)):
+        return f"row_group_end must increase from level to level (found: {short_repr(ends)})"
+    if ends[-1] != row_groups - 1:
+        return (
+            f"the last row_group_end must be {row_groups - 1}, the last row group (is {ends[-1]})"
+        )
+    gsds = [level.get("gsd") for level in levels]
+    if not all(is_finite_number(gsd) and gsd > 0 for gsd in gsds):
+        return f"gsd must be a positive number (found: {short_repr(gsds)})"
+    if any(b >= a for a, b in pairwise(gsds)):
+        return f"gsd must decrease from level to level (found: {short_repr(gsds)})"
+    zooms = [level["zoom"] for level in levels if "zoom" in level]
+    if not all(_is_int(zoom) and zoom >= 0 for zoom in zooms) or any(
+        b <= a for a, b in pairwise(zooms)
+    ):
+        return f"zoom must be a whole number that increases (found: {short_repr(zooms)})"
+    return None
+
+
+def _overview_mode_problem(mode: Any, canonical: Any, finest: int) -> str | None:
+    """Why ``mode`` and ``canonical_level`` break OVERVIEWS_SPEC 3.4, or None."""
+    if mode not in (None, "duplicating", "partitioning"):
+        return f"mode must be duplicating or partitioning (found: {short_repr(mode)})"
+    expected = finest if mode == "duplicating" else None
+    if canonical != expected or not (canonical is None or _is_int(canonical)):
+        wanted = "absent or null" if expected is None else f"{expected}, the finest level"
+        return (
+            f"canonical_level must be {wanted} in {mode or 'partitioning'} mode "
+            f"(found: {short_repr(canonical)})"
+        )
+    return None
+
+
+def _overview_column_problem(schema_info: list, stats: list[dict], levels: list) -> str | None:
+    """Why the ``level`` column disagrees with the footer (OVERVIEWS_SPEC 4.1, 4.2), or None."""
+    index = _schema_index(schema_info, OVERVIEW_LEVEL_COLUMN)
+    if index is None:
+        return "is missing"
+    column = schema_info[index]
+    if (str(column.get("type")).upper(), column.get("repetition_type")) != ("INT32", "REQUIRED"):
+        return "must be INT32 and NOT NULL"
+    ends = [level["row_group_end"] for level in levels]
+    wrong = []
+    for group, low, high in (tuple(row.values()) for row in stats):
+        expected = str(bisect_left(ends, group))
+        if (low, high) != (expected, expected):
+            wrong.append(f"row group {group} holds {low}..{high}, not {expected}")
+    if not wrong:
+        return None
+    more = f" and {len(wrong) - 3} more" if len(wrong) > 3 else ""
+    return f"does not match the footer: {'; '.join(wrong[:3])}{more}"
+
+
+def _overview_checks(parquet_file: str, raw: RawGeo, schema_info: list) -> list[ValidationCheck]:
+    """Check a ``geo:overviews`` footer against the file it describes."""
+
+    def verdict(name: str, passed: str, problem: str | None) -> ValidationCheck:
+        return ValidationCheck(
+            name=f"overviews_{name}",
+            status=CheckStatus.FAILED if problem else CheckStatus.PASSED,
+            message=problem or passed,
+            category="overviews",
+        )
+
+    block = raw.block
+    if block is None:
+        return [verdict("parse", "", f"'{OVERVIEWS_KEY}' is not a valid JSON object")]
+    version = block.get("version")
+    match = (
+        re.fullmatch(r"(\d+)\.\d+\.\d+(?:[-+].+)?", version) if isinstance(version, str) else None
+    )
+    if match is None:
+        return [verdict("version", "", f"overviews version is not semver: {short_repr(version)}")]
+    if match[1] != "0":
+        return [
+            ValidationCheck(
+                name="overviews_version",
+                status=CheckStatus.SKIPPED,
+                message=f"overviews version {short_repr(version)} is not one gpio can check",
+                category="overviews",
+            )
+        ]
+    checks = [verdict("version", f"overviews version {version} is supported", None)]
+
+    # DuckDB refuses to open a file with some malformed ``geo`` blocks while conversion is on.
+    with contextlib.closing(get_duckdb_connection_for_s3(parquet_file, load_spatial=False)) as con:
+        disable_geoparquet_conversion(con)
+        stats = _get_column_ranges(parquet_file, OVERVIEW_LEVEL_COLUMN, con)
+    levels = block.get("levels")
+    problem = _overview_levels_problem(levels, len(stats))
+    checks.append(
+        verdict(
+            "levels",
+            "levels cover every row group, coarse to fine",
+            problem and f"overviews levels: {problem}",
+        )
+    )
+    if problem:
+        return checks
+    checks.append(
+        verdict(
+            "canonical_level",
+            "canonical_level fits the mode",
+            _overview_mode_problem(
+                block.get("mode"), block.get("canonical_level"), len(levels) - 1
+            ),
+        )
+    )
+    problem = _overview_column_problem(schema_info, stats, levels)
+    checks.append(
+        verdict(
+            "level_column",
+            'column "level" matches the footer in every row group',
+            problem and f'column "level" {problem}',
+        )
+    )
+    return checks
+
+
 def _core_metadata_checks(parquet_file: str, geo_meta: dict) -> list[ValidationCheck]:
     """Checks 2-6 and the version checks, on the block itself."""
     return [
@@ -4305,6 +4446,7 @@ def format_terminal_output(result: ValidationResult) -> None:
         "parquet_geo_types": "Parquet Native Geo Types",
         "geoparquet_2_0": "GeoParquet 2.0 Requirements",
         "core": "Core",
+        "overviews": "Overview Levels",
     }
 
     # Display in a specific order

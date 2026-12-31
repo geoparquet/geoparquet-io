@@ -242,7 +242,7 @@ def _decode_geo_json(raw) -> tuple[object, str | None, str]:
             return json.loads(raw), None, ""
     except UnicodeDecodeError as exc:
         return None, "the value is not valid UTF-8", str(exc)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:  # also too deep, or a number too long
         return None, "the value is not valid JSON", str(exc)
     return raw, None, ""
 
@@ -399,13 +399,13 @@ def _repair_primary_column(cleaned: dict) -> None:
         cleaned["primary_column"] = next(iter(columns))
 
 
-def _geo_key_value(metadata):
-    """``(True, value)`` for the ``geo`` key of a metadata mapping, else ``(False, None)``.
-    Accepts bytes and str keys; ``b"geo"`` wins when both are present.
+def _geo_key_value(metadata, name: str = "geo"):
+    """``(True, value)`` for the ``name`` key of a metadata mapping, else ``(False, None)``.
+    Accepts bytes and str keys; the bytes one wins when both are present.
     """
     if not metadata:
         return False, None
-    for key in (b"geo", "geo"):
+    for key in (name.encode(), name):
         if key in metadata:
             return True, metadata[key]
     return False, None
@@ -461,7 +461,7 @@ def raw_geo_of_file(parquet_file, con=None) -> RawGeo:
 
 @dataclass(frozen=True)
 class RawGeo:
-    """What a ``geo`` key literally holds, never sanitized.
+    """What a ``geo`` or ``geo:overviews`` key literally holds, never sanitized.
     ``value`` is None when the key is absent or undecodable; ``error`` says why it was undecodable.
     """
 
@@ -475,11 +475,11 @@ class RawGeo:
         return self.value if isinstance(self.value, dict) else None
 
 
-def read_raw_geo(metadata) -> RawGeo:
+def read_raw_geo(metadata, key: str = "geo") -> RawGeo:
     """What a mapping's ``geo`` key literally holds, for check paths; never raises or warns.
     A write path must not carry a block from here: use :func:`sanitized_carried_geo`.
     """
-    present, raw = _geo_key_value(metadata)
+    present, raw = _geo_key_value(metadata, key)
     if not present:
         return RawGeo(present=False)
     value, problem, detail = _decode_geo_json(raw)

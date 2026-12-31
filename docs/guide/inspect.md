@@ -250,6 +250,13 @@ This shows metadata from the Parquet specification for geospatial types:
 
 **Note:** This is different from `--geo` which shows GeoParquet metadata from the 'geo' key.
 
+## Overview Levels
+
+For a levelled file from `gpio process overview --overview-out`, `gpio inspect meta`
+also shows the `geo:overviews` footer key: its version, mode, and the last row group
+and ground sample distance of each level. In `--json` output it is
+`overviews_metadata`, which is `null` for any other file.
+
 ## Bloom Filter Information
 
 `gpio inspect meta` includes a bloom filter summary section showing which columns have bloom filters, coverage percentages, and total bloom filter bytes:
