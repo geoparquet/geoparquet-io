@@ -307,31 +307,37 @@ def _convert_streaming(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from geoparquet_io.core.exceptions import ValidationError
     from geoparquet_io.core.streaming import STREAM_BATCH_ROWS, write_arrow_stream
 
     # Convert to temp file first, then stream
     with scratch_file(prefix="gpio_convert_") as temp_path:
-        convert_to_geoparquet(
-            input_file,
-            str(temp_path),
-            skip_hilbert=skip_hilbert,
-            verbose=False,
-            allow_no_geometry=allow_no_geometry,
-            wkt_column=wkt_column,
-            lat_column=lat_column,
-            lon_column=lon_column,
-            delimiter=delimiter,
-            layer=layer,
-            crs=crs,
-            skip_invalid=skip_invalid,
-            profile=profile,
-            repair_geometry=repair_geometry,
-            linearize_curves=linearize_curves,
-            max_angle_deg=max_angle_deg,
-            encoding=encoding,
-            force_2d=force_2d,
-            **write.funnel_kwargs(),
-        )
+        try:
+            convert_to_geoparquet(
+                input_file,
+                str(temp_path),
+                skip_hilbert=skip_hilbert,
+                verbose=False,
+                allow_no_geometry=allow_no_geometry,
+                wkt_column=wkt_column,
+                lat_column=lat_column,
+                lon_column=lon_column,
+                delimiter=delimiter,
+                layer=layer,
+                crs=crs,
+                skip_invalid=skip_invalid,
+                profile=profile,
+                repair_geometry=repair_geometry,
+                linearize_curves=linearize_curves,
+                max_angle_deg=max_angle_deg,
+                encoding=encoding,
+                force_2d=force_2d,
+                **write.funnel_kwargs(),
+            )
+        except ValidationError as e:
+            # The last line names the scratch file, which is about to go.
+            problem = str(e).rpartition("\n")[0]
+            raise ValidationError(f"{problem}\nNothing was written to stdout.") from e
 
         # Keep the file open while draining batches, and close it before the
         # scratch context deletes it (also required on Windows).

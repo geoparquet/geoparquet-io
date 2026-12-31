@@ -75,7 +75,8 @@ def _assert_typed(path, secondary_crs) -> None:
     if secondary_crs is None:
         assert secondary == PARQUET_UNKNOWN_CRS, secondary
     else:
-        assert secondary and json.loads(secondary) == secondary_crs, secondary
+        # Convert completes an id-only CRS; the other writers copy it.
+        assert secondary and json.loads(secondary)["id"] == secondary_crs["id"], secondary
     result = CliRunner().invoke(cli, ["check", "spec", str(path), "--json"])
     failed = [c for c in json.loads(result.output)["checks"] if c["status"] == "failed"]
     assert failed == [], failed
@@ -89,6 +90,10 @@ def test_cli_parquet_geo_only_types_each_secondary(command, secondary, tmp_path)
     result = CliRunner().invoke(cli, COMMANDS[command](src, out))
     assert result.exit_code == 0, result.output
     _assert_typed(out, SECONDARY_CRS[secondary])
+    # The CRS only a type holds is also valid once it is in a geo block.
+    back = ["convert", "geoparquet", out, str(tmp_path / "back.parquet")]
+    result = CliRunner().invoke(cli, [*back, "--geoparquet-version", "1.1"])
+    assert result.exit_code == 0, result.output
 
 
 @pytest.mark.parametrize("secondary", sorted(SECONDARY_CRS))

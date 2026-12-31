@@ -1236,6 +1236,45 @@ Shows:
 - Hilbert ordering progress
 - File size and validation
 
+### Output Validation
+
+`gpio convert geoparquet` checks the metadata of the file it has written. If a check
+fails, the command says which one and exits with code 1. A file that was already at the
+output path is left as it was, also with `--overwrite`. If there was none, the new file
+is kept, since it holds every converted row: look at it with
+`gpio check spec output.parquet` before you use or delete it. When the output goes to
+stdout, nothing is written there.
+
+The cause is usually in the input's own `geo` metadata, which convert carries over: an
+`epoch` on EPSG:4326, OGC:CRS84 or EPSG:3857, or an entry for a column that is gone.
+Correct it at the source if you can. Otherwise drop the whole `geo` block, then write a
+new one:
+
+=== "CLI"
+
+    ```bash
+    gpio convert geoparquet data.parquet plain.parquet --geoparquet-version parquet-geo-only
+    gpio convert geoparquet plain.parquet output.parquet --geoparquet-version 1.1
+    ```
+
+=== "Python"
+
+    ```python
+    import geoparquet_io as gpio
+
+    gpio.read('data.parquet').write('plain.parquet', geoparquet_version='parquet-geo-only')
+    gpio.read('plain.parquet').write('output.parquet', geoparquet_version='1.1')
+    ```
+
+The rows and each column's CRS and edges stay. The epoch goes, and so does `orientation`. The
+choice of primary column goes too: with several geometry columns, check it in the result
+with `gpio inspect meta`. Without `--geoparquet-version` the second command writes 2.0.
+The Python steps leave the geometry types of a second geometry column empty and give it no
+bbox; the commands measure both.
+
+A remote output is not checked, because that would read it back. Run `gpio check spec`
+on its URL. In Python, `Table.write()` does not check either: call `gpio.validate(path)`.
+
 ## Examples
 
 ### Basic Shapefile Conversion

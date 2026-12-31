@@ -6,7 +6,7 @@ import gc
 import os
 import re
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 
 import duckdb
@@ -56,11 +56,14 @@ from geoparquet_io.core.exceptions import (
     GeoParquetError,
     InvalidParameterError,
     RemoteAccessError,
+    ValidationError,
     classify_failure,
     not_parquet_file_error,
 )
 from geoparquet_io.core.file_utils import (
+    atomic_write,
     is_partition_path,
+    is_same_file_path,
     resolve_file_url,
     validate_output_path,
 )
@@ -2588,35 +2591,41 @@ def _validate_output_metadata(output_file: str):
         return None
 
 
-def _report_conversion_results(output_file: str, start_time: float, is_geo: bool = True) -> None:
-    """Report conversion results with timing and file size."""
-    elapsed = time.time() - start_time
-    if is_remote_url(output_file):
-        file_size = None
-    else:
-        file_size = os.path.getsize(output_file)
+def _failed_checks(result) -> str:
+    """What a validation found wrong, or an empty string."""
+    from geoparquet_io.core.validate import CheckStatus
 
-    progress(f"Done in {elapsed:.1f}s")
-    if file_size is not None:
-        progress(f"Output: {output_file} ({format_size(file_size)})")
-    else:
-        progress(f"Output: {output_file}")
+    if result is None or result.is_valid:
+        return ""
+    failed = dict.fromkeys(c.message for c in result.checks if c.status is CheckStatus.FAILED)
+    return "; ".join(failed)
+
+
+def _invalid_output_error(failed: str, outcome: str) -> ValidationError:
+    """The error for output that failed validation; ``outcome`` is its last line."""
+    return ValidationError(
+        f"The output did not pass GeoParquet metadata validation: {failed}. "
+        "Correct the metadata of the input, or drop it with "
+        f"--geoparquet-version parquet-geo-only.\n{outcome}"
+    )
+
+
+def _report_conversion_results(output_file: str, start_time: float, is_geo: bool, result) -> None:
+    """Report timing, file size and the validation ``result``, None if none ran."""
+    progress(f"Done in {time.time() - start_time:.1f}s")
+    size = "" if is_remote_url(output_file) else f" ({format_size(os.path.getsize(output_file))})"
+    progress(f"Output: {output_file}{size}")
 
     if not is_geo:
         success("✓ Converted to optimized Parquet (no geometry)")
-        return
-
-    # Only claim a validation pass after actually validating the final output
-    # (post any metadata repairs). Remote outputs skip the extra fetch.
-    result = None if is_remote_url(output_file) else _validate_output_metadata(output_file)
-    if result is None:
+    elif result is None:
         progress("Conversion complete (run 'gpio check spec' to validate)")
-    elif result.is_valid:
-        success("✓ Output passes GeoParquet validation (metadata checks)")
-    else:
-        warn(
-            "Output did not pass GeoParquet metadata validation — run 'gpio check spec' for details"
+    elif failed := _failed_checks(result):
+        raise _invalid_output_error(
+            failed, f"It is kept at {output_file}: run 'gpio check spec' on it."
         )
+    else:
+        success("✓ Output passes GeoParquet validation (metadata checks)")
 
 
 @uses_aws_profile
@@ -2659,6 +2668,9 @@ def convert_to_geoparquet(
     show_remote_read_message(input_file, verbose=False)
     input_url = resolve_file_url(input_file, verbose)
     validate_output_path(output_file, verbose)
+    # The write facade sees the staged path, so it cannot tell.
+    if is_same_file_path(input_file, output_file):
+        raise GeoParquetError(f"Cannot overwrite input file: {output_file}")
 
     progress(f"Converting {input_file}...")
 
@@ -2812,9 +2824,14 @@ def convert_to_geoparquet(
 
                 # An input `crs` spelling out the default never reaches `apply_output_crs` here, so
                 # emit its note from the same helper.
-                note_default_crs_normalized(
-                    (geometry_info or {}).get("metadata", {}).get(geom_col, {}).get("crs")
-                )
+                column_metadata = (geometry_info or {}).get("metadata", {})
+                note_default_crs_normalized(column_metadata.get(geom_col, {}).get("crs"))
+                # The primary's CRS is repaired above; a secondary's is copied from here.
+                for name, entry in column_metadata.items():
+                    declared = entry.get("crs")
+                    if name != geom_col and declared and not is_default_crs(declared):
+                        full = normalize_projjson_crs(declared, input_file)
+                        entry["crs"] = horizontal_crs(full) if force_2d else full
 
             # The funnel carries sidecars under the same key policy as a
             # metadata-only rewrite; the composer rebuilds derived geo facts.
@@ -2832,7 +2849,7 @@ def convert_to_geoparquet(
             write_parquet_with_metadata(
                 con,
                 query,
-                output_file,
+                written,
                 original_metadata=get_kv_metadata(input_file) if is_parquet else None,
                 rebuild_geo_metadata=True,
                 custom_metadata=custom_metadata,
@@ -2852,21 +2869,27 @@ def convert_to_geoparquet(
             )
             return has_geometry
 
-        try:
-            has_geometry = _convert_once(force_linearize=False)
-        except Exception as e:
-            if tabular or not _is_linearizable_curve_error(
-                e, is_parquet=is_parquet, linearize_curves=linearize_curves
-            ):
-                raise
-            # DuckDB raises the same string for curves and surface types, so do not claim curves.
-            # Remove nothing at the output path: a file there may be the user's own.
-            warn(
-                "Geometry DuckDB cannot read directly; linearizing the source and converting again"
-            )
-            has_geometry = _convert_once(force_linearize=True)
-
-        _report_conversion_results(output_file, start_time, is_geo=has_geometry)
+        remote = is_remote_url(output_file)
+        # Output that fails validation must not replace a file that is there.
+        with nullcontext(output_file) if remote else atomic_write(output_file) as written:
+            try:
+                has_geometry = _convert_once(force_linearize=False)
+            except Exception as e:
+                if tabular or not _is_linearizable_curve_error(
+                    e, is_parquet=is_parquet, linearize_curves=linearize_curves
+                ):
+                    raise
+                # DuckDB raises the same string for curves and surface types, so do not claim curves.
+                # Remove nothing at the output path: a file there may be the user's own.
+                warn(
+                    "Geometry DuckDB cannot read directly; linearizing the source and converting again"
+                )
+                has_geometry = _convert_once(force_linearize=True)
+            # Reading a remote output back is a fetch the user did not ask for.
+            result = _validate_output_metadata(written) if has_geometry and not remote else None
+            if (failed := _failed_checks(result)) and os.path.exists(output_file):
+                raise _invalid_output_error(failed, f"{output_file} is left as it was.")
+        _report_conversion_results(output_file, start_time, has_geometry, result)
 
     except duckdb.IOException as e:
         con.close()
@@ -2888,8 +2911,8 @@ def convert_to_geoparquet(
             raise GeoParquetError("Not enough disk space for output file") from e
         raise GeoParquetError(f"File system error: {str(e)}") from e
 
-    except InvalidParameterError:
-        # Already names the parameter and its problem; do not prefix "Conversion failed:".
+    except (InvalidParameterError, ValidationError):
+        # Already says what is wrong; do not prefix "Conversion failed:".
         con.close()
         raise
 
