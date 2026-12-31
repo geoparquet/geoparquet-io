@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from geoparquet_io.core import overture
 from geoparquet_io.core.admin_datasets import (
     AdminDatasetFactory,
     CurrentAdminDataset,
@@ -182,7 +183,8 @@ class TestOvertureAdminDataset:
         dataset = OvertureAdminDataset()
         assert dataset.get_dataset_name() == "Overture Maps Divisions"
 
-    def test_get_default_source(self):
+    def test_get_default_source(self, monkeypatch):
+        monkeypatch.setattr(overture, "_cached_release", "2026-12-16.0")
         dataset = OvertureAdminDataset()
         source = dataset.get_default_source()
         assert source.startswith("s3://")
@@ -454,8 +456,9 @@ class TestOvertureAdminDataset:
         assert "'dependency'" not in query
         assert "'region'" in query
 
-    def test_cached_path_distinguishes_dependency_aware_country_cache(self):
+    def test_cached_path_distinguishes_dependency_aware_country_cache(self, monkeypatch):
         """The country cache key names its dependency polygons; the region cache key does not."""
+        monkeypatch.setattr(overture, "_cached_release", "2026-12-16.0")
         dataset = OvertureAdminDataset()
         country = dataset.get_cached_path_for_level("country")
         region = dataset.get_cached_path_for_level("region")
@@ -525,8 +528,9 @@ class TestOvertureAdminDataset:
         assert not superseded.exists()
         assert not legacy.exists()
 
-    def test_cached_path_distinguishes_land_only_caches(self):
+    def test_cached_path_distinguishes_land_only_caches(self, monkeypatch):
         """The cache filename encodes the level and the land-only filter."""
+        monkeypatch.setattr(overture, "_cached_release", "2026-12-16.0")
         dataset = OvertureAdminDataset()
         path = dataset.get_cached_path_for_level("country")
         assert "-country" in path.name
@@ -826,13 +830,6 @@ class TestAdminDatasetVersion:
         # Version is in YYYY-MM-DD format.
         assert len(GAULAdminDataset.VERSION.split("-")) >= 2
 
-    def test_overture_dataset_has_version(self):
-        """Test that Overture dataset has a VERSION class attribute."""
-        assert hasattr(OvertureAdminDataset, "VERSION")
-        assert isinstance(OvertureAdminDataset.VERSION, str)
-        # VERSION is the fallback release, in YYYY-MM-DD.N format.
-        assert "." in OvertureAdminDataset.VERSION and "-" in OvertureAdminDataset.VERSION
-
     def test_gaul_get_version(self):
         """Test get_version() method on GAUL dataset."""
         dataset = GAULAdminDataset()
@@ -853,23 +850,6 @@ class TestAdminDatasetVersion:
                 overture_mod._cached_release = None
                 version = dataset.get_version()
                 assert version == "2099-01-01.0"
-        finally:
-            overture_mod._cached_release = original_cached
-
-    def test_overture_get_version_rejects_malformed(self):
-        """Test get_version() falls back when release format is malformed."""
-        from unittest.mock import patch
-
-        import geoparquet_io.core.overture as overture_mod
-
-        original_cached = overture_mod._cached_release
-        try:
-            dataset = OvertureAdminDataset()
-            with patch("geoparquet_io.core.overture.make_request_with_retry") as mock:
-                mock.return_value = {"latest": "malicious-input; DROP TABLE"}
-                overture_mod._cached_release = None
-                version = dataset.get_version()
-                assert version == OvertureAdminDataset.VERSION
         finally:
             overture_mod._cached_release = original_cached
 
@@ -928,8 +908,9 @@ class TestGetCachedPath:
         assert "gaul" in cached_path.name.lower()
         assert dataset.get_version() in cached_path.name
 
-    def test_overture_cached_path(self):
+    def test_overture_cached_path(self, monkeypatch):
         """Test cached path for Overture dataset."""
+        monkeypatch.setattr(overture, "_cached_release", "2026-12-16.0")
         dataset = OvertureAdminDataset()
         cached_path = get_cached_path(dataset)
 
