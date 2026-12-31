@@ -1830,7 +1830,9 @@ def _geoarrow_typed_column(table: pa.Table, geometry_column: str):
     import geoarrow.pyarrow as ga
     import pyarrow as pa
 
-    column = table.column(geometry_column)
+    from geoparquet_io.core.streaming import _ensure_at_least_one_chunk
+
+    column = _ensure_at_least_one_chunk(table.column(geometry_column))
     encoding = geoarrow_primary_encoding(sanitized_carried_geo(table.schema.metadata))
     if not encoding or not geoarrow_geometry_types(encoding, column.type):
         return column
