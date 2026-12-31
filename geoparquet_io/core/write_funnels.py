@@ -1194,7 +1194,11 @@ def write_parquet_with_metadata(
         verbose=verbose,
     )
     input_crs = resolve_input_crs(
-        input_crs, input_file=input_file, geometry_column=geometry_column, verbose=verbose
+        input_crs,
+        input_file=input_file,
+        original_metadata=original_metadata,
+        geometry_column=geometry_column,
+        verbose=verbose,
     )
 
     # Whether the rows reaching the writer carry a GeoArrow coordinate struct, and in which
