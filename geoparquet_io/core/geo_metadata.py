@@ -1306,6 +1306,27 @@ def _declares_a_bbox_covering(geo_meta: dict) -> bool:
     return _declares_a_covering(geo_meta, "bbox")
 
 
+_COLUMN_KEY_ORDER = (
+    "encoding",
+    "geometry_types",
+    "crs",
+    "orientation",
+    "edges",
+    "bbox",
+    "epoch",
+    "covering",
+)
+
+
+def _in_column_key_order(entry):
+    """One key order for every column entry, whichever step added a key; other keys follow, sorted."""
+    if not isinstance(entry, dict):
+        return entry
+    return {key: entry[key] for key in _COLUMN_KEY_ORDER if key in entry} | dict(
+        sorted(entry.items())
+    )
+
+
 def compose_geo_block(source: GeoBlockSource, options: GeoBlockOptions) -> dict:
     """Compose the ``geo`` block a write declares. The only composer; never mutates the source.
     The steps run in this fixed order, and the four covering gates come last and always run.
@@ -1382,7 +1403,9 @@ def compose_geo_block(source: GeoBlockSource, options: GeoBlockOptions) -> dict:
         geo_meta, col_meta, options.covering, view, version, provenance, options.verbose
     )
     # Steps 10-13.
-    return _covering_gates(geo_meta, view, version, options.verbose)
+    geo_meta = _covering_gates(geo_meta, view, version, options.verbose)
+    columns = {name: _in_column_key_order(entry) for name, entry in geo_meta["columns"].items()}
+    return {**geo_meta, "columns": columns}
 
 
 def geoarrow_geometry_types(encoding: str, arrow_type) -> list[str]:
