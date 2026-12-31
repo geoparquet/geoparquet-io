@@ -39,6 +39,7 @@ from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     complete_without_fetch,
     describe_query,
+    duckdb_type_is_geometry,
     duckdb_type_is_numeric,
     fetch_one,
     geom_from_wkb_sql,
@@ -450,7 +451,9 @@ def _detect_geometry_column(
     typed = [(col[0], str(col[1])) for col in description]
     if columns_out is not None:
         columns_out[:] = typed
-    return primary_geometry_column(typed, verbose=verbose)
+    # GDAL types the actual geometry even when a text property has a standard name.
+    native = [(name, kind) for name, kind in typed if duckdb_type_is_geometry(kind)]
+    return primary_geometry_column(native or typed, verbose=verbose)
 
 
 def _detect_spatial_geometry(con, input_file, verbose, layer, open_options, columns_out=None):
@@ -2251,6 +2254,18 @@ def _tabular_geometry_to_arrow(
     return result.arrow().read_all(), geometry_name
 
 
+def _spatial_properties(columns, geom_column):
+    """Reserve the WKB output name without discarding a same-named property."""
+    projection = f"* EXCLUDE ({quote_identifier(geom_column)})"
+    carried = [name for name, _ in columns if not same_column(name, geom_column)]
+    taken = find_column(BUILT_GEOMETRY_COLUMN, carried)
+    if taken is None:
+        return projection
+    alias = unique_name(taken, carried)
+    warn(f'Renamed property "{taken}" to "{alias}" to make room for the geometry column')
+    return f"{projection} RENAME ({quote_identifier(taken)} AS {quote_identifier(alias)})"
+
+
 def _read_spatial_to_arrow(
     con,
     input_file,
@@ -2318,7 +2333,7 @@ def _read_spatial_to_arrow(
             geometry_expr, _native = _parquet_geometry_expr(con, table_expr, geom_column)
         geometry_expr = f"ST_Force2D({geometry_expr})"
     query = f"""
-        SELECT * EXCLUDE ({quoted_geom}),
+        SELECT {_spatial_properties(columns, geom_column)},
                {as_wkb_sql(geometry_expr)} AS geometry
         FROM {table_expr}
     """
