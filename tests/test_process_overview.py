@@ -351,6 +351,7 @@ class TestGridDetectionStubbed:
 
             def execute(self, sql):
                 self.statements.append((sql, os.environ.get("QUERY_FARM_TELEMETRY_OPT_OUT")))
+                return duckdb.execute("SELECT 0")  # any id that is not from before A5 v1
 
         con = RecordingCon()
         ensure_grid_extension(con, "a5")

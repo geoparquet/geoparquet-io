@@ -17,7 +17,7 @@ from geoparquet_io.core.index_ops import (
     ensure_index_column,
     get_index_spec,
 )
-from tests.test_spatial_index_golden import A5_BUILD_CELLS, GOLDEN, INDEX_SPECS, golden_fixture
+from tests.test_spatial_index_golden import GOLDEN, INDEX_SPECS, golden_fixture
 
 #: The names only an index streaming copy calls. ``computed_column_query`` is not one: every
 #: computed-column write uses it.
@@ -83,8 +83,6 @@ def test_index_workflow_guard_leaves_near_misses_alone(source):
 
 
 INDICES = ("h3", "a5", "s2", "quadkey")
-# Observed with DuckDB 1.5.6's A5 extension. A5 IDs vary with extension builds; never remap
-# them in the driver.
 
 
 @pytest.mark.parametrize("index", INDICES)
@@ -106,11 +104,7 @@ def test_public_api_keeps_base_cells(index):
     kwargs = {"level" if index == "s2" else "resolution": resolution}
     result = getattr(ops, f"add_{index}")(golden_fixture(), **kwargs)
     actual = result[get_index_spec(index).column_name].to_pylist()
-    expected = GOLDEN[index][resolution]
-    if index == "a5":
-        assert actual in (expected, A5_BUILD_CELLS), "Unrecognized A5 extension build (#1361)"
-    else:
-        assert actual == expected
+    assert actual == GOLDEN[index][resolution]
     assert result["name"].to_pylist() == golden_fixture()["name"].to_pylist()
 
 

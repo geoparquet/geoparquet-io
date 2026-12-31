@@ -1,5 +1,5 @@
 """Shared drivers for spatial index enrichment and partitioning.
-A5 IDs differ between DuckDB/extension builds; never translate them to imitate another build.
+A5 IDs are A5 v1 IDs, because an older extension is refused; never translate IDs between builds.
 """
 
 from __future__ import annotations

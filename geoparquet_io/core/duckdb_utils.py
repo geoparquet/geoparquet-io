@@ -33,7 +33,11 @@ from geoparquet_io.core.edges import (
     is_geodesic,
     without_edges,
 )
-from geoparquet_io.core.exceptions import ExtensionUnavailableError, ValidationError
+from geoparquet_io.core.exceptions import (
+    ExtensionUnavailableError,
+    GeoParquetError,
+    ValidationError,
+)
 from geoparquet_io.core.file_utils import (
     _SPILL_LOCK_NAME,
     _process_is_alive,
@@ -1390,6 +1394,27 @@ def _load_from_query_farm(con, name: str) -> None:
     con.execute(load_sql)
 
 
+#: The cell of lon 179.9, lat -17.5 at resolution 7, as a5 builds from before A5 v1 number it.
+_PRE_V1_A5_CELL = 10912538556467511296
+
+
+def _refuse_pre_v1_a5(con) -> None:
+    """Raise if the loaded a5 predates A5 v1, which renumbered every cell.
+    ``INSTALL`` keeps a cached copy, so an old build stays until its file is deleted.
+    """
+    if fetch_one(con.execute("SELECT a5_lonlat_to_cell(179.9, -17.5, 7)"))[0] != _PRE_V1_A5_CELL:
+        return
+    path = fetch_one(
+        con.execute("SELECT install_path FROM duckdb_extensions() WHERE extension_name = 'a5'")
+    )[0]
+    raise GeoParquetError(
+        "The cached DuckDB 'a5' extension is older than A5 v1. It gives cells different ids, "
+        f"which do not match those of current A5 tools. Delete {path} and run this again in a "
+        "new process: gpio then installs the current build. Recompute A5 columns written with "
+        "the old one."
+    )
+
+
 def load_community_extension(con, name: str, feature: str | None = None) -> None:
     """INSTALL and LOAD a DuckDB community extension; ``feature`` names the command in errors.
     Raises ExtensionUnavailableError, usually because it is not built for this DuckDB yet.
@@ -1403,6 +1428,8 @@ def load_community_extension(con, name: str, feature: str | None = None) -> None
         else:
             con.execute(f"INSTALL {name} FROM community;")
             con.execute(f"LOAD {name};")
+        if name == "a5":
+            _refuse_pre_v1_a5(con)
     except duckdb.Error as e:
         detail = str(e)
         from_query_farm = _installs_from_query_farm(name)

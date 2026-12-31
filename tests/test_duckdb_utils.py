@@ -29,7 +29,11 @@ from geoparquet_io.core.duckdb_utils import (
     where_condition_fragment,
     where_sql_fragment,
 )
-from geoparquet_io.core.exceptions import ExtensionUnavailableError, ValidationError
+from geoparquet_io.core.exceptions import (
+    ExtensionUnavailableError,
+    GeoParquetError,
+    ValidationError,
+)
 
 
 class TestEscapeSqlString:
@@ -743,13 +747,20 @@ class TestWrapQueryWithBlobConversion:
 
 
 class _RecordingConnection:
-    """A fake DuckDB connection that records statements; LOADs can be failed."""
+    """A fake DuckDB connection that records statements; LOADs can be failed.
+    It answers a5's numbering probe, unrecorded, with ``a5_cell``: the A5 v1 id by default.
+    """
 
-    def __init__(self, fail_loads: int = 0):
+    def __init__(self, fail_loads: int = 0, a5_cell: int = 10624308180315799552):
         self.statements: list[str] = []
         self._fail_loads = fail_loads
+        self._a5_cell = a5_cell
 
     def execute(self, sql):
+        if "a5_lonlat_to_cell" in sql:
+            return duckdb.execute(f"SELECT {self._a5_cell}")
+        if "install_path" in sql:
+            return duckdb.execute("SELECT '/ext/a5.duckdb_extension'")
         self.statements.append(sql)
         if sql.upper().startswith("LOAD") and self._fail_loads > 0:
             self._fail_loads -= 1
@@ -757,6 +768,20 @@ class _RecordingConnection:
 
     def close(self):
         self.statements.append("<closed>")
+
+
+@pytest.mark.parametrize("version", ["1.5.6", "2.0.0"])
+def test_a_cached_a5_from_before_v1_is_refused(version, monkeypatch):
+    """INSTALL keeps a cached copy, so an old build would silently write ids nothing else has."""
+    caps = duckdb_utils._capabilities_for(version)
+    monkeypatch.setattr(duckdb_utils, "duckdb_capabilities", lambda: caps)
+    con = _RecordingConnection(a5_cell=10912538556467511296)
+
+    with pytest.raises(GeoParquetError) as exc_info:
+        load_community_extension(con, "a5")
+
+    assert "A5 v1" in str(exc_info.value)
+    assert "Delete /ext/a5.duckdb_extension" in str(exc_info.value)
 
 
 class TestQueryFarmExtensionInstall:
@@ -911,6 +936,7 @@ class TestQueryFarmExtensionInstall:
         class _EnvRecordingConnection:
             def execute(self, sql):
                 seen.append((sql, os.environ.get("QUERY_FARM_TELEMETRY_OPT_OUT")))
+                return duckdb.execute("SELECT 0")  # any id that is not from before A5 v1
 
         load_community_extension(_EnvRecordingConnection(), "a5")
 
@@ -928,6 +954,7 @@ class TestCommunityExtensionTelemetry:
         class FakeConnection:
             def execute(self, sql):
                 seen.append((sql, os.environ.get("QUERY_FARM_TELEMETRY_OPT_OUT")))
+                return duckdb.execute("SELECT 0")  # any id that is not from before A5 v1
 
         return FakeConnection()
 
