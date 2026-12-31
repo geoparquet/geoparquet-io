@@ -27,7 +27,7 @@ from geoparquet_io.core.geo_metadata import (
 from geoparquet_io.core.geoarrow_encoding import native_wkb_type
 from geoparquet_io.core.geometry_detection import create_geometry_view
 from geoparquet_io.core.logging_config import configure_verbose, debug, progress
-from geoparquet_io.core.memory_limits import scoped_write_memory_limit
+from geoparquet_io.core.memory_limits import scan_memory_limit, scoped_write_memory_limit
 from geoparquet_io.core.parquet_writer import (
     apply_output_kv_metadata,
     output_schema_metadata,
@@ -184,7 +184,8 @@ class DiskRewriteStrategy(BaseWriteStrategy):
                             f"{pf.metadata.num_row_groups} row groups"
                         )
 
-                stats = geometry_stats_of(temp_path, geometry_column)
+                scan_limit = scan_memory_limit(con, memory_limit)
+                stats = geometry_stats_of(temp_path, geometry_column, memory_limit=scan_limit)
                 bbox, geometry_types = stats.bbox, stats.geometry_types
 
                 # The composer declares a conventional bbox column the output carries, and drops a
@@ -202,7 +203,9 @@ class DiskRewriteStrategy(BaseWriteStrategy):
                         crs=input_crs,
                         stats={geometry_column: measured},
                         geometry_info=geometry_info,
-                        measure_missing=lambda block: missing_geometry_types(temp_path, block),
+                        measure_missing=lambda block: missing_geometry_types(
+                            temp_path, block, memory_limit=scan_limit
+                        ),
                         verbose=verbose,
                     ),
                 )

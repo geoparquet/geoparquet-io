@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
 import re
 import reprlib
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from typing import TYPE_CHECKING, TypedDict
@@ -2039,6 +2040,7 @@ def _stats(
     bbox_column: str | None,
     need_bbox: bool,
     verbose: bool,
+    memory_limit: str | None = None,
 ) -> GeometryStats:
     import pyarrow as pa
 
@@ -2079,6 +2081,7 @@ def _stats(
         bbox_column=bbox_column,
         need_bbox=need_bbox,
         verbose=verbose,
+        memory_limit=memory_limit,
     )
 
 
@@ -2137,12 +2140,33 @@ def _file_footer_stats(
     return row_group_geometry_stats(chunks, geographic=geographic)
 
 
-def _file_stats(path, geometry_column: str | None, **kwargs) -> GeometryStats:
+@contextlib.contextmanager
+def _bounded_file_scan(path: str, memory_limit: str | None) -> Iterator[QuerySource]:
+    """*path*'s rows under the write's own memory limit (None: gpio's default).
+
+    DuckDB holds whole vectors of WKB, so the need follows geometry size and no constant fits.
+    """
     from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion, sql_path
     from geoparquet_io.core.file_utils import resolve_file_url
-    from geoparquet_io.core.geometry_detection import primary_geometry_column
-    from geoparquet_io.core.memory_limits import scoped_bounded_connection
+    from geoparquet_io.core.memory_limits import _EAGER_BYTES_PER_THREAD, scoped_bounded_connection
     from geoparquet_io.core.remote import needs_httpfs
+
+    # The scan keeps only types and four bounds: more threads add buffers and save no time.
+    with scoped_bounded_connection(
+        memory_limit=memory_limit,
+        load_httpfs=needs_httpfs(path),
+        per_thread=_EAGER_BYTES_PER_THREAD,
+    ) as con:
+        # Inspect stored WKB through the guarded geometry reader, including malformed values.
+        disable_geoparquet_conversion(con)
+        url = resolve_file_url(path, verbose=False)
+        yield QuerySource(con, f"SELECT * FROM read_parquet({sql_path(url)})")
+
+
+def _file_stats(
+    path, geometry_column: str | None, *, memory_limit: str | None, **kwargs
+) -> GeometryStats:
+    from geoparquet_io.core.geometry_detection import primary_geometry_column
 
     path = str(path)
     if geometry_column is None:
@@ -2156,24 +2180,16 @@ def _file_stats(path, geometry_column: str | None, **kwargs) -> GeometryStats:
         # An incomplete or wrapped covering cannot establish Cartesian bounds.
         # Measure the geometry rather than filtering inverted covering rows out.
         kwargs["bbox_column"] = None
-    # This aggregate retains only distinct types and four bounds. A small
-    # analysis budget also caps parallel decompression buffers on large hosts.
-    with scoped_bounded_connection(memory_limit="256MB", load_httpfs=needs_httpfs(path)) as con:
-        # Inspect stored WKB through the guarded geometry reader, including malformed values.
-        disable_geoparquet_conversion(con)
-        query = f"SELECT * FROM read_parquet({sql_path(resolve_file_url(path, verbose=False))})"
-        return _stats(QuerySource(con, query), geometry_column, **kwargs)
+    with _bounded_file_scan(path, memory_limit) as source:
+        return _stats(source, geometry_column, **kwargs)
 
 
-def _file_stats_many(path: str, columns: dict[str, bool]) -> dict[str, GeometryStats]:
+def _file_stats_many(
+    path: str, columns: dict[str, bool], *, memory_limit: str | None = None
+) -> dict[str, GeometryStats]:
     """Footer facts first, then one bounded scan for all incomplete columns.
     ``columns`` values say whether Cartesian bounds are safe; False requests types only.
     """
-    from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion, sql_path
-    from geoparquet_io.core.file_utils import resolve_file_url
-    from geoparquet_io.core.memory_limits import scoped_bounded_connection
-    from geoparquet_io.core.remote import needs_httpfs
-
     result = {}
     pending = {}
     for name, need_bbox in columns.items():
@@ -2183,10 +2199,8 @@ def _file_stats_many(path: str, columns: dict[str, bool]) -> dict[str, GeometryS
         else:
             result[name] = footer if need_bbox else GeometryStats(None, footer.geometry_types)
     if pending:
-        with scoped_bounded_connection(memory_limit="256MB", load_httpfs=needs_httpfs(path)) as con:
-            disable_geoparquet_conversion(con)
-            query = f"SELECT * FROM read_parquet({sql_path(resolve_file_url(path, verbose=False))})"
-            result.update(_query_stats_many(con, query, pending))
+        with _bounded_file_scan(path, memory_limit) as source:
+            result.update(_query_stats_many(source.con, source.query, pending))
     return result
 
 
@@ -2197,6 +2211,7 @@ def geometry_stats_of(
     antimeridian: bool = False,
     bbox_column: str | None = None,
     verbose: bool = False,
+    memory_limit: str | None = None,
 ) -> GeometryStats:
     """Measure ``bbox`` and ``geometry_types`` of a table, query or RAW Parquet path, in one scan.
     ``bbox_column`` measures that struct instead, without types. Infinity raises GeometryError.
@@ -2208,6 +2223,7 @@ def geometry_stats_of(
         bbox_column=bbox_column,
         need_bbox=True,
         verbose=verbose,
+        memory_limit=memory_limit,
     )
 
 
@@ -2233,7 +2249,13 @@ def bounds_of(
     return list(bbox_xy(bbox)) if bbox is not None else None
 
 
-def geometry_types_of(source, geometry_column: str | None, *, verbose: bool = False) -> list[str]:
+def geometry_types_of(
+    source,
+    geometry_column: str | None,
+    *,
+    verbose: bool = False,
+    memory_limit: str | None = None,
+) -> list[str]:
     """The sorted GeoParquet ``geometry_types`` of ``geometry_column``, such as "Point Z".
     Needs no envelope, so a non-finite coordinate does not stop it.
     """
@@ -2244,15 +2266,22 @@ def geometry_types_of(source, geometry_column: str | None, *, verbose: bool = Fa
         bbox_column=None,
         need_bbox=False,
         verbose=verbose,
+        memory_limit=memory_limit,
     ).geometry_types
 
 
-def missing_geometry_types(source, block: dict) -> dict[str, dict]:
+def missing_geometry_types(
+    source, block: dict, *, memory_limit: str | None = None
+) -> dict[str, dict]:
     """Measure every entry with no ``geometry_types`` key, which a 1.x entry requires.
     A present ``[]`` ("not known") is left alone; a None source supplies ``[]``.
     """
     return {
-        name: {"geometry_types": geometry_types_of(source, name) if source is not None else []}
+        name: {
+            "geometry_types": geometry_types_of(source, name, memory_limit=memory_limit)
+            if source is not None
+            else []
+        }
         for name, meta in block["columns"].items()
         if isinstance(meta, dict) and "geometry_types" not in meta
     }

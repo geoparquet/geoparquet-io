@@ -642,6 +642,7 @@
     "default_memory_limit",
     "memory_ceiling",
     "open_bounded_connection",
+    "scan_memory_limit",
     "scoped_bounded_connection",
     "scoped_write_memory_limit",
     "validate_memory_limit"
