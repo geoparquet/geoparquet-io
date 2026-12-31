@@ -1508,6 +1508,38 @@ column is suffixed.
     gpio.convert('counties.geojson').write('counties.parquet')
     ```
 
+A Parquet input is different: DuckDB renames one of the columns by itself, without
+a message, so the commands that rewrite a Parquet file through DuckDB refuse one
+with two such columns and name them. Rename one of them first, for example with pyarrow.
+
+## Column Types After a Rewrite
+
+`convert`, `sort`, `add`, `extract`, `partition` and `check --fix` read a Parquet
+file through DuckDB, which has fewer column types than Arrow. The values stay the
+same, apart from the nanoseconds noted below, but some columns come back as
+another type:
+
+| Arrow type in the input | Type in the output |
+|---|---|
+| `duration` | `int64`, a count in the input's unit (the unit is not kept) |
+| `timestamp` with a time zone | `timestamp[us, tz=UTC]`: the same instant, without the zone's name; nanoseconds are cut to microseconds |
+| `timestamp[ms]` | `timestamp[us]` |
+| `time32[ms]` | `time64[us]` |
+| `fixed_size_list` | `list` |
+| `fixed_size_binary` | `binary` |
+| `dictionary` | the type of its values |
+| `halffloat` | `float` |
+
+With `gpio extract --write-strategy streaming` or `in-memory`, and in GeoParquet `1.1-geoarrow` output, a zoned timestamp carries your
+session's time zone instead of UTC, still for the same instant, and lists, strings
+and binary columns can come back as their `large_` variants.
+
+With DuckDB 1.5, a `decimal` column wider than 38 digits would come back as wrong
+numbers, so these commands refuse the file and name the column. Cast it to a
+narrower decimal or to a string first, or leave it out with
+`gpio extract --exclude-cols` and no `--where`. `gpio inspect` shows no value for
+such a column.
+
 ## Performance
 
 The convert command uses DuckDB's spatial extension - the fastest option for GeoParquet conversion, especially for large files.
