@@ -96,6 +96,7 @@ WRITE_PATHS = {
     "sort": _cli("sort", "hilbert"),
     "add-bbox": _cli("add", "bbox"),
     "add-kdtree": _cli("add", "kdtree", "--partitions", "2"),
+    "simplify": _cli("process", "simplify", "--tolerance", "0"),
     "pipe": _pipe,
     "funnel": lambda src, out, v: write_geoparquet_table(
         gpio.read(src).to_arrow(), str(out), geoparquet_version=v

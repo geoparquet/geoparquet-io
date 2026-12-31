@@ -11,7 +11,13 @@ import pyarrow.parquet as pq
 
 from geoparquet_io.core.bbox_structure import bbox_covering_column_for
 from geoparquet_io.core.compression import resolve_codec
-from geoparquet_io.core.crs_utils import crs_of, is_geographic, load_crs, lonlat_source_name
+from geoparquet_io.core.crs_utils import (
+    crs_of,
+    is_geographic,
+    load_crs,
+    lonlat_source_name,
+    table_crs_is_unknown,
+)
 from geoparquet_io.core.duckdb_utils import uses_aws_profile
 from geoparquet_io.core.exceptions import (
     FileNotFoundGeoParquetError,
@@ -20,6 +26,7 @@ from geoparquet_io.core.exceptions import (
 )
 from geoparquet_io.core.file_utils import atomic_write, scratch_file
 from geoparquet_io.core.geo_metadata import (
+    KEEP_CRS,
     ArrowTableSource,
     GeoBlockOptions,
     GeometryStats,
@@ -33,7 +40,10 @@ from geoparquet_io.core.geo_metadata import (
     strip_derived_stats,
     with_geo_block,
 )
-from geoparquet_io.core.geoarrow_encoding import is_wkb_extension_field
+from geoparquet_io.core.geoarrow_encoding import (
+    is_geoarrow_extension_field,
+    is_wkb_extension_field,
+)
 from geoparquet_io.core.geometry_detection import (
     resolve_geometry_column,
 )
@@ -164,6 +174,10 @@ def _with_wkb_storage(table: pa.Table, geom_col: str) -> pa.Table:
     )
 
 
+def _wkb_table_of(batch: pa.RecordBatch, geom_col: str) -> pa.Table:
+    return _with_wkb_storage(pa.Table.from_batches([batch]), geom_col)
+
+
 def _simplify_values(
     column,
     tolerance: float,
@@ -282,9 +296,10 @@ def _metadata_after_refresh(schema: pa.Schema, geom_col: str) -> dict | None:
     return _with_rebuilt_bbox_covering(metadata, geom_col, bbox_col, fields)
 
 
-def _refresh_bbox_column(table: pa.Table, geom_col: str) -> pa.Table:
-    """Rebuild a declared bbox covering column over ``geom_col``'s simplified data."""
-    bbox_col = _bbox_column_to_refresh(table.schema, geom_col)
+def _refresh_bbox_column(table: pa.Table, geom_col: str, bbox_col: str | None) -> pa.Table:
+    """Rebuild a declared bbox covering column over ``geom_col``'s simplified data.
+    Find ``bbox_col`` in the input: composing the block can drop the declaration.
+    """
     if bbox_col is None:
         return table
     field = table.schema.field(bbox_col)
@@ -306,20 +321,32 @@ def _with_stripped_geo(table: pa.Table, geometry_column: str) -> pa.Table:
     return table.replace_schema_metadata(metadata)
 
 
-def _with_carried_edges(table: pa.Table, geometry_column: str, edges: str | None) -> pa.Table:
-    """Keep the edges the input declared, in its type or its block.
-    Unwrapping to plain WKB drops the edge type, so the edges move to the ``geo`` block.
+def _crs_to_carry(table: pa.Table, geom_col: str) -> tuple[Any, Any]:
+    """The column's CRS, and what ``_with_carried_type`` must carry of it.
+    Read it before the type is unwrapped: with no geo block, only the type names the CRS.
     """
-    if not edges:
+    crs = crs_of(table, geometry_column=geom_col, quiet=True)
+    typed = is_wkb_extension_field(table.schema.field(geom_col))
+    return crs, crs if typed and (crs or table_crs_is_unknown(table, geom_col)) else KEEP_CRS
+
+
+def _with_carried_type(
+    table: pa.Table, geometry_column: str, edges: str | None, crs, version: str
+) -> pa.Table:
+    """Keep the edges, CRS and version the input declared, in its type or its block.
+    Unwrapping to plain WKB drops them from the type, so they move to the ``geo`` block.
+    """
+    if not edges and crs is KEEP_CRS and version == version_to_describe(table.schema):
         return table
     geo = compose_geo_block(
         ArrowTableSource(table),
         GeoBlockOptions(
             geometry_column=geometry_column,
-            version=version_to_describe(table.schema),
+            version=version,
             describe=True,
             covering=None,
-            column_edges={geometry_column: edges},
+            column_edges={geometry_column: edges} if edges else None,
+            crs=crs,
         ),
     )
     return with_geo_block(table, geo)
@@ -346,12 +373,14 @@ def simplify_table(
     geom_col = _geometry_column_of(table, geometry_column)
     warn_planar_math("simplify", table, geom_col)
     declared_edges = table_nonplanar_edges(table, geom_col, None).get(geom_col)
+    src_crs, type_crs = _crs_to_carry(table, geom_col)
+    version = version_to_describe(table.schema)
+    bbox_col = _bbox_column_to_refresh(table.schema, geom_col)
     table = _with_wkb_storage(table, geom_col)
     table = table.replace_schema_metadata(_metadata_after_refresh(table.schema, geom_col))
     column = table.column(geom_col)
     forward = inverse = None
     if simplify_crs:
-        src_crs = crs_of(table, geometry_column=geom_col, quiet=True)
         sample = _first_wkb_of(column)
         forward, inverse = _simplify_crs_transformers(simplify_crs, src_crs, sample)
 
@@ -398,8 +427,14 @@ def simplify_table(
         keep = ~empty_flags
         result = result.filter(pa.array(keep))
         info(f"dropped {int(empty_flags.sum())} empty geometries")
-    result = _with_carried_edges(_with_stripped_geo(result, geom_col), geom_col, declared_edges)
-    return _refresh_bbox_column(result, geom_col)
+    result = _with_carried_type(
+        _with_stripped_geo(result, geom_col),
+        geom_col,
+        declared_edges,
+        type_crs,
+        version,
+    )
+    return _refresh_bbox_column(result, geom_col, bbox_col)
 
 
 #: Output versions the streaming writer can produce faithfully: plain WKB columns plus a
@@ -416,7 +451,11 @@ def _can_stream(pf: pq.ParquetFile, geom_col: str, resolved_version: str | None)
     for field in pf.schema_arrow:
         if pa.types.is_large_binary(field.type) or pa.types.is_large_string(field.type):
             return False
-    return bool(pa.types.is_binary(pf.schema_arrow.field(geom_col).type))
+        # shortcut: a second typed geometry goes through memory, until the stream can unwrap it.
+        if field.name != geom_col and is_geoarrow_extension_field(field):
+            return False
+    plain = _with_wkb_storage(pf.schema_arrow.empty_table(), geom_col)
+    return bool(pa.types.is_binary(plain.schema.field(geom_col).type))
 
 
 def _footer_kv_via_funnel(
@@ -472,14 +511,20 @@ def _simplify_file_streaming(
         schema = pa.schema(
             [f for f in schema if f.name not in drop_columns], metadata=schema.metadata
         )
+    # The output keeps the input's CRS, which decides how the batch extents fold.
+    src_crs, type_crs = _crs_to_carry(schema.empty_table(), geom_col)
+    bbox_col = _bbox_column_to_refresh(schema, geom_col)
+    if isinstance(schema.field(geom_col).type, pa.ExtensionType):
+        edges = table_nonplanar_edges(schema.empty_table(), geom_col, None).get(geom_col)
+        plain = _with_wkb_storage(schema.empty_table(), geom_col)
+        version = version_to_describe(schema)
+        schema = _with_carried_type(plain, geom_col, edges, type_crs, version).schema
     schema = schema.with_metadata(_metadata_after_refresh(schema, geom_col))
     # Read at the facade's row count. The written groups follow the facade's answer for the
     # pair: a byte target is measured on the leading simplified rows.
     read_rows = resolve_row_group_rows(write.row_group_rows, None)
     writer_schema = schema.with_metadata(None)
     batch_stats: list[GeometryStats] = []
-    # The output keeps the input's CRS, which decides how the batch extents fold.
-    src_crs = crs_of(schema, geometry_column=geom_col, quiet=True)
     geographic = is_geographic(src_crs)
     collapsed = 0
     dropped = 0
@@ -488,7 +533,7 @@ def _simplify_file_streaming(
         # Scan until a sample turns up: the first batch can be all nulls, and auto-utm with nothing
         # to transform would apply a metre tolerance in degrees to the rest of the file.
         sample = _first_wkb(
-            _first_wkb_of(sample_batch.column(geom_col))
+            _first_wkb_of(_wkb_table_of(sample_batch, geom_col).column(geom_col))
             for sample_batch in pf.iter_batches(batch_size=read_rows, columns=[geom_col])
         )
         forward, inverse = _simplify_crs_transformers(simplify_crs, src_crs, sample)
@@ -498,7 +543,7 @@ def _simplify_file_streaming(
         """The input's batches, simplified, in order (counts and stats as they go)."""
         nonlocal collapsed, dropped
         for batch in batches:
-            table = pa.Table.from_batches([batch])
+            table = _wkb_table_of(batch, geom_col)
             if drop_columns:
                 table = table.drop_columns(drop_columns)
             table = table.replace_schema_metadata(schema.metadata)
@@ -522,7 +567,7 @@ def _simplify_file_streaming(
                 keep = ~empty_flags
                 table = table.filter(pa.array(keep))
                 dropped += int(empty_flags.sum())
-            table = _refresh_bbox_column(table, geom_col)
+            table = _refresh_bbox_column(table, geom_col, bbox_col)
             batch_stats.append(geometry_stats_of(table, geom_col))
             yield table
 
@@ -598,6 +643,8 @@ def _simplify_file_in_memory(
     drop_columns: list[str] | None = None,
     **kwargs,
 ) -> None:
+    import geoarrow.pyarrow  # noqa: F401  -- without it pyarrow drops a native type's CRS
+
     table = pq.read_table(input_parquet)
     if drop_columns:
         table = table.drop_columns(drop_columns)
@@ -689,6 +736,8 @@ def _simplify_file(
             input_parquet, output_parquet, tolerance, write, drop_columns=_drop_columns, **kwargs
         )
         return
+    import geoarrow.pyarrow  # noqa: F401  -- without it pyarrow drops a native type's CRS
+
     with pq.ParquetFile(input_parquet, pre_buffer=False) as pf:
         resolved = resolve_output_geoparquet_version(
             write.geoparquet_version,

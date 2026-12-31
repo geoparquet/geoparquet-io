@@ -524,7 +524,8 @@ class TestStreamingPlainMode:
             ref.row_group(i).num_rows for i in range(ref.num_row_groups)
         ]
 
-    def test_streaming_matches_in_memory_reference(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("tagged", [False, True], ids=["plain", "geopandas"])
+    def test_streaming_matches_in_memory_reference(self, tagged, tmp_path, monkeypatch):
         """The streamed file equals simplify_table plus the write funnel, in data and geo metadata.
 
         A spy confirms the streaming writer ran, since the fallback would pass too.
@@ -533,6 +534,11 @@ class TestStreamingPlainMode:
         from geoparquet_io.core.write_funnels import write_geoparquet_table
 
         src = self._many_group_file(tmp_path)
+        if tagged:  # GeoPandas names the extension type in the Arrow schema of a plain WKB column
+            table = pq.read_table(src)
+            tag = {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"}
+            fields = [f.with_metadata(tag) if f.name == "geometry" else f for f in table.schema]
+            pq.write_table(table.cast(pa.schema(fields, table.schema.metadata)), src)
         streamed = tmp_path / "streamed.parquet"
         streaming_runs = []
         real_streaming = simp._simplify_file_streaming
@@ -567,6 +573,27 @@ class TestStreamingPlainMode:
         for row, geom in zip(result.column("geometry_bbox").to_pylist(), geoms, strict=True):
             xmin, ymin, xmax, ymax = geom.bounds
             assert row["xmin"] <= xmin and row["ymax"] >= ymax
+
+    @pytest.mark.parametrize("coverage", [False, True], ids=["streamed", "in-memory"])
+    def test_covering_of_a_typed_column_is_refreshed(self, coverage, tmp_path):
+        """Moving the type's CRS to the block drops a covering in this field order."""
+        import geoarrow.pyarrow as ga
+
+        plain = _wkb_table([_shapely().Point(5.0, 6.0).buffer(1.0)])
+        wkb = plain.column("geometry").combine_chunks()
+        stale = pa.array([{"xmin": 0.0, "xmax": 0.0, "ymin": 0.0, "ymax": 0.0}])
+        table = pa.table(
+            {"geometry": ga.wkb().with_crs("EPSG:3857").wrap_array(wkb), "bbox": stale}
+        )
+        geo = _geo_block()
+        geo["columns"]["geometry"]["covering"] = {
+            "bbox": {k: ["bbox", k] for k in ("xmin", "ymin", "xmax", "ymax")}
+        }
+        src, out = str(tmp_path / "in.parquet"), str(tmp_path / "out.parquet")
+        pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), src)
+        simplify_file(src, out, 0.0, coverage=coverage, geoparquet_version="1.1")
+        box = pq.read_table(out).column("bbox")[0].as_py()
+        assert (box["xmin"], box["ymax"]) == pytest.approx((4.0, 7.0), abs=1e-3)
 
     def test_memory_bounded_by_a_row_group(self, tmp_path):
         """Memory growth while simplifying a 10-group file stays under half the file.
@@ -793,6 +820,29 @@ class TestNative20Input:
         assert out.is_valid
         assert shapely.get_num_coordinates(out) < shapely.get_num_coordinates(circle)
 
+    @pytest.mark.parametrize("crs", ["EPSG:5070", "OGC:CRS84"])
+    def test_registers_the_geometry_types_itself(self, crs, tmp_path):
+        """A file from DuckDB has no Arrow schema, so an unregistered type loses its CRS."""
+        import subprocess
+        import sys
+
+        import geoarrow.pyarrow as ga
+
+        from geoparquet_io.core.crs_utils import crs_of
+
+        src, out = str(tmp_path / "in.parquet"), str(tmp_path / "out.parquet")
+        plain = _wkb_table([_shapely().Point(1.0, 1.0)]).column("geometry").combine_chunks()
+        table = pa.table({"geometry": ga.wkb().with_crs(crs).wrap_array(plain)})
+        pq.write_table(table, src, store_schema=False)
+        code = "import sys; from geoparquet_io.core.process.simplify import simplify_file; "
+        code += "simplify_file(*sys.argv[1:], 0)"
+        subprocess.run([sys.executable, "-c", code, src, out], check=True)
+        named = crs_of(out)
+        assert (named["id"]["code"] if named else "default") == (
+            5070 if "5070" in crs else "default"
+        )
+        assert "Geometry" in str(pq.ParquetFile(out).schema.column(0).logical_type)
+
     def test_file_roundtrip_stays_native_2_0(self, tmp_path):
         shapely = _shapely()
         src, circle = self._v2_file(tmp_path)
@@ -906,6 +956,17 @@ class TestSimplifyCrs:
         explicit = simplify_table(_wkb_table([circle]), 50.0, simplify_crs="EPSG:32648")
         auto = simplify_table(_wkb_table([circle]), 50.0, simplify_crs="auto-utm")
         assert auto.column("geometry").to_pylist() == explicit.column("geometry").to_pylist()
+
+    def test_the_source_crs_can_come_from_the_type_alone(self):
+        import geoarrow.pyarrow as ga
+
+        circle = _shapely().Point(500_000.0, 1_600_000.0).buffer(1000.0, quad_segs=48)
+        plain = _wkb_table([circle])
+        wkb = ga.wkb().with_crs("EPSG:32648").wrap_array(plain.column("geometry").combine_chunks())
+        typed = pa.table({"geometry": wkb})
+        same = simplify_table(typed, 50.0, simplify_crs="EPSG:32648")
+        expected = simplify_table(plain, 50.0)
+        assert same.column("geometry").to_pylist() == expected.column("geometry").to_pylist()
 
     def test_invalid_crs_is_a_clean_error(self):
         with pytest.raises(InvalidParameterError, match="simplify_crs"):
