@@ -729,11 +729,8 @@ class _FakeAdminDataset:
     def get_bbox_column(self):
         return None
 
-    def configure_s3(self, con):
-        pass
-
     def get_s3_config(self):
-        return {"profile": None}
+        return {}
 
     def supports_per_level_sources(self):
         return True

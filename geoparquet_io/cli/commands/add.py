@@ -153,7 +153,9 @@ def add(ctx):
 @any_extension_option
 @show_sql_option
 @pack_write_options
+@click.pass_context
 def add_admin_divisions(
+    ctx,
     input_parquet,
     output_parquet,
     dataset,
@@ -294,21 +296,22 @@ def add_admin_divisions(
         # Use all available levels for the dataset (shared with the Python API)
         level_list = default_admin_levels(dataset)
 
-    add_admin_divisions_multi(
-        input_parquet,
-        output_parquet,
-        dataset_name=dataset,
-        levels=level_list,
-        dataset_source=None,  # No custom sources for now
-        add_bbox_flag=add_bbox,
-        dry_run=dry_run,
-        verbose=verbose,
-        **write.funnel_kwargs(),
-        overwrite=overwrite,
-        prefix=prefix,
-        no_cache=no_cache,
-        vecorel=vecorel,
-    )
+    with activate_remote(ctx):
+        add_admin_divisions_multi(
+            input_parquet,
+            output_parquet,
+            dataset_name=dataset,
+            levels=level_list,
+            dataset_source=None,  # No custom sources for now
+            add_bbox_flag=add_bbox,
+            dry_run=dry_run,
+            verbose=verbose,
+            **write.funnel_kwargs(),
+            overwrite=overwrite,
+            prefix=prefix,
+            no_cache=no_cache,
+            vecorel=vecorel,
+        )
 
 
 @add.command(name="geometry-metrics", cls=SingleFileCommand)

@@ -572,14 +572,9 @@ class AdminDataset(ABC):
 
     def get_s3_config(self) -> dict:
         """Return S3 configuration for this dataset. Override in subclasses.
-        A public dataset returns ``"profile": None`` so an outer AWS profile cannot sign the read.
+        It also applies to the user's own files in the same command, so it must not set a profile.
         """
         return {}
-
-    @abstractmethod
-    def configure_s3(self, con: duckdb.DuckDBPyConnection) -> None:
-        """Configure S3 settings for this dataset, such as an endpoint; no-op by default."""
-        pass  # Default: no custom S3 configuration needed (standard AWS S3)
 
     def table_reference(self, source: str | None = None) -> str:
         """Build ``read_parquet(<source>, <options>)`` from a RAW path or URL, escaped here.
@@ -627,15 +622,6 @@ class CurrentAdminDataset(AdminDataset):
     def get_bbox_column(self) -> str | None:
         return "bbox"
 
-    def get_s3_config(self) -> dict:
-        return {"s3_endpoint": "data.source.coop", "s3_use_ssl": True, "profile": None}
-
-    def configure_s3(self, con: duckdb.DuckDBPyConnection) -> None:
-        """Configure S3 for source.coop endpoint."""
-        con.execute("SET s3_endpoint='data.source.coop';")
-        con.execute("SET s3_url_style='path';")
-        con.execute("SET s3_use_ssl=true;")
-
 
 class GAULAdminDataset(AdminDataset):
     """GAUL L2 Admin Boundaries: continent, country (GAUL0) and department (GAUL2) levels."""
@@ -648,7 +634,7 @@ class GAULAdminDataset(AdminDataset):
 
     def get_default_source(self) -> str:
         # Using S3 URL with wildcard pattern for by_country partitioning
-        # DuckDB configured with source.coop endpoint in calling code
+        # get_duckdb_connection holds the source.coop endpoint for this prefix, unsigned
         return "s3://nlebovits/gaul-l2-admin/by_country/*.parquet"
 
     def get_available_levels(self) -> list[str]:
@@ -666,15 +652,6 @@ class GAULAdminDataset(AdminDataset):
 
     def get_bbox_column(self) -> str | None:
         return "geometry_bbox"
-
-    def get_s3_config(self) -> dict:
-        return {"s3_endpoint": "data.source.coop", "s3_use_ssl": True, "profile": None}
-
-    def configure_s3(self, con: duckdb.DuckDBPyConnection) -> None:
-        """Configure S3 for source.coop endpoint."""
-        con.execute("SET s3_endpoint='data.source.coop';")
-        con.execute("SET s3_url_style='path';")
-        con.execute("SET s3_use_ssl=true;")
 
 
 class OvertureAdminDataset(AdminDataset):
@@ -967,13 +944,6 @@ class OvertureAdminDataset(AdminDataset):
         """Download per-level caches (called by base class fallback)."""
         self._download_per_level_caches()
         return cache_path
-
-    def get_s3_config(self) -> dict:
-        return {"s3_region": "us-west-2", "profile": None}
-
-    def configure_s3(self, con: duckdb.DuckDBPyConnection) -> None:
-        """Configure S3 for AWS us-west-2 region where Overture data is stored."""
-        con.execute("SET s3_region='us-west-2';")
 
 
 class AdminDatasetFactory:
