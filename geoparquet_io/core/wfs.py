@@ -95,6 +95,7 @@ from geoparquet_io.core.logging_config import (
     success,
     warn,
 )
+from geoparquet_io.core.paging import Page, fetch_pages
 from geoparquet_io.core.reproject import reproject_table
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -2174,135 +2175,6 @@ def _single_fetch_mode(
     return _with_server_crs(_infer_column_types(table), _read_server_crs(table))
 
 
-def _sequential_pagination_mode(
-    service_url: str,
-    typename: str,
-    version: str,
-    effective_total: int,
-    page_size: int,
-    bbox: tuple[float, float, float, float] | None,
-    crs: str | None,
-    axis_order: str,
-    extract_fid: bool,
-    sort_by: str | None = None,
-    output_format: str | None = None,
-) -> dict[int, pa.Table]:
-    """
-    Fetch features using sequential adaptive pagination.
-
-    Adapts page size dynamically if server caps maxFeatures.
-    """
-    results: dict[int, pa.Table] = {}
-    offset = 0
-    page_num = 0
-    server_page_size = page_size
-
-    while offset < effective_total:
-        remaining = effective_total - offset
-        count = min(server_page_size, remaining)
-        url = _build_wfs_url(
-            service_url,
-            typename,
-            version,
-            max_features=count,
-            start_index=offset,
-            bbox=bbox,
-            crs=crs,
-            axis_order=axis_order,
-            sort_by=sort_by,
-            output_format=output_format,
-        )
-        try:
-            table = _fetch_wfs_page(url, extract_fid=extract_fid, output_format=output_format)
-        except Exception as e:
-            raise WFSError(f"Failed to fetch page {page_num + 1} (offset {offset}): {e}") from e
-
-        if table.num_rows == 0:
-            break
-
-        results[page_num] = table
-
-        # Detect server-side maxFeatures cap
-        if table.num_rows < count and server_page_size > table.num_rows:
-            server_page_size = table.num_rows
-            debug(f"Server caps response to {server_page_size} features per request")
-
-        offset += table.num_rows
-        page_num += 1
-        debug(
-            f"Page {page_num}: {table.num_rows:,} features (offset {offset:,}/{effective_total:,})"
-        )
-
-    return results
-
-
-def _parallel_pagination_mode(
-    service_url: str,
-    typename: str,
-    version: str,
-    effective_total: int,
-    page_size: int,
-    num_pages: int,
-    max_workers: int,
-    bbox: tuple[float, float, float, float] | None,
-    crs: str | None,
-    axis_order: str,
-    extract_fid: bool,
-    sort_by: str | None = None,
-    output_format: str | None = None,
-) -> dict[int, pa.Table]:
-    """
-    Fetch features using parallel pagination.
-
-    Pre-builds page URLs and fetches concurrently using ThreadPoolExecutor.
-    """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    # Build page URLs
-    pages: list[tuple[int, int, str]] = []
-    for i in range(num_pages):
-        start = i * page_size
-        remaining = effective_total - start
-        count = min(page_size, remaining)
-        if count <= 0:
-            break
-        url = _build_wfs_url(
-            service_url,
-            typename,
-            version,
-            max_features=count,
-            start_index=start,
-            bbox=bbox,
-            crs=crs,
-            axis_order=axis_order,
-            sort_by=sort_by,
-            output_format=output_format,
-        )
-        pages.append((i, start, url))
-
-    # Fetch pages in parallel
-    results: dict[int, pa.Table] = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_page = {
-            executor.submit(_fetch_wfs_page, url, extract_fid, output_format=output_format): (
-                page_num,
-                start,
-            )
-            for page_num, start, url in pages
-        }
-
-        for future in as_completed(future_to_page):
-            page_num, start = future_to_page[future]
-            try:
-                table = future.result()
-                results[page_num] = table
-                debug(f"Page {page_num + 1}/{num_pages}: {table.num_rows:,} features")
-            except Exception as e:
-                raise WFSError(f"Failed to fetch page {page_num + 1} (offset {start}): {e}") from e
-
-    return results
-
-
 def fetch_all_features_duckdb(
     service_url: str,
     typename: str,
@@ -2412,43 +2284,37 @@ def fetch_all_features_duckdb(
         f"using {actual_workers} {'worker' if actual_workers == 1 else 'workers'}..."
     )
 
-    # Fetch pages using appropriate mode
-    if actual_workers == 1:
-        results = _sequential_pagination_mode(
+    def _fetch(offset: int, count: int) -> Page:
+        url = _build_wfs_url(
             service_url,
             typename,
             version,
-            effective_total,
-            page_size,
-            bbox,
-            crs,
-            axis_order,
-            extract_fid,
+            max_features=count,
+            start_index=offset,
+            bbox=bbox,
+            crs=crs,
+            axis_order=axis_order,
             sort_by=sort_by,
             output_format=output_format,
         )
-    else:
-        results = _parallel_pagination_mode(
-            service_url,
-            typename,
-            version,
-            effective_total,
-            page_size,
-            num_pages,
-            actual_workers,
-            bbox,
-            crs,
-            axis_order,
-            extract_fid,
-            sort_by=sort_by,
-            output_format=output_format,
-        )
+        try:
+            table = _fetch_wfs_page(url, extract_fid=extract_fid, output_format=output_format)
+        except Exception as e:
+            raise WFSError(f"Failed to fetch {count:,} features at offset {offset:,}: {e}") from e
+        if max_features:
+            # A server that ignores the count can send rows past the user's limit.
+            table = table.slice(0, effective_total - offset)
+        debug(f"Offset {offset:,}: {table.num_rows:,} of {count:,} features")
+        return Page(table, table.num_rows)
 
-    # Combine tables in order
-    if not results:
+    tables = [
+        page.content
+        for page in fetch_pages(
+            _fetch, total=effective_total, page_size=page_size, workers=actual_workers
+        )
+    ]
+    if not tables:
         raise EmptyLayerError(typename)
-
-    tables = [results[i] for i in sorted(results.keys())]
 
     # All pages come from the same layer/request, so they share one server CRS.
     # Capture it before schema unification, which drops metadata.

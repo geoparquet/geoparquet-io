@@ -62,6 +62,7 @@ from geoparquet_io.core.http_retry import (
     make_request_with_retry,
 )
 from geoparquet_io.core.logging_config import configure_verbose, debug, progress, success, warn
+from geoparquet_io.core.paging import Page, fetch_pages
 from geoparquet_io.core.parquet_writer import version_to_describe
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -162,16 +163,11 @@ def _gdal_geojson_size_limit_lifted():
             os.environ["OGR_GEOJSON_MAX_OBJ_SIZE"] = previous
 
 
-def _warn_batch_reduced(
-    failed_batch: int, offset: int, new_batch: int, reason: str, restart_from: int
-) -> None:
-    """Warn that the batch size was reduced.
-
-    ``restart_from`` is the refused offset, or the window start on the parallel path.
-    """
+def _warn_batch_reduced(failed_batch: int, offset: int, new_batch: int, reason: str) -> None:
+    """Warn that the batch size was reduced."""
     warn(
         f"Server returned an error for batch_size={failed_batch} at offset {offset} "
-        f"({reason}). Reducing to {new_batch} and retrying from offset {restart_from}; "
+        f"({reason}). Reducing to {new_batch} and retrying from offset {offset}; "
         f"later pages keep this size."
     )
 
@@ -619,191 +615,48 @@ def fetch_all_features(
     if max_features is not None:
         total = min(total, max_features)
 
-    if max_workers == 1:
-        # Sequential fetching with adaptive batch size
-        offset = 0
-        fetched = 0
-        effective_batch = max_batch  # May be reduced on BatchTooLargeError
+    def _fetch(offset: int, count: int) -> Page:
+        progress(f"Fetching features {offset + 1}-{offset + count} of {total}...")
+        try:
+            page = fetch_features_page(
+                service_url,
+                offset,
+                count,
+                where,
+                bbox=bbox,
+                out_fields=out_fields,
+                token=token,
+                output_wkid=output_wkid,
+                max_allowable_offset=max_allowable_offset,
+                timeout=timeout,
+            )
+            features = page.get("features") or []
+        except GeoParquetError:
+            raise
+        except Exception as e:
+            raise RemoteAccessError(
+                service_url, f"Failed to fetch features at offset {offset}: {e}"
+            ) from e
+        if max_features is not None:
+            # A server that ignores resultRecordCount can send rows past the user's limit.
+            features = page["features"] = features[: total - offset]
+        return Page(page, len(features))
 
-        while offset < total:
-            # Adjust batch size for last page if limit applies
-            remaining = total - offset
-            current_batch = min(effective_batch, remaining)
+    def _smaller_batch(error: BatchTooLargeError, offset: int, count: int) -> int:
+        reduced = _get_reduced_batch_size(count)
+        if reduced is None:
+            raise _batch_ladder_exhausted(offset, error.reason) from error
+        _warn_batch_reduced(count, offset, reduced, error.reason)
+        return reduced
 
-            end = min(offset + current_batch, total)
-            progress(f"Fetching features {offset + 1}-{end} of {total}...")
-
-            try:
-                page = fetch_features_page(
-                    service_url,
-                    offset,
-                    current_batch,
-                    where,
-                    bbox=bbox,
-                    out_fields=out_fields,
-                    token=token,
-                    output_wkid=output_wkid,
-                    max_allowable_offset=max_allowable_offset,
-                    verbose=verbose,
-                    timeout=timeout,
-                )
-            except BatchTooLargeError as e:
-                # Server couldn't handle batch size - reduce and retry
-                new_batch = _get_reduced_batch_size(current_batch)
-                if new_batch is None:
-                    # Already at minimum batch size, can't reduce further
-                    raise _batch_ladder_exhausted(offset, e.reason) from e
-
-                _warn_batch_reduced(current_batch, offset, new_batch, e.reason, restart_from=offset)
-                effective_batch = new_batch
-                # Don't increment offset - retry same position with smaller batch
-                continue
-
-            features = page.get("features", [])
-            if not features:
-                break
-
-            yield page
-
-            fetched += len(features)
-            offset += current_batch
-
-            # Safety check: if server returned fewer than expected, adjust
-            if len(features) < current_batch and offset < total:
-                offset = fetched
-
-            # Stop if we've hit the user limit
-            if max_features is not None and fetched >= max_features:
-                break
-
-        if verbose:
-            debug(f"Fetched {fetched} features total")
-
-    else:
-        # Parallel fetching with ThreadPoolExecutor
-        from concurrent.futures import ThreadPoolExecutor
-
-        fetched = 0
-        batch_start = 0
-        effective_batch = max_batch  # May be reduced on BatchTooLargeError
-
-        # Reuse a single thread pool for all batches (more efficient)
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            while batch_start < total:
-                # Submit max_workers requests in parallel
-                futures = []
-
-                for i in range(max_workers):
-                    offset = batch_start + (i * effective_batch)
-                    if offset >= total:
-                        break
-
-                    remaining = total - offset
-                    current_batch = min(effective_batch, remaining)
-                    end = min(offset + current_batch, total)
-
-                    # Print progress message synchronously (avoid race condition)
-                    progress(f"Fetching features {offset + 1}-{end} of {total}...")
-
-                    future = executor.submit(
-                        fetch_features_page,
-                        service_url,
-                        offset,
-                        current_batch,
-                        where,
-                        bbox=bbox,
-                        out_fields=out_fields,
-                        token=token,
-                        output_wkid=output_wkid,
-                        max_allowable_offset=max_allowable_offset,
-                        verbose=False,  # Disable per-request verbose to avoid race conditions
-                        timeout=timeout,
-                    )
-                    futures.append((offset, current_batch, future))
-
-                # Collect results in order
-                results = []
-                batch_too_large: BatchTooLargeError | None = None
-                failed_batch_size = 0
-                failed_offset = 0
-                failed_at_index = 0
-
-                for idx, (offset, req_batch_size, future) in enumerate(futures):
-                    try:
-                        page = future.result()
-                        results.append((offset, page))
-                    except BatchTooLargeError as e:
-                        # Mark for retry with smaller batch
-                        batch_too_large = e
-                        failed_batch_size = req_batch_size
-                        failed_offset = offset
-                        failed_at_index = idx
-                        break
-                    except Exception as e:
-                        # If one request fails, propagate the error (fail-fast)
-                        raise RemoteAccessError(
-                            service_url, f"Failed to fetch features at offset {offset}: {e}"
-                        ) from e
-
-                if batch_too_large is not None:
-                    # Cancel/drain remaining futures to avoid duplicate requests
-                    from concurrent.futures import CancelledError
-
-                    for remaining_idx in range(failed_at_index + 1, len(futures)):
-                        _, _, remaining_future = futures[remaining_idx]
-                        remaining_future.cancel()
-                        # Drain any that couldn't be cancelled
-                        try:
-                            remaining_future.result(timeout=0.1)
-                        except (CancelledError, BatchTooLargeError, Exception):
-                            pass  # Expected - just draining
-
-                    # Clear for retry
-                    futures.clear()
-                    results.clear()
-
-                    # Reduce batch size and restart the whole window from batch_start
-                    new_batch = _get_reduced_batch_size(failed_batch_size)
-                    if new_batch is None:
-                        raise _batch_ladder_exhausted(
-                            failed_offset, batch_too_large.reason
-                        ) from batch_too_large
-                    _warn_batch_reduced(
-                        failed_batch_size,
-                        failed_offset,
-                        new_batch,
-                        batch_too_large.reason,
-                        restart_from=batch_start,
-                    )
-                    effective_batch = new_batch
-                    # Don't increment batch_start - retry from same position
-                    continue
-
-                # Sort by offset to maintain order
-                results.sort(key=lambda x: x[0])
-
-                # Yield pages in sequential order
-                for _offset, page in results:
-                    features = page.get("features", [])
-                    if not features:
-                        continue
-
-                    # Check limit before yielding
-                    if max_features is not None and fetched >= max_features:
-                        break
-
-                    yield page
-                    fetched += len(features)
-
-                # Move to next batch
-                batch_start += max_workers * effective_batch
-
-                # Stop if we've hit the user limit
-                if max_features is not None and fetched >= max_features:
-                    break
-
-        if verbose:
-            debug(f"Fetched {fetched} features total using {max_workers} workers")
+    fetched = 0
+    for page in fetch_pages(
+        _fetch, total=total, page_size=max_batch, workers=max_workers, on_refused=_smaller_batch
+    ):
+        fetched += page.rows
+        yield page.content
+    if verbose:
+        debug(f"Fetched {fetched} features total using {max_workers} worker(s)")
 
 
 def _parse_crs_to_wkid(value: str) -> int:

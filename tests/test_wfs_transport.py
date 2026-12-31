@@ -707,6 +707,15 @@ def test_a_server_cap_shrinks_the_page_size_and_keeps_going(monkeypatch):
     assert sizes[1:] == ["75", "75", "75", "75"]
 
 
+def test_parallel_workers_lose_no_rows_when_the_server_caps_the_page(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=300, page_size=30)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=100, max_workers=4)
+
+    assert table["pop"].to_pylist() == list(range(1000, 1300))
+
+
 def test_a_startindex_cap_beyond_reach_is_an_actionable_error(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=500_000, page_size=100, startindex_limit=50000)
@@ -728,23 +737,23 @@ def test_a_sortby_attribute_reaches_every_page(monkeypatch):
     assert all(page.params["sortBy"] == "name" for page in http.matching(_is_getfeature))
 
 
-def test_a_page_failure_names_the_page_and_offset(monkeypatch):
+def test_a_page_failure_names_the_offset(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_hits, xml_reply(b'<c numberMatched="300"/>'))
     http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     http.respond(_is_getfeature, geojson_reply(_geojson(100)), error_reply(500))
 
-    with pytest.raises(WFSError, match=r"Failed to fetch page 2 \(offset 100\)"):
+    with pytest.raises(WFSError, match="Failed to fetch 100 features at offset 100"):
         fetch_all_features_duckdb(SERVICE, TYPENAME, "1.1.0", page_size=100)
 
 
-def test_a_parallel_page_failure_names_the_page_and_offset(monkeypatch):
+def test_a_parallel_page_failure_names_the_offset(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_hits, xml_reply(b'<c numberMatched="300"/>'))
     http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     http.respond(_is_getfeature, error_reply(500))
 
-    with pytest.raises(WFSError, match=r"Failed to fetch page \d \(offset \d+\)"):
+    with pytest.raises(WFSError, match=r"Failed to fetch 100 features at offset \d+"):
         fetch_all_features_duckdb(SERVICE, TYPENAME, "1.1.0", page_size=100, max_workers=3)
 
 

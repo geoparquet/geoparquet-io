@@ -671,6 +671,42 @@ def test_a_short_page_realigns_the_next_offset(monkeypatch):
     assert http.param_series("resultOffset")[1:] == ["60", "160", "260"]
 
 
+@pytest.mark.parametrize(("cap", "workers"), [(40, 1), (10, 3)])
+def test_a_server_that_sends_short_pages_loses_no_rows(monkeypatch, cap, workers):
+    """The server advertises 60 rows a page and sends ``cap``."""
+    http = FakeTransport.install(monkeypatch)
+    serve = _offset_aware(100)
+
+    def _capped(request):
+        page = json.loads(serve(request).content)
+        return json_reply({**page, "features": page["features"][:cap]})(request)
+
+    stub_service(http, total=100, layer=_layer_json(max_record_count=60), page_replies=(_capped,))
+
+    table = arcgis_to_table(SERVICE, max_workers=workers)
+
+    assert table["OBJECTID"].to_pylist() == list(range(100))
+
+
+def test_an_oversized_page_counts_up_to_the_limit(monkeypatch):
+    """The server ignores resultRecordCount, so the first page already holds the limit."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=100, page_replies=(json_reply(_page(0, 100)),))
+
+    pages = list(fetch_all_features(SERVICE, _layer_info(100), batch_size=10, max_features=70))
+
+    assert [len(page["features"]) for page in pages] == [70]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_a_page_that_is_not_an_object_names_its_offset(monkeypatch, workers):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=10, page_replies=(json_reply(None),))
+
+    with pytest.raises(RemoteAccessError, match="Failed to fetch features at offset 0"):
+        list(fetch_all_features(SERVICE, _layer_info(10), max_workers=workers))
+
+
 def test_too_many_workers_warns_but_still_runs(monkeypatch, caplog):
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=5)
@@ -1035,8 +1071,8 @@ def test_a_502_with_a_proxys_json_body_keeps_its_retries_and_then_descends(monke
     assert http.sleeps == [1.0, 2.0]
 
 
-def test_the_parallel_warning_names_the_refused_offset_and_the_window_restart(monkeypatch, caplog):
-    """Refuse only the sibling window, so the two offsets in the warning differ."""
+def test_a_parallel_refusal_restarts_from_the_refused_offset(monkeypatch, caplog):
+    """The page before the refused one is kept, not fetched again."""
     http = FakeTransport.install(monkeypatch)
     serve = _offset_aware(200)
 
@@ -1053,14 +1089,13 @@ def test_the_parallel_warning_names_the_refused_offset_and_the_window_restart(mo
 
     assert sum(len(page["features"]) for page in pages) == 200
     assert "batch_size=100 at offset 100" in caplog.text
-    assert "Reducing to 50 and retrying from offset 0" in caplog.text
-    # The window is re-walked at 50 from its start, each page exactly once.
+    assert "Reducing to 50 and retrying from offset 100" in caplog.text
     fifties = sorted(
         int(r.params["resultOffset"])
         for r in http.matching(_is_query)
         if r.params["resultRecordCount"] == "50"
     )
-    assert fifties == [0, 50, 100, 150]
+    assert fifties == [100, 150]
 
 
 def test_an_error_key_that_is_not_an_envelope_is_still_reported(monkeypatch):
