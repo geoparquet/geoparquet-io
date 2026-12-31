@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from geoparquet_io.core.arrow_types import _cast_table_to_schema
@@ -55,6 +56,7 @@ from geoparquet_io.core.geo_metadata import (
     prune_geo_metadata_to_columns,
     with_geo_block,
 )
+from geoparquet_io.core.geojson_datetimes import DATE_AS_STRING
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.geometry_repair import repair_arrow_table_geometry
 from geoparquet_io.core.http_retry import (
@@ -939,6 +941,7 @@ def _build_schema_from_layer_info(layer_info: ArcGISLayerInfo) -> pa.Schema:
         "esriFieldTypeDouble": pa.float64(),
         "esriFieldTypeString": pa.string(),
         "esriFieldTypeDate": pa.timestamp("ms"),
+        "esriFieldTypeTimestampOffset": pa.timestamp("ms", tz="UTC"),
         "esriFieldTypeDateOnly": pa.date32(),
         "esriFieldTypeTimeOnly": pa.time32("ms"),
         "esriFieldTypeOID": pa.int64(),
@@ -1005,6 +1008,50 @@ def _exclude_columns(table: pa.Table, exclude_list: list[str] | None) -> pa.Tabl
     return table.select(keep)
 
 
+#: Any date text that DuckDB reads, as a UTC instant. It wants no space before the offset.
+_DATE_TEXT = r"regexp_replace(nullif(trim(c), ''), '\s+([-+]\d\d)', '\1')"
+_DATE_TEXT_AS_UTC = f"""CASE WHEN regexp_matches(c, ':.*([-+]|Z)')
+    THEN TRY_CAST({_DATE_TEXT} AS TIMESTAMPTZ)
+    ELSE TRY_CAST({_DATE_TEXT} AS TIMESTAMP) AT TIME ZONE 'UTC' END"""
+
+
+def _date_text_to_schema(table: pa.Table, target_schema: pa.Schema, con) -> pa.Table:
+    """Read text in the columns that ``target_schema`` types as dates."""
+    for index, field in enumerate(table.schema):
+        target = target_schema.get_field_index(field.name)
+        if target < 0 or field.type not in (pa.string(), pa.large_string()):
+            continue
+        type_ = target_schema.field(target).type
+        if pa.types.is_timestamp(type_) or pa.types.is_date(type_):
+            dates = _read_dates(field.name, table[index], type_, con)
+            table = table.set_column(index, field.name, dates)
+    return table
+
+
+def _read_dates(name: str, text: pa.ChunkedArray, type_: pa.DataType, con) -> pa.ChunkedArray:
+    """``text`` as dates of ``type_``. A time without an offset is UTC."""
+    # Arrow is fast, but reads one form per column and refuses digits after the milliseconds.
+    trimmed = pc.replace_substring_regex(text, r"(\.\d{3})\d+", r"\1")
+    for first in (type_,) if pa.types.is_date(type_) else (pa.timestamp("ms", tz="UTC"), type_):
+        try:
+            return trimmed.cast(first).cast(type_)
+        except pa.ArrowInvalid:
+            continue
+    parsed = "TRY_CAST(c AS DATE)" if pa.types.is_date(type_) else f"epoch_ms({_DATE_TEXT_AS_UTC})"
+    con.register("_arcgis_dates", pa.table({"c": text}))
+    try:
+        query = f"SELECT {parsed} AS d, nullif(trim(c), '') AS c FROM _arcgis_dates"
+        dates = con.sql(query).arrow().read_all()
+    finally:
+        con.unregister("_arcgis_dates")
+    unread = dates["c"].filter(pc.is_null(dates["d"])).drop_null()
+    if len(unread):
+        raise ValueError(
+            clean_error_text(f"Column '{name}' holds '{unread[0]}', which is not a date")
+        )
+    return dates["d"].cast(type_)
+
+
 def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Table:
     """Convert a GeoJSON or EsriJSON document to a WKB table via a temp file and ST_Read.
 
@@ -1019,11 +1066,14 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
         with open(temp_file, "w") as f:
             json.dump(doc, f)
 
+        # GDAL turns date-like GeoJSON text into dates and can lose the offset. The layer
+        # schema says which fields are dates, so the text goes to the cast as it was sent.
+        options = f", open_options := ['{DATE_AS_STRING}']" if suffix == ".geojson" else ""
         query = f"""
             SELECT
                 {as_wkb_sql("geom")} as {quote_identifier(BUILT_GEOMETRY_COLUMN)},
                 * EXCLUDE ({exclude})
-            FROM ST_Read({sql_path(temp_file)})
+            FROM ST_Read({sql_path(temp_file)}{options})
         """
 
         # Must be in effect while ST_Read reads the temp file.
@@ -1153,14 +1203,17 @@ def _stream_features_to_parquet(
             # inference is narrowed to a declared int32), never promoted.
             try:
                 page_table = _cast_table_to_schema(
-                    page_table, target_schema, page_info=f"batch {page_count}"
+                    _date_text_to_schema(page_table, target_schema, con),
+                    target_schema,
+                    page_info=f"batch {page_count}",
                 )
             except ValueError as e:
                 # Cast failure (e.g. a value that overflows a declared narrower type)
                 raise GeoParquetError(
                     f"Failed to cast batch {page_count} to target schema. "
                     f"The page's values could not be reconciled with the "
-                    f"layer's declared field types. {e}"
+                    f"layer's declared field types. {e}. To leave the column out, name the "
+                    "others with --include-cols (Python: include_cols)."
                 ) from e
 
             # Seed the writer from the reconciled table, whose columns are all nullable;

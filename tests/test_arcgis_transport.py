@@ -699,6 +699,48 @@ def test_a_wrong_count_names_the_limit_that_accepts_the_rows(monkeypatch):
     assert arcgis_to_table(SERVICE, limit=95).num_rows == 95
 
 
+@pytest.mark.parametrize(
+    ("esri_type", "values", "expected"),
+    [
+        ("Date", ["2003/01/25", "2003/01/25 14:35:00"], ["2003-01-25 00:00", "2003-01-25 14:35"]),
+        ("Date", ["2003-01-25T14:35:00Z", "2003-01-25T14:35:00"], ["2003-01-25 14:35"] * 2),
+        ("DateOnly", ["2003/01/25", "2003-01-25T00:00:00"], ["2003-01-25"] * 2),
+        ("TimestampOffset", ["2003-01-25T14:35:00", ""], ["2003-01-25 14:35Z", None]),
+        (
+            "TimestampOffset",
+            ["2003-01-25 14:35:00.0000000 -08:00", "2003/01/25 14:35:00"],
+            ["2003-01-25 22:35Z", "2003-01-25 14:35Z"],
+        ),
+    ],
+)
+def test_every_date_text_is_read(monkeypatch, esri_type, values, expected):
+    """A date without an offset is UTC."""
+    fields = [*FIELDS, {"name": "seen", "type": f"esriFieldType{esri_type}"}]
+    page = _page(0, len(values))
+    for feature, value in zip(page["features"], values, strict=True):
+        feature["properties"]["seen"] = value
+    http = FakeTransport.install(monkeypatch)
+    layer = {**_layer_json(), "fields": fields}
+    stub_service(http, total=len(values), layer=layer, page_replies=(json_reply(page),))
+
+    seen = arcgis_to_table(SERVICE)["seen"].to_pylist()
+
+    assert seen == [value and type(seen[0]).fromisoformat(value) for value in expected]
+
+
+def test_an_unreadable_date_names_the_way_round(monkeypatch):
+    fields = [*FIELDS, {"name": "seen", "type": "esriFieldTypeDate"}]
+    page = _page(0, 2)
+    page["features"][0]["properties"]["seen"] = "2003/01/25"
+    page["features"][1]["properties"]["seen"] = "last spring"
+    http = FakeTransport.install(monkeypatch)
+    layer = {**_layer_json(), "fields": fields}
+    stub_service(http, total=2, layer=layer, page_replies=(json_reply(page),))
+
+    with pytest.raises(GeoParquetError, match="'seen' holds 'last spring'.*--include-cols"):
+        arcgis_to_table(SERVICE)
+
+
 def test_a_layer_that_sends_nothing_is_not_told_to_use_limit_0(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=100, page_replies=(_offset_aware(0),))
