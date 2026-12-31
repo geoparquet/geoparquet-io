@@ -4,13 +4,17 @@ import sqlite3
 import struct
 from pathlib import Path
 
+import duckdb
+import pyarrow as pa
 import pytest
 
+from geoparquet_io.core import convert as convert_mod
 from geoparquet_io.core.curved_geometry import (
     find_non_linear_gpkg_types,
     unsupported_wkb_error_message,
 )
 from geoparquet_io.core.duckdb_metadata import GeoParquetError
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
 TEST_DATA_DIR = Path(__file__).parent / "data"
 CURVED_GPKG = TEST_DATA_DIR / "curved_geometry_test.gpkg"
@@ -107,3 +111,36 @@ class TestUnsupportedWkbError:
         gpkg = tmp_path / "enveloped.gpkg"
         _make_fake_gpkg(gpkg, "t", [blob])
         assert find_non_linear_gpkg_types(gpkg) == ["CURVEPOLYGON"]
+
+
+class TestLinearizedReadIsClosed:
+    """The keep_wkb read holds a cursor and a GDAL handle; both go when it is done."""
+
+    @staticmethod
+    def _assert_closed(read):
+        with pytest.raises(duckdb.ConnectionException, match="closed"):
+            read._cursor.execute("SELECT 1")
+        with pytest.raises(pa.ArrowInvalid, match="closed|released"):
+            read._reader.read_next_batch()
+
+    @pytest.mark.parametrize("reader", ["_read_spatial_linearized", "_register_linearized_view"])
+    def test_after_a_complete_and_an_interrupted_read(self, reader, monkeypatch):
+        source = str(CURVED_GPKG)
+        with get_duckdb_connection(load_httpfs=False) as con:
+            complete = convert_mod._LinearizedRead(con, source, None, "geom")
+            getattr(convert_mod, reader)(con, source, None, "geom", read=complete)
+            self._assert_closed(complete)
+
+            interrupted = convert_mod._LinearizedRead(con, source, None, "geom")
+            monkeypatch.setattr(interrupted, "_linearize", lambda value: 1 / 0)
+            with pytest.raises(ZeroDivisionError):
+                getattr(convert_mod, reader)(con, source, None, "geom", read=interrupted)
+            self._assert_closed(interrupted)
+
+    def test_after_a_failed_constructor(self):
+        # Held here, so garbage collection cannot close it for the test.
+        read = convert_mod._LinearizedRead.__new__(convert_mod._LinearizedRead)
+        with get_duckdb_connection(load_httpfs=False) as con:
+            with pytest.raises(GeoParquetError, match="no 'missing' column"):
+                read.__init__(con, str(CURVED_GPKG), None, "missing")
+            self._assert_closed(read)

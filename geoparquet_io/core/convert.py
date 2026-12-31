@@ -6,7 +6,7 @@ import gc
 import os
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import duckdb
@@ -2357,20 +2357,30 @@ class _LinearizedRead:
         self.input_file = input_file
         self.layer = layer
         self.max_angle_deg = DEFAULT_MAX_ANGLE_DEG if max_angle_deg is None else max_angle_deg
-        self._reader = self._open_reader()
-        self.schema = self._reader.schema
-        self.wkb_col = geom_column if geom_column in self.schema.names else _ST_READ_WKB_COLUMN
-        if self.wkb_col not in self.schema.names:
-            raise GeoParquetError(
-                f"keep_wkb read of {input_file} exposes no '{geom_column}' column"
-            )
+        # DuckDB invalidates a streaming result on the connection's next statement, so the read has
+        # its own cursor. arrow_large_buffer_size is GLOBAL and survives the cursor.
+        self._cursor = _child_cursor(self.con)
+        self._reader = None
+        with ExitStack() as on_failure:
+            on_failure.callback(self.close)
+            self._reader = self._open_reader()
+            self.schema = self._reader.schema
+            self.wkb_col = geom_column if geom_column in self.schema.names else _ST_READ_WKB_COLUMN
+            if self.wkb_col not in self.schema.names:
+                raise GeoParquetError(
+                    f"keep_wkb read of {input_file} exposes no '{geom_column}' column"
+                )
+            on_failure.pop_all()
         self.linearized = 0
         self.arcs = 0
 
+    def close(self):
+        """Release the reader, and the file it holds open, before the cursor that owns it."""
+        with closing(self._cursor):
+            if self._reader is not None:
+                self._reader.close()
+
     def _open_reader(self):
-        # DuckDB invalidates a streaming result on the connection's next statement, so the read has
-        # its own cursor, kept on self. arrow_large_buffer_size is GLOBAL and survives the cursor.
-        self._cursor = _child_cursor(self.con)
         return self._cursor.sql(
             "SELECT * FROM "
             + _build_st_read_expr(
@@ -2446,7 +2456,8 @@ def _read_spatial_linearized(
     read = read or _LinearizedRead(
         con, input_file, layer, geom_column, max_angle_deg, open_options=open_options
     )
-    table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
+    with closing(read):
+        table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
 
     # Round-trip through DuckDB: validates the stroked WKB and yields the same
     # WKB-encoded geometry column shape as the normal read path.
@@ -2480,17 +2491,18 @@ def _register_linearized_view(
         f"SELECT * REPLACE ({geom_from_wkb_sql(quoted_wkb)} AS {quoted_wkb}) "
         "FROM _gpio_linearized_batch"
     )
-    con.execute("DROP TABLE IF EXISTS _gpio_linearized")
-
     created = False
-    for batch in read.batches():
-        con.register("_gpio_linearized_batch", pa.Table.from_batches([batch], schema=read.schema))
-        if created:
-            con.execute(f"INSERT INTO _gpio_linearized {select}")
-        else:
-            con.execute(f"CREATE TEMP TABLE _gpio_linearized AS {select}")
-            created = True
-        con.unregister("_gpio_linearized_batch")
+    with closing(read):
+        con.execute("DROP TABLE IF EXISTS _gpio_linearized")
+        for batch in read.batches():
+            table = pa.Table.from_batches([batch], schema=read.schema)
+            con.register("_gpio_linearized_batch", table)
+            if created:
+                con.execute(f"INSERT INTO _gpio_linearized {select}")
+            else:
+                con.execute(f"CREATE TEMP TABLE _gpio_linearized AS {select}")
+                created = True
+            con.unregister("_gpio_linearized_batch")
 
     if not created:
         # A source with no batches at all still needs a relation of the right

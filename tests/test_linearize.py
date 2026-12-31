@@ -806,7 +806,8 @@ class TestStreamingLinearizedRead:
         read.schema = batches[0].schema if batches else pa.schema([("id", pa.int64())])
         read.linearized = 0
         read.arcs = 0
-        read._reader = iter(batches)
+        read._reader = pa.RecordBatchReader.from_batches(read.schema, batches)
+        read._cursor = con.cursor()
         return read
 
     def test_real_read_is_split_into_batches(self, monkeypatch):
