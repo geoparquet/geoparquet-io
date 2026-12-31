@@ -126,12 +126,15 @@ Complete workflow from partition to STAC:
 # 1. Partition by admin boundaries
 gpio partition admin roads.parquet by_country/ --levels country
 
-# 2. Generate STAC Collection with Items
-gpio publish stac by_country/ . \
+# 2. Generate STAC Collection with Items, beside the data
+gpio publish stac by_country/ by_country/ \
   --bucket s3://source.coop/my-org/roads/ \
   --public-url https://data.source.coop/my-org/roads/ \
   --collection-id global-roads
+```
 
+<!-- doctest: skip="uploads to an example bucket" -->
+```bash
 # 3. Upload everything including STAC metadata
 gpio publish upload by_country/ s3://source.coop/my-org/roads/
 ```

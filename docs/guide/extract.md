@@ -165,7 +165,7 @@ Filter features by a rectangular bounding box. The bbox is specified as `xmin,ym
     gpio.read('places.parquet').extract(bbox=(-122.5, 37.7, -122.3, 37.8)).write('sf_places.parquet')
 
     # Extract from remote FIBOA dataset (projected coordinates)
-    gpio.read('https://data.source.coop/fiboa/data/si/si-2024.parquet').extract(
+    gpio.read_partition('https://data.source.coop/fiboa/data/si/si-2024.parquet').extract(
         bbox=(450000, 50000, 500000, 100000)
     ).write('slovenia_subset.parquet')
     ```
@@ -459,16 +459,16 @@ gpio extract data.parquet output.parquet \
 ```bash
 # Extract wheat fields from Slovenia FIBOA data
 gpio extract https://data.source.coop/fiboa/data/si/si-2024.parquet wheat_fields.parquet \
-  --where '"crop:name" = '\''wheat'\'''
+  --where '"hcat:name" = '\''winter_common_soft_wheat'\'''
 
-# Extract large organic farms
-gpio extract https://data.source.coop/fiboa/data/si/si-2024.parquet organic_farms.parquet \
-  --where '"farm:organic" = true AND area > 50000'
+# Extract large vineyards
+gpio extract https://data.source.coop/fiboa/data/si/si-2024.parquet large_vineyards.parquet \
+  --where '"crop:name_en" = '\''Vitis vinifera L.'\'' AND "metrics:area" > 50000'
 
 # Extract specific crop types in a region
 gpio extract https://data.source.coop/fiboa/data/si/si-2024.parquet crop_subset.parquet \
   --bbox 450000,50000,500000,100000 \
-  --where '"crop:name" IN ('\''wheat'\'', '\''corn'\'', '\''barley'\'')'
+  --where '"hcat:name" IN ('\''winter_barley'\'', '\''spring_barley'\'')'
 ```
 
 **Tips for WHERE clause escaping:**
@@ -534,13 +534,13 @@ Combine column selection, spatial filtering, and WHERE clauses:
       --where "category = 'hotel' AND rating >= 4"
     ```
 
-    <!-- doctest: skip="needs cloud credentials" -->
+    <!-- doctest: network -->
     ```bash
     # Extract from remote file with all filter types
     gpio extract https://data.source.coop/fiboa/data/si/si-2024.parquet wheat_subset.parquet \
       --bbox 450000,50000,500000,100000 \
-      --include-cols id,area,crop:name,farm:organic \
-      --where '"crop:name" = '\''wheat'\'' AND area > 10000'
+      --include-cols id,metrics:area,hcat:name \
+      --where '"hcat:name" = '\''winter_common_soft_wheat'\'' AND "metrics:area" > 10000'
 
     # Extract buildings in area with specific attributes
     gpio extract https://data.source.coop/vida/google-microsoft-osm-open-buildings/geoparquet/by_country_s2/country_iso=AGO/2017612633061982208.parquet large_buildings.parquet \
@@ -560,12 +560,17 @@ Combine column selection, spatial filtering, and WHERE clauses:
         bbox=(-122.5, 37.7, -122.3, 37.8),
         where="category = 'hotel' AND rating >= 4"
     ).write('hotels.parquet')
+    ```
+
+    <!-- doctest: network -->
+    ```python
+    import geoparquet_io as gpio
 
     # Extract from remote file with all filter types
-    gpio.read('https://data.source.coop/fiboa/data/si/si-2024.parquet').extract(
-        columns=['id', 'area', 'crop:name', 'farm:organic'],
+    gpio.read_partition('https://data.source.coop/fiboa/data/si/si-2024.parquet').extract(
+        columns=['id', 'metrics:area', 'hcat:name'],
         bbox=(450000, 50000, 500000, 100000),
-        where='"crop:name" = \'wheat\' AND area > 10000'
+        where='"hcat:name" = \'winter_common_soft_wheat\' AND "metrics:area" > 10000'
     ).write('wheat_subset.parquet')
     ```
 
@@ -1755,7 +1760,7 @@ Extract data from Carto SQL API endpoints directly to GeoParquet. Carto's SQL AP
 
 === "CLI"
 
-    <!-- doctest: network -->
+    <!-- doctest: network, menu -->
     ```bash
     # Extract entire table
     gpio extract carto https://phl.carto.com/api/v2/sql \
@@ -1786,12 +1791,13 @@ Filters are pushed to the Carto server for efficient querying:
 
 === "CLI"
 
-    <!-- doctest: network -->
+    <!-- doctest: network, menu -->
     ```bash
     # WHERE filter (PostgreSQL syntax)
     gpio extract carto https://phl.carto.com/api/v2/sql \
         opa_properties_public output.parquet \
-        --where "category_code_description = 'SINGLE FAMILY'"
+        --where "category_code_description = 'SINGLE FAMILY'" \
+        --limit 5000
 
     # Bounding box filter (uses ST_Intersects on server)
     gpio extract carto https://phl.carto.com/api/v2/sql \
@@ -1801,7 +1807,8 @@ Filters are pushed to the Carto server for efficient querying:
     # Select specific columns
     gpio extract carto https://phl.carto.com/api/v2/sql \
         opa_properties_public output.parquet \
-        --include-cols "parcel_number,market_value,the_geom"
+        --include-cols "parcel_number,market_value,the_geom" \
+        --limit 5000
 
     # Combined filters
     gpio extract carto https://phl.carto.com/api/v2/sql \
@@ -1835,13 +1842,13 @@ The Carto SQL API URL follows this pattern:
 
 You can provide either the full API URL or just the base domain:
 
-<!-- doctest: network -->
+<!-- doctest: network, menu -->
 ```bash
 # Full URL (explicit)
-gpio extract carto https://phl.carto.com/api/v2/sql opa_properties_public output.parquet
+gpio extract carto https://phl.carto.com/api/v2/sql opa_properties_public output.parquet --limit 1000
 
 # Base domain (api/v2/sql is appended automatically)
-gpio extract carto https://phl.carto.com opa_properties_public output.parquet
+gpio extract carto https://phl.carto.com opa_properties_public output.parquet --limit 1000
 ```
 
 ### Geometry Column
@@ -1864,21 +1871,21 @@ Use `--geometry` / `--no-geometry` to override auto-detection:
 
 === "CLI"
 
-    <!-- doctest: network -->
+    <!-- doctest: network, menu -->
     ```bash
     # Auto-detect (default): plain Parquet if the table has no geometry
     gpio extract carto https://phl.carto.com/api/v2/sql \
-        my_lookup_table output.parquet
+        covid_vaccines_by_age output.parquet
 
     # Force tabular extraction (plain Parquet, no geo metadata)
     gpio extract carto https://phl.carto.com/api/v2/sql \
-        my_lookup_table output.parquet \
+        covid_vaccines_by_age output.parquet \
         --no-geometry
 
     # Force geometry extraction (GeoParquet)
     gpio extract carto https://phl.carto.com/api/v2/sql \
         opa_properties_public output.parquet \
-        --geometry
+        --geometry --limit 1000
     ```
 
 === "Python"
@@ -1890,13 +1897,13 @@ Use `--geometry` / `--no-geometry` to override auto-detection:
     # Auto-detect (default): returns a plain table for geometry-less sources
     table = ops.from_carto(
         'https://phl.carto.com/api/v2/sql',
-        'my_lookup_table',
+        'covid_vaccines_by_age',
     )
 
     # Force tabular extraction
     table = ops.from_carto(
         'https://phl.carto.com/api/v2/sql',
-        'my_lookup_table',
+        'covid_vaccines_by_age',
         geometry=False,
     )
     ```
@@ -1905,25 +1912,27 @@ Use `--geometry` / `--no-geometry` to override auto-detection:
 
 By default, Carto extracts include Hilbert spatial ordering and bbox columns:
 
-<!-- doctest: network -->
+<!-- doctest: network, menu -->
 ```bash
 # Skip optimizations for faster extraction
 gpio extract carto https://phl.carto.com/api/v2/sql \
     opa_properties_public output.parquet \
     --skip-hilbert \
-    --skip-bbox
+    --skip-bbox \
+    --limit 1000
 
 # Custom compression
 gpio extract carto https://phl.carto.com/api/v2/sql \
     opa_properties_public output.parquet \
-    --compression GZIP
+    --compression GZIP \
+    --limit 1000
 ```
 
 ### Large Tables and Timeouts
 
 For large tables, Carto's SQL API may time out or return errors. Use filters to reduce the result set:
 
-<!-- doctest: network -->
+<!-- doctest: network, menu -->
 ```bash
 # Use --limit for sampling or testing
 gpio extract carto https://phl.carto.com/api/v2/sql \
@@ -1938,6 +1947,7 @@ gpio extract carto https://phl.carto.com/api/v2/sql \
 # Increase timeout for slower connections (default: 120s)
 gpio extract carto https://phl.carto.com/api/v2/sql \
     opa_properties_public output.parquet \
+    --limit 50000 \
     --timeout 300
 ```
 
@@ -1951,7 +1961,7 @@ gpio extract carto https://phl.carto.com/api/v2/sql \
 
 For private Carto tables or enterprise endpoints, set the `CARTO_API_KEY` environment variable:
 
-<!-- doctest: network -->
+<!-- doctest: skip="needs an API key for a private table" -->
 ```bash
 export CARTO_API_KEY="your_api_key_here"
 gpio extract carto https://your-org.carto.com/api/v2/sql \

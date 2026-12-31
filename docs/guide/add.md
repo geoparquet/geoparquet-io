@@ -746,7 +746,7 @@ The `LEFT JOIN` can spill its input-row grouping keys and final sort to disk whe
 
 === "CLI"
 
-    <!-- doctest: network -->
+    <!-- doctest: network, menu -->
     ```bash
     # Add all GAUL levels (continent, country, department)
     gpio add admin-divisions input.parquet output.parquet --dataset gaul
@@ -778,7 +778,7 @@ Add multiple hierarchical administrative levels:
 
 === "CLI"
 
-    <!-- doctest: network -->
+    <!-- doctest: network, menu -->
     ```bash
     # Add all GAUL levels (adds admin:continent, admin:country, admin:department)
     gpio add admin-divisions buildings.parquet output.parquet --dataset gaul
@@ -824,10 +824,6 @@ Use `--vecorel` for output that follows the [Vecorel administrative division ext
     ```bash
     # Vecorel-compliant admin columns (uses Overture dataset automatically)
     gpio add admin-divisions input.parquet output.parquet --vecorel
-
-    # Equivalent to:
-    gpio add admin-divisions input.parquet output.parquet \
-      --dataset overture --levels country,region --prefix admin
     ```
 
 === "Python"
@@ -897,7 +893,10 @@ Caching depends on the dataset:
     ```bash
     # Skip cache and use remote directly
     gpio add admin-divisions input.parquet output.parquet --dataset gaul --no-cache
+    ```
 
+    <!-- doctest: skip="asks for confirmation, and deletes the real cache" -->
+    ```bash
     # Clear all cached datasets (prompts for confirmation)
     gpio add admin-divisions input.parquet output.parquet --dataset gaul --clear-cache
     ```
@@ -907,7 +906,7 @@ Caching depends on the dataset:
     <!-- doctest: network -->
     ```python
     import geoparquet_io as gpio
-    from geoparquet_io.core.admin_datasets import get_cache_dir, clear_cache
+    from geoparquet_io.core.admin_datasets import get_cache_dir
 
     # Reuses cached levels, or chooses a bounded read / full cache from footers
     gpio.read('input.parquet').add_admin_divisions(
@@ -918,6 +917,11 @@ Caching depends on the dataset:
     # Check cache location (~/.geoparquet-io/cache/admin/)
     cache_dir = get_cache_dir()
     print(f"Cache location: {cache_dir}")
+    ```
+
+    <!-- doctest: skip="deletes the real cache" -->
+    ```python
+    from geoparquet_io.core.admin_datasets import clear_cache
 
     # Clear all cached admin datasets
     result = clear_cache(confirm=True)
