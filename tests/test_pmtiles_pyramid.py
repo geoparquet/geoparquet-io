@@ -437,6 +437,25 @@ class TestOrchestration:
             )
         assert "Ignoring --bytes-per-cell" in caplog.text
 
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"bands": "country:0,region:9", "max_zoom": 7},
+            {"bands": "country:0,region:9", "features_min_zoom": 8},
+            {"bytes_per_cell": 200000.0, "max_zoom": 0},
+        ],
+    )
+    def test_band_above_the_top_zoom_is_refused(self, tmp_path, fake_tools, options):
+        from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
+
+        src = tmp_path / "by_region.parquet"
+        _write_admin_region_aggregate(src)
+        features = {"include_features": True, "features_source": str(src)}
+        options |= {"backend": "tippecanoe", **(features if "features_min_zoom" in options else {})}
+        with pytest.raises(InvalidParameterError, match="level region starts at zoom .* end at zo"):
+            create_pmtiles_pyramid(str(src), str(tmp_path / "out.pmtiles"), **options)
+        assert not fake_tools["tiles"]
+
     @pytest.mark.parametrize("boxed", [None, "bounds"])
     def test_existing_overview_sibling_is_reused(self, tmp_path, fake_tools, caplog, boxed):
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid

@@ -338,7 +338,7 @@ def test_a_failed_step_keeps_the_previous_archive(regions, tmp_path, monkeypatch
 
         monkeypatch.setattr(pyramid, "_merge_pyramid_metadata", fail)
     else:
-        options["max_zoom"] = 0
+        options["max_zoom"] = 99  # more than tylertoo takes
     failed = f"No space left|^tylertoo pyramid {re.escape(str(output))} failed"
     with pytest.raises((OSError, RuntimeError), match=failed):
         ops.create_pmtiles_pyramid(

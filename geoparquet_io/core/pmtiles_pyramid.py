@@ -123,6 +123,18 @@ def _resolve_feature_zooms(
     return max_zoom, features_min_zoom
 
 
+def _check_band_zooms(bands: list[Band], top: int | None) -> None:
+    """Refuse a band that starts above ``top``, the last zoom of the aggregate bands."""
+    for band in bands:
+        if top is not None and band.minzoom > top:
+            raise InvalidParameterError(
+                "max_zoom",
+                f"level {band.level} starts at zoom {band.minzoom}, but the aggregate bands end "
+                f"at zoom {top}. Raise --max-zoom (and --features-min-zoom, which must be higher), "
+                "or start the level at a lower zoom.",
+            )
+
+
 def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
     """Merge ``gpio:pyramid`` into the archive's metadata JSON, copying the tiles as they are.
 
@@ -433,6 +445,7 @@ def create_pmtiles_pyramid(
     # Fail fast before any tiling work, not when the archive is written.
     handle_output_overwrite(output_path, force, flag="--force")
     base_max, feat_min = _resolve_feature_zooms(max_zoom, features_min_zoom, include_features)
+    _check_band_zooms(stated_bands or [], base_max)
     feat_max = None
     if backend == "tippecanoe":
         if not _check_tippecanoe():
@@ -466,6 +479,7 @@ def create_pmtiles_pyramid(
             stated_bands,
             memory_limit=memory_limit,
         )
+        _check_band_zooms(plan, base_max)
         # First, because it also refuses a stated level that the grid does not have.
         sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
         if backend == "tylertoo":
