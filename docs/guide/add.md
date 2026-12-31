@@ -512,10 +512,12 @@ Either way gpio opts out of the extension's load-time telemetry (it sets
 `QUERY_FARM_TELEMETRY_OPT_OUT` before loading, leaving any value you set
 yourself alone), and extension signature checks stay on.
 
-Note that A5 cell IDs are not stable across a5 builds: the Query.Farm build
-for DuckDB 2.0 numbers cells differently from the 1.5-era community build
-(the cell geometries are identical), so IDs added under one DuckDB major
-will not join against IDs computed under the other.
+gpio writes [A5 v1](https://a5geo.org/blog/2026/10/14/a5-v1) cell IDs on every
+supported DuckDB version. A5 v1 renumbered the cells (their geometries are
+unchanged), so IDs written with an older a5 build do not join against current
+ones: recompute them. DuckDB keeps an extension it has already downloaded, so if
+the cached a5 is older than v1, gpio stops with an error that names the file to
+delete.
 
 === "CLI"
 

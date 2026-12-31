@@ -14,8 +14,7 @@ from geoparquet_io.core.process.aggregate.common import geometry_to_geom_expr
 from geoparquet_io.core.process.aggregate.grid_common import wrap_grid_geometry
 from geoparquet_io.core.process.aggregate.options import AggregateOptions
 
-# a5 cell *ids* differ between extension builds, so the pins are places and `_cell_at` derives
-# the id. This one is the r7 cell over Fiji, whose boundary has vertices west of -180.
+# The pins are places, and `_cell_at` derives the id, so they do not depend on how a5 numbers cells. This one is the r7 cell over Fiji, whose boundary has vertices west of -180.
 FIJI_LONLAT = (179.95, -16.20)
 # The r7 cell on the Chukotka side, reported spanning 179.0883 .. 180.1986.
 CHUKOTKA_LONLAT = (179.99, 66.00)

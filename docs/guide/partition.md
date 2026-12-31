@@ -348,10 +348,9 @@ Auto-resolution probes your data's actual extent (see [How auto-resolution is ch
 
 Partition by A5 spatial cells. A5 partitioning uses the `a5` DuckDB extension,
 which gpio installs on first use (from the Query.Farm repository on DuckDB
-2.0+); see [A5 Cells](add.md#a5-cells) for how the cells are computed. Cell
-IDs are not stable across a5 builds — the DuckDB 2.0 build numbers cells
-differently from the 1.5-era community build — so partitions written under
-one DuckDB major use different IDs for the same cells than the other:
+2.0+); see [A5 Cells](add.md#a5-cells) for how the cells are computed. gpio
+computes A5 v1 IDs. An `a5_cell` column that is already in the input is used as
+it is, so recompute one that an a5 build from before v1 wrote:
 
 === "CLI"
 

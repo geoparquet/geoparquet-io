@@ -142,16 +142,16 @@ GOLDEN: dict[str, dict[int, list]] = {
             "89b7b7",  # dc_square (centroid; SW corner is 89b7ad, NE is 89b7c3)
         ]
     },
-    "a5": {
+    "a5": {  # A5 v1 ids
         A5_RESOLUTION: [
             1937277949849894912,  # san_francisco
-            7205644470467952640,  # berlin
-            10339920769101856768,  # sydney
-            3612158308724506624,  # buenos_aires
-            10912267286333095936,  # antimeridian_east
-            10912267355052572672,  # antimeridian_west
-            5694200192870383616,  # null_island_boundary
-            2662906764634095616,  # dc_square (centroid)
+            7205578293611855872,  # berlin
+            11287371794182307840,  # sydney
+            4008475075933110272,  # buenos_aires
+            10624037940973535232,  # antimeridian_east
+            10624037734815105024,  # antimeridian_west
+            5695402921152217088,  # null_island_boundary
+            2649430875246166016,  # dc_square (centroid)
         ]
     },
     "quadkey": {
@@ -180,19 +180,6 @@ GOLDEN: dict[str, dict[int, list]] = {
     },
 }
 
-
-# Some A5 extension builds return this alternate full vector. The index driver must keep the
-# installed extension's cells unchanged, so both builds are pinned.
-A5_BUILD_CELLS = [
-    1937277949849894912,
-    7205578293611855872,
-    11287371794182307840,
-    4008475075933110272,
-    10624037940973535232,
-    10624037734815105024,
-    5695402921152217088,
-    2649430875246166016,
-]
 
 # Index registry: how to add, how to partition, and how a cell value maps to the partition key
 # written to disk.
@@ -275,8 +262,6 @@ def _assert_cells_match_golden(index: str, actual: list, context: str) -> None:
     """Compare a cell column against GOLDEN, naming the index and the point that moved."""
     spec = INDEX_SPECS[index]
     expected = GOLDEN[index][spec["resolution"]]
-    if index == "a5" and actual == A5_BUILD_CELLS:
-        return
 
     assert len(actual) == len(expected), (
         f"{index} ({context}): expected {len(expected)} cell values, got {len(actual)}"
@@ -318,9 +303,6 @@ def test_partition_keys_match_golden_cells(index: str, golden_parquet: str, tmp_
     # row-count assertion below covers drops and duplication.
     written_keys = {p.stem for p in output_folder.rglob("*.parquet")}
     expected_keys = {spec["partition_key"](v) for v in GOLDEN[index][spec["resolution"]]}
-
-    if index == "a5" and written_keys == {str(cell) for cell in A5_BUILD_CELLS}:
-        expected_keys = written_keys
 
     assert written_keys == expected_keys, (
         f"{index}: partition keys diverged from the golden cell values.\n"
