@@ -69,7 +69,11 @@ from geoparquet_io.core.parquet_writer import (
     resolve_output_geoparquet_version,
     resolve_row_group_rows_for_query,
 )
-from geoparquet_io.core.partition.reader import build_read_parquet_expr, require_parquet_files
+from geoparquet_io.core.partition.reader import (
+    build_read_parquet_expr,
+    require_parquet_files,
+    resolve_read_path,
+)
 from geoparquet_io.core.remote import (
     display_path,
     is_remote_url,
@@ -303,12 +307,11 @@ def parse_geometry_input(geometry_input: str, use_first: bool = False) -> str:
 
 
 def get_schema_columns(input_parquet: str) -> list[str]:
-    """Return a parquet file's column names; a glob or directory uses the first file."""
+    """Return a parquet file's column names; a glob or directory uses the first file read."""
 
-    # For partitions, use first file for schema
     file_to_check = input_parquet
     if is_partition_path(input_parquet):
-        first_file = get_first_parquet_file(input_parquet)
+        first_file = get_first_parquet_file(resolve_read_path(input_parquet)[0])
         if first_file:
             file_to_check = first_file
 

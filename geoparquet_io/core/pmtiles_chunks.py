@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from geoparquet_io.core.bbox_structure import dataset_bounds
+from geoparquet_io.core.column_selection import has_column
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.duckdb_metadata import get_row_count
@@ -199,7 +200,7 @@ def _projection_sql(include_cols: str | None, geometry_column: str, layer_by_col
         return "*"
     names = [c.strip() for c in include_cols.split(",") if c.strip()]
     for required in (geometry_column, layer_by_column):
-        if required and required not in names:
+        if required and not has_column(names, required):
             names.append(required)
     return ", ".join(quote_identifier(n) for n in names)
 

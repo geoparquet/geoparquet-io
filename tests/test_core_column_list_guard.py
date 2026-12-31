@@ -408,15 +408,16 @@ class TestPMTilesBlankEntries:
         [
             (" id , name ", "id,name,kind"),
             ("id,kind", "id,kind"),
+            ("id,KIND", "id,KIND"),
         ],
-        ids=["appended", "already-present"],
+        ids=["appended", "already-present", "in-another-case"],
     )
     def test_the_layer_by_column_merge_survives_the_shared_splitter(
         self, tmp_path, include_cols, expected
     ):
         """``split_column_list`` replaced a hand-rolled split that did this merge."""
         src = tmp_path / "in.parquet"
-        pq.write_table(pa.table({"id": [1]}), src)
+        pq.write_table(pa.table({"id": [1], "name": ["a"], "kind": ["b"]}), src)
         with (
             mock.patch.object(pmtiles, "_check_tippecanoe", return_value=True),
             mock.patch.object(

@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +24,7 @@ from geoparquet_io.core.process.overview import create_overviews
 from geoparquet_io.core.process.overview.detect import AggregateInfo
 from geoparquet_io.core.process.overview.levels import Band
 from tests.test_pmtiles_pyramid import fake_country_cache  # noqa: F401 - pytest fixture
-from tests.test_pmtiles_tylertoo import decoded, metadata, write_geo
+from tests.test_pmtiles_tylertoo import decoded, metadata, needs_tippecanoe, write_geo
 
 pytestmark = pytest.mark.usefixtures("fake_country_cache")
 
@@ -34,13 +33,6 @@ COUNTRIES = {"US", "FR"}
 # Two country cells fit the 500 KB budget at z0, three region cells do not; at z1
 # the fullest tile holds the two US regions, which fit.
 AUTO = {"bytes_per_cell": 200000.0}
-tippecanoe_param = pytest.param(
-    "tippecanoe",
-    marks=pytest.mark.skipif(
-        not (shutil.which("tippecanoe") and shutil.which("tile-join")),
-        reason="needs tippecanoe and tile-join",
-    ),
-)
 STATED = {"bands": "country:0,region:1", "max_zoom": 2}
 
 
@@ -83,7 +75,9 @@ def bands(archive):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("backend", ["tylertoo", tippecanoe_param])
+@pytest.mark.parametrize(
+    "backend", ["tylertoo", pytest.param("tippecanoe", marks=needs_tippecanoe)]
+)
 def test_no_archive_names_a_local_path(regions, features, tmp_path, backend):
     """Every way gpio makes an archive, with absolute and relative output paths."""
     private = tmp_path / "SECRET o'dir"

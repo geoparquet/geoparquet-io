@@ -13,13 +13,20 @@ from functools import partial
 from pathlib import Path
 from typing import IO, Any
 
-from geoparquet_io.core.column_selection import split_column_list
-from geoparquet_io.core.duckdb_metadata import get_kv_metadata
+from geoparquet_io.core.column_selection import (
+    find_column,
+    has_column,
+    resolve_columns_against_schema,
+    split_column_list,
+)
+from geoparquet_io.core.duckdb_metadata import get_column_names, get_kv_metadata
 from geoparquet_io.core.duckdb_utils import get_active_s3_config, uses_aws_profile
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError, redact_credentials
+from geoparquet_io.core.extract import get_schema_columns
 from geoparquet_io.core.file_utils import (
     atomic_write,
     get_all_parquet_files,
+    get_first_parquet_file,
     glob_matches,
     handle_output_overwrite,
     has_glob_pattern,
@@ -34,6 +41,7 @@ from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT, refuse_extent_outs
 from geoparquet_io.core.geometry_detection import resolve_geometry_column
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import debug, info, success, warn
+from geoparquet_io.core.partition.reader import resolve_read_path
 from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.streaming import is_stdin
 from geoparquet_io.core.tile_join import tiler_without_paths
@@ -875,9 +883,25 @@ def create_pmtiles_from_geoparquet(
         # A killed run cannot remove its own stage beside the output.
         sweep_orphaned_staging_dirs(Path(output_path).resolve().parent)
 
-    if backend == "tylertoo":
-        if layer_by_column and cols and layer_by_column not in cols:
+    if layer_by_column:
+        # The file's own names show case twins; a read renames one, but adds partition columns.
+        source = input_path
+        if is_partition_path(input_path):
+            # Without a filter, tippecanoe's converter reads a directory at every depth.
+            deep = backend == "tippecanoe" and not (bbox or where or cols or src_crs)
+            read = input_path if deep else resolve_read_path(input_path)[0]
+            source = get_first_parquet_file(read) or input_path
+        find_column(layer_by_column, get_column_names(source), option_name="layer_by_column")
+        found = resolve_columns_against_schema(
+            [layer_by_column], get_schema_columns(source), "layer_by_column"
+        )
+        # The file's spelling: both tilers match it exactly.
+        (layer_by_column,) = found or []
+        if cols and not has_column(cols, layer_by_column):
             cols.append(layer_by_column)
+    include_cols = ",".join(cols) if cols else None
+
+    if backend == "tylertoo":
         _create_with_tylertoo(
             input_path,
             output_path,
@@ -885,7 +909,7 @@ def create_pmtiles_from_geoparquet(
             profile=profile,
             bbox=bbox,
             where=where,
-            include_cols=",".join(cols) if cols else include_cols,
+            include_cols=include_cols,
             src_crs=src_crs,
             layer=layer,
             layer_by_column=layer_by_column,
@@ -942,20 +966,11 @@ def create_pmtiles_from_geoparquet(
         )
         return
 
-    # If layer_by_column is set, ensure that the group by column is always included
-    include_cols_with_layer_by_column: str | None
-    if layer_by_column and cols:
-        if layer_by_column not in cols:
-            cols = [*cols, layer_by_column]
-        include_cols_with_layer_by_column = ",".join(cols)
-    else:
-        include_cols_with_layer_by_column = include_cols
-
     gpio_commands = _build_gpio_commands(
         input_path,
         bbox,
         where,
-        include_cols_with_layer_by_column,
+        include_cols,
         precision,
         verbose,
         profile,

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from functools import partial
@@ -23,6 +24,10 @@ from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
 DATA = Path(__file__).parent / "data"
+needs_tippecanoe = pytest.mark.skipif(
+    not (shutil.which("tippecanoe") and shutil.which("tile-join")),
+    reason="needs tippecanoe and tile-join",
+)
 FIELDS_5070 = DATA / "fields_pgo_5070_snappy.parquet"
 
 
@@ -141,6 +146,50 @@ def test_gpio_filter_projection_and_layers(points, tmp_path):
     rows = decoded(output, tmp_path, 2)
     assert set(rows["name"]) == {"alpha"}
     assert "extra" not in rows
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        pytest.param({"backend": "tippecanoe"}, marks=needs_tippecanoe),
+        pytest.param(
+            {"backend": "tippecanoe", "chunks": "2x1", "include_cols": "NAME,KIND"},
+            marks=needs_tippecanoe,
+        ),
+    ],
+    ids=["tylertoo", "tippecanoe", "chunks"],
+)
+def test_layer_column_is_matched_like_any_other_column(points, tmp_path, options):
+    output = tmp_path / "layers.pmtiles"
+    ops.create_pmtiles(points, output, layer_by_column="Kind", max_zoom=1, **options)
+    layers = metadata(output)["vector_layers"]
+    assert sorted(layer["id"] for layer in layers) == ["a", "b"]
+    with pytest.raises(InvalidParameterError, match="layer_by_column.*nope"):
+        ops.create_pmtiles(points, output, layer_by_column="nope", force=True, **options)
+    table = pq.read_table(points)
+    if "chunks" not in options:  # --chunks takes one file
+        for name in ("x", "y"):
+            part = tmp_path / "hive" / f"region={name}" / "part.parquet"
+            part.parent.mkdir(parents=True)
+            pq.write_table(table, part)
+        hive = tmp_path / "hive.pmtiles"
+        ops.create_pmtiles(part.parents[1], hive, layer_by_column="REGION", max_zoom=1, **options)
+        assert sorted(layer["id"] for layer in metadata(hive)["vector_layers"]) == ["x", "y"]
+        # A plain directory is read one level deep, so a deeper file has no say.
+        older = tmp_path / "nested" / "a" / "older.parquet"
+        older.parent.mkdir(parents=True)
+        pq.write_table(table.drop_columns(["kind"]), older)
+        pq.write_table(table, older.parents[1] / "z.parquet")
+        read = {"layer_by_column": "Kind", "where": "true", "force": True, **options}
+        ops.create_pmtiles(older.parents[1], output, max_zoom=1, **read)
+        assert sorted(layer["id"] for layer in metadata(output)["vector_layers"]) == ["a", "b"]
+        if "backend" in options:  # and without a filter tippecanoe gets every depth
+            with pytest.raises(InvalidParameterError, match="layer_by_column.*Kind"):
+                ops.create_pmtiles(older.parents[1], output, max_zoom=1, **read | {"where": None})
+    pq.write_table(table.append_column("KIND", table["name"]), points)
+    with pytest.raises(InvalidParameterError, match="KIND matches KIND, kind"):
+        ops.create_pmtiles(points, output, layer_by_column="KIND", force=True, **options)
 
 
 @pytest.mark.parametrize(

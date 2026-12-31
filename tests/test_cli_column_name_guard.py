@@ -46,8 +46,8 @@ REVIEWED_UNGUARDED = {
     # Resolved against the BigQuery table's schema first, so a blank value
     # reports "Column '   ' not found in table" (core/extract_bigquery.py).
     ("extract", "bigquery"): ["--geography-column"],
-    # A GeoJSON property key handed to tippecanoe, not SQL. A name the data does
-    # not carry yields a single "_unknown" layer (core/pmtiles.py).
+    # Resolved against the input's schema first, so a blank or missing name raises
+    # InvalidParameterError (core/pmtiles.py).
     ("pmtiles", "create"): ["--layer-by-column"],
     # Checked for membership in the input schema before it is quoted
     # (core/process/aggregate/grid_common.py).
