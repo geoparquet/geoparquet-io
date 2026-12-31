@@ -52,8 +52,9 @@ _GEO_V11 = {
 }
 
 
-def _write_wkb_file(path, geoms, geo, column: str = "geometry") -> str:
-    table = pa.table({"id": pa.array(range(len(geoms))), column: pa.array(geoms, pa.binary())})
+def _write_wkb_file(path, geoms, geo, column: str = "geometry", extra=()) -> str:
+    columns = {"id": pa.array(range(len(geoms))), column: pa.array(geoms, pa.binary())}
+    table = pa.table({**columns, **dict(extra)})
     if geo is not None:
         raw = geo if isinstance(geo, bytes) else json.dumps(geo).encode()
         table = table.replace_schema_metadata({b"geo": raw})

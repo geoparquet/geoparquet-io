@@ -22,7 +22,6 @@ from geoparquet_io.core.check_verdict import (
     could_not_run,
     worst,
 )
-from geoparquet_io.core.column_selection import has_column
 from geoparquet_io.core.crs_utils import crs_of, is_geographic
 from geoparquet_io.core.duckdb_metadata import get_schema_info
 from geoparquet_io.core.duckdb_utils import (
@@ -31,13 +30,13 @@ from geoparquet_io.core.duckdb_utils import (
     get_duckdb_connection,
     is_interrupt,
     quote_identifier,
-    sql_path,
 )
 from geoparquet_io.core.edges import PLANAR, declared_edges, edges_of, is_geodesic, state_edges
 from geoparquet_io.core.file_utils import resolve_file_url
 from geoparquet_io.core.geo_metadata import raw_geo_of_file
 from geoparquet_io.core.geometry_detection import (
     GeometryRead,
+    numbered_rows,
     primary_geometry_column,
     resolve_geometry_read,
 )
@@ -74,10 +73,6 @@ _FLOAT32_RELATIVE_TOLERANCE = 4 * 1.1920928955078125e-07
 #: Absolute slack for coordinates at or near zero, where a relative tolerance
 #: collapses to nothing. 1e-9 degrees is about 0.1 mm at the equator.
 _ABSOLUTE_TOLERANCE_FLOOR = 1e-9
-
-#: DuckDB's ``read_parquet`` refuses ``file_row_number`` when the file already
-#: has a column of that name, so such a file is numbered the slow way instead.
-_ROW_NUMBER_COLUMN = "file_row_number"
 
 #: The bbox field types a covering may use; anything else is not compared.
 _FLOAT_FIELD_TYPES = frozenset({"float", "double"})
@@ -605,18 +600,6 @@ def _check(
     return report
 
 
-def _row_source(schema_info, raw_url: str) -> tuple[str, str]:
-    """``(table expression, row-index expression)`` for numbering the file's rows.
-
-    DuckDB refuses ``file_row_number`` on a file with a column of that name; that uses a window.
-    """
-    path = sql_path(raw_url)
-    root_names = [column["name"] for column in root_schema_columns(schema_info)]
-    if has_column(root_names, _ROW_NUMBER_COLUMN):
-        return f"read_parquet({path})", "row_number() OVER () - 1"
-    return f"read_parquet({path}, file_row_number=true)", quote_identifier(_ROW_NUMBER_COLUMN)
-
-
 def _run_comparison(
     con,
     raw_url: str,
@@ -643,7 +626,8 @@ def _run_comparison(
     if not read.readable:
         return _could_not_compare(read.problem, bbox_column, geometry_column)
 
-    source, row_expr = _row_source(schema_info, raw_url)
+    root_names = (column["name"] for column in root_schema_columns(schema_info))
+    source, row_expr = numbered_rows(root_names, raw_url)
     (total_rows,) = fetch_one(con.execute(f"SELECT count(*) FROM {source}"))
     sampled = not all_rows and total_rows > sample_rows
     # Seeded, so the same file gets the same verdict every run.

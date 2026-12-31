@@ -590,6 +590,7 @@
     "create_geometry_view",
     "find_extended_wkb",
     "native_geometry_types_from_query",
+    "numbered_rows",
     "open_stored_parquet",
     "primary_geometry_column",
     "register_geometry_column",

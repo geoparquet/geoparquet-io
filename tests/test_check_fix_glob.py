@@ -5,6 +5,7 @@ The fixture is EPSG:31287, so a dropped CRS cannot hide behind the CRS84 default
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import duckdb
+import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner, Result
 
@@ -493,6 +495,35 @@ class TestFilesThatNeedNothing:
             assert line in result.output
         assert result.output.count("after fixes") == 2
         assert "Some issues remain after fixes:" not in result.output
+
+    def test_a_file_that_still_fails_the_spec_is_not_said_to_pass(
+        self, austria_bbox_covering_file, tmp_path
+    ):
+        """``--fix`` repairs the sort, but not a covering that names a missing ``zmin``."""
+        path = _make_snappy_unsorted(Path(austria_bbox_covering_file), tmp_path / "a.parquet")
+        table = pq.read_table(path)
+        geo = json.loads(table.schema.metadata[b"geo"])
+        covering = geo["columns"][geo["primary_column"]]["covering"]["bbox"]
+        covering["zmin"], covering["zmax"] = (["bbox", key] for key in ("zmin", "zmax"))
+        pq.write_table(table.replace_schema_metadata({b"geo": json.dumps(geo)}), path)
+
+        result = invoke("check", "all", path, "--fix", *ALL.extra)
+
+        assert result.exit_code == 1, result.output
+        assert "All checks passed after fixes" not in result.output
+        assert "- Spec Validation: Spec validation: 1 checks failed" in result.output
+
+    def test_a_validator_that_fails_after_a_fix_does_not_undo_it(
+        self, austria_bbox_covering_file, tmp_path
+    ):
+        path = _make_snappy_unsorted(Path(austria_bbox_covering_file), tmp_path / "a.parquet")
+        before = digest(path)
+        broken = mock.Mock(side_effect=RuntimeError("cannot open the file"))
+        with mock.patch("geoparquet_io.core.validate.validate_geoparquet", broken):
+            result = invoke("check", "all", path, "--fix", *ALL.extra)
+        assert result.exit_code == 1, result.output
+        assert "Spec validation could not run, cannot open the file" in result.output
+        assert digest(path) != before and Path(f"{path}.bak").exists()
 
     def test_a_single_check_names_the_files_its_exit_code_is_about(
         self, austria_bbox_covering_file, tmp_path

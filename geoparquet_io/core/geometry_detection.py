@@ -7,10 +7,11 @@ import os
 import re
 import struct
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, overload
 
-from geoparquet_io.core.column_selection import find_column, fold
+from geoparquet_io.core.column_selection import find_column, fold, has_column
 from geoparquet_io.core.duckdb_utils import (
     _geoarrow_coord_exprs,
     describe_query,
@@ -802,23 +803,36 @@ def register_geometry_column(
     return GeometryRead.for_type(column, _find_described_type(described, column), flat=True)
 
 
+def numbered_rows(columns: Iterable[str], raw_url: str) -> tuple[str, str]:
+    """``(table expression, 0-based row-index expression)`` for a file with these root columns.
+
+    DuckDB refuses ``file_row_number`` on a file with a column of that name; that uses a window.
+    """
+    path = sql_path(raw_url)
+    if has_column(columns, "file_row_number"):
+        return f"read_parquet({path})", "row_number() OVER () - 1"
+    return f"read_parquet({path}, file_row_number = true)", "file_row_number"
+
+
 def count_geometry_presence(
     con, raw_url: str, read: GeometryRead, limit_clause: str
 ) -> GeometryPresence:
     """Count rows, NULL, zero-length and unparsable values over the sampled rows."""
     q = read.quoted
     empty, bad = read.empty_sql, read.unparsable_sql
+    described = describe_query(con, f"SELECT * FROM read_parquet({sql_path(raw_url)})")
+    source, row_number = numbered_rows((name for name, _ in described), raw_url)
     row = fetch_one(
         con.execute(f"""
         SELECT COUNT(*),
                COUNT(*) FILTER (WHERE {q} IS NULL),
                COUNT(*) FILTER (WHERE {empty}),
-               MIN(file_row_number) FILTER (WHERE {empty}),
+               MIN(__row) FILTER (WHERE {empty}),
                COUNT(*) FILTER (WHERE {bad}),
-               MIN(file_row_number) FILTER (WHERE {bad})
+               MIN(__row) FILTER (WHERE {bad})
         FROM (
-            SELECT {q}, file_row_number
-            FROM read_parquet({sql_path(raw_url)}, file_row_number = true)
+            SELECT {q}, {row_number} AS __row
+            FROM {source}
             {limit_clause}
         )
     """)

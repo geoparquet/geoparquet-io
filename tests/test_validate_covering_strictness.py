@@ -77,6 +77,18 @@ class TestPaths:
         assert check.status == CheckStatus.FAILED
         assert "other" in check.message
 
+    def test_z_paths_must_exist_in_the_bbox_column(self, tmp_path):
+        z_paths = {"zmin": ["bbox", "zmin"], "zmax": ["bbox", "zmax"]}
+        for children, extra, status in (
+            (XYZ, z_paths, CheckStatus.PASSED),
+            (XY, z_paths, CheckStatus.FAILED),
+            (XYZ, {**z_paths, "zmax": ["gone", "zmax"]}, CheckStatus.FAILED),
+        ):
+            path = _write(tmp_path / "f.parquet", children, {**PATHS_4, **extra})
+            check = _covering_checks(path)["structure"]
+            assert check.status is status, check.message
+        assert "covering bbox zmax must point at a field" in check.message
+
 
 class TestStructure:
     def test_xy_order(self, tmp_path):

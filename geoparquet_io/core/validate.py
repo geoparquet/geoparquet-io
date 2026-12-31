@@ -1802,7 +1802,7 @@ def _check_cover_bbox_structure(
     resolved = _cover_bbox_column(col_meta, check_name, schema_info)
     if isinstance(resolved, ValidationCheck):
         return resolved
-    _, index = resolved
+    bbox_col_name, index = resolved
 
     found_fields = [c.get("name") for c in schema_direct_children(schema_info, index)]
 
@@ -1812,6 +1812,21 @@ def _check_cover_bbox_structure(
             CheckStatus.FAILED,
             f"bbox column fields must be {_BBOX_FIELDS[4]} or {_BBOX_FIELDS[6]}, "
             f"in that order (found: {found_fields})",
+        )
+
+    # The x and y paths are covered by the checks above; the optional Z ones are named here.
+    paths = (col_meta.covering_bbox and col_meta.covering_bbox.paths) or {}
+    dangling = [
+        key
+        for key in ("zmin", "zmax")
+        if key in paths and (key not in found_fields or paths[key] != [bbox_col_name, key])
+    ]
+    if dangling:
+        return _cover_verdict(
+            check_name,
+            CheckStatus.FAILED,
+            f'covering bbox {"/".join(dangling)} must point at a field of "{bbox_col_name}" '
+            f"(found: {short_repr([paths[key] for key in dangling])}, fields: {found_fields})",
         )
 
     return _cover_verdict(
