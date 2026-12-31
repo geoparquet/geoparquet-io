@@ -545,199 +545,66 @@ class TestWriteFromQuery:
 class TestWriteStrategiesNoGeometry:
     """With no geometry column, every strategy writes valid plain Parquet without geo metadata."""
 
+    # Three row groups, so a writer that stops after the first batch loses rows. DuckDB rounds
+    # a smaller group up to 2,048 rows.
+    ROWS = 5000
+    ROW_GROUP_ROWS = 2048
+
     @pytest.fixture
     def non_geo_table(self):
         """Create a plain Arrow table with no geometry."""
-        return pa.table(
-            {
-                "id": [1, 2, 3],
-                "name": ["Alice", "Bob", "Charlie"],
-                "value": [100.5, 200.0, 300.75],
-            }
-        )
+        ids = list(range(self.ROWS))
+        return pa.table({"id": ids, "name": [f"n{i}" for i in ids], "value": [i / 4 for i in ids]})
 
     @pytest.fixture
-    def non_geo_query(self, duckdb_connection):
+    def non_geo_query(self, duckdb_connection, non_geo_table):
         """Register a non-geo table and return query string."""
-        table = pa.table(
-            {
-                "id": [1, 2, 3],
-                "name": ["Alice", "Bob", "Charlie"],
-                "value": [100.5, 200.0, 300.75],
-            }
-        )
-        duckdb_connection.register("non_geo_data", table)
-        return "SELECT * FROM non_geo_data"
+        duckdb_connection.register("non_geo_data", non_geo_table)
+        return "SELECT * FROM non_geo_data ORDER BY id"
 
     def _assert_valid_plain_parquet(self, output_path: str):
-        """Assert output is valid plain Parquet with no geo metadata."""
+        """Assert output is valid plain Parquet with every row and no geo metadata."""
         pf = pq.ParquetFile(output_path)
-        assert pf.metadata.num_rows == 3
-
-        # Verify no geo metadata key
         schema_metadata = pf.schema_arrow.metadata or {}
         assert b"geo" not in schema_metadata, "Plain Parquet should have no 'geo' metadata"
 
-        # Verify data integrity
+        assert pf.num_row_groups == 3
         table = pf.read()
         assert table.column_names == ["id", "name", "value"]
-        assert table["id"].to_pylist() == [1, 2, 3]
+        assert table["id"].to_pylist() == list(range(self.ROWS))
+        assert table["name"].to_pylist() == [f"n{i}" for i in range(self.ROWS)]
+        assert table["value"].to_pylist() == [i / 4 for i in range(self.ROWS)]
 
-    def test_in_memory_strategy_no_geometry(self, non_geo_table, output_file):
-        """in-memory strategy writes valid plain Parquet when geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.ARROW_MEMORY)
+    @pytest.mark.parametrize("kind", list(WriteStrategy), ids=str)
+    def test_no_geometry_keeps_every_row(
+        self, kind, duckdb_connection, non_geo_table, non_geo_query, tmp_path
+    ):
+        """From a table and from a query, with more rows than one row group holds."""
+        strategy = WriteStrategyFactory.get_strategy(kind)
+        options = {
+            "geometry_column": None,
+            "geoparquet_version": "1.1",
+            "compression": "ZSTD",
+            "compression_level": 15,
+            "row_group_size_mb": None,
+            "row_group_rows": self.ROW_GROUP_ROWS,
+            "verbose": False,
+        }
+        from_table = str(tmp_path / "table.parquet")
+        from_query = str(tmp_path / "query.parquet")
 
-        strategy.write_from_table(
-            table=non_geo_table,
-            output_path=output_file,
-            geometry_column=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_duckdb_kv_strategy_no_geometry(self, non_geo_table, output_file):
-        """duckdb-kv strategy writes valid plain Parquet when geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DUCKDB_KV)
-
-        strategy.write_from_table(
-            table=non_geo_table,
-            output_path=output_file,
-            geometry_column=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_streaming_strategy_no_geometry(self, non_geo_table, output_file):
-        """streaming strategy writes valid plain Parquet when geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.ARROW_STREAMING)
-
-        strategy.write_from_table(
-            table=non_geo_table,
-            output_path=output_file,
-            geometry_column=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_disk_rewrite_strategy_no_geometry(self, non_geo_table, output_file):
-        """disk-rewrite strategy writes valid plain Parquet when geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DISK_REWRITE)
-
-        strategy.write_from_table(
-            table=non_geo_table,
-            output_path=output_file,
-            geometry_column=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_in_memory_query_no_geometry(self, duckdb_connection, non_geo_query, output_file):
-        """in-memory strategy write_from_query handles geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.ARROW_MEMORY)
-
+        strategy.write_from_table(table=non_geo_table, output_path=from_table, **options)
         strategy.write_from_query(
             con=duckdb_connection,
             query=non_geo_query,
-            output_path=output_file,
-            geometry_column=None,
+            output_path=from_query,
             original_metadata=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
             input_crs=None,
-            verbose=False,
+            **options,
         )
 
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_duckdb_kv_query_no_geometry(self, duckdb_connection, non_geo_query, output_file):
-        """duckdb-kv strategy write_from_query handles geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DUCKDB_KV)
-
-        strategy.write_from_query(
-            con=duckdb_connection,
-            query=non_geo_query,
-            output_path=output_file,
-            geometry_column=None,
-            original_metadata=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            input_crs=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_streaming_query_no_geometry(self, duckdb_connection, non_geo_query, output_file):
-        """streaming strategy write_from_query handles geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.ARROW_STREAMING)
-
-        strategy.write_from_query(
-            con=duckdb_connection,
-            query=non_geo_query,
-            output_path=output_file,
-            geometry_column=None,
-            original_metadata=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            input_crs=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
-
-    def test_disk_rewrite_query_no_geometry(self, duckdb_connection, non_geo_query, output_file):
-        """disk-rewrite strategy write_from_query handles geometry_column=None."""
-        strategy = WriteStrategyFactory.get_strategy(WriteStrategy.DISK_REWRITE)
-
-        strategy.write_from_query(
-            con=duckdb_connection,
-            query=non_geo_query,
-            output_path=output_file,
-            geometry_column=None,
-            original_metadata=None,
-            geoparquet_version="1.1",
-            compression="ZSTD",
-            compression_level=15,
-            row_group_size_mb=None,
-            row_group_rows=None,
-            input_crs=None,
-            verbose=False,
-        )
-
-        self._assert_valid_plain_parquet(output_file)
+        self._assert_valid_plain_parquet(from_table)
+        self._assert_valid_plain_parquet(from_query)
 
     def test_disk_rewrite_query_no_geometry_verbose(
         self, duckdb_connection, non_geo_query, output_file, caplog
@@ -757,7 +624,7 @@ class TestWriteStrategiesNoGeometry:
                     compression="ZSTD",
                     compression_level=15,
                     row_group_size_mb=None,
-                    row_group_rows=None,
+                    row_group_rows=self.ROW_GROUP_ROWS,
                     input_crs=None,
                     verbose=True,
                 )
