@@ -191,6 +191,11 @@ class TestLanes:
         for flag in ("-n 1", "--timeout-method=thread", "-rfE", "--signal=INT"):
             assert flag in script, flag
         assert int(re.search(r"--max-worker-restart=(\d+)", script).group(1)) > 100
+        # A manual run on a branch must not close or rewrite the issue about main.
+        steps = tests_jobs["network-tests"]["steps"]
+        guards = [step["if"] for step in steps if "rest.issues" in str(step.get("with"))]
+        assert len(guards) == 2
+        assert all("&& github.ref == 'refs/heads/main'" in guard for guard in guards), guards
 
     @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on ubuntu")
     def test_the_network_lane_names_the_test_it_was_stopped_in(self, tests_jobs, tmp_path):

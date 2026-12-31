@@ -613,7 +613,7 @@ jobs:
           fi
 
       - name: Open or update tracking issue on failure
-        if: steps.nettests.outcome == 'failure'
+        if: steps.nettests.outcome == 'failure' && github.ref == 'refs/heads/main'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -673,7 +673,7 @@ jobs:
             }
 
       - name: Close tracking issue on success
-        if: steps.nettests.outcome == 'success'
+        if: steps.nettests.outcome == 'success' && github.ref == 'refs/heads/main'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
