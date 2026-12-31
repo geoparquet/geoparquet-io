@@ -569,7 +569,9 @@ _BOUNDARIES_SQL = """
     [
         "add admin-divisions s3://mine/in.parquet s3://mine/out.parquet --dataset gaul",
         "add admin-divisions s3://mine/in.parquet s3://mine/out.parquet --dataset overture",
+        "add admin-divisions s3://mine/in.parquet s3://mine/out.parquet --dataset overture --vecorel",
         "partition admin s3://mine/in.parquet {tmp}/parts --levels country --force",
+        "partition admin s3://mine/in.parquet s3://mine/out --vecorel --force",
         "process aggregate admin s3://mine/in.parquet s3://mine/out.parquet",
     ],
 )
@@ -601,12 +603,14 @@ def test_admin_commands_use_the_named_profile_for_all_of_the_users_files(
         fresh_shared_database()
         _serve_public_data_from(public_endpoint, monkeypatch)
         _set_aws_env(("KEY-A", "tokA", "us-east-1"))
+        monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://{own_endpoint}")  # pyarrow obeys only this
         root = ["--aws-profile", "fakep", "--s3-endpoint", own_endpoint, "--s3-no-ssl"]
         result = CliRunner().invoke(cli, [*root, *command.format(tmp=tmp_path).split()])
     assert result.exit_code == 0, result.output
     assert {_signer(request) for request in public} == {None}
     assert {_signer(request)[:2] for request in own} == {(_FAKE_STATIC_KEY, None)}
-    assert ("s3://mine/out" in command) == ("PUT" in {request["method"] for request in own})
+    uploads = [request for request in own if request["method"] == "PUT"]
+    assert len(uploads) == ("s3://mine/out" in command)
 
 
 def test_add_admin_divisions_reads_its_input_from_the_root_s3_endpoint(
