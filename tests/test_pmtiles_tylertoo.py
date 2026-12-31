@@ -778,6 +778,23 @@ def test_s3_endpoint_reaches_every_process(
             ops.create_pmtiles(source, output, max_zoom=0, force=True)
 
 
+def test_an_infinite_coordinate_is_left_out_of_the_tiles(tmp_path):
+    source = write_geo(
+        tmp_path / "in.parquet", shapely.points([[1, 2], [float("inf"), 3]]), {"id": [1, 2]}
+    )
+    output = tmp_path / "out.pmtiles"
+    ops.create_pmtiles(source, output, max_zoom=0)
+    assert decoded(output, tmp_path, 0)["id"] == [1]
+
+
+def test_a_file_with_no_geometry_is_named(tmp_path):
+    source = tmp_path / "plain.parquet"
+    pq.write_table(pa.table({"id": [1]}), source)
+    result = create(source, tmp_path / "out.pmtiles")
+    assert result.exit_code == 1
+    assert "No geometry column found" in result.output
+
+
 def test_cut_sql_snippet_hides_a_signed_url_tail():
     from geoparquet_io.core.exceptions import redact_credentials
 

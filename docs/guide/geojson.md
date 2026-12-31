@@ -9,6 +9,21 @@ The `gpio convert geojson` command supports two modes:
 1. **Streaming Mode** (default): Outputs newline-delimited GeoJSON (GeoJSONSeq) to stdout, designed for piping to tools like tippecanoe
 2. **File Mode**: Writes a standard GeoJSON FeatureCollection to a file
 
+### Numbers That Are Not Finite
+
+JSON has no `NaN` or `Infinity`, so every output writes them as `null`: in a property,
+at any depth of a list, struct or map, and in a JSON column. Text such as `"NaN"` is
+kept. A feature whose `--id-field` value is not finite has no `id`, as with a missing
+value.
+
+A geometry with a `NaN` or infinite Z or M is written in 2D. One with such an X or Y
+has no place on the map: its `geometry` is `null` and it has no `bbox`. For an infinite
+X or Y in a file that is not reprojected, gpio first has to know that the other
+coordinates are lon/lat. If the file does not declare its extent, that cannot be
+measured, and the export stops and names the geometry; `--keep-crs` skips the check.
+With `--no-repair-geometry`, a polygon with such an X or Y stops the export with an error
+from the geometry library, before anything is published.
+
 ### Non-planar edges
 
 GeoJSON defines straight Cartesian segments, so the same coordinates cannot

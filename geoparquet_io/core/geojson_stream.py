@@ -6,6 +6,9 @@ import codecs
 import contextlib
 import hashlib
 import io
+import mmap
+import os
+import re
 import sys
 from typing import IO, TYPE_CHECKING
 
@@ -40,7 +43,7 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
     uses_aws_profile,
 )
-from geoparquet_io.core.exceptions import GeoParquetError
+from geoparquet_io.core.exceptions import GeometryError, GeoParquetError
 from geoparquet_io.core.file_utils import resolve_file_url
 from geoparquet_io.core.geo_metadata import (
     sanitized_carried_geo,
@@ -65,6 +68,49 @@ WGS84_CRS = "EPSG:4326"
 
 #: How the export refusal names this format: RFC 7946 3.1.1 segments are Cartesian.
 GEOJSON_EXPORT = "GeoJSON"
+
+
+#: The number tokens DuckDB writes that JSON does not have. A JSON column keeps its own spelling.
+_NON_FINITE = ("NaN", "Infinity")
+
+#: One of those tokens, or a whole string, which may spell one and is left alone.
+_STRING_OR_NON_FINITE = re.compile(
+    r'"[^"\\]*(?:\\.[^"\\]*)*"|-?(?:nan|inf(?:inity)?)', re.IGNORECASE
+)
+
+
+#: One of those tokens, in lower case, where a value ends: not part of a word such as "finance".
+_NON_FINITE_VALUE = re.compile(r"(?:nan|inf(?:inity)?)\s*[\],}]")
+
+
+def _finite_json(text: str) -> str:
+    """JSON text with NaN and infinities as null, at any depth."""
+    folded = text.lower()
+    if "nan" not in folded and "inf" not in folded or not _NON_FINITE_VALUE.search(folded):
+        return text
+    return _STRING_OR_NON_FINITE.sub(lambda m: m[0] if m[0].startswith('"') else "null", text)
+
+
+def _has_non_finite_value(path: str) -> bool:
+    """Whether a JSON file has a non-finite number where a value goes.
+    Text such as ``"a, NaN, b"`` counts too, which costs time but nothing else.
+    """
+    value = re.compile(rb"[\[:,]\s*-?(?:nan|inf(?:inity)?)\s*[\],}]", re.IGNORECASE)
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as content:
+        return value.search(content) is not None
+
+
+def _finite_geojson_sql(geometry: str) -> str:
+    """``geometry`` as GeoJSON text, in 2D if only Z or M is not finite, else ``null``.
+    ``ST_AsGeoJSON`` of such a coordinate is empty text on DuckDB 1.5 and a bare token on 2.0.
+    """
+    usable = " AND ".join(f"NOT contains(t, '{token}')" for token in _NON_FINITE)
+    # A one-item list, so the costly serialization is written, and runs, once.
+    finite = [
+        f"list_filter([ST_AsGeoJSON({shape})::VARCHAR], lambda t: t <> '' AND {usable})[1]"
+        for shape in (geometry, f"ST_Force2D({geometry})")
+    ]
+    return f"COALESCE({', '.join(finite)}, 'null')"
 
 
 def _encodes_utf8(stream: TextIO) -> bool:
@@ -148,7 +194,14 @@ def _output_geometry_exprs(
     """The repaired geometry and its precision-reduced form, as SQL; both writers must share it.
     Repair comes first, so no self-intersection survives. A low precision may empty small shapes.
     """
-    geom_for_output = repair_geometry_sql(quoted_geom) if repair_geometry else quoted_geom
+    geom_for_output = quoted_geom
+    if repair_geometry:
+        # GEOS fails to repair a NaN or infinite X or Y, so such a shape is dropped here.
+        geom_for_output = (
+            f"CASE WHEN ST_IsValid({quoted_geom}) THEN {quoted_geom} "
+            f"WHEN {_finite_geojson_sql(quoted_geom)} = 'null' THEN NULL "
+            f"ELSE {repair_geometry_sql(quoted_geom)} END"
+        )
     geom_with_precision = f"ST_ReducePrecision({geom_for_output}, pow(10, -{precision}))"
     return geom_for_output, geom_with_precision
 
@@ -176,8 +229,6 @@ def _build_feature_query(
     geom_for_output, geom_with_precision = _output_geometry_exprs(
         quoted_geom, precision, repair_geometry
     )
-    geom_expr = f"ST_AsGeoJSON({geom_with_precision})"
-
     # Build properties expression
     if property_columns:
         prop_pairs = ", ".join(
@@ -187,33 +238,38 @@ def _build_feature_query(
     else:
         props_expr = "'{}'"
 
+    geometry_json = _finite_geojson_sql(geom_with_precision)
+
     # Optional members are whole expressions joined by `||`, with no trailing separator:
     # a bare comma would split the SELECT into several columns.
     fragments = ['\'{"type":"Feature",\'']
 
     # DuckDB's `||` yields NULL if any operand is NULL, which would null the whole Feature.
-    # Both optional members can be NULL, so wrap each to omit the member instead.
+    # Both optional members can be NULL or not finite, so each has an ELSE that omits it.
     if id_field:
-        quoted_id = quote_identifier(id_field)
-        # to_json() of a NULL id is NULL. Omitting the member is also what
-        # RFC 7946 wants -- `id` must be a string or a number, never null.
-        fragments.append(f"""COALESCE('"id":' || to_json({quoted_id}) || ',', '')""")
+        # RFC 7946 wants a string or a number here, never null. A regex, as DuckDB 2.0 answers
+        # NOT IN from Parquet statistics, which leave out NaN.
+        id_json = f"to_json({quote_identifier(id_field)})"
+        fragments.append(
+            f"CASE WHEN NOT regexp_full_match({id_json}::VARCHAR, '-?(nan|inf|infinity|null)', 'i') "
+            f"""THEN '"id":' || {id_json} || ',' ELSE '' END"""
+        )
 
     # Bbox coordinates honor the precision parameter via ROUND().
     if write_bbox:
-        # ST_XMin of an EMPTY geometry is NULL, and EMPTY passes the `IS NOT NULL` filter below.
-        # ST_ReducePrecision and ST_MakeValid can produce EMPTY from valid input.
+        # Repair and precision can leave an EMPTY geometry, whose ST_XMin is NULL.
+        # A geometry written as null gets no bbox either, though ST_XMin skips its NaN.
+        bounds = [f"ST_{side}({geom_for_output})" for side in ("XMin", "YMin", "XMax", "YMax")]
+        rounded = " || ',' || ".join(f"ROUND({bound}, {precision})" for bound in bounds)
+        finite = " AND ".join(f"isfinite({bound})" for bound in bounds)
         fragments.append(
-            f"""COALESCE('"bbox":[' || """
-            f"ROUND(ST_XMin({geom_for_output}), {precision}) || ',' || "
-            f"ROUND(ST_YMin({geom_for_output}), {precision}) || ',' || "
-            f"ROUND(ST_XMax({geom_for_output}), {precision}) || ',' || "
-            f"""ROUND(ST_YMax({geom_for_output}), {precision}) || '],', '')"""
+            f"CASE WHEN {geometry_json} <> 'null' AND {finite} "
+            f"""THEN '"bbox":[' || {rounded} || '],' ELSE '' END"""
         )
 
     fragments += [
         "'\"geometry\":'",
-        f"COALESCE({geom_expr}, 'null')",
+        geometry_json,
         "',\"properties\":'",
         props_expr,
         "'}'",
@@ -313,17 +369,25 @@ def _maybe_native_feature_collection(
         return None
     if _geometry_typed_property_columns(con, source_ref, property_columns):
         return None
-    return _native_feature_collection_to_file(
-        con,
-        source_ref,
-        geometry_column,
-        property_columns,
-        output_path,
-        int(precision),
-        source_crs,
-        repair_geometry,
-        verbose=verbose,
-    )
+    from geoparquet_io.core.file_utils import atomic_write
+
+    with atomic_write(output_path, suffix=".geojson") as staged:
+        count = _native_feature_collection_to_file(
+            con,
+            source_ref,
+            geometry_column,
+            property_columns,
+            staged,
+            int(precision),
+            source_crs,
+            repair_geometry,
+            verbose=verbose,
+        )
+        if count is not None and _has_non_finite_value(staged):
+            debug("The native writer wrote a number that is not JSON; using the hand-built writer")
+            os.unlink(staged)  # nothing is published
+            return None
+    return count
 
 
 def _feature_rows(con, query):
@@ -337,7 +401,7 @@ def _feature_rows(con, query):
         con.sql(query).to_arrow_reader(batch_size=STREAM_BATCH_ROWS) as reader,
     ):
         for batch in reader:
-            yield from batch.column(0).to_pylist()
+            yield from map(_finite_json, batch.column(0).to_pylist())
 
 
 def _stream_to_stdout(
@@ -348,7 +412,6 @@ def _stream_to_stdout(
 ) -> int:
     """Stream GeoJSONSeq features to stdout and return the count; ``rs`` adds record separators."""
     import json
-    import os
 
     result = _feature_rows(con, query)
     count = 0
@@ -364,7 +427,7 @@ def _stream_to_stdout(
                 if pretty:
                     # Parse and re-serialize with indentation
                     feature = json.loads(row)
-                    output.write(json.dumps(feature, indent=2))
+                    output.write(_finite_json(json.dumps(feature, indent=2)))
                 else:
                     output.write(row)
 
@@ -426,7 +489,8 @@ def _stream_feature_collection(
         count = 0
         for row in result:
             feature = json.loads(row)
-            encoded = json.dumps(feature, indent=2 if pretty else None)
+            # Again: Python reads a JSON column's 1e999 as infinity.
+            encoded = _finite_json(json.dumps(feature, indent=2 if pretty else None))
             if pretty:
                 output.write(",\n" if count else "[\n")
                 output.write("    " + encoded.replace("\n", "\n    "))
@@ -458,8 +522,9 @@ _GEOJSON_REMEDY = (
 
 
 def _extent_of(source, geometry_column: str):
-    """The declared block extent, else the bounds owner's measurement."""
-    from geoparquet_io.core.exceptions import GeometryError
+    """The declared block extent, else the bounds owner's measurement.
+    GeometryError on an infinite coordinate, which would hide how far the others reach.
+    """
     from geoparquet_io.core.geo_metadata import bbox_xy_or_none, bounds_of
 
     geo = (
@@ -470,10 +535,7 @@ def _extent_of(source, geometry_column: str):
     declared = geo.get("columns", {}).get(geometry_column, {}).get("bbox")
     if (xy := bbox_xy_or_none(declared)) is not None:
         return xy
-    try:
-        return bounds_of(source, geometry_column)
-    except GeometryError:
-        return None
+    return bounds_of(source, geometry_column)
 
 
 def refuse_extent_outside_lonlat(
@@ -487,11 +549,10 @@ def refuse_extent_outside_lonlat(
     """Refuse a lon/lat export of coordinates that are not lon/lat.
     For input that is not reprojected: an unknown CRS may hide projected coordinates.
     """
-    extent = (
-        _extent_of(table, geometry_column)
-        if table is not None
-        else _extent_of(input_path, geometry_column)
-    )
+    try:
+        extent = _extent_of(input_path if table is None else table, geometry_column)
+    except GeometryError as e:
+        raise GeometryError(f"{e} Until then it cannot be {remedy}") from e
     if extent is None:
         return
     xmin, ymin, xmax, ymax = extent
