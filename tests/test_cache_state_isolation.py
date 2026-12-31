@@ -93,6 +93,7 @@ def _warm_every_cache() -> None:
     convert.set_csv_max_line_size(12_345)
     duckdb_utils._s3_buckets_needing_auth.add("poisoned-bucket")
     overture._cached_release = "2099-01-01.0"
+    overture._outage = "poisoned"
 
 
 def _entries(cache) -> int:
@@ -110,6 +111,7 @@ def _module_state_is_cold() -> bool:
         and convert._csv_max_line_size_override is None
         and not duckdb_utils._s3_buckets_needing_auth
         and overture._cached_release is None
+        and overture._outage is None
     )
 
 
