@@ -1,4 +1,4 @@
-"""Simplify moves coordinates, so every value derived from them must follow.
+"""Reproject and simplify move coordinates, so every value derived from them must follow.
 
 That is the bbox column, its ``covering`` and the ``geo`` block's ``bbox``, on every path.
 """
@@ -10,9 +10,13 @@ import pyarrow.parquet as pq
 import pytest
 import shapely
 
+import geoparquet_io as gpio
 from geoparquet_io.api import ops
 from geoparquet_io.core.crs_utils import projjson_for_label
+from geoparquet_io.core.exceptions import GeometryError
+from geoparquet_io.core.parquet_writer import WriteOptions
 from geoparquet_io.core.process.simplify import simplify_file
+from geoparquet_io.core.reproject import _reproject_streaming, reproject
 
 XY = ("xmin", "ymin", "xmax", "ymax")
 XYZ = ("xmin", "ymin", "zmin", "xmax", "ymax", "zmax")
@@ -56,8 +60,62 @@ def _table(geometries, crs="OGC:CRS84", *, fields=XY, covering="bbox", bbox="bbo
     )
 
 
+def _geo(table):
+    return json.loads(table.schema.metadata[b"geo"])
+
+
+def _in_memory(table, target, directory):
+    return ops.reproject(table, target_crs=target)
+
+
+def _reproject_in(directory, target):
+    paths = str(directory / "in.parquet"), str(directory / "out.parquet")
+    reproject(*paths, target_crs=target, overwrite=True)
+
+
+def _file(table, target, directory):
+    pq.write_table(table, directory / "in.parquet")
+    _reproject_in(directory, target)
+    return pq.read_table(directory / "out.parquet")
+
+
+def _file_2_0(table, target, directory):
+    gpio.Table(table).write(directory / "in.parquet", geoparquet_version="2.0")
+    _reproject_in(directory, target)
+    return pq.read_table(directory / "out.parquet")
+
+
+def _stream(table, target, directory):
+    pq.write_table(table, directory / "in.parquet")
+    _reproject_streaming(
+        str(directory / "in.parquet"),
+        str(directory / "out.parquet"),
+        target,
+        None,
+        False,
+        WriteOptions(),
+    )
+    return pq.read_table(directory / "out.parquet")
+
+
 def _shapes(table):
     return [None if v is None else shapely.from_wkb(v) for v in table["geometry"].to_pylist()]
+
+
+@pytest.mark.parametrize("run", [_in_memory, _file, _file_2_0, _stream])
+def test_a_geometry_outside_the_target_crs_is_refused_by_name(tmp_path, run):
+    """The input is finite, so the error blames the target CRS, bbox column or not."""
+    points = [shapely.Point(10, 52), shapely.Point(-170, -52)]
+    declared = _table(points)
+    for table in (declared, declared.drop_columns("bbox")):
+        with pytest.raises(GeometryError, match="'geometry'.*infinite coordinate in EPSG:3035"):
+            run(table, "EPSG:3035", tmp_path)
+    if run is _in_memory:
+        with pytest.raises(GeometryError, match="EPSG:3035"):
+            run(table.replace_schema_metadata(None), "EPSG:3035", tmp_path)
+        # In a late batch the error comes through the Arrow stream, as an OSError.
+        with pytest.raises(GeometryError, match="EPSG:3035"):
+            run(declared.take([0] * 200_000 + [1]), "EPSG:3035", tmp_path)
 
 
 def _simplify_table(table, directory):

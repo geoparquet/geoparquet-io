@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import duckdb
 import pyarrow as pa
 
 from geoparquet_io.core.bbox_structure import bbox_shaped_struct_columns, check_bbox_structure
@@ -36,6 +37,7 @@ from geoparquet_io.core.duckdb_utils import (
     uses_aws_profile,
 )
 from geoparquet_io.core.edges import PLANAR, edges_of, is_geodesic
+from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.file_utils import (
     atomic_write,
     resolve_file_url,
@@ -47,6 +49,8 @@ from geoparquet_io.core.geo_metadata import (
     QuerySource,
     SchemaSource,
     _bbox_claimed_by_another_column,
+    _finite_sql,
+    _located_sql,
     bbox_struct_sql,
     compose_geo_block,
     geo_key_value,
@@ -84,7 +88,7 @@ from geoparquet_io.core.write_funnels import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 @dataclass
@@ -150,6 +154,56 @@ def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str
     return with_geo_key(metadata, block)
 
 
+def _outside_target_message(geom_col: str, target_crs: str) -> str:
+    return (
+        f"Column '{geom_col}' holds a geometry with an infinite coordinate in {target_crs}, "
+        "usually because it lies outside the area that CRS covers. Remove that geometry or "
+        "choose another target CRS."
+    )
+
+
+@contextmanager
+def _naming_the_target_crs(geom_col: str, target_crs: str) -> Iterator[None]:
+    """Turn :func:`_reproject_query`'s own ``error()`` into a GeometryError."""
+    message = _outside_target_message(geom_col, target_crs)
+    try:
+        yield
+    except (duckdb.Error, OSError) as e:
+        if message in str(e):
+            raise GeometryError(message) from e
+        raise
+
+
+def _reproject_query(
+    source: str, geom_col: str, source_crs: str, target_crs: str, bbox_col: str | None
+) -> str:
+    """The one reprojection query: ``source`` (SQL) with ``geom_col``, then ``bbox_col``, last.
+
+    Run it inside :func:`_naming_the_target_crs`. The CTE transforms each geometry once.
+    """
+    geom = quote_identifier(geom_col)
+    replaced = geom
+    bbox = ""
+    if bbox_col is not None:
+        replaced = f"{geom}, {quote_identifier(bbox_col)}"
+        bbox = f", {bbox_struct_sql(geom, geom_col)} AS {quote_identifier(bbox_col)}"
+    envelope = [f"ST_{axis}({geom})" for axis in ("XMin", "YMin", "XMax", "YMax")]
+    outside = f"{_located_sql(*envelope)} AND NOT ({_finite_sql(*envelope)})"
+    message = sql_literal(_outside_target_message(geom_col, target_crs))
+    return f"""
+        WITH transformed AS (
+            SELECT
+                * EXCLUDE ({replaced}),
+                ST_Transform({geom}, {sql_literal(source_crs)}, {sql_literal(target_crs)}) AS {geom}
+            FROM {source}
+        ), reprojected AS (
+            SELECT * REPLACE (CASE WHEN {outside} THEN error({message}) ELSE {geom} END AS {geom})
+            FROM transformed
+        )
+        SELECT *{bbox} FROM reprojected
+    """
+
+
 #: Raised by the Arrow/Python-API path on an unknown input CRS (``crs: null``,
 #: an empty value, or a ``srid:0`` field).
 NULL_CRS_TABLE_ERROR = (
@@ -192,19 +246,14 @@ def reproject_table(
 
         source_table = create_geometry_view(con, "__input_table", geom_col, "__input_view")
 
-        # CRS values may be free-form strings from file metadata, so escape them like any
-        # other SQL literal.
-        source_crs_literal = sql_literal(effective_source_crs)
-        target_crs_literal = sql_literal(target_crs)
-        transformed = f"ST_Transform({quote_identifier(geom_col)}, {source_crs_literal}, {target_crs_literal})"
-        query = f"""
-            SELECT
-                * EXCLUDE ({quote_identifier(geom_col)}),
-                {as_wkb_sql(transformed)} AS {quote_identifier(geom_col)}
-            FROM {source_table}
-        """
+        reprojected = _reproject_query(
+            source_table, geom_col, effective_source_crs, target_crs, None
+        )
+        quoted = quote_identifier(geom_col)
+        query = f"SELECT * REPLACE ({as_wkb_sql(quoted)} AS {quoted}) FROM ({reprojected})"
 
-        result = con.sql(query).arrow().read_all()
+        with _naming_the_target_crs(geom_col, target_crs):
+            result = con.sql(query).arrow().read_all()
 
         # Update geo metadata with new CRS
         if table.schema.metadata:
@@ -387,58 +436,15 @@ def reproject_impl(
             count = fetch_one(con.execute(f"SELECT COUNT(*) FROM {sql_path(input_url)}"))[0]
             log(f"Features: {count:,}")
 
-            # Check for existing bbox column to exclude (will be regenerated)
             bbox_col = _get_bbox_column_name(read_source, verbose)
             _warn_carried_bbox_structs(read_source, bbox_col)
-            exclude_cols = [geom_col]
-            if bbox_col:
-                exclude_cols.append(bbox_col)
-                if verbose:
-                    debug(f"Excluding bbox column '{bbox_col}' (will be regenerated)")
-            # Quote column names to handle special characters (colons, spaces, etc.)
-            exclude_clause = ", ".join(quote_identifier(c) for c in exclude_cols)
+            if bbox_col and verbose:
+                debug(f"Regenerating bbox column '{bbox_col}' with reprojected coordinates")
 
-            # Build SQL query with ST_Transform
-            # geometry_always_xy is set at connection level (DuckDB 1.5+)
             log("Reprojecting...")
-
-            # CRS values may be free-form strings from file metadata, so escape them like any
-            # other SQL literal.
-            source_crs_literal = sql_literal(effective_source_crs)
-            target_crs_literal = sql_literal(target_crs)
-
-            # Build bbox regeneration clause if input had bbox column
-            if bbox_col:
-                # Use CTE to avoid computing ST_Transform multiple times
-                query = f"""
-                    WITH reprojected AS (
-                        SELECT
-                            * EXCLUDE ({exclude_clause}),
-                            ST_Transform(
-                                {quote_identifier(geom_col)},
-                                {source_crs_literal},
-                                {target_crs_literal}
-                            ) AS {quote_identifier(geom_col)}
-                        FROM {sql_path(input_url)}
-                    )
-                    SELECT
-                        *,
-                        {bbox_struct_sql(quote_identifier(geom_col), geom_col)} AS {quote_identifier(bbox_col)}
-                    FROM reprojected
-                """
-                if verbose:
-                    debug(f"Regenerating bbox column '{bbox_col}' with reprojected coordinates")
-            else:
-                query = f"""
-                    SELECT
-                        * EXCLUDE ({exclude_clause}),
-                        ST_Transform(
-                            {quote_identifier(geom_col)},
-                            {source_crs_literal},
-                            {target_crs_literal}
-                        ) AS {quote_identifier(geom_col)}
-                    FROM {sql_path(input_url)}
-                """
+            query = _reproject_query(
+                sql_path(input_url), geom_col, effective_source_crs, target_crs, bbox_col
+            )
 
             # Determine output path
             if output_parquet:
@@ -474,9 +480,9 @@ def reproject_impl(
 
             # Staged beside the output and moved over it (file_utils.atomic_write),
             # in place or not: a failed write leaves the destination as it was.
-            with remote_write_context(str(out_path), verbose=verbose) as (
-                actual_output,
-                is_remote,
+            with (
+                _naming_the_target_crs(geom_col, target_crs),
+                remote_write_context(str(out_path), verbose=verbose) as (actual_output, is_remote),
             ):
                 with atomic_write(actual_output) as staged:
                     write_parquet_with_metadata(
@@ -573,50 +579,11 @@ def _reproject_streaming(
                 or source_crs_name(working_file, geometry_column=geom_col)
             )
 
-            # Check for existing bbox column to exclude (will be regenerated)
             bbox_col = _get_bbox_column_name(working_file, verbose=False)
             _warn_carried_bbox_structs(working_file, bbox_col)
-            exclude_cols = [geom_col]
-            if bbox_col:
-                exclude_cols.append(bbox_col)
-            # Quote column names to handle special characters (colons, spaces, etc.)
-            exclude_clause = ", ".join(quote_identifier(c) for c in exclude_cols)
-
-            # CRS values may be free-form strings from file metadata, so escape them like any
-            # other SQL literal.
-            source_crs_literal = sql_literal(effective_source_crs)
-            target_crs_literal = sql_literal(target_crs)
-
-            # Build reprojection query with bbox regeneration if input had bbox
-            if bbox_col:
-                # Use CTE to compute reprojected geometry once, then regenerate bbox
-                query = f"""
-                    WITH reprojected AS (
-                        SELECT
-                            * EXCLUDE ({exclude_clause}),
-                            ST_Transform(
-                                {quote_identifier(geom_col)},
-                                {source_crs_literal},
-                                {target_crs_literal}
-                            ) AS {quote_identifier(geom_col)}
-                        FROM {sql_path(working_url)}
-                    )
-                    SELECT
-                        *,
-                        {bbox_struct_sql(quote_identifier(geom_col), geom_col)} AS {quote_identifier(bbox_col)}
-                    FROM reprojected
-                """
-            else:
-                query = f"""
-                    SELECT
-                        * EXCLUDE ({exclude_clause}),
-                        ST_Transform(
-                            {quote_identifier(geom_col)},
-                            {source_crs_literal},
-                            {target_crs_literal}
-                        ) AS {quote_identifier(geom_col)}
-                    FROM {sql_path(working_url)}
-                """
+            query = _reproject_query(
+                sql_path(working_url), geom_col, effective_source_crs, target_crs, bbox_col
+            )
 
             # Get original metadata for preservation
             from geoparquet_io.core.common import get_parquet_metadata
@@ -643,14 +610,15 @@ def _reproject_streaming(
             metadata = strip_derived_stats(metadata, columns={geom_col})
 
             # Write output using stream_io
-            write_output(
-                con,
-                query,
-                output_path,
-                original_metadata=metadata,
-                verbose=verbose,
-                **write.funnel_kwargs(),
-            )
+            with _naming_the_target_crs(geom_col, target_crs):
+                write_output(
+                    con,
+                    query,
+                    output_path,
+                    original_metadata=metadata,
+                    verbose=verbose,
+                    **write.funnel_kwargs(),
+                )
 
             if not should_stream_output(output_path):
                 success(
