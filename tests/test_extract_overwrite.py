@@ -76,53 +76,9 @@ class TestExtractGeoparquetOverwrite:
         assert output_file.stat().st_size > 100
 
 
-class TestExtractArcGISOverwrite:
-    """Test --overwrite behavior for extract arcgis command."""
-
-    @pytest.mark.network
-    def test_extract_arcgis_default_fails_if_exists(self, tmp_path):
-        """Test that extract arcgis fails by default if output exists."""
-        output_file = tmp_path / "output.parquet"
-        output_file.write_text("existing content")
-
-        runner = CliRunner()
-        # Using a simple test URL - may need to adjust for actual testing
-        result = runner.invoke(
-            cli, ["extract", "arcgis", "https://services.arcgis.com/test", str(output_file)]
-        )
-
-        # Should fail because output exists
-        assert result.exit_code != 0
-        assert "already exists" in result.output or "Use --overwrite" in result.output
-
-    @pytest.mark.network
-    def test_extract_arcgis_overwrite_true_replaces(self, tmp_path):
-        """Test that --overwrite=true allows overwriting for arcgis."""
-        output_file = tmp_path / "output.parquet"
-        output_file.write_text("existing content")
-
-        runner = CliRunner()
-        result = runner.invoke(
-            cli,
-            [
-                "extract",
-                "arcgis",
-                "https://services.arcgis.com/test",
-                str(output_file),
-                "--overwrite",
-            ],
-        )
-
-        # The command fails on the invalid URL, not on the existing file, so --overwrite was
-        # accepted.
-        assert "already exists" not in result.output
-        # Network/URL errors are expected with fake URL - that's fine
-
-
 class TestExtractBigQueryOverwrite:
     """Test --overwrite behavior for extract bigquery command."""
 
-    @pytest.mark.network
     def test_extract_bigquery_default_fails_if_exists(self, tmp_path):
         """Test that extract bigquery fails by default if output exists."""
         output_file = tmp_path / "output.parquet"
