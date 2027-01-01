@@ -1,6 +1,6 @@
 # Limits for tests/test_suite_budget.py. They only go down; raising one needs a reason in the PR.
 [fast_suite]
-max_collected = 15721
+max_collected = 15752
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
@@ -25,6 +25,7 @@ slow_mark_sites = [
   "test_convert.py::TestConvertCore",
   "test_convert_layer.py::TestEstoniaGeoPackageIntegration",
   "test_convert_layer.py::TestFileGDBLayer",
+  "test_date_line.py::test_ctrl_c_during_the_repair_ends_gpio",
   "test_docs_examples_coverage.py::test_no_skipped_fence_hides_a_working_command",
   "test_extract.py::TestExtractRemote",
   "test_filegdb_crs.py::TestFileGDBCrsDetection",

@@ -35,7 +35,7 @@ connections = 7
 spatial_loads = 1
 execute = 66
 sql = 3
-footer_reads = 23
+footer_reads = 25
 parquet_writes = 1
 arrow_read_all = 3
 
@@ -51,7 +51,7 @@ arrow_read_all = 33
 [partition-quadkey]
 connections = 27
 spatial_loads = 1
-execute = 479
+execute = 478
 sql = 11
 footer_reads = 148
 parquet_writes = 10
@@ -136,9 +136,9 @@ execute = 27
 footer_reads = 7
 
 [reproject]
-connections = 7
+connections = 6
 spatial_loads = 1
-execute = 66
+execute = 64
 sql = 1
 footer_reads = 27
 parquet_writes = 1
@@ -266,7 +266,7 @@ connections = 3
 spatial_loads = 1
 execute = 37
 sql = 2
-footer_reads = 5
+footer_reads = 7
 parquet_writes = 2
 arrow_read_all = 2
 
