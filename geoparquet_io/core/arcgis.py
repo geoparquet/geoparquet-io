@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from geoparquet_io.core.arrow_types import _cast_table_to_schema
@@ -55,6 +56,7 @@ from geoparquet_io.core.geo_metadata import (
     prune_geo_metadata_to_columns,
     with_geo_block,
 )
+from geoparquet_io.core.geojson_datetimes import DATE_AS_STRING
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.geometry_repair import repair_arrow_table_geometry
 from geoparquet_io.core.http_retry import (
@@ -62,6 +64,13 @@ from geoparquet_io.core.http_retry import (
     make_request_with_retry,
 )
 from geoparquet_io.core.logging_config import configure_verbose, debug, progress, success, warn
+from geoparquet_io.core.paging import (
+    Page,
+    RepeatedPageError,
+    RepeatedRowsError,
+    check_row_count,
+    fetch_pages,
+)
 from geoparquet_io.core.parquet_writer import version_to_describe
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -162,16 +171,11 @@ def _gdal_geojson_size_limit_lifted():
             os.environ["OGR_GEOJSON_MAX_OBJ_SIZE"] = previous
 
 
-def _warn_batch_reduced(
-    failed_batch: int, offset: int, new_batch: int, reason: str, restart_from: int
-) -> None:
-    """Warn that the batch size was reduced.
-
-    ``restart_from`` is the refused offset, or the window start on the parallel path.
-    """
+def _warn_batch_reduced(failed_batch: int, offset: int, new_batch: int, reason: str) -> None:
+    """Warn that the batch size was reduced."""
     warn(
         f"Server returned an error for batch_size={failed_batch} at offset {offset} "
-        f"({reason}). Reducing to {new_batch} and retrying from offset {restart_from}; "
+        f"({reason}). Reducing to {new_batch} and retrying from offset {offset}; "
         f"later pages keep this size."
     )
 
@@ -577,6 +581,20 @@ def fetch_features_page(
     return data
 
 
+def _feature_keys(
+    features: list[dict], oid_field: str | None, all_fields: bool
+) -> tuple[list[str], bool]:
+    """A key per feature, and whether equal keys mean the same feature.
+
+    A joined layer repeats an object id with other attributes, which --include-cols can leave out.
+    """
+    rows = [(f.get("id"), f.get("properties") or f.get("attributes") or {}) for f in features]
+    if all(fid is not None or attributes.get(oid_field) is not None for fid, attributes in rows):
+        keys = [repr(row) for row in rows]
+        return keys, all_fields and len(set(keys)) == len(keys)
+    return [repr(feature) for feature in features], False
+
+
 def fetch_all_features(
     service_url: str,
     layer_info: ArcGISLayerInfo,
@@ -619,191 +637,78 @@ def fetch_all_features(
     if max_features is not None:
         total = min(total, max_features)
 
-    if max_workers == 1:
-        # Sequential fetching with adaptive batch size
-        offset = 0
-        fetched = 0
-        effective_batch = max_batch  # May be reduced on BatchTooLargeError
+    oid_field = next(
+        (str(f["name"]) for f in layer_info.fields if f.get("type") == "esriFieldTypeOID"), None
+    )
+    all_fields = out_fields == "*"
+    if output_wkid is not None and oid_field and not all_fields:
+        # EsriJSON has no feature id outside the attributes. The schema cast drops the extra field.
+        if not any(same_column(oid_field, name.strip()) for name in out_fields.split(",")):
+            out_fields = f"{out_fields},{oid_field}"
 
-        while offset < total:
-            # Adjust batch size for last page if limit applies
-            remaining = total - offset
-            current_batch = min(effective_batch, remaining)
+    def _fetch(offset: int, count: int) -> Page:
+        progress(f"Fetching features {offset + 1}-{offset + count} of {total}...")
+        try:
+            page = fetch_features_page(
+                service_url,
+                offset,
+                count,
+                where,
+                bbox=bbox,
+                out_fields=out_fields,
+                token=token,
+                output_wkid=output_wkid,
+                max_allowable_offset=max_allowable_offset,
+                timeout=timeout,
+            )
+            features = page.get("features") or []
+        except GeoParquetError:
+            raise
+        except Exception as e:
+            raise RemoteAccessError(
+                service_url, f"Failed to fetch features at offset {offset}: {e}"
+            ) from e
+        if max_features is not None:
+            # A server that ignores resultRecordCount can send rows past the user's limit.
+            features = page["features"] = features[: total - offset]
+        keys, unique = _feature_keys(features, oid_field, all_fields)
+        return Page(page, keys, unique)
 
-            end = min(offset + current_batch, total)
-            progress(f"Fetching features {offset + 1}-{end} of {total}...")
+    def _recount() -> int:
+        count = get_feature_count(service_url, where, bbox=bbox, token=token, timeout=timeout)
+        return count if max_features is None else min(count, max_features)
 
-            try:
-                page = fetch_features_page(
-                    service_url,
-                    offset,
-                    current_batch,
-                    where,
-                    bbox=bbox,
-                    out_fields=out_fields,
-                    token=token,
-                    output_wkid=output_wkid,
-                    max_allowable_offset=max_allowable_offset,
-                    verbose=verbose,
-                    timeout=timeout,
-                )
-            except BatchTooLargeError as e:
-                # Server couldn't handle batch size - reduce and retry
-                new_batch = _get_reduced_batch_size(current_batch)
-                if new_batch is None:
-                    # Already at minimum batch size, can't reduce further
-                    raise _batch_ladder_exhausted(offset, e.reason) from e
+    def _smaller_batch(error: BatchTooLargeError, offset: int, count: int) -> int:
+        reduced = _get_reduced_batch_size(count)
+        if reduced is None:
+            raise _batch_ladder_exhausted(offset, error.reason) from error
+        _warn_batch_reduced(count, offset, reduced, error.reason)
+        return reduced
 
-                _warn_batch_reduced(current_batch, offset, new_batch, e.reason, restart_from=offset)
-                effective_batch = new_batch
-                # Don't increment offset - retry same position with smaller batch
-                continue
-
-            features = page.get("features", [])
-            if not features:
-                break
-
-            yield page
-
-            fetched += len(features)
-            offset += current_batch
-
-            # Safety check: if server returned fewer than expected, adjust
-            if len(features) < current_batch and offset < total:
-                offset = fetched
-
-            # Stop if we've hit the user limit
-            if max_features is not None and fetched >= max_features:
-                break
-
-        if verbose:
-            debug(f"Fetched {fetched} features total")
-
-    else:
-        # Parallel fetching with ThreadPoolExecutor
-        from concurrent.futures import ThreadPoolExecutor
-
-        fetched = 0
-        batch_start = 0
-        effective_batch = max_batch  # May be reduced on BatchTooLargeError
-
-        # Reuse a single thread pool for all batches (more efficient)
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            while batch_start < total:
-                # Submit max_workers requests in parallel
-                futures = []
-
-                for i in range(max_workers):
-                    offset = batch_start + (i * effective_batch)
-                    if offset >= total:
-                        break
-
-                    remaining = total - offset
-                    current_batch = min(effective_batch, remaining)
-                    end = min(offset + current_batch, total)
-
-                    # Print progress message synchronously (avoid race condition)
-                    progress(f"Fetching features {offset + 1}-{end} of {total}...")
-
-                    future = executor.submit(
-                        fetch_features_page,
-                        service_url,
-                        offset,
-                        current_batch,
-                        where,
-                        bbox=bbox,
-                        out_fields=out_fields,
-                        token=token,
-                        output_wkid=output_wkid,
-                        max_allowable_offset=max_allowable_offset,
-                        verbose=False,  # Disable per-request verbose to avoid race conditions
-                        timeout=timeout,
-                    )
-                    futures.append((offset, current_batch, future))
-
-                # Collect results in order
-                results = []
-                batch_too_large: BatchTooLargeError | None = None
-                failed_batch_size = 0
-                failed_offset = 0
-                failed_at_index = 0
-
-                for idx, (offset, req_batch_size, future) in enumerate(futures):
-                    try:
-                        page = future.result()
-                        results.append((offset, page))
-                    except BatchTooLargeError as e:
-                        # Mark for retry with smaller batch
-                        batch_too_large = e
-                        failed_batch_size = req_batch_size
-                        failed_offset = offset
-                        failed_at_index = idx
-                        break
-                    except Exception as e:
-                        # If one request fails, propagate the error (fail-fast)
-                        raise RemoteAccessError(
-                            service_url, f"Failed to fetch features at offset {offset}: {e}"
-                        ) from e
-
-                if batch_too_large is not None:
-                    # Cancel/drain remaining futures to avoid duplicate requests
-                    from concurrent.futures import CancelledError
-
-                    for remaining_idx in range(failed_at_index + 1, len(futures)):
-                        _, _, remaining_future = futures[remaining_idx]
-                        remaining_future.cancel()
-                        # Drain any that couldn't be cancelled
-                        try:
-                            remaining_future.result(timeout=0.1)
-                        except (CancelledError, BatchTooLargeError, Exception):
-                            pass  # Expected - just draining
-
-                    # Clear for retry
-                    futures.clear()
-                    results.clear()
-
-                    # Reduce batch size and restart the whole window from batch_start
-                    new_batch = _get_reduced_batch_size(failed_batch_size)
-                    if new_batch is None:
-                        raise _batch_ladder_exhausted(
-                            failed_offset, batch_too_large.reason
-                        ) from batch_too_large
-                    _warn_batch_reduced(
-                        failed_batch_size,
-                        failed_offset,
-                        new_batch,
-                        batch_too_large.reason,
-                        restart_from=batch_start,
-                    )
-                    effective_batch = new_batch
-                    # Don't increment batch_start - retry from same position
-                    continue
-
-                # Sort by offset to maintain order
-                results.sort(key=lambda x: x[0])
-
-                # Yield pages in sequential order
-                for _offset, page in results:
-                    features = page.get("features", [])
-                    if not features:
-                        continue
-
-                    # Check limit before yielding
-                    if max_features is not None and fetched >= max_features:
-                        break
-
-                    yield page
-                    fetched += len(features)
-
-                # Move to next batch
-                batch_start += max_workers * effective_batch
-
-                # Stop if we've hit the user limit
-                if max_features is not None and fetched >= max_features:
-                    break
-
-        if verbose:
-            debug(f"Fetched {fetched} features total using {max_workers} workers")
+    fetched = 0
+    pages = fetch_pages(
+        _fetch,
+        total=total,
+        page_size=max_batch,
+        workers=max_workers,
+        on_refused=_smaller_batch,
+    )
+    try:
+        for page in pages:
+            fetched += len(page.keys)
+            yield page.content
+    except RepeatedPageError as e:
+        raise GeoParquetError(
+            f"{e} --limit {e.received} (Python: limit={e.received}) gets the rows before it."
+        ) from e
+    except RepeatedRowsError as e:
+        raise GeoParquetError(
+            f"{e} Another --batch-size can help. If the layer really holds equal rows, name its "
+            "columns with --include-cols (Python: include_cols): gpio then only warns."
+        ) from e
+    check_row_count(fetched, total, _recount)
+    if verbose:
+        debug(f"Fetched {fetched} features total using {max_workers} worker(s)")
 
 
 def _parse_crs_to_wkid(value: str) -> int:
@@ -1036,6 +941,7 @@ def _build_schema_from_layer_info(layer_info: ArcGISLayerInfo) -> pa.Schema:
         "esriFieldTypeDouble": pa.float64(),
         "esriFieldTypeString": pa.string(),
         "esriFieldTypeDate": pa.timestamp("ms"),
+        "esriFieldTypeTimestampOffset": pa.timestamp("ms", tz="UTC"),
         "esriFieldTypeDateOnly": pa.date32(),
         "esriFieldTypeTimeOnly": pa.time32("ms"),
         "esriFieldTypeOID": pa.int64(),
@@ -1102,6 +1008,50 @@ def _exclude_columns(table: pa.Table, exclude_list: list[str] | None) -> pa.Tabl
     return table.select(keep)
 
 
+#: Any date text that DuckDB reads, as a UTC instant. It wants no space before the offset.
+_DATE_TEXT = r"regexp_replace(nullif(trim(c), ''), '\s+([-+]\d\d)', '\1')"
+_DATE_TEXT_AS_UTC = f"""CASE WHEN regexp_matches(c, ':.*([-+]|Z)')
+    THEN TRY_CAST({_DATE_TEXT} AS TIMESTAMPTZ)
+    ELSE TRY_CAST({_DATE_TEXT} AS TIMESTAMP) AT TIME ZONE 'UTC' END"""
+
+
+def _date_text_to_schema(table: pa.Table, target_schema: pa.Schema, con) -> pa.Table:
+    """Read text in the columns that ``target_schema`` types as dates."""
+    for index, field in enumerate(table.schema):
+        target = target_schema.get_field_index(field.name)
+        if target < 0 or field.type not in (pa.string(), pa.large_string()):
+            continue
+        type_ = target_schema.field(target).type
+        if pa.types.is_timestamp(type_) or pa.types.is_date(type_):
+            dates = _read_dates(field.name, table[index], type_, con)
+            table = table.set_column(index, field.name, dates)
+    return table
+
+
+def _read_dates(name: str, text: pa.ChunkedArray, type_: pa.DataType, con) -> pa.ChunkedArray:
+    """``text`` as dates of ``type_``. A time without an offset is UTC."""
+    # Arrow is fast, but reads one form per column and refuses digits after the milliseconds.
+    trimmed = pc.replace_substring_regex(text, r"(\.\d{3})\d+", r"\1")
+    for first in (type_,) if pa.types.is_date(type_) else (pa.timestamp("ms", tz="UTC"), type_):
+        try:
+            return trimmed.cast(first).cast(type_)
+        except pa.ArrowInvalid:
+            continue
+    parsed = "TRY_CAST(c AS DATE)" if pa.types.is_date(type_) else f"epoch_ms({_DATE_TEXT_AS_UTC})"
+    con.register("_arcgis_dates", pa.table({"c": text}))
+    try:
+        query = f"SELECT {parsed} AS d, nullif(trim(c), '') AS c FROM _arcgis_dates"
+        dates = con.sql(query).arrow().read_all()
+    finally:
+        con.unregister("_arcgis_dates")
+    unread = dates["c"].filter(pc.is_null(dates["d"])).drop_null()
+    if len(unread):
+        raise ValueError(
+            clean_error_text(f"Column '{name}' holds '{unread[0]}', which is not a date")
+        )
+    return dates["d"].cast(type_)
+
+
 def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Table:
     """Convert a GeoJSON or EsriJSON document to a WKB table via a temp file and ST_Read.
 
@@ -1116,11 +1066,14 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
         with open(temp_file, "w") as f:
             json.dump(doc, f)
 
+        # GDAL turns date-like GeoJSON text into dates and can lose the offset. The layer
+        # schema says which fields are dates, so the text goes to the cast as it was sent.
+        options = f", open_options := ['{DATE_AS_STRING}']" if suffix == ".geojson" else ""
         query = f"""
             SELECT
                 {as_wkb_sql("geom")} as {quote_identifier(BUILT_GEOMETRY_COLUMN)},
                 * EXCLUDE ({exclude})
-            FROM ST_Read({sql_path(temp_file)})
+            FROM ST_Read({sql_path(temp_file)}{options})
         """
 
         # Must be in effect while ST_Read reads the temp file.
@@ -1250,14 +1203,17 @@ def _stream_features_to_parquet(
             # inference is narrowed to a declared int32), never promoted.
             try:
                 page_table = _cast_table_to_schema(
-                    page_table, target_schema, page_info=f"batch {page_count}"
+                    _date_text_to_schema(page_table, target_schema, con),
+                    target_schema,
+                    page_info=f"batch {page_count}",
                 )
             except ValueError as e:
                 # Cast failure (e.g. a value that overflows a declared narrower type)
                 raise GeoParquetError(
                     f"Failed to cast batch {page_count} to target schema. "
                     f"The page's values could not be reconciled with the "
-                    f"layer's declared field types. {e}"
+                    f"layer's declared field types. {e}. To leave the column out, name the "
+                    "others with --include-cols (Python: include_cols)."
                 ) from e
 
             # Seed the writer from the reconciled table, whose columns are all nullable;

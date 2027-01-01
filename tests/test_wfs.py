@@ -1,15 +1,20 @@
 """Tests for WFS extraction on mocked HTTP responses; the network tests are marked."""
 
 import contextlib
+import itertools
 import logging
 import os
 import re
 import time
+from datetime import UTC, date, datetime
+from datetime import time as clock
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 # Module-level imports for WFS functions (avoids per-test imports)
 from geoparquet_io.core import wfs as wfs_module
@@ -27,6 +32,8 @@ from geoparquet_io.core.wfs import (
     _detect_best_output_format,
     _detect_sortable_attribute,
     _determine_bbox_strategy,
+    _infer_column_types,
+    _layer_schema,
     _negotiate_crs,
     _normalize_crs,
     _validate_identifier,
@@ -35,7 +42,7 @@ from geoparquet_io.core.wfs import (
     list_available_layers,
 )
 from tests.http_transport import FakeTransport, geojson_reply, xml_reply
-from tests.wfs_documents import MOCK_CAPABILITIES_XML
+from tests.wfs_documents import MOCK_CAPABILITIES_XML, MOCK_GML_RESPONSE
 
 
 @pytest.fixture
@@ -106,44 +113,6 @@ MOCK_GEOJSON_RESPONSE = {
     "numberReturned": 3,
     "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::4326"}},
 }
-
-# GML3 response with 1 feature (WFS 1.1.0 default format)
-MOCK_GML_RESPONSE = """<?xml version="1.0" encoding="UTF-8"?>
-<wfs:FeatureCollection
-    xmlns:wfs="http://www.opengis.net/wfs"
-    xmlns:gml="http://www.opengis.net/gml"
-    xmlns:test="http://mock.wfs.server/test"
-    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-    numberOfFeatures="1"
-    timeStamp="2026-03-23T12:00:00Z">
-
-    <gml:boundedBy>
-        <gml:Envelope srsName="urn:ogc:def:crs:EPSG::4326">
-            <gml:lowerCorner>37.7749 -122.4194</gml:lowerCorner>
-            <gml:upperCorner>37.7749 -122.4194</gml:upperCorner>
-        </gml:Envelope>
-    </gml:boundedBy>
-
-    <gml:featureMember>
-        <test:cities gml:id="cities.1">
-            <gml:boundedBy>
-                <gml:Envelope srsName="urn:ogc:def:crs:EPSG::4326">
-                    <gml:lowerCorner>37.7749 -122.4194</gml:lowerCorner>
-                    <gml:upperCorner>37.7749 -122.4194</gml:upperCorner>
-                </gml:Envelope>
-            </gml:boundedBy>
-            <test:geometry>
-                <gml:Point srsName="urn:ogc:def:crs:EPSG::4326">
-                    <gml:pos>37.7749 -122.4194</gml:pos>
-                </gml:Point>
-            </test:geometry>
-            <test:name>San Francisco</test:name>
-            <test:population>884363</test:population>
-            <test:country>USA</test:country>
-        </test:cities>
-    </gml:featureMember>
-</wfs:FeatureCollection>
-"""
 
 # Zero-feature GML: WFS 2.0 answers with a self-closing FeatureCollection, WFS 1.x with one whose
 # only child is a null boundedBy. GDAL can open neither, so the GML path must recognize them.
@@ -816,7 +785,7 @@ class TestSortByParameter:
                 "the_geom": "geometry",
             },
         }
-        result = _detect_sortable_attribute(mock_wfs, "test:layer")
+        result = _detect_sortable_attribute(_layer_schema(mock_wfs, "test:layer"))
         assert result == "gid"
 
     def test_detect_sortable_attribute_skips_geometry_types(self):
@@ -830,21 +799,21 @@ class TestSortByParameter:
                 "id": "int",
             },
         }
-        result = _detect_sortable_attribute(mock_wfs, "test:layer")
+        result = _detect_sortable_attribute(_layer_schema(mock_wfs, "test:layer"))
         assert result == "id"
 
     def test_detect_sortable_attribute_returns_none_when_no_properties(self):
         """_detect_sortable_attribute returns None if no properties."""
         mock_wfs = MagicMock()
         mock_wfs.get_schema.return_value = {"geometry_column": "geom"}
-        result = _detect_sortable_attribute(mock_wfs, "test:layer")
+        result = _detect_sortable_attribute(_layer_schema(mock_wfs, "test:layer"))
         assert result is None
 
     def test_detect_sortable_attribute_handles_exception(self):
         """_detect_sortable_attribute returns None on schema fetch error."""
         mock_wfs = MagicMock()
         mock_wfs.get_schema.side_effect = Exception("Schema unavailable")
-        result = _detect_sortable_attribute(mock_wfs, "test:layer")
+        result = _detect_sortable_attribute(_layer_schema(mock_wfs, "test:layer"))
         assert result is None
 
 
@@ -935,7 +904,7 @@ class TestDescribeSchemaNamesTheLayerPerVersion:
     def test_sortable_attribute_comes_from_the_layer(self, monkeypatch):
         monkeypatch.setattr("owslib.feature.schema.get_schema", _lgl_like_get_schema)
         wfs = self._wfs("2.0.0")
-        assert _detect_sortable_attribute(wfs, "nora:v_al_flur") == "gemarkung_id"
+        assert _detect_sortable_attribute(_layer_schema(wfs, "nora:v_al_flur")) == "gemarkung_id"
 
     @pytest.mark.parametrize("version", ["1.0.0", "1.1.0"])
     def test_1_x_keeps_owslibs_own_request(self, version, monkeypatch):
@@ -1203,6 +1172,12 @@ class TestCRSNegotiation:
                 None,
                 "http://www.opengis.net/def/crs/EPSG/0/4326",
             ),
+            (
+                ["EPSG:4326", "http://www.opengis.net/def/crs/ESRI/0/102100"],
+                "ESRI:102100",
+                "http://www.opengis.net/def/crs/ESRI/0/102100",
+            ),
+            (["EPSG:3857", "urn:ogc:def:crs:OGC:CRS84"], None, "urn:ogc:def:crs:OGC:CRS84"),
         ],
     )
     def test_crs_selection_priority(self, crs_list, output_crs, expected):
@@ -1246,6 +1221,7 @@ class TestCRSNegotiation:
             ("urn:EPSG:def:crs:::25830", "EPSG:25830"),
             ("urn:ogc:def:crs:OGC:1.3:CRS84", "EPSG:4326"),
             ("CRS:84", "EPSG:4326"),
+            ("http://www.opengis.net/def/crs/OGC/1.3/CRS84", "EPSG:4326"),
             # A compound URN names the horizontal CRS first, then the vertical one
             ("urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773", "EPSG:4326"),
             ("urn:ogc:def:crs,crs:EPSG:6.3:25832,crs:EPSG:6.3:5783", "EPSG:25832"),
@@ -1931,7 +1907,7 @@ class TestGMLResponseParsing:
     def test_idless_features_get_null_fid(self):
         """Features without gml:id get a NULL _wfs_fid, not the '' GDAL synthesizes.
 
-        Tile deduplication would keep one row per ''; NULL uses the geometry-bytes fallback.
+        Tile deduplication would keep one row per ''; NULL matches as a whole row.
         """
         from geoparquet_io.core.wfs import _fetch_wfs_page
 
@@ -1949,7 +1925,7 @@ class TestGMLResponseParsing:
         with _mock_wfs_http_response(MOCK_GML_IDLESS_RESPONSE.encode(), "text/xml"):
             table = _fetch_wfs_page("http://mock.wfs/wfs?service=WFS", extract_fid=True)
 
-        result = _deduplicate_tiles(table)
+        result = _deduplicate_tiles([table])
         assert result.num_rows == 3
         assert sorted(result.column("name").to_pylist()) == ["London", "New York", "San Francisco"]
 
@@ -2359,11 +2335,11 @@ class TestAutoPageSingleWorker:
         def mock_fetch(url, extract_fid=False, **kwargs):
             nonlocal call_count
             call_count += 1
-            n = 10000 if call_count == 1 else 5000
+            first, n = (0, 10000) if call_count == 1 else (10000, 5000)
             return pa.table(
                 {
                     "geometry": pa.array([b"\x01\x02"] * n, type=pa.binary()),
-                    "name": pa.array(["a"] * n),
+                    "name": pa.array(range(first, first + n)),
                 }
             )
 
@@ -3363,7 +3339,6 @@ class TestServerDeclaredCRS:
         with (
             patch("geoparquet_io.core.wfs._get_feature_count", return_value=1),
             patch("geoparquet_io.core.wfs._fetch_wfs_page", return_value=page),
-            patch("geoparquet_io.core.wfs._infer_column_types", side_effect=lambda t: t),
         ):
             result = fetch_all_features_duckdb("http://mock.wfs/wfs", "layer", version="2.0.0")
 
@@ -4218,266 +4193,91 @@ class TestWFS20Integration:
 
 
 class TestInferColumnTypes:
-    """_infer_column_types detects and casts numeric, boolean and other typed string columns.
+    """Text columns get the declared type, or one that formats back to the same text."""
 
-    WFS servers often return every value as a quoted string, which DuckDB reads as VARCHAR.
-    """
+    @pytest.mark.parametrize(
+        ("declared", "values", "expected"),
+        [
+            (None, ["100", None, "-200"], [100, None, -200]),
+            (None, ["3.14", "-2.5", "2.0"], [3.14, -2.5, 2.0]),
+            (None, ["1.5", "2"], [1.5, 2.0]),
+            (None, ["true", None, "false"], [True, None, False]),
+            (None, ["True", "False"], [True, False]),
+            (None, ["2020-01-02"], [date(2020, 1, 2)]),
+            (None, ["2020-01-02T03:04:05"], [datetime(2020, 1, 2, 3, 4, 5)]),
+            (
+                None,
+                ["2020-01-02T03:04:05+02:00", "2020-01-02 03:04:05"],
+                [
+                    datetime(2020, 1, 2, 1, 4, 5, tzinfo=UTC),
+                    datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC),
+                ],
+            ),
+            ("decimal", ["007", " 1.10 ", "3e10"], [7.0, 1.1, 3e10]),
+            ("int", ["007", "+8"], [7, 8]),
+            ("boolean", ["1", "0"], [True, False]),
+            ("double", ["10", "20"], [10.0, 20.0]),
+            (
+                "dateTime",
+                ["2020-01-02T03:04:05.1234561Z"],
+                [datetime(2020, 1, 2, 3, 4, 5, 123456, tzinfo=UTC)],
+            ),
+            ("date", ["2020-01-02Z", "2020-01-03-05:00"], [date(2020, 1, 2), date(2020, 1, 3)]),
+            ("time", ["10:30:00Z", "10:30:00.500"], [clock(10, 30), clock(10, 30, 0, 500_000)]),
+        ],
+    )
+    def test_text_becomes_typed(self, declared, values, expected):
+        result = _infer_column_types(pa.table({"c": values}), {"c": declared})["c"]
 
-    def test_infer_types_integer(self):
-        """Integer strings should be cast to int64."""
-        import pyarrow as pa
+        assert result.to_pylist() == expected
+        assert result.type not in (pa.string(), pa.large_string())
+        assert declared != "double" or result.type == pa.float64()
 
-        from geoparquet_io.core.wfs import _infer_column_types
+    @pytest.mark.parametrize(
+        ("declared", "values"),
+        [
+            ("string", ["1", "2"]),
+            ("string", ["2020-01-02"]),
+            ("decimal", ["99999999999999999999", "1"]),
+            ("int", ["1_000"]),
+            (None, ["01", "02"]),
+            (None, ["1.10", "1.2"]),
+            (None, ["1.0", "2"]),
+            (None, ["9007199254740993", "0.5"]),
+            (None, ["99999999999999999999", "1"]),
+            (None, [" 1", "2"]),
+            (None, ["NaN", "inf"]),
+            (None, ["true", "1"]),
+            (None, ["123", "", "456"]),
+            (None, ["2020-01-02T03:04:05+02:00", "unknown"]),
+            (None, [None, None]),
+        ],
+    )
+    def test_text_stays_text(self, declared, values):
+        table = pa.table({"c": pa.array(values, pa.string())})
 
-        table = pa.table({"objectid": ["12345", "67890", "11111"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("objectid").type == pa.int64()
-        assert result["objectid"].to_pylist() == [12345, 67890, 11111]
+        assert _infer_column_types(table, {"c": declared}).equals(table)
 
-    def test_infer_types_float(self):
-        """Float strings should be cast to double."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"value": ["3.14", "2.71", "1.618"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("value").type == pa.float64()
-        assert result["value"].to_pylist() == pytest.approx([3.14, 2.71, 1.618])
-
-    def test_infer_types_string_preserved(self):
-        """Non-numeric strings should stay as string."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"name": ["Alice", "Bob", "Charlie"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("name").type in (pa.string(), pa.large_string())
-        assert result["name"].to_pylist() == ["Alice", "Bob", "Charlie"]
-
-    def test_infer_types_with_nulls(self):
-        """Null values should be preserved during type inference."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"count": ["100", None, "200"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("count").type == pa.int64()
-        assert result["count"].to_pylist() == [100, None, 200]
-
-    def test_infer_types_prefers_int_over_float(self):
-        """Whole numbers should be int64, not float64."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"id": ["1", "2", "3"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("id").type == pa.int64()
-
-    def test_infer_types_skips_non_string_columns(self):
-        """Already-typed columns should not be modified."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table(
-            {
-                "existing_int": pa.array([1, 2, 3], type=pa.int64()),
-                "existing_float": pa.array([1.1, 2.2, 3.3], type=pa.float64()),
-            }
+    @settings(max_examples=100, deadline=None)
+    @given(
+        values=st.one_of(
+            st.lists(st.integers().map(str), min_size=1, max_size=4),
+            st.lists(st.floats().map(str), min_size=1, max_size=4),
+            st.lists(st.from_regex(r"[-+0-9.eE :T]{1,12}", fullmatch=True), min_size=1, max_size=4),
+            st.lists(st.sampled_from(["1", "1.0", "2.5"]), min_size=1, max_size=4),
+            st.lists(st.sampled_from(["true", "True", "1", "01"]), min_size=1, max_size=4),
+            st.lists(st.sampled_from(["2020-01-02", "10:30:00", "1"]), min_size=1, max_size=4),
         )
-        result = _infer_column_types(table)
-        assert result.schema.field("existing_int").type == pa.int64()
-        assert result.schema.field("existing_float").type == pa.float64()
+    )
+    def test_an_inferred_type_formats_back_to_the_text(self, values):
+        column = _infer_column_types(pa.table({"c": values}), {})["c"]
+        spellings = {
+            pa.float64(): [repr, lambda v: f"{v:.0f}" if v == int(v) else repr(v)],
+            pa.bool_(): [str, lambda v: str(v).lower(), lambda v: str(v).upper()],
+        }.get(column.type, [str])
 
-    def test_infer_types_boolean(self):
-        """Boolean strings should be cast to bool."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"active": ["true", "false", "true"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("active").type == pa.bool_()
-        assert result["active"].to_pylist() == [True, False, True]
-
-    def test_infer_types_boolean_variants(self):
-        """Various boolean representations should work."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"flag": ["True", "FALSE", "1", "0"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("flag").type == pa.bool_()
-        assert result["flag"].to_pylist() == [True, False, True, False]
-
-    def test_infer_types_empty_table(self):
-        """Empty tables should not crash."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"col": pa.array([], type=pa.string())})
-        result = _infer_column_types(table)
-        assert result.num_rows == 0
-
-    def test_infer_types_all_nulls(self):
-        """Column with all nulls should stay string."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"maybe": pa.array([None, None], type=pa.string())})
-        result = _infer_column_types(table)
-        # Stays string (or large_string) because we can't infer type from nulls
-        assert result.schema.field("maybe").type in (pa.string(), pa.large_string())
-
-    def test_infer_types_mixed_numeric_stays_string(self):
-        """Mixed numeric and text should stay string."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"mixed": ["123", "abc", "456"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("mixed").type in (pa.string(), pa.large_string())
-
-    def test_infer_types_negative_numbers(self):
-        """Negative numbers should be handled correctly."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table(
-            {
-                "negative_int": ["-100", "-200", "300"],
-                "negative_float": ["-1.5", "2.5", "-3.5"],
-            }
-        )
-        result = _infer_column_types(table)
-        assert result.schema.field("negative_int").type == pa.int64()
-        assert result.schema.field("negative_float").type == pa.float64()
-        assert result["negative_int"].to_pylist() == [-100, -200, 300]
-
-    def test_infer_types_geometry_preserved(self):
-        """Binary geometry column should not be touched."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        geom = pa.array([b"\x01\x02\x03"], type=pa.binary())
-        table = pa.table(
-            {
-                "geometry": geom,
-                "id": ["1"],
-            }
-        )
-        result = _infer_column_types(table)
-        assert result.schema.field("geometry").type == pa.binary()
-
-    def test_infer_types_multiple_columns(self):
-        """Multiple columns should all be processed."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table(
-            {
-                "id": ["1", "2"],
-                "value": ["3.14", "2.71"],
-                "name": ["foo", "bar"],
-                "active": ["true", "false"],
-            }
-        )
-        result = _infer_column_types(table)
-        assert result.schema.field("id").type == pa.int64()
-        assert result.schema.field("value").type == pa.float64()
-        assert result.schema.field("name").type in (pa.string(), pa.large_string())
-        assert result.schema.field("active").type == pa.bool_()
-
-    def test_infer_types_scientific_notation(self):
-        """Scientific notation should cast to float, not int."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"sci": ["1.5e6", "2.0e-3", "3e10"]})
-        result = _infer_column_types(table)
-        # Scientific notation parses as float
-        assert result.schema.field("sci").type == pa.float64()
-        assert result["sci"].to_pylist() == pytest.approx([1.5e6, 2.0e-3, 3e10])
-
-    def test_infer_types_leading_zeros_cast_to_float(self):
-        """Leading zeros cast to float (not int, since '007' != '7')."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        # Leading zeros: '007' != '7' so fails int check, but DOUBLE works
-        table = pa.table({"code": ["007", "008", "009"]})
-        result = _infer_column_types(table)
-        # DuckDB TRY_CAST to DOUBLE succeeds, so becomes float
-        # Note: if you need to preserve leading zeros, don't use type inference
-        assert result.schema.field("code").type == pa.float64()
-        assert result["code"].to_pylist() == [7.0, 8.0, 9.0]
-
-    def test_infer_types_whitespace_cast_to_float(self):
-        """DuckDB trims whitespace before casting, so these become floats."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        # DuckDB trims whitespace during TRY_CAST
-        table = pa.table({"padded": [" 123 ", "456", " 789"]})
-        result = _infer_column_types(table)
-        # Whitespace trimmed, DOUBLE cast succeeds
-        assert result.schema.field("padded").type == pa.float64()
-        assert result["padded"].to_pylist() == [123.0, 456.0, 789.0]
-
-    def test_infer_types_empty_string_stays_string(self):
-        """Empty strings mixed with numbers should stay string."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        table = pa.table({"maybe_num": ["123", "", "456"]})
-        result = _infer_column_types(table)
-        # Empty string is not a valid int, stays string
-        assert result.schema.field("maybe_num").type in (pa.string(), pa.large_string())
-
-    def test_infer_types_bigint_overflow_becomes_float(self):
-        """Numbers exceeding BIGINT range cast to float (with precision loss)."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        # BIGINT max is 9223372036854775807, but DOUBLE can hold larger values
-        table = pa.table({"huge": ["99999999999999999999", "1", "2"]})
-        result = _infer_column_types(table)
-        # BIGINT fails but DOUBLE succeeds (with precision loss)
-        assert result.schema.field("huge").type == pa.float64()
-        # Note: 99999999999999999999 becomes 1e20 (precision loss is expected)
-        assert result["huge"].to_pylist()[0] == pytest.approx(1e20, rel=0.01)
-
-    def test_infer_types_connection_cleanup_on_error(self):
-        """Connection should be closed even if processing fails."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _infer_column_types
-
-        # Test with valid data - connection should be closed after
-        table = pa.table({"x": ["1", "2", "3"]})
-        result = _infer_column_types(table)
-        assert result.schema.field("x").type == pa.int64()
-        # If connection leaked, subsequent calls would fail or accumulate
-        # Run multiple times to detect leaks
-        for _ in range(5):
-            result = _infer_column_types(table)
-            assert result.schema.field("x").type == pa.int64()
+        if column.type != pa.timestamp("us"):
+            assert values in [[spell(v) for v in column.to_pylist()] for spell in spellings]
 
 
 @pytest.mark.network
@@ -4714,13 +4514,33 @@ class TestRefineTilesAdaptive:
         assert len(result) == 1
         assert result[0] == tiles[0]
 
+    def test_splits_a_tile_whose_parts_hold_most_features_but_fit(self):
+        """Large polygons lie in several quadrants, so a split can take away little."""
+        from geoparquet_io.core.wfs import _refine_tiles_adaptive
+
+        counts = [1050, 960, 960, 960, 960]
+        with patch("geoparquet_io.core.wfs._get_feature_count", side_effect=counts):
+            result = _refine_tiles_adaptive(
+                [(0.0, 0.0, 1.0, 1.0)],
+                "http://mock/wfs",
+                "layer",
+                "1.1.0",
+                crs="EPSG:4326",
+                axis_order="auto",
+                max_per_tile=1000,
+            )
+
+        assert len(result) == 4
+
     def test_max_depth_prevents_infinite_recursion(self):
         """Recursion should stop at max_depth even if tiles are still too large."""
         from geoparquet_io.core.wfs import _refine_tiles_adaptive
 
         tiles = [(0.0, 0.0, 1.0, 1.0)]
 
-        with patch("geoparquet_io.core.wfs._get_feature_count", return_value=999999):
+        # Each tile is too large, and a split reduces the count.
+        counts = itertools.count(999999, -40000)
+        with patch("geoparquet_io.core.wfs._get_feature_count", side_effect=counts):
             result = _refine_tiles_adaptive(
                 tiles,
                 "http://mock/wfs",
@@ -4991,92 +4811,54 @@ class TestSpeculativeCountProbeIsQuiet:
 class TestDeduplicateTiles:
     """Test deduplication of features across tile boundaries."""
 
-    def test_removes_duplicates_by_fid(self):
-        """Features with same _wfs_fid should be deduplicated."""
+    @staticmethod
+    def _tile(rows, with_ids=True):
         import pyarrow as pa
 
+        fids, names, points = zip(*rows, strict=True)
+        table = pa.table(
+            {"geometry": pa.array(points, pa.binary()), "name": pa.array(names, pa.string())}
+        )
+        return table.append_column("_wfs_fid", pa.array(fids, pa.string())) if with_ids else table
+
+    @pytest.mark.parametrize("with_ids", [False, True], ids=["no-id-column", "null-ids"])
+    def test_features_without_ids_match_by_row(self, with_ids):
+        """A shared point is not a repeat, nor are equal rows of one tile ("bench")."""
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array(["a", "b", "a", "c"]),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01", b"\x03"], type=pa.binary()),
-                "name": pa.array(["x", "y", "x", "z"]),
-            }
-        )
+        west = [(None, "park", b"a"), (None, "cafe", b"a"), (None, "bench", b"c")]
+        east = [(None, "park", b"a"), (None, "bench", b"c"), (None, "bench", b"c")]
 
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 3
+        result = _deduplicate_tiles([self._tile(west, with_ids), self._tile(east, with_ids)])
 
-    def test_drops_fid_column(self):
-        """_wfs_fid column should be removed from output."""
-        import pyarrow as pa
+        assert result.column_names == ["geometry", "name"]
+        assert sorted(result["name"].to_pylist()) == ["bench", "bench", "cafe", "park"]
 
+    def test_ids_numbered_per_response_drop_no_feature(self):
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array(["a", "b"]),
-                "geometry": pa.array([b"\x01", b"\x02"], type=pa.binary()),
-            }
-        )
+        west = self._tile([("t.0", "park", b"a"), ("t.1", "cafe", b"b")])
+        east = self._tile([("t.0", "cafe", b"b"), ("t.1", "bench", b"c")])
 
-        result = _deduplicate_tiles(table)
-        assert "_wfs_fid" not in result.column_names
+        names = _deduplicate_tiles([west, east])["name"].to_pylist()
 
-    def test_fallback_geometry_dedup_when_no_fid(self):
-        """When _wfs_fid is absent, deduplicate by geometry bytes."""
-        import pyarrow as pa
+        assert sorted(names) == ["bench", "cafe", "park"]
 
+    def test_a_feature_sent_twice_in_one_tile_is_kept_once(self):
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        table = pa.table(
-            {
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01"], type=pa.binary()),
-                "name": pa.array(["x", "y", "x"]),
-            }
-        )
+        tile = self._tile([("a", "park", b"a"), ("b", "park", b"a"), ("a", "park", b"a")])
 
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 2
+        assert _deduplicate_tiles([tile, tile])["name"].to_pylist() == ["park", "park"]
 
-    def test_null_fid_uses_geometry_dedup(self):
-        """Features with NULL _wfs_fid should be deduplicated by geometry."""
-        import pyarrow as pa
-
+    @pytest.mark.parametrize("name", ["_wfs_tile", "_WFS_REPEAT"])
+    def test_an_attribute_can_share_a_helper_column_name(self, name):
         from geoparquet_io.core.wfs import _deduplicate_tiles
 
-        # Mix of valid fids and NULLs - NULLs should use geometry dedup
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array(["a", None, None, "b"], type=pa.string()),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x02", b"\x03"], type=pa.binary()),
-                "name": pa.array(["w", "x", "x", "z"]),
-            }
-        )
+        rows = [(None, "bench", b"c"), (None, "bench", b"c")]
+        tile = self._tile(rows, with_ids=False).append_column(name, [[7, 7]])
 
-        result = _deduplicate_tiles(table)
-        # "a" and "b" kept (unique fids), one of the two NULL rows kept (same geometry)
-        assert result.num_rows == 3
-        assert "_wfs_fid" not in result.column_names
-
-    def test_all_null_fids_uses_geometry_dedup(self):
-        """When all fids are NULL, deduplicate entirely by geometry."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import _deduplicate_tiles
-
-        table = pa.table(
-            {
-                "_wfs_fid": pa.array([None, None, None, None], type=pa.string()),
-                "geometry": pa.array([b"\x01", b"\x02", b"\x01", b"\x02"], type=pa.binary()),
-                "name": pa.array(["a", "b", "a", "b"]),
-            }
-        )
-
-        result = _deduplicate_tiles(table)
-        assert result.num_rows == 2
-        assert "_wfs_fid" not in result.column_names
+        assert _deduplicate_tiles([tile, tile]).to_pylist() == tile.to_pylist()
 
 
 class TestFetchWithSpatialTiles:
@@ -5262,19 +5044,8 @@ class TestServerCapDetection:
         """A capped 10,005 response with a higher 2.0.0 count triggers reactive tiling."""
         import pyarrow as pa
 
-        from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+        from geoparquet_io.core.paging import MissingRowsError
         from geoparquet_io.core.wfs import wfs_to_table
-
-        # Build a real table whose row count looks like a drifted server cap.
-        con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
-        try:
-            capped_table = (
-                con.sql("SELECT ST_AsWKB(ST_Point(0, 0)) AS geometry FROM range(10005)")
-                .arrow()
-                .read_all()
-            )
-        finally:
-            con.close()
 
         tiled_table = pa.table(
             {
@@ -5291,7 +5062,10 @@ class TestServerCapDetection:
             # 2.0.0 reports the true count; the capped fetch returns fewer.
             patch("geoparquet_io.core.wfs._get_feature_count", return_value=11000),
             patch("geoparquet_io.core.wfs._probe_startindex_limit", return_value=None),
-            patch("geoparquet_io.core.wfs.fetch_all_features_duckdb", return_value=capped_table),
+            patch(
+                "geoparquet_io.core.wfs.fetch_all_features_duckdb",
+                side_effect=MissingRowsError(received=10005, expected=11000),
+            ),
             patch(
                 "geoparquet_io.core.wfs._fetch_with_spatial_tiles", return_value=tiled_table
             ) as mock_tile,

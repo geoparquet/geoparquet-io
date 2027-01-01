@@ -5,17 +5,27 @@ The oracle is the request issued and the file written; OWSLib parses a canned Ge
 
 from __future__ import annotations
 
+import itertools
+import json
+from datetime import date
+
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from geoparquet_io.api import Table, ops
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 from geoparquet_io.core.exceptions import GeoParquetError, RemoteAccessError
+from geoparquet_io.core.geo_metadata import bounds_of
 from geoparquet_io.core.http_retry import MAX_RETRY_AFTER, make_request_with_retry
 from geoparquet_io.core.wfs import (
+    EmptyLayerError,
     LayerNotFoundError,
     WFSError,
     _fetch_wfs_page,
     _fetch_with_spatial_tiles,
     _get_feature_count,
+    _parse_gml_response,
     _probe_startindex_limit,
     convert_wfs_to_geoparquet,
     fetch_all_features_duckdb,
@@ -23,6 +33,7 @@ from geoparquet_io.core.wfs import (
     get_wfs_capabilities,
     list_available_layers,
     negotiate_wfs_version,
+    wfs_to_table,
 )
 from tests.http_transport import (
     FakeTransport,
@@ -36,7 +47,7 @@ from tests.http_transport import (
     xml_reply,
 )
 from tests.native_geo_probes import geo_block, geo_block_crs_id, logical_crs_id, spec_problems
-from tests.wfs_documents import MOCK_CAPABILITIES_XML
+from tests.wfs_documents import MOCK_CAPABILITIES_XML, MOCK_GML_RESPONSE
 
 SERVICE = "https://geo.example.org/geoserver/wfs"
 TYPENAME = "test:cities"
@@ -81,20 +92,23 @@ def _is_getfeature(request) -> bool:
     return not _is_hits(request) and not _is_startindex_probe(request)
 
 
-def _pages(total: int, page_size: int):
+def _pages(total: int, page_size: int, startindex_limit: int | None = None):
     """Serve the window the ``startIndex``/``count`` pair asks for."""
 
     def _serve(request):
         start = int(request.params.get("startIndex", 0))
+        if startindex_limit is not None and start > startindex_limit:
+            return error_reply(400)(request)
         asked = int(request.params.get("count", request.params.get("maxFeatures", total)))
         return geojson_reply(_geojson(min(asked, page_size, total - start), start=start))(request)
 
     return _serve
 
 
-def stub_service(http, *, total, page_size=100_000, startindex_limit=None):
+def stub_service(http, *, total, page_size=100_000, startindex_limit=None, counted=None):
     """Route a whole WFS layer: the hits probe, the startIndex probe, the pages."""
-    http.respond(_is_hits, xml_reply(f'<wfs:FeatureCollection numberMatched="{total}"/>'.encode()))
+    count = total if counted is None else counted
+    http.respond(_is_hits, xml_reply(f'<wfs:FeatureCollection numberMatched="{count}"/>'.encode()))
     if startindex_limit is None:
         http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     else:
@@ -106,7 +120,7 @@ def stub_service(http, *, total, page_size=100_000, startindex_limit=None):
                 content_type="text/plain",
             ),
         )
-    http.respond(_is_getfeature, _pages(total, page_size))
+    http.respond(_is_getfeature, _pages(total, page_size, startindex_limit))
     return http
 
 
@@ -537,6 +551,26 @@ def test_a_geojson_page_becomes_an_arrow_table(monkeypatch):
     assert http.client_timeouts == [600]
 
 
+def test_extract_fid_reads_pages_with_missing_null_numeric_and_mixed_ids(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    ids = ["absent", "", "7", 7, 2**63, 2**63 + 1, None, "7b"]
+    document = _geojson(8)
+    for feature, fid in zip(document["features"], ids, strict=True):
+        feature["id"] = fid
+        if fid == "absent":
+            del feature["id"]
+    pages = [{**document, "features": document["features"][i : i + 2]} for i in range(0, 8, 2)]
+    http.respond(_is_getfeature, *map(geojson_reply, pages))
+
+    table = fetch_all_features_duckdb(
+        SERVICE, TYPENAME, "2.0.0", total_count=8, page_size=2, extract_fid=True
+    )
+
+    expected = [None, None, '"7"', "7", str(2**63), str(2**63 + 1), None, '"7b"']
+    assert table["_wfs_fid"].to_pylist() == expected
+    assert len(set(table["geometry"].to_pylist())) == 8
+
+
 def test_a_declared_server_crs_rides_along_on_the_table(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(SERVICE, geojson_reply(_geojson(2, crs="urn:ogc:def:crs:EPSG::3857")))
@@ -685,6 +719,15 @@ def test_a_server_cap_shrinks_the_page_size_and_keeps_going(monkeypatch):
     assert sizes[1:] == ["75", "75", "75", "75"]
 
 
+def test_parallel_workers_lose_no_rows_when_the_server_caps_the_page(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=300, page_size=30)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=100, max_workers=4)
+
+    assert table["pop"].to_pylist() == list(range(1000, 1300))
+
+
 def test_a_startindex_cap_beyond_reach_is_an_actionable_error(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=500_000, page_size=100, startindex_limit=50000)
@@ -697,6 +740,461 @@ def test_a_startindex_cap_beyond_reach_is_an_actionable_error(monkeypatch):
     assert "--auto-tile" in message
 
 
+def _stub_short_layer(monkeypatch, *, counted, held, page=_geojson):
+    """A server that counts ``counted`` features and holds ``held``."""
+    wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
+    http = FakeTransport.install(monkeypatch)
+    count = f' numberMatched="{counted}"' if counted else ""
+    http.respond(_is_hits, xml_reply(f"<wfs:FeatureCollection{count}/>".encode()))
+    http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
+
+    def _serve(request):
+        start = int(request.params.get("startIndex", 0))
+        asked = int(request.params.get("count", request.params.get("maxFeatures", held)))
+        return geojson_reply(page(min(asked, held - start), start=start))(request)
+
+    http.respond(_is_getfeature, _serve)
+    return http
+
+
+@pytest.mark.parametrize("page_size", [100, 1000])
+def test_missing_features_fail_the_download_unless_tiling_is_off(monkeypatch, caplog, page_size):
+    http = _stub_short_layer(monkeypatch, counted=300, held=250)
+    message = "server counted 300 features but sent 250"
+
+    with pytest.raises(GeoParquetError, match=f"{message}.*--no-auto-tile"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=page_size)
+    # The count, one recount, and the count of the version that sent the features.
+    assert len(http.matching(_is_hits)) == 3
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=page_size, auto_tile=False)
+    assert table.num_rows == 250
+    assert message in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("version", "limit", "warns"),
+    [("1.0.0", None, True), ("2.0.0", None, True), ("2.0.0", 5, False)],
+)
+def test_a_download_that_cannot_be_checked_says_so(monkeypatch, caplog, version, limit, warns):
+    _stub_short_layer(monkeypatch, counted=None, held=10)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, version, max_features=limit)
+
+    assert table.num_rows == (limit or 10)
+    assert ("cannot check that the download is complete" in caplog.text) is warns
+
+
+def test_a_capped_server_that_ignores_the_offset_is_tiled(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
+
+    def _serve(request):
+        box = request.params.get("bbox", "-180,-90,180,90").split(",")[:4]
+        xmin, ymin, xmax, ymax = map(float, box)
+        inside = [i for i in range(300) if xmin <= i - 150 <= xmax and ymin <= 37.5 <= ymax]
+        if _is_hits(request):
+            reply = f'<wfs:FeatureCollection numberMatched="{len(inside)}"/>'
+            return xml_reply(reply.encode())(request)
+        document = _geojson(300)
+        for index, feature in enumerate(document["features"]):
+            feature["geometry"]["coordinates"] = [index - 150, 37.5]
+        features = [document["features"][i] for i in inside[:100]]
+        return geojson_reply({**document, "features": features})(request)
+
+    http.respond(lambda _request: True, _serve)
+
+    table = wfs_to_table(SERVICE, TYPENAME)
+
+    assert sorted(table["pop"].to_pylist()) == list(range(1000, 1300))
+
+
+@pytest.mark.parametrize("auto_tile", [True, False])
+def test_counts_that_differ_by_version_only_warn(monkeypatch, caplog, auto_tile):
+    """WFS 2.0.0 counts 300. The 250 of 1.1.0 can be right, or capped like the pages."""
+    http = _stub_short_layer(monkeypatch, counted=250, held=250)
+    http.respond(
+        lambda request: _is_hits(request) and request.params["version"] == "2.0.0",
+        xml_reply(b'<wfs:FeatureCollection numberMatched="300"/>'),
+    )
+    http.routes.insert(0, http.routes.pop())
+
+    table = wfs_to_table(SERVICE, TYPENAME, version="1.1.0", auto_tile=auto_tile)
+
+    assert table.num_rows == 250
+    assert "300" in caplog.text and "250" in caplog.text
+
+
+@pytest.mark.parametrize("auto_tile", [True, False])
+def test_ids_numbered_per_response_do_not_make_a_page_a_repeat(monkeypatch, auto_tile):
+    http = _stub_short_layer(
+        monkeypatch, counted=200, held=200, page=lambda n, start=0: _numbered(_geojson(n, start))
+    )
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=50, auto_tile=auto_tile)
+
+    assert sorted(table["pop"].to_pylist()) == list(range(1000, 1200))
+    assert len(http.matching(_is_getfeature)) == 4
+
+
+def _numbered(document):
+    for index, feature in enumerate(document["features"]):
+        feature["id"] = f"cities.{index}"
+    return document
+
+
+def _page_with_a_row_of_the_page_before(count, start=0):
+    document = _geojson(count, start=start)
+    if start:
+        document["features"][0] = _geojson(1, start=start - 1)["features"][0]
+    return document
+
+
+def test_a_row_sent_twice_only_warns_without_auto_tile(monkeypatch, caplog):
+    page = _page_with_a_row_of_the_page_before
+    _stub_short_layer(monkeypatch, counted=200, held=200, page=page)
+
+    with pytest.raises(WFSError, match="1 features more than once.*--sort-by.*--no-auto-tile"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100)
+
+    assert wfs_to_table(SERVICE, TYPENAME, page_size=100, auto_tile=False).num_rows == 200
+    assert "1 features more than once" in caplog.text
+
+
+def test_a_paged_layer_that_sends_nothing_says_so(monkeypatch):
+    _stub_short_layer(monkeypatch, counted=100, held=0)
+
+    with pytest.raises(GeoParquetError, match="counted 100 features but sent 0. Run it again.$"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=50)
+    with pytest.raises(EmptyLayerError):
+        wfs_to_table(SERVICE, TYPENAME, page_size=50, auto_tile=False)
+
+
+def test_a_row_sent_twice_under_another_id_warns(monkeypatch, caplog):
+    """Ids numbered per response cannot tell a repeat from a second, equal feature."""
+    _stub_short_layer(
+        monkeypatch,
+        counted=200,
+        held=200,
+        page=lambda n, start=0: _numbered(_page_with_a_row_of_the_page_before(n, start)),
+    )
+
+    assert wfs_to_table(SERVICE, TYPENAME, page_size=100).num_rows == 200
+    assert "1 downloaded rows equal another row" in caplog.text
+
+
+def test_tiles_stop_splitting_when_the_count_of_an_ignored_bbox_moves(monkeypatch):
+    page = _page_ignoring_the_offset(lambda _start, index: index)
+    http = _stub_short_layer(monkeypatch, counted=200, held=200, page=page)
+    counts = itertools.cycle([200, 203, 197, 201, 199])
+    http.respond(
+        _is_hits,
+        lambda request: xml_reply(
+            f'<wfs:FeatureCollection numberMatched="{next(counts)}"/>'.encode()
+        )(request),
+    )
+    http.routes.insert(0, http.routes.pop())
+
+    with pytest.raises(WFSError, match="repeats the page before it"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100)
+
+
+def _page_ignoring_the_offset(ids):
+    """The first rows whatever the offset, with ids of the given kind."""
+
+    def _page(count, start=0):
+        document = _geojson(count)
+        for index, feature in enumerate(document["features"]):
+            feature["id"] = ids(start, index)
+        return document
+
+    return _page
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        lambda _start, index: f"cities.{index}",
+        lambda start, index: f"fid-{start:x}_{index:x}_-7fff",
+        lambda _start, _index: None,
+    ],
+    ids=["ids", "ids-made-up-per-request", "no-ids"],
+)
+def test_a_server_that_repeats_a_page_fails_the_download(monkeypatch, caplog, ids):
+    _stub_short_layer(monkeypatch, counted=200, held=200, page=_page_ignoring_the_offset(ids))
+
+    with pytest.raises(WFSError, match="offset 100 repeats the page before it.*--no-auto-tile"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100)  # the stub ignores a tile's bbox too
+    with pytest.raises(WFSError, match="Without --limit"):
+        wfs_to_table(SERVICE, TYPENAME, page_size=100, limit=150)
+
+    assert wfs_to_table(SERVICE, TYPENAME, page_size=100, auto_tile=False).num_rows == 100
+    assert "counted 200 features but sent 100" in caplog.text
+
+
+@pytest.mark.parametrize("auto_tile", [True, False])
+def test_a_repeated_page_after_the_last_row_is_harmless(monkeypatch, caplog, auto_tile):
+    """A --limit above the layer size asks for one page more than there is."""
+    _stub_short_layer(
+        monkeypatch,
+        counted=100,
+        held=200,
+        page=_page_ignoring_the_offset(lambda _start, index: index),
+    )
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=100, limit=200, auto_tile=auto_tile)
+
+    assert table.num_rows == 100
+    assert "Incomplete" not in caplog.text
+
+
+@pytest.mark.parametrize("reader", [ops.from_wfs, Table.from_wfs])
+def test_the_python_api_can_name_the_sort_attribute(monkeypatch, reader):
+    http = _stub_short_layer(monkeypatch, counted=200, held=200)
+
+    reader(SERVICE, TYPENAME, page_size=100, sort_by="pop")
+
+    assert {request.params.get("sortBy") for request in http.matching(_is_getfeature)} == {"pop"}
+
+
+def test_equal_rows_without_ids_only_warn(monkeypatch, caplog):
+    """Two equal rows can be two features, or one that moved to the next page."""
+
+    def _page(count, start=0):
+        document = _geojson(count, start=start)
+        for feature in document["features"]:
+            del feature["id"]
+            if feature["properties"]["pop"] == 1150:
+                feature.update(_geojson(1, start=50)["features"][0], id=None)
+        return document
+
+    _stub_short_layer(monkeypatch, counted=200, held=200, page=_page)
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=100)
+
+    assert table.num_rows == 200
+    assert "1 downloaded rows equal another row, and no usable feature ids" in caplog.text
+
+
+def test_a_limit_reaches_past_a_count_that_is_too_low(monkeypatch):
+    _stub_short_layer(monkeypatch, counted=150, held=250)
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=100, limit=200)
+
+    assert table.num_rows == 200
+
+
+@pytest.mark.parametrize("output_format", ["json", "gml"])
+def test_the_declared_schema_decides_what_stays_text(monkeypatch, output_format):
+    """Page by page: "01" and a long id look like numbers, and the rest like other types."""
+    row = {
+        "code": "01",
+        "long_id": "1234567890123456789012",
+        "note": "2020-01-02T03:04:05+02:00",
+        "guid": "123E4567-E89B-12D3-A456-426614174000",
+        "size": "1.10",
+        "undeclared": "2020-01-02",
+        "levels": ["1", "02"],
+        "codes": ["1", "02"],
+        "visits": ["2020-01-02T03:04:05+02:00", "2020-01-03T03:04:05+02:00"],
+    }
+    declared = dict.fromkeys(["code", "long_id", "note", "guid", "codes"], "string")
+    declared |= {"size": "decimal", "levels": "int", "visits": "dateTime"}
+    wfs_capabilities(monkeypatch, CAPABILITIES, {"geometry_column": "g", "properties": declared})
+    http = FakeTransport.install(monkeypatch)
+    http.respond(_is_hits, xml_reply(b'<wfs:FeatureCollection numberOfFeatures="4"/>'))
+    http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
+
+    def _serve(request):
+        start = int(request.params.get("startIndex", 0))
+        if output_format == "json":
+            page = _geojson(2, start=start)
+            for feature in page["features"]:
+                feature["properties"] = row
+            return geojson_reply(page)(request)
+        members = "".join(
+            f'<gml:featureMember><t:a gml:id="a.{start + i}">'
+            + "".join(
+                f"<t:{name}>{value}</t:{name}>"
+                for name, values in row.items()
+                for value in ([values] if isinstance(values, str) else values)
+            )
+            + f"<t:g><gml:Point><gml:pos>{i} 1</gml:pos></gml:Point></t:g></t:a></gml:featureMember>"
+            for i in range(2)
+        )
+        return xml_reply(
+            '<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" '
+            f'xmlns:gml="http://www.opengis.net/gml" xmlns:t="urn:t">{members}'
+            "</wfs:FeatureCollection>".encode()
+        )(request)
+
+    http.respond(_is_getfeature, _serve)
+
+    table = wfs_to_table(SERVICE, TYPENAME, page_size=2, max_workers=2)
+
+    expected = row | {"size": 1.1, "undeclared": date(2020, 1, 2), "levels": [1, 2]}
+    assert table.select(list(row)).to_pylist() == [expected] * 4
+
+
+def test_a_gml_page_with_a_schema_keeps_its_text_and_its_empty_columns(tmp_path):
+    """GDAL takes the types from the schema that a response names, and drops the offset of a time."""
+    (tmp_path / "response.xsd").write_text(
+        '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t" '
+        'xmlns:gml="http://www.opengis.net/gml" xmlns:t="urn:t" elementFormDefault="qualified">'
+        '<xs:element name="a" type="t:aType" substitutionGroup="gml:_Feature"/>'
+        '<xs:complexType name="aType"><xs:complexContent>'
+        '<xs:extension base="gml:AbstractFeatureType"><xs:sequence>'
+        '<xs:element name="seen" type="xs:dateTime"/><xs:element name="code" type="xs:int"/>'
+        '<xs:element name="never" type="xs:double"/>'
+        '<xs:element name="g" type="gml:PointPropertyType"/>'
+        "</xs:sequence></xs:extension></xs:complexContent></xs:complexType></xs:schema>"
+    )
+    body = tmp_path / "response.gml"
+    body.write_text(
+        '<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" xmlns:t="urn:t" '
+        'xmlns:gml="http://www.opengis.net/gml"><gml:featureMember><t:a>'
+        "<t:seen>2020-01-02T03:04:05+02:00</t:seen><t:code>01</t:code>"
+        "<t:g><gml:Point><gml:pos>1 1</gml:pos></gml:Point></t:g>"
+        "</t:a></gml:featureMember><gml:featureMember><t:a><t:code>02</t:code></t:a>"
+        "</gml:featureMember></wfs:FeatureCollection>"
+    )
+
+    con = get_duckdb_connection(load_spatial=True)
+    table = _parse_gml_response(con, str(body), False, "text/xml")
+
+    # The second feature has no geometry, which crashed the process when GDAL used the schema.
+    assert table.select(["seen", "code", "never"]).to_pylist() == [
+        {"seen": "2020-01-02T03:04:05+02:00", "code": "01", "never": None},
+        {"seen": None, "code": "02", "never": None},
+    ]
+    assert table["geometry"].null_count == 1
+
+
+def test_a_page_without_values_does_not_turn_numbers_into_text(monkeypatch):
+    def _page(count, start=0):
+        document = _geojson(count, start=start)
+        for feature in document["features"]:
+            values = {"level": None, "tags": None} if start == 0 else {"level": 1e-7, "tags": ["a"]}
+            feature["properties"] = {**values, "empty": None}
+        return document
+
+    _stub_short_layer(monkeypatch, counted=4, held=4, page=_page)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, page_size=2)
+
+    assert table["level"].to_pylist() == [None, None, 1e-7, 1e-7]
+    assert table["tags"].to_pylist() == [None, None, ["a"], ["a"]]
+    assert table["empty"].null_count == 4
+
+
+@pytest.mark.parametrize(
+    ("properties", "names"),
+    [
+        ({"geometry": "stone"}, ["geometry_1", "geometry"]),
+        ({"Geometry": "stone", "geometry_1": 1}, ["geometry_2", "Geometry", "geometry_1"]),
+        (
+            {"geometry": "a", "Geometry": "b", "geometry_1": "c"},
+            ["geometry_3", "geometry", "Geometry_2", "geometry_1"],
+        ),
+        ({"name": "low", "Name": "Up", "size": 1.5}, ["geometry", "name", "Name_1", "size"]),
+    ],
+)
+@pytest.mark.parametrize("route", ["pages", "tiles", "reprojected", "local bbox"])
+def test_attributes_keep_colliding_names(monkeypatch, tmp_path, route, properties, names):
+    """An attribute is absent from the first page, so one page cannot decide the names."""
+
+    def _page(count, start=0):
+        document = _geojson(count, start=start)
+        for feature in document["features"]:
+            feature["properties"] = {} if start == 0 else dict(properties)
+        return document
+
+    http = _stub_short_layer(monkeypatch, counted=4, held=4, page=_page)
+    options = {
+        "reprojected": {"output_crs": "EPSG:3857"},
+        "local bbox": {"bbox": (-130, 30, -110, 40), "bbox_mode": "local"},
+    }.get(route, {})
+    if route == "tiles":
+        refusal = bytes_reply(b"startIndex is limited to 2", status=400, content_type="text/plain")
+        http.respond(_is_startindex_probe, refusal)
+        http.routes.insert(0, http.routes.pop())
+    out = tmp_path / "out.parquet"
+
+    convert_wfs_to_geoparquet(
+        SERVICE,
+        TYPENAME,
+        str(out),
+        page_size=1 if route == "tiles" else 2,
+        skip_bbox=True,
+        **options,
+    )
+
+    table = pq.read_table(out)
+    assert sorted(table.column_names) == sorted(names)
+    assert json.loads(table.schema.metadata[b"geo"])["primary_column"] == names[0]
+    held = [row for row in table.to_pylist() if row[names[1]] is not None]
+    assert [[row[name] for name in names[1:]] for row in held] == [[*properties.values()]] * len(
+        held
+    )
+    assert held and Table(table).geometry_column == names[0]
+
+
+def test_text_beside_numbers_in_one_property_is_not_quoted(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=3)
+    page = _geojson(3)
+    for feature, value in zip(page["features"], ["park", 5, {"a": 1}], strict=True):
+        feature["properties"]["mixed"] = value
+    page["features"][0]["geometry"] = None
+    http.routes[-1].replies = [geojson_reply(page)]
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0")
+
+    assert [value is None for value in table["geometry"].to_pylist()] == [True, False, False]
+    assert table["mixed"].to_pylist() == ["park", "5", '{"a":1}']
+
+
+@pytest.mark.parametrize(
+    ("held", "counted", "limit", "rows"),
+    [
+        pytest.param(550, 550, 5000, 550, id="limit-above-the-layer-size"),
+        pytest.param(1000, 550, 590, 590, id="server-counts-too-few"),
+        pytest.param(550, "unknown", 5000, 550, id="no-count"),
+        pytest.param(1000, 550, 5000, 600, id="limit-past-the-cap"),
+        pytest.param(0, 0, 5000, 0, id="nothing-matches"),
+    ],
+)
+def test_a_limit_with_a_startindex_cap(monkeypatch, caplog, held, counted, limit, rows):
+    """The stub refuses a page that starts past the cap of 500."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=held, page_size=100, startindex_limit=500, counted=counted)
+
+    table = fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=100, max_features=limit)
+
+    assert table.num_rows == rows
+    assert ("cannot check that the download is complete" in caplog.text) is (
+        rows == 600 or counted == "unknown"
+    )
+
+
+def test_short_pages_that_end_past_the_startindex_cap_say_why(monkeypatch):
+    """Full pages of 300 reach all 600 rows, but the server sends 90 at a time."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=600, page_size=90, startindex_limit=500)
+
+    with pytest.raises(WFSError, match="only 540 of 600 features are reachable"):
+        fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=300)
+
+
+def test_the_startindex_cap_is_checked_against_the_last_page_start(monkeypatch):
+    """Pages of 200 start at 400 and then at 600, which is past the cap of 500."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=650, startindex_limit=500)
+
+    with pytest.raises(WFSError, match="only 600 of 650 features are reachable"):
+        fetch_all_features_duckdb(SERVICE, TYPENAME, "2.0.0", page_size=200)
+
+
 def test_a_sortby_attribute_reaches_every_page(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     stub_service(http, total=150, page_size=100)
@@ -706,23 +1204,23 @@ def test_a_sortby_attribute_reaches_every_page(monkeypatch):
     assert all(page.params["sortBy"] == "name" for page in http.matching(_is_getfeature))
 
 
-def test_a_page_failure_names_the_page_and_offset(monkeypatch):
+def test_a_page_failure_names_the_offset(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_hits, xml_reply(b'<c numberMatched="300"/>'))
     http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     http.respond(_is_getfeature, geojson_reply(_geojson(100)), error_reply(500))
 
-    with pytest.raises(WFSError, match=r"Failed to fetch page 2 \(offset 100\)"):
+    with pytest.raises(WFSError, match="Failed to fetch 100 features at offset 100"):
         fetch_all_features_duckdb(SERVICE, TYPENAME, "1.1.0", page_size=100)
 
 
-def test_a_parallel_page_failure_names_the_page_and_offset(monkeypatch):
+def test_a_parallel_page_failure_names_the_offset(monkeypatch):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_hits, xml_reply(b'<c numberMatched="300"/>'))
     http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
     http.respond(_is_getfeature, error_reply(500))
 
-    with pytest.raises(WFSError, match=r"Failed to fetch page \d \(offset \d+\)"):
+    with pytest.raises(WFSError, match=r"Failed to fetch 100 features at offset \d+"):
         fetch_all_features_duckdb(SERVICE, TYPENAME, "1.1.0", page_size=100, max_workers=3)
 
 
@@ -902,6 +1400,84 @@ def test_a_bbox_on_a_projected_layer_is_labelled_with_the_layer_crs(monkeypatch,
     assert geo_block_crs_id(out) == {"authority": "EPSG", "code": 25830}
 
 
+@pytest.mark.parametrize(
+    ("listed", "gml_position"),
+    [
+        ("EPSG:4326", None),
+        ("EPSG:4326", "-122.4194 37.7749"),
+        ("urn:ogc:def:crs:EPSG::4326", "37.7749 -122.4194"),
+    ],
+    ids=["geojson-short", "gml-short-is-lon-lat", "gml-urn-is-lat-lon"],
+)
+def test_srsname_is_sent_as_listed_and_gml_axis_order_follows_it(monkeypatch, listed, gml_position):
+    """QGIS Server answers 400 to the URN of a CRS it lists as EPSG:4326."""
+    urn = "urn:ogc:def:crs:EPSG::4326"
+    wfs_capabilities(monkeypatch, CAPABILITIES.replace(urn.encode(), listed.encode()), SCHEMA)
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=1)
+    page = geojson_reply(_geojson(1))
+    if gml_position:
+        gml = MOCK_GML_RESPONSE.replace(urn, listed).replace("37.7749 -122.4194", gml_position)
+        page = xml_reply(gml.encode())
+
+    def _only_the_listed_spelling(request):
+        if request.params.get("srsName") != listed:
+            return error_reply(400, body=b"srsName error: not valid.")(request)
+        return page(request)
+
+    http.routes[-1].replies = [_only_the_listed_spelling]
+
+    table = wfs_to_table(SERVICE, TYPENAME, version="1.1.0")
+
+    x, y = (-122.4194, 37.7749) if gml_position else (-122.0, 37.5)
+    assert bounds_of(table, "geometry")[:2] == pytest.approx((x, y))
+
+
+@pytest.mark.parametrize("declared", [None, "urn:ogc:def:crs:EPSG::4326"])
+def test_an_output_crs_the_layer_does_not_offer_is_reprojected_to(monkeypatch, tmp_path, declared):
+    wfs_capabilities(monkeypatch, CAPABILITIES.replace(b"EPSG::3857", b"EPSG::4258"), SCHEMA)
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=1)
+    http.routes[-1].replies = [geojson_reply(_geojson(1, crs=declared))]
+    out = tmp_path / "cities.parquet"
+
+    convert_wfs_to_geoparquet(SERVICE, TYPENAME, str(out), output_crs="EPSG:3857", strict_crs=True)
+
+    assert geo_block_crs_id(out) == {"authority": "EPSG", "code": 3857}
+    x, y = bounds_of(pq.read_table(out), "geometry")[:2]
+    assert (x, y) == pytest.approx((-13580977.88, 4509031.39), abs=0.01)
+
+
+@pytest.mark.parametrize("position", [(180.0000001, 40), (500_000, 400_000)])
+@pytest.mark.parametrize("listed", [b"EPSG::4326", b"EPSG::4258"])
+def test_only_coordinates_in_an_unknown_crs_are_not_reprojected(monkeypatch, position, listed):
+    wfs_capabilities(
+        monkeypatch,
+        CAPABILITIES.replace(b"EPSG::3857", listed).replace(b"EPSG::4326", listed),
+        SCHEMA,
+    )
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=1)
+    page = _geojson(1)
+    page["features"][0]["geometry"]["coordinates"] = position
+    http.routes[-1].replies = [geojson_reply(page)]
+
+    if position[0] < 200:
+        assert wfs_to_table(SERVICE, TYPENAME, output_crs="EPSG:3857").num_rows == 1
+        return
+    with pytest.raises(WFSError, match="does not say which CRS they are in"):
+        wfs_to_table(SERVICE, TYPENAME, output_crs="EPSG:3857")
+
+
+def test_an_unresolvable_output_crs_fails_before_any_request(monkeypatch):
+    asked = wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
+
+    for label in ("EPSG:999999", ""):
+        with pytest.raises(WFSError, match=f"could not resolve the CRS '{label}'"):
+            wfs_to_table(SERVICE, TYPENAME, output_crs=label)
+    assert asked == []
+
+
 def test_a_legacy_urn_layer_crs_is_written_as_its_epsg_code(monkeypatch, tmp_path):
     """The legacy geographicCRS URN is EPSG:25830, not a CRS84 default."""
     _stub_projected_layer(monkeypatch, "urn:EPSG:geographicCRS:25830")
@@ -1039,6 +1615,99 @@ def test_every_tile_of_a_lat_lon_geographic_layer_is_sent_lat_lon(monkeypatch):
         assert 5.0 <= lon_min < lon_max <= 15.0
 
 
+def _points_on_a_line(count, start=0):
+    document = _geojson(count, start=start)
+    for index, feature in enumerate(document["features"], start):
+        feature["geometry"]["coordinates"] = [index, 0.5]
+    return document
+
+
+def _tiled_download(monkeypatch, *, held, counted, limit=None):
+    """Tile a layer of ``held`` points on a west-east line, each tile capped at 40 features."""
+    http = FakeTransport.install(monkeypatch)
+
+    def _serve(request):
+        xmin, _, xmax, _ = map(float, request.params["bbox"].split(",")[:4])
+        inside = [i for i in range(held) if xmin <= i <= xmax]
+        if _is_hits(request):
+            reply = f'<wfs:FeatureCollection numberMatched="{len(inside)}"/>'
+            return xml_reply(reply.encode())(request)
+        start = int(request.params.get("startIndex", 0))
+        document = _geojson(held)
+        features = [document["features"][i] for i in inside[start:]]
+        for feature, index in zip(features, inside[start:], strict=True):
+            feature["geometry"]["coordinates"] = [index, 0.5]
+        asked = int(request.params.get("count", held))
+        return geojson_reply({**document, "features": features[:asked]})(request)
+
+    http.respond(lambda _request: True, _serve)
+    table = _fetch_with_spatial_tiles(
+        service_url=SERVICE,
+        typename=TYPENAME,
+        version="2.0.0",
+        total_count=counted,
+        startindex_limit=40,
+        layer_bbox=(0.0, 0.0, 200.0, 1.0),
+        crs="EPSG:3857",
+        max_features=limit,
+    )
+    return table, http
+
+
+def test_a_tiled_download_that_misses_features_warns_with_both_counts(monkeypatch, caplog):
+    """Features without a geometry are counted by the server and lie in no tile."""
+    table, _ = _tiled_download(monkeypatch, held=200, counted=200)
+    assert sorted(table["pop"].to_pylist()) == list(range(1000, 1200))
+    assert "the tiles hold" not in caplog.text
+
+    _tiled_download(monkeypatch, held=200, counted=207)
+    assert "has 207 features, and the tiles hold 200. Features without a geom" in caplog.text
+
+    _tiled_download(monkeypatch, held=200, counted=190)
+    assert "has 190 features, and the tiles hold 200. The layer may have changed" in caplog.text
+
+    with pytest.raises(EmptyLayerError):
+        _tiled_download(monkeypatch, held=0, counted=207)
+    assert "has 207 features, and the tiles hold 0" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"output_crs": "EPSG:4258"}, {"bbox": (0.0, 0.0, 99.0, 99.0), "bbox_mode": "local"}],
+    ids=["plain", "reprojected", "local-bbox"],
+)
+def test_timestamps_are_in_utc_whatever_the_zone_of_this_machine(monkeypatch, options):
+    document = _points_on_a_line(1)
+    document["features"][0]["properties"]["seen"] = "2020-01-02T03:04:05+02:00"
+    _stub_short_layer(monkeypatch, counted=1, held=1, page=lambda *_, **__: document)
+    con = get_duckdb_connection()
+    con.execute("SET GLOBAL TimeZone = 'America/New_York'")
+    try:
+        table = wfs_to_table(SERVICE, TYPENAME, **options)
+    finally:
+        con.execute("RESET GLOBAL TimeZone")
+
+    assert table.schema.field("seen").type == pa.timestamp("us", tz="UTC")
+
+
+def test_a_limit_counts_only_the_features_a_local_bbox_keeps(monkeypatch):
+    _stub_short_layer(monkeypatch, counted=5, held=5, page=_points_on_a_line)
+
+    table = wfs_to_table(
+        SERVICE, TYPENAME, bbox=(2.5, 0.0, 9.0, 1.0), bbox_mode="local", limit=1, page_size=2
+    )
+
+    assert table["pop"].to_pylist() == [1003]
+
+
+def test_a_limit_covers_all_tiles_together(monkeypatch):
+    table, http = _tiled_download(monkeypatch, held=200, counted=50, limit=50)
+
+    assert table.num_rows == len(set(table["pop"].to_pylist())) == 50
+    west_edges = [float(r.params["bbox"].split(",")[0]) for r in http.matching(_is_getfeature)]
+    assert max(west_edges) < 150, "tiles past the limit were downloaded"
+
+
 def test_an_unresolvable_layer_crs_fails_before_any_feature_is_requested(monkeypatch, tmp_path):
     """The request CRS is known after negotiation, so a large layer is not
     downloaded only to be refused at the end."""
@@ -1092,18 +1761,18 @@ def test_json_object_limit_is_sized_per_response_not_one_gibibyte(monkeypatch):
     from geoparquet_io.core import wfs as wfs_module
 
     seen = []
-    real_probe = wfs_module._probe_properties_type
+    real_probe = wfs_module._probe_properties
     real_query = wfs_module._build_wfs_feature_query
 
     def probe(con, path, size):
         seen.append(size)
         return real_probe(con, path, size)
 
-    def query(path, fid, unnest, size):
+    def query(path, fid, properties, size):
         seen.append(size)
-        return real_query(path, fid, unnest, size)
+        return real_query(path, fid, properties, size)
 
-    monkeypatch.setattr(wfs_module, "_probe_properties_type", probe)
+    monkeypatch.setattr(wfs_module, "_probe_properties", probe)
     monkeypatch.setattr(wfs_module, "_build_wfs_feature_query", query)
     http = FakeTransport.install(monkeypatch)
     wfs_capabilities(monkeypatch, CAPABILITIES, SCHEMA)
@@ -1144,7 +1813,7 @@ def test_the_hits_probe_warning_does_not_suggest_arcgis_flags(monkeypatch, caplo
 def test_properties_probe_only_swallows_the_missing_key_error():
     import duckdb
 
-    from geoparquet_io.core.wfs import _probe_properties_type
+    from geoparquet_io.core.wfs import _probe_properties
 
     class _Con:
         def __init__(self, message):
@@ -1156,7 +1825,7 @@ def test_properties_probe_only_swallows_the_missing_key_error():
         sql = execute
 
     missing = 'Binder Error: Could not find key "properties" in struct'
-    assert _probe_properties_type(_Con(missing), "/x.json", 1024) == ("MISSING", False)
+    assert _probe_properties(_Con(missing), "/x.json", 1024) is None
     other = "Binder Error: Referenced column x not found\nLINE 3: typeof(feature.properties)"
     with pytest.raises(duckdb.BinderException):
-        _probe_properties_type(_Con(other), "/x.json", 1024)
+        _probe_properties(_Con(other), "/x.json", 1024)

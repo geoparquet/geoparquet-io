@@ -5,10 +5,13 @@ import json
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime
+from datetime import time as clock
 from pathlib import Path
 from unittest import mock
 from urllib.parse import quote
 
+import pyarrow as pa
 import pytest
 from click.testing import CliRunner
 
@@ -18,7 +21,6 @@ from geoparquet_io.core.carto import (
     CartoError,
     _build_carto_count_query,
     _build_carto_query,
-    _column_names_from_fields,
     _create_empty_geoparquet_table,
     _detect_table_shape,
     _fatal_status_error,
@@ -30,7 +32,7 @@ from geoparquet_io.core.carto import (
     carto_to_table,
 )
 from geoparquet_io.core.duckdb_utils import fetch_one
-from geoparquet_io.core.exceptions import InvalidParameterError
+from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 
 
 class TestValidateCartoUrl:
@@ -290,29 +292,7 @@ class TestGeometryColumnFromFields:
     def test_malformed_returns_none(self):
         """Non-dict input returns None instead of raising."""
         assert _geometry_column_from_fields(None) is None
-        assert _geometry_column_from_fields("not a dict") is None
         assert _geometry_column_from_fields({"x": "not a dict"}) is None
-
-
-class TestColumnNamesFromFields:
-    """The probe's ``fields`` block also gives the names ``--include-cols`` is checked against."""
-
-    def test_names_come_back_in_order(self):
-        fields = {
-            "cartodb_id": {"type": "number"},
-            "Owner": {"type": "string"},
-            "the_geom": {"type": "geometry"},
-        }
-        assert _column_names_from_fields(fields) == ["cartodb_id", "Owner", "the_geom"]
-
-    def test_empty_block_is_an_empty_list_not_none(self):
-        """An empty schema is "no columns", which is not "no schema"."""
-        assert _column_names_from_fields({}) == []
-
-    @pytest.mark.parametrize("fields", [None, "not a dict", 42, []])
-    def test_malformed_block_is_none(self, fields):
-        """None means "nothing to check against", so the caller skips the check."""
-        assert _column_names_from_fields(fields) is None
 
 
 class TestDetectTableShape:
@@ -337,7 +317,7 @@ class TestDetectTableShape:
         with self._patch(self._payloads({"fields": fields, "rows": []})):
             assert _detect_table_shape("https://x.carto.com/api/v2/sql", "tbl") == (
                 True,
-                ["cartodb_id", "the_geom"],
+                fields,
             )
 
     def test_no_geometry_column_is_tabular_and_still_yields_the_schema(self):
@@ -345,7 +325,7 @@ class TestDetectTableShape:
         with self._patch(self._payloads({"fields": fields, "rows": []})):
             assert _detect_table_shape("https://x.carto.com/api/v2/sql", "tbl") == (
                 False,
-                ["id", "name"],
+                fields,
             )
 
     def test_all_null_geometry_is_tabular_and_still_yields_the_schema(self):
@@ -353,7 +333,7 @@ class TestDetectTableShape:
         with self._patch(self._payloads({"fields": fields, "rows": []}, has_values=False)):
             assert _detect_table_shape("https://x.carto.com/api/v2/sql", "tbl") == (
                 False,
-                ["id", "the_geom"],
+                fields,
             )
 
     @pytest.mark.parametrize(
@@ -384,7 +364,7 @@ class TestDetectTableShape:
         with self._patch(_respond):
             assert _detect_table_shape("https://x.carto.com/api/v2/sql", "tbl") == (
                 True,
-                ["id", "the_geom"],
+                fields,
             )
 
     def test_the_geometry_column_comes_from_one_schema_probe(self):
@@ -936,8 +916,11 @@ class TestCartoReadExpressionEscaping:
             )
         return next(s for s in seen if s.lstrip().upper().startswith("SELECT"))
 
-    @pytest.mark.parametrize(("fmt", "reader"), [("GeoJSON", "ST_Read"), ("csv", "read_csv_auto")])
-    def test_url_becomes_one_well_formed_string_literal(self, monkeypatch, fmt, reader):
+    @pytest.mark.parametrize(
+        ("fmt", "reader", "options"),
+        [("GeoJSON", "ST_Read", ""), ("csv", "read_csv_auto", ", header = true")],
+    )
+    def test_url_becomes_one_well_formed_string_literal(self, monkeypatch, fmt, reader, options):
         from urllib.parse import quote
 
         from geoparquet_io.core.duckdb_utils import sql_path
@@ -946,7 +929,7 @@ class TestCartoReadExpressionEscaping:
 
         fmt_param = "GeoJSON" if fmt == "GeoJSON" else "csv"
         full_url = f"{self.HOSTILE_URL}?q={quote('SELECT * FROM t')}&format={fmt_param}"
-        assert sql == f"SELECT * FROM {reader}({sql_path(full_url)})"
+        assert sql == f"SELECT * FROM {reader}({sql_path(full_url)}{options})"
 
     def test_geojson_expression_parses(self, monkeypatch):
         """The generated statement must be parseable SQL, not two half-tokens."""
@@ -1021,6 +1004,107 @@ def status_http_server():
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+class TestDeclaredTypes:
+    """A column that Carto declares as a string keeps its text, whatever it looks like."""
+
+    VALUES = {
+        "code": ("string", "000123", "000123"),
+        "long_id": ("string", "12345678901234567891", "12345678901234567891"),
+        "lot": ("string", "1E5", "1E5"),
+        "slash": ("string", "2003/01/25", "2003/01/25"),
+        "note": ("string", "2003-01-25T14:35:00-08:00", "2003-01-25T14:35:00-08:00"),
+        "at": ("unknown(1083)", "14:35:00", clock(14, 35)),
+        "seen": ("date", "2003-01-25T14:35:00-08:00", datetime(2003, 1, 25, 22, 35, tzinfo=UTC)),
+    }
+
+    def _download(self, server, monkeypatch, body, **options):
+        url, state = server
+        state.update(code=200, body=body.encode())
+        fields = {name: {"type": kind} for name, (kind, _, _) in self.VALUES.items()}
+        monkeypatch.setattr(
+            carto_module, "_carto_sql_json", lambda *_a, **_k: {"fields": fields, "rows": []}
+        )
+        return carto_to_table(url, "t", **options)
+
+    @pytest.mark.parametrize("include_cols", [None, "code"])
+    def test_csv(self, status_http_server, monkeypatch, include_cols):
+        names = [include_cols] if include_cols else list(self.VALUES)
+        row = ",".join(self.VALUES[name][1] for name in names)
+        table = self._download(
+            status_http_server,
+            monkeypatch,
+            ",".join(names) + f"\n{row}\n{row}\n",
+            geometry=False,
+            include_cols=include_cols,
+        )
+
+        texts = [name for name in names if self.VALUES[name][0] == "string"]
+        expected = {name: self.VALUES[name][2] for name in texts}
+        assert table.select(texts).to_pylist() == [expected] * 2
+
+    def test_csv_without_rows(self, status_http_server, monkeypatch, caplog):
+        texts = dict.fromkeys(("t", "s"), ("string", "", ""))
+        monkeypatch.setattr(self.__class__, "VALUES", texts)
+        table = self._download(
+            status_http_server, monkeypatch, "t,s\n", geometry=False, where="t = 'none'"
+        )
+
+        assert (table.num_rows, table.column_names) == (0, ["t", "s"])
+        assert "Query returned no rows" in caplog.text
+
+    def test_csv_names_that_differ_only_in_case(self, status_http_server, monkeypatch):
+        monkeypatch.setattr(
+            self.__class__, "VALUES", {"Lot": ("string", "01", "01"), "lot": ("string", "02", "02")}
+        )
+        table = self._download(status_http_server, monkeypatch, "Lot,lot\n01,02\n", geometry=False)
+
+        assert [column.to_pylist() for column in table.columns] == [["01"], ["02"]]
+
+    def test_geojson(self, status_http_server, monkeypatch):
+        feature = {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [1, 2]},
+            "properties": {name: sent for name, (_, sent, _) in self.VALUES.items()},
+        }
+        table = self._download(
+            status_http_server,
+            monkeypatch,
+            json.dumps({"type": "FeatureCollection", "features": [feature] * 2}),
+            geometry=True,
+        )
+
+        expected = {name: value for name, (_, _, value) in self.VALUES.items()}
+        assert table.select(list(self.VALUES)).to_pylist() == [expected] * 2
+
+
+class TestCompleteness:
+    """The rows are compared with the count of the same query, as for ArcGIS and WFS."""
+
+    def _extract(self, geometry, counts, rows, **options):
+        table = pa.table({"id": range(rows), "geom": [None] * rows})
+        with (
+            mock.patch.object(carto_module, "_probe_schema", return_value=None),
+            mock.patch.object(carto_module, "_resolve_table_crs", return_value=None),
+            mock.patch.object(carto_module, "_fetch_with_retry", return_value=table),
+            mock.patch.object(carto_module, "_get_row_count", side_effect=counts),
+        ):
+            return carto_to_table("https://x.carto.com", "t", geometry=geometry, **options)
+
+    @pytest.mark.parametrize("geometry", [True, False])
+    def test_missing_rows_fail_after_a_second_count(self, geometry, caplog):
+        with pytest.raises(GeoParquetError, match="counted 100 features but sent 10.*--limit 10 "):
+            self._extract(geometry, [100, 100], 10)
+
+        assert self._extract(geometry, [100], 10, limit=10).num_rows == 10
+        assert self._extract(geometry, [100], 0, limit=0).num_rows == 0
+        assert self._extract(geometry, [100], 101, limit=101).num_rows == 101
+        assert self._extract(geometry, [100, 10], 10).num_rows == 10
+        with pytest.raises(GeoParquetError, match="counted 100 features but sent 10"):
+            self._extract(geometry, [100, OSError("the second count fails")], 10)
+        assert self._extract(geometry, [OSError("no count")], 10).num_rows == 10
+        assert "cannot check that the download is complete" in caplog.text
 
 
 class TestFatalStatusError:

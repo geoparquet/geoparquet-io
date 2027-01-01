@@ -9,6 +9,7 @@ import time
 from typing import NamedTuple, cast
 from urllib.parse import quote, urlparse
 
+import duckdb
 import pyarrow as pa
 
 from geoparquet_io.core import http_retry
@@ -17,6 +18,7 @@ from geoparquet_io.core.column_selection import (
     exclude_columns,
     resolve_columns_against_schema,
     split_column_list,
+    unique_name,
 )
 from geoparquet_io.core.crs_utils import (
     UnresolvableCRSError,
@@ -27,6 +29,7 @@ from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
     quote_identifier,
+    sql_literal,
     sql_path,
     validate_where_clause,
     where_condition_fragment,
@@ -45,6 +48,7 @@ from geoparquet_io.core.geo_metadata import (
     compose_geo_block,
     with_geo_block,
 )
+from geoparquet_io.core.geojson_datetimes import DATE_AS_STRING
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.geometry_repair import repair_arrow_table_geometry
 from geoparquet_io.core.http_retry import (
@@ -65,6 +69,7 @@ from geoparquet_io.core.logging_config import (
     success,
     warn,
 )
+from geoparquet_io.core.paging import check_row_count
 from geoparquet_io.core.parquet_writer import version_to_describe
 from geoparquet_io.core.remote import has_http_scheme
 from geoparquet_io.core.write_funnels import write_geoparquet_table
@@ -260,24 +265,21 @@ def _get_row_count(
     return int(result[0]) if result else 0
 
 
-def _geometry_column_from_fields(fields: object) -> str | None:
+def _geometry_column_from_fields(fields: dict | None) -> str | None:
     """The first geometry column in a Carto ``fields`` block, or None if absent or malformed."""
-    if not isinstance(fields, dict):
-        return None
-    for col_name, descriptor in fields.items():
+    for col_name, descriptor in (fields or {}).items():
         if isinstance(descriptor, dict) and descriptor.get("type") == "geometry":
             return str(col_name)
     return None
 
 
-def _column_names_from_fields(fields: object) -> list[str] | None:
-    """Return every column name in a Carto ``fields`` schema block, in order.
-
-    None means "no schema to check against", not "no columns".
-    """
-    if not isinstance(fields, dict):
-        return None
-    return [str(name) for name in fields]
+def _columns_declared(fields: dict | None, carto_type: str) -> list[str]:
+    """The columns that a Carto ``fields`` block declares as ``carto_type``."""
+    return [
+        str(name)
+        for name, descriptor in (fields or {}).items()
+        if isinstance(descriptor, dict) and descriptor.get("type") == carto_type
+    ]
 
 
 def _carto_sql_json(
@@ -324,15 +326,16 @@ def _probe_table_schema(
     table_name: str,
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
-) -> object:
-    """Fetch a Carto table's ``fields`` schema block with a ``LIMIT 0`` query.
+) -> dict | None:
+    """Fetch a Carto table's ``fields`` schema block with a ``LIMIT 0`` query, or None if malformed.
 
     Raises CartoError if the probe request fails.
     """
     _validate_table_name(table_name)
     quoted_table = quote_identifier(table_name)
     payload = _carto_sql_json(url, f"SELECT * FROM {quoted_table} LIMIT 0", api_key, timeout)
-    return payload.get("fields")
+    fields = payload.get("fields")
+    return fields if isinstance(fields, dict) else None
 
 
 def _geometry_column_has_values(
@@ -354,55 +357,58 @@ def _geometry_column_has_values(
     return bool(payload.get("rows"))
 
 
+def _warn_types_are_guessed(error: CartoError) -> None:
+    warn(
+        f"Could not read the table's schema ({error}). Column types are guessed from the values, "
+        "so text that looks like a number or a date can change."
+    )
+
+
 def _detect_table_shape(
     url: str,
     table_name: str,
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
-) -> tuple[bool, list[str] | None]:
-    """Return ``(has_geometry, column_names)`` for a Carto table.
+) -> tuple[bool, dict | None]:
+    """Return ``(has_geometry, fields)`` for a Carto table.
 
-    An inconclusive probe counts as geometry. ``column_names`` is None when there is no schema.
+    An inconclusive probe counts as geometry. ``fields`` is None when there is no schema.
     """
     try:
         fields = _probe_table_schema(url, table_name, api_key, timeout)
     except CartoError as e:
-        debug(f"Geometry detection inconclusive ({e}); assuming geometry present")
+        _warn_types_are_guessed(e)
         return True, None
 
-    columns = _column_names_from_fields(fields)
     geom_col = _geometry_column_from_fields(fields)
     if not geom_col:
         debug("No geometry-typed column in schema; extracting as plain table")
-        return False, columns
+        return False, fields
 
     try:
         populated = _geometry_column_has_values(url, table_name, geom_col, api_key, timeout)
     except CartoError as e:
         debug(f"Geometry detection inconclusive ({e}); assuming geometry present")
-        return True, columns
+        return True, fields
 
     if populated:
         debug(f"Detected populated geometry column: {geom_col}")
-        return True, columns
+        return True, fields
     debug(f"Geometry column {geom_col!r} is entirely NULL; extracting as plain table")
-    return False, columns
+    return False, fields
 
 
-def _probe_schema_columns(
+def _probe_schema(
     url: str,
     table_name: str,
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
-) -> list[str] | None:
-    """Read a table's column names for the ``--include-cols`` check.
-
-    Returns None, never an error, when the probe fails and there is no schema to check against.
-    """
+) -> dict | None:
+    """``_probe_table_schema``, or None when the probe fails: the download works without it."""
     try:
-        return _column_names_from_fields(_probe_table_schema(url, table_name, api_key, timeout))
+        return _probe_table_schema(url, table_name, api_key, timeout)
     except CartoError as e:
-        debug(f"Schema probe for the column check failed ({e}); skipping it")
+        _warn_types_are_guessed(e)
         return None
 
 
@@ -669,6 +675,42 @@ def _retry_description(status: _CartoStatus) -> str:
     return f"Carto returned HTTP {status.code}"
 
 
+#: The types GDAL gives date text, and the text that each one takes.
+_DATE_TEXT = (
+    ("DATE", r"\d{4}-\d\d-\d\d"),
+    ("TIME", r"\d\d:\d\d:\d\d(\.\d+)?"),
+    ("TIMESTAMP_MS", r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?"),
+    ("TIMESTAMPTZ", r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d(:?\d\d)?)"),
+)
+
+
+def _parse_declared_dates(
+    conn: duckdb.DuckDBPyConnection, table: pa.Table, fields: dict | None
+) -> pa.Table:
+    """Give columns that are not declared as strings, and arrive as text, the type of their text."""
+    declared_text = set(_columns_declared(fields, "string"))
+    for name in table.column_names if fields else ():
+        is_text = table[name].type in (pa.string(), pa.large_string())
+        if name in declared_text or not is_text or table[name].null_count == table.num_rows:
+            continue
+        conn.register("_carto_dates", pa.table({"c": table[name].cast(pa.string())}))
+        for sql_type, pattern in _DATE_TEXT:
+            (fits,) = fetch_one(
+                conn.execute(
+                    f"SELECT bool_and(regexp_full_match(c, '{pattern}')"
+                    f" AND TRY_CAST(c AS {sql_type}) IS NOT NULL)"
+                    " FROM _carto_dates WHERE c IS NOT NULL"
+                )
+            )
+            if fits:
+                dates = conn.sql(f"SELECT CAST(c AS {sql_type}) FROM _carto_dates").arrow()
+                index = table.column_names.index(name)
+                table = table.set_column(index, name, dates.read_all().column(0))
+                break
+        conn.unregister("_carto_dates")
+    return table
+
+
 def _fetch_with_retry(
     url: str,
     table_name: str,
@@ -678,10 +720,11 @@ def _fetch_with_retry(
     timeout: float = CARTO_REQUEST_TIMEOUT,
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_delay: float = DEFAULT_RETRY_DELAY,
+    fields: dict | None = None,
 ) -> pa.Table:
     """Fetch from Carto, retrying transient failures; CartoError when fatal or exhausted.
 
-    ``fmt="csv"`` reads geometry-less tables. ``retry_delay`` doubles per attempt.
+    ``fmt="csv"`` reads geometry-less tables. ``fields`` says which columns must stay text.
     """
     # Construct full URL with the requested response format
     fmt_param = "GeoJSON" if fmt == "GeoJSON" else "csv"
@@ -690,11 +733,25 @@ def _fetch_with_retry(
     if api_key:
         full_url += f"&api_key={quote(api_key)}"
 
-    # GeoJSON is parsed with ST_Read; CSV (geometry-less) with read_csv_auto.
+    # GeoJSON is parsed with ST_Read; CSV (geometry-less) with read_csv_auto. Both guess
+    # types from text, so tell them what the schema declares.
+    options = ""
     if fmt == "GeoJSON":
-        read_expr = f"ST_Read({sql_path(full_url)})"
+        if fields:
+            options = f", open_options := ['{DATE_AS_STRING}']"
+        read_expr = f"ST_Read({sql_path(full_url)}{options})"
     else:
-        read_expr = f"read_csv_auto({sql_path(full_url)})"
+        # The reader renames a column whose name differs from another one only in case.
+        names: dict[str, str] = {}
+        for column in fields or {}:
+            names[column] = unique_name(column, names.values())
+        text = _columns_declared(fields, "string")
+        text_types = [f"{sql_literal(names[column])}: 'VARCHAR'" for column in text]
+        # Without it, a header with no rows below it is read as a row.
+        options = ", header = true"
+        if text_types:
+            options += f", types = {{{', '.join(text_types)}}}"
+        read_expr = f"read_csv_auto({sql_path(full_url)}{options})"
 
     started = time.monotonic()
 
@@ -710,7 +767,8 @@ def _fetch_with_retry(
         # Start the timeout clock at the request, not at the connection: loading the
         # spatial extension can take longer than a short --timeout.
         started = time.monotonic()
-        return conn.sql(f"SELECT * FROM {read_expr}").arrow().read_all()
+        table = conn.sql(f"SELECT * FROM {read_expr}").arrow().read_all()
+        return _parse_declared_dates(conn, table, fields) if fmt == "GeoJSON" else table
 
     def classify(exc: BaseException) -> RetryVerdict:
         # Classify on the HTTP status, never on the exception message: it embeds full_url
@@ -790,25 +848,19 @@ def carto_to_table(
     exclude_list = split_column_list(exclude_cols, "--exclude-cols")
 
     # Decide between geometry and plain/tabular extraction. The shape probe
-    # carries the schema, so on the default path the --include-cols check is free.
-    schema_columns: list[str] | None = None
+    # carries the schema, which names the columns and says which of them are text.
     if geometry is None:
-        has_geometry, schema_columns = _detect_table_shape(
-            url, table_name, effective_api_key, timeout
-        )
+        has_geometry, fields = _detect_table_shape(url, table_name, effective_api_key, timeout)
     else:
-        # Forcing the mode skips the schema probe, so --include-cols pays for its own.
-        # --exclude-cols is checked against the fetched table below.
         has_geometry = geometry
-        if include_list:
-            schema_columns = _probe_schema_columns(url, table_name, effective_api_key, timeout)
+        fields = _probe_schema(url, table_name, effective_api_key, timeout)
 
     # --include-cols becomes the SELECT list, so it names *source* columns and is
     # the only list a schema can answer for ahead of the fetch.
-    if schema_columns is not None:
-        include_list = resolve_columns_against_schema(
-            include_list, schema_columns, "--include-cols"
-        )
+    if fields is not None:
+        include_list = resolve_columns_against_schema(include_list, list(fields), "--include-cols")
+        if include_list:
+            fields = {name: fields[name] for name in include_list}
 
     if not has_geometry:
         if bbox:
@@ -820,6 +872,7 @@ def carto_to_table(
             limit=limit,
             include_list=include_list,
             exclude_list=exclude_list,
+            fields=fields,
             api_key=effective_api_key,
             timeout=timeout,
             max_retries=max_retries,
@@ -833,12 +886,34 @@ def carto_to_table(
         limit=limit,
         include_list=include_list,
         exclude_list=exclude_list,
+        fields=fields,
         api_key=effective_api_key,
         timeout=timeout,
         max_retries=max_retries,
         geoparquet_version=geoparquet_version,
         repair_geometry=repair_geometry,
     )
+
+
+def _check_complete(received: int, total: int | None, limit: int | None, recount) -> None:
+    """Raise when Carto sent other than the ``total`` rows it counted, up to ``limit``."""
+    if received == limit:
+        return
+    if total is None:
+        warn("Carto gives no row count, so gpio cannot check that the download is complete.")
+        return
+
+    def _capped(count: int) -> int:
+        return count if limit is None else min(count, limit)
+
+    def _recount() -> int | None:
+        try:
+            return _capped(recount())
+        except Exception as e:
+            debug(f"Could not get the second row count: {e}")
+            return None
+
+    check_row_count(received, _capped(total), _recount)
 
 
 def _carto_geo_table(
@@ -850,6 +925,7 @@ def _carto_geo_table(
     limit: int | None,
     include_list: list[str] | None,
     exclude_list: list[str] | None,
+    fields: dict | None,
     api_key: str | None,
     timeout: float,
     max_retries: int,
@@ -891,6 +967,13 @@ def _carto_geo_table(
         api_key=api_key,
         timeout=timeout,
         max_retries=max_retries,
+        fields=fields,
+    )
+    _check_complete(
+        table.num_rows,
+        total_count,
+        limit,
+        lambda: _get_row_count(url, table_name, where, bbox, api_key, timeout),
     )
 
     # Probed after the fetch, so a missing table or a rejected key still gets
@@ -939,6 +1022,7 @@ def _carto_plain_table(
     limit: int | None,
     include_list: list[str] | None,
     exclude_list: list[str] | None,
+    fields: dict | None,
     api_key: str | None,
     timeout: float,
     max_retries: int,
@@ -954,6 +1038,7 @@ def _carto_plain_table(
         info(f"Total rows matching filter: {total_count:,}")
     except Exception as e:
         debug(f"Could not get row count: {e}")
+        total_count = None
 
     # Build query without geometry/bbox
     sql = _build_carto_query(
@@ -975,6 +1060,13 @@ def _carto_plain_table(
         api_key=api_key,
         timeout=timeout,
         max_retries=max_retries,
+        fields=fields,
+    )
+    _check_complete(
+        table.num_rows,
+        total_count,
+        limit,
+        lambda: _get_row_count(url, table_name, where, None, api_key, timeout),
     )
 
     if table.num_rows == 0:

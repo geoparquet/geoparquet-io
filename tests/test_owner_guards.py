@@ -58,7 +58,7 @@ EXPECTED_COUNTS = {
     "G1.edges": 0,
     "G1.column_fold": 0,
     "G1.footer_patch": 0,
-    "G1.geometry_identity": 8,
+    "G1.geometry_identity": 7,
     "G1.geo_compose": 0,
     "G1.staging": 0,
     "G1.crs": 0,

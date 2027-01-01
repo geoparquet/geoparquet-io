@@ -4,6 +4,7 @@ import datetime
 import json
 import tempfile
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1603,6 +1604,8 @@ class TestStreamingConversion:
 
 
 class TestStreamOutputCrs:
+    """The two CRS paths use different drivers; both must preserve UTC instants."""
+
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_stream_returns_detected_sr_for_esrijson(self, mock_fetch, tmp_path):
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
@@ -1614,11 +1617,15 @@ class TestStreamOutputCrs:
             fields=[
                 {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
                 {"name": "name", "type": "esriFieldTypeString", "nullable": True},
+                {"name": "observed", "type": "esriFieldTypeTimestampOffset"},
             ],
             max_record_count=1000,
             total_count=1,
         )
-        mock_fetch.return_value = iter([MOCK_ESRI_FEATURES_PAGE])
+        page = deepcopy(MOCK_ESRI_FEATURES_PAGE)
+        page["fields"] = layer_info.fields
+        page["features"][0]["attributes"]["observed"] = "1969-12-31T20:29:59.900-03:30"
+        mock_fetch.return_value = iter([page])
         out = str(tmp_path / "stream.parquet")
 
         total_rows, detected_sr = _stream_features_to_parquet(
@@ -1631,6 +1638,9 @@ class TestStreamOutputCrs:
         assert total_rows == 1
         assert detected_sr == {"wkid": 25830, "latestWkid": 25830}
         assert mock_fetch.call_args.kwargs["output_wkid"] == 25830
+        observed = pq.read_table(out)["observed"]
+        assert observed.type == pa.timestamp("ms", tz="UTC")
+        assert observed.cast(pa.int64()).to_pylist() == [-100]
 
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_stream_default_returns_no_sr(self, mock_fetch, tmp_path):
@@ -1643,11 +1653,19 @@ class TestStreamOutputCrs:
             fields=[
                 {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
                 {"name": "name", "type": "esriFieldTypeString", "nullable": True},
+                {"name": "observed", "type": "esriFieldTypeTimestampOffset"},
+                {"name": "changed", "type": "esriFieldTypeDate"},
+                {"name": "note", "type": "esriFieldTypeString"},
             ],
             max_record_count=1000,
             total_count=3,
         )
-        mock_fetch.return_value = iter([MOCK_FEATURES_PAGE])
+        # GDAL loses an offset that every value of the page shares.
+        page = deepcopy(MOCK_FEATURES_PAGE)
+        values = ["1970-01-01T05:45:00.123+05:45", None, "1970-01-01T05:45:01.2349999+05:45"]
+        for feature, value in zip(page["features"], values, strict=True):
+            feature["properties"].update(observed=value, changed=value, note=value)
+        mock_fetch.return_value = iter([page])
         out = str(tmp_path / "stream.parquet")
 
         total_rows, detected_sr = _stream_features_to_parquet(
@@ -1656,6 +1674,12 @@ class TestStreamOutputCrs:
 
         assert total_rows == 3
         assert detected_sr is None
+        table = pq.read_table(out)
+        assert table["observed"].type == pa.timestamp("ms", tz="UTC")
+        assert table["observed"].cast(pa.int64()).to_pylist() == [123, None, 1234]
+        assert table["changed"].type == pa.timestamp("ms")
+        assert table["changed"].cast(pa.int64()).to_pylist() == [123, None, 1234]
+        assert table["note"].to_pylist() == values
 
 
 @pytest.mark.network

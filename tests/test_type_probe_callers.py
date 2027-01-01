@@ -126,21 +126,28 @@ def test_geojson_geometry_column_fallback_needs_no_row(con):
 
 
 @pytest.mark.parametrize(
-    ("features", "props_type", "can_unnest"),
+    ("features", "expected"),
     [
-        ([{"type": "Feature", "geometry": None, "properties": {"a": 1}}], "STRUCT(a BIGINT)", True),
-        ([{"type": "Feature", "geometry": None, "properties": {}}], "MAP(VARCHAR, JSON)", False),
-        # Behaviour change: zero features read "NULL" from the row scan; DESCRIBE
-        # reports the type DuckDB inferred. Neither can be unnested.
-        ([], "JSON", False),
+        (
+            [
+                {
+                    "type": "Feature",
+                    "geometry": None,
+                    "properties": {"a": 1, "b": ["2020-01-02"], "c": {"d": "2020-01-02"}},
+                }
+            ],
+            [("a", "BIGINT"), ("b", "VARCHAR[]"), ("c", 'STRUCT("d" VARCHAR)')],
+        ),
+        ([{"type": "Feature", "geometry": None, "properties": {}}], None),
+        ([], None),
     ],
 )
-def test_wfs_properties_type(tmp_path, con, features, props_type, can_unnest):
-    from geoparquet_io.core.wfs import _probe_properties_type
+def test_wfs_properties_type(tmp_path, con, features, expected):
+    from geoparquet_io.core.wfs import _probe_properties
 
     path = tmp_path / "r.json"
     path.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
-    assert _probe_properties_type(con, str(path), 1_000_000) == (props_type, can_unnest)
+    assert _probe_properties(con, str(path), 1_000_000) == expected
 
 
 # --- F7: the preview's explicit column through the owner's strict mode --------------

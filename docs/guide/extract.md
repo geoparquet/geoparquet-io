@@ -1099,6 +1099,11 @@ Other limitations:
 
 Extract data directly from ArcGIS REST Feature Services to GeoParquet. Features are downloaded with server-side filtering; CLI outputs default to ZSTD compression, bbox metadata, and Hilbert spatial ordering, while Python defaults are described below under Output Optimization.
 
+`esriFieldTypeTimestampOffset` fields are stored as UTC timestamps with millisecond
+precision. For example, `2003-01-25T14:35:00.927-08:00` becomes
+`2003-01-25T22:35:00.927Z`. The instant is preserved; the original per-row
+offset is not stored separately. A value without an offset is read as UTC.
+
 ### Basic Usage
 
 === "CLI"
@@ -1435,6 +1440,8 @@ The ladder is entered when a page comes back as any of:
 
 A JSON envelope is the server's considered answer, so it descends at once; a bare 5xx may be a blip, so the transport's usual attempts (each logged as `HTTP 500 (attempt n/3)`) run first. Each descent is then logged as one warning naming the offset, the size that failed, what the server said, the offset the download resumes from and that the smaller size sticks. Authentication errors (498/499), bad parameters (400), HTTP 501/503 (unsupported, unavailable) and a JSON error 500 whose message or `details` say what actually went wrong are not a page-size problem and fail as before, the last with a reminder that `--batch-size` exists. If even `batch_size=1` is refused, the error states that fact with the server's last message, then points at `--max-allowable-offset` and `--timeout` for a heavy layer or a retry later for a failing service.
 
+The download must also be complete. gpio compares the features it received with the layer's own count, counts once more on a mismatch, and fails with both numbers if they still differ. It fails too when the server sends the same feature on two pages, because then others are missing. With `--include-cols`, equal rows can be different features of a joined layer, so they are a warning. If the server's count is wrong, `--limit` with the number it sent accepts the rows.
+
 When you already know the page size a layer tolerates, set it up front with `--batch-size` (CLI) or `batch_size` (Python) and skip the walk. The default is the server's `maxRecordCount`, capped at 2000; the value must be a positive integer.
 
 === "CLI"
@@ -1620,6 +1627,9 @@ For datasets with 1 million+ features, use parallel pagination to avoid server t
 !!! tip "Auto-Tiling for Capped Servers"
     Many WFS servers impose maxFeatures limits (e.g., 1M features). When gpio detects a capped response, it automatically subdivides the bbox and fetches all features. Disable with `--no-auto-tile` if you want the capped response.
 
+!!! note "Incomplete downloads fail"
+    gpio compares the features it received with the server's own count. On a mismatch it counts once more, and fails with both numbers if they still differ. It also fails when the server sends the same feature on two pages, because then others are missing: name a unique attribute with `--sort-by`. With `--no-auto-tile` and for tiled downloads, missing and repeated features are a warning. If WFS 2.0.0 gives another count than the version of the download, and the download matches the count of its own version, that is a warning too. A server that gives no count (always so in WFS 1.0.0) gets a warning that the download cannot be checked.
+
 !!! tip "When to use parallel"
     - **Single stream (default)**: Fastest for datasets under ~100K features
     - **Parallel (`--workers 2-4`)**: For 1M+ feature datasets where timeouts occur
@@ -1673,6 +1683,17 @@ If a service advertises formats but none is one gpio can read, gpio omits
 rather than demanding a format the service has just said it does not offer. If
 a service advertises nothing at all, gpio asks for GeoJSON as it always has.
 
+Many servers send every value as text. gpio gives such a column the type that
+`DescribeFeatureType` declares: a declared string stays text, even when each
+value looks like a number or a date. Without a declared type, a column becomes
+a number, a boolean, a date or a time only when that loses nothing, so codes
+such as `01` stay text. A timestamp column with offsets is
+stored as UTC, with that zone in its type.
+
+An attribute called `geometry` keeps its name, and the geometry column becomes
+`geometry_1` (or the first free number). Of two attributes that differ only in case,
+such as `name` and `Name`, the second one becomes `Name_1`.
+
 ### Axis Order
 
 Pass `--bbox` as x,y (lon,lat for a geographic layer). gpio then picks the
@@ -1717,10 +1738,14 @@ gpio automatically negotiates the coordinate reference system with the WFS serve
 
 <!-- doctest: skip="illustrative endpoint" -->
 ```bash
-# Request specific CRS from server
+# Write the output in a specific CRS
 gpio extract wfs https://geo.example.com/wfs cities output.parquet \
     --output-crs EPSG:3857
 ```
+
+When the layer does not offer the `--output-crs`, gpio downloads EPSG:4326 (or the
+layer's default CRS) and reprojects. `srsName` (WFS 1.1.0 and later) is sent in the
+spelling the layer's capabilities list, because some servers reject any other.
 
 When a server reports the CRS it actually used (GeoServer and most WFS servers
 echo it in the GeoJSON `crs` member, and a GML response carries an `srsName` on
@@ -1907,6 +1932,14 @@ Use `--geometry` / `--no-geometry` to override auto-detection:
         geometry=False,
     )
     ```
+
+### Column Types
+
+A column that Carto declares as a string stays text, in tabular and geometry extracts alike: `000123`, a 20-digit id and `2003/01/25` arrive as they were sent. Other columns get the type of their values.
+
+### Incomplete Downloads
+
+gpio compares the rows it received with Carto's count for the same query. On a mismatch it counts once more, and fails with both numbers if they still differ. If the count is wrong, `--limit` with the number of rows Carto sent accepts them.
 
 ### Output Optimization
 
@@ -2294,13 +2327,11 @@ refused with a warning, since GeoParquet output requires the column; on a
 geometry-less (tabular) table there is no such column, so naming it is an
 unknown-column error like any other.
 
-Because that check reads the fetched table, it needs no extra request and holds
-whatever else you pass — including `--geometry`/`--no-geometry`, which skip the
-shape probe. It does report after the fetch rather than before it. `--include-cols`
-is checked *before* the fetch instead, since it becomes the SELECT list: under
-`--geometry`/`--no-geometry` it issues one bounded `SELECT * … LIMIT 0` of its
-own to do so, and if that cannot be reached, extraction proceeds unchecked
-rather than failing.
+That check reports after the fetch. `--include-cols` is checked *before* the
+fetch instead, since it becomes the SELECT list. `gpio` reads the column names and
+types with one `SELECT * … LIMIT 0`, also under `--geometry`/`--no-geometry`. If
+that request fails, the extraction continues with a warning: the names are not
+checked, and the column types are guessed from the values.
 
 On `arcgis`, by contrast, excluding `geometry` is allowed and behaves like
 `gpio extract geoparquet`: the output is an attribute table — plain Parquet

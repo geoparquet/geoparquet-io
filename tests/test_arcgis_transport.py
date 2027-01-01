@@ -639,36 +639,175 @@ def test_parallel_pages_are_yielded_in_offset_order(monkeypatch):
     assert first_ids == [0, 10, 20]
 
 
-def test_an_empty_page_stops_sequential_paging(monkeypatch):
+@pytest.mark.parametrize(
+    ("recounted", "error"),
+    [
+        (300, r"counted 300 features but sent 100"),
+        (290, r"counted 290 features but sent 100"),
+        (100, None),
+    ],
+)
+def test_missing_rows_fail_the_download_unless_the_layer_shrank(
+    monkeypatch, caplog, recounted, error
+):
     http = FakeTransport.install(monkeypatch)
-    stub_service(
-        http,
-        total=300,
-        page_replies=(json_reply(_page(0, 100)), json_reply({"features": []})),
-    )
+    http.respond(_is_count, json_reply({"count": recounted}))
+    http.respond(_is_query, _offset_aware(100))
 
-    pages = list(fetch_all_features(SERVICE, _layer_info(300), batch_size=100))
+    def _download():
+        pages = fetch_all_features(SERVICE, _layer_info(300), batch_size=100, max_workers=3)
+        return [len(page["features"]) for page in pages]
 
-    assert [len(page["features"]) for page in pages] == [100]
-    assert len(http.matching(_is_query)) == 2
+    if error:
+        with pytest.raises(GeoParquetError, match=error):
+            _download()
+    else:
+        assert _download() == [100]
+        assert "first counted 300 features and now 100" in caplog.text
+    assert len(http.matching(_is_count)) == 1
 
 
-def test_a_short_page_realigns_the_next_offset(monkeypatch):
+@pytest.mark.parametrize("output_crs", [None, "EPSG:3857"])
+def test_a_server_that_ignores_the_offset_fails_the_download(monkeypatch, output_crs):
+    """Every page holds the first rows, so the row count alone looks complete."""
     http = FakeTransport.install(monkeypatch)
-    stub_service(
-        http,
-        total=300,
-        page_replies=(
-            json_reply(_page(0, 60)),
-            json_reply(_page(60, 100)),
-            json_reply(_page(160, 100)),
-            json_reply({"features": []}),
+    reply = json_reply(_page(0, 50))
+    if output_crs:
+        rows = [{"attributes": {"OBJECTID": i}, "geometry": {"x": i, "y": 0}} for i in range(50)]
+        fields = [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]
+        reply = json_reply(
+            {
+                "geometryType": "esriGeometryPoint",
+                "spatialReference": {"wkid": 3857},
+                "fields": fields,
+                "features": rows,
+            }
+        )
+    stub_service(http, total=100, layer=_layer_json(max_record_count=50), page_replies=(reply,))
+
+    with pytest.raises(GeoParquetError, match="offset 50 repeats the page before it.*--limit 50 "):
+        arcgis_to_table(SERVICE, output_crs=output_crs)
+
+
+def test_a_wrong_count_names_the_limit_that_accepts_the_rows(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=100, page_replies=(_offset_aware(95),))
+
+    with pytest.raises(GeoParquetError, match="counted 100 features but sent 95.*--limit 95 "):
+        arcgis_to_table(SERVICE)
+
+    assert arcgis_to_table(SERVICE, limit=95).num_rows == 95
+
+
+@pytest.mark.parametrize(
+    ("esri_type", "values", "expected"),
+    [
+        ("Date", ["2003/01/25", "2003/01/25 14:35:00"], ["2003-01-25 00:00", "2003-01-25 14:35"]),
+        ("Date", ["2003-01-25T14:35:00Z", "2003-01-25T14:35:00"], ["2003-01-25 14:35"] * 2),
+        ("DateOnly", ["2003/01/25", "2003-01-25T00:00:00"], ["2003-01-25"] * 2),
+        ("TimestampOffset", ["2003-01-25T14:35:00", ""], ["2003-01-25 14:35Z", None]),
+        (
+            "TimestampOffset",
+            ["2003-01-25 14:35:00.0000000 -08:00", "2003/01/25 14:35:00"],
+            ["2003-01-25 22:35Z", "2003-01-25 14:35Z"],
         ),
-    )
+    ],
+)
+def test_every_date_text_is_read(monkeypatch, esri_type, values, expected):
+    """A date without an offset is UTC."""
+    fields = [*FIELDS, {"name": "seen", "type": f"esriFieldType{esri_type}"}]
+    page = _page(0, len(values))
+    for feature, value in zip(page["features"], values, strict=True):
+        feature["properties"]["seen"] = value
+    http = FakeTransport.install(monkeypatch)
+    layer = {**_layer_json(), "fields": fields}
+    stub_service(http, total=len(values), layer=layer, page_replies=(json_reply(page),))
 
-    list(fetch_all_features(SERVICE, _layer_info(300), batch_size=100))
+    seen = arcgis_to_table(SERVICE)["seen"].to_pylist()
 
-    assert http.param_series("resultOffset")[1:] == ["60", "160", "260"]
+    assert seen == [value and type(seen[0]).fromisoformat(value) for value in expected]
+
+
+def test_an_unreadable_date_names_the_way_round(monkeypatch):
+    fields = [*FIELDS, {"name": "seen", "type": "esriFieldTypeDate"}]
+    page = _page(0, 2)
+    page["features"][0]["properties"]["seen"] = "2003/01/25"
+    page["features"][1]["properties"]["seen"] = "last spring"
+    http = FakeTransport.install(monkeypatch)
+    layer = {**_layer_json(), "fields": fields}
+    stub_service(http, total=2, layer=layer, page_replies=(json_reply(page),))
+
+    with pytest.raises(GeoParquetError, match="'seen' holds 'last spring'.*--include-cols"):
+        arcgis_to_table(SERVICE)
+
+
+def test_a_layer_that_sends_nothing_is_not_told_to_use_limit_0(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=100, page_replies=(_offset_aware(0),))
+
+    with pytest.raises(GeoParquetError, match="counted 100 features but sent 0. Run it again.$"):
+        arcgis_to_table(SERVICE)
+
+
+def test_equal_rows_in_one_page_only_warn(monkeypatch, caplog):
+    page = _page(0, 3)
+    page["features"][2] = page["features"][1]
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=3, page_replies=(json_reply(page),))
+
+    (received,) = fetch_all_features(SERVICE, _layer_info(3))
+
+    assert len(received["features"]) == 3
+    assert "equal another row" in caplog.text
+
+
+def test_rows_of_a_joined_layer_can_look_the_same(monkeypatch, caplog):
+    """--include-cols can leave out the attributes that tell a repeated object id apart."""
+    first, second = _page(0, 2), _page(2, 2)
+    second["features"][0] = first["features"][1]
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=4, page_replies=(json_reply(first), json_reply(second)))
+
+    pages = fetch_all_features(SERVICE, _layer_info(4), batch_size=2, out_fields="name")
+
+    assert [len(page["features"]) for page in pages] == [2, 2]
+    assert "equal another row" in caplog.text
+
+
+@pytest.mark.parametrize(("cap", "workers"), [(40, 1), (10, 3)])
+def test_a_server_that_sends_short_pages_loses_no_rows(monkeypatch, cap, workers):
+    """The server advertises 60 rows a page and sends ``cap``."""
+    http = FakeTransport.install(monkeypatch)
+    serve = _offset_aware(100)
+
+    def _capped(request):
+        page = json.loads(serve(request).content)
+        return json_reply({**page, "features": page["features"][:cap]})(request)
+
+    stub_service(http, total=100, layer=_layer_json(max_record_count=60), page_replies=(_capped,))
+
+    table = arcgis_to_table(SERVICE, max_workers=workers)
+
+    assert table["OBJECTID"].to_pylist() == list(range(100))
+
+
+def test_an_oversized_page_counts_up_to_the_limit(monkeypatch):
+    """The server ignores resultRecordCount, so the first page already holds the limit."""
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=100, page_replies=(json_reply(_page(0, 100)),))
+
+    pages = list(fetch_all_features(SERVICE, _layer_info(100), batch_size=10, max_features=70))
+
+    assert [len(page["features"]) for page in pages] == [70]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_a_page_that_is_not_an_object_names_its_offset(monkeypatch, workers):
+    http = FakeTransport.install(monkeypatch)
+    stub_service(http, total=10, page_replies=(json_reply(None),))
+
+    with pytest.raises(RemoteAccessError, match="Failed to fetch features at offset 0"):
+        list(fetch_all_features(SERVICE, _layer_info(10), max_workers=workers))
 
 
 def test_too_many_workers_warns_but_still_runs(monkeypatch, caplog):
@@ -1035,8 +1174,8 @@ def test_a_502_with_a_proxys_json_body_keeps_its_retries_and_then_descends(monke
     assert http.sleeps == [1.0, 2.0]
 
 
-def test_the_parallel_warning_names_the_refused_offset_and_the_window_restart(monkeypatch, caplog):
-    """Refuse only the sibling window, so the two offsets in the warning differ."""
+def test_a_parallel_refusal_restarts_from_the_refused_offset(monkeypatch, caplog):
+    """The page before the refused one is kept, not fetched again."""
     http = FakeTransport.install(monkeypatch)
     serve = _offset_aware(200)
 
@@ -1053,14 +1192,13 @@ def test_the_parallel_warning_names_the_refused_offset_and_the_window_restart(mo
 
     assert sum(len(page["features"]) for page in pages) == 200
     assert "batch_size=100 at offset 100" in caplog.text
-    assert "Reducing to 50 and retrying from offset 0" in caplog.text
-    # The window is re-walked at 50 from its start, each page exactly once.
+    assert "Reducing to 50 and retrying from offset 100" in caplog.text
     fifties = sorted(
         int(r.params["resultOffset"])
         for r in http.matching(_is_query)
         if r.params["resultRecordCount"] == "50"
     )
-    assert fifties == [0, 50, 100, 150]
+    assert fifties == [100, 150]
 
 
 def test_an_error_key_that_is_not_an_envelope_is_still_reported(monkeypatch):

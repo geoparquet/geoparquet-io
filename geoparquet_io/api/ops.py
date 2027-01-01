@@ -2052,6 +2052,7 @@ def from_wfs(
     strict_crs: bool = False,
     auto_tile: bool = True,
     repair_geometry: bool = True,
+    sort_by: str | None = None,
 ) -> pa.Table:
     """Fetch WFS layer as PyArrow Table.
     For very large datasets (1M+ features), use max_workers > 1 for parallel pagination.
@@ -2066,7 +2067,8 @@ def from_wfs(
         page_size: Features per page when using parallel mode (default: 100000)
         axis_order: How the x,y bbox is sent: 'auto', 'xy', or 'latlon' (e.g. for ArcGIS WFS)
         strict_crs: Fail when the server returns another CRS. False (default) warns and uses it.
-        auto_tile: Tile when the server caps responses (default: True). False can truncate silently.
+        auto_tile: Tile when the server caps responses (default: True). False warns if truncated.
+        sort_by: Attribute to order pages by; a unique one is safest (default: the first one)
 
     Returns:
         PyArrow Table with geometry column
@@ -2085,6 +2087,7 @@ def from_wfs(
         strict_crs=strict_crs,
         auto_tile=auto_tile,
         repair_geometry=repair_geometry,
+        sort_by=sort_by,
     )
 
 
@@ -2106,6 +2109,7 @@ def from_wfs_layers(
     compression: str | None = None,
     overwrite: bool = False,
     repair_geometry: bool = True,
+    sort_by: str | None = None,
 ) -> dict[str, str]:
     """Extract multiple WFS layers in parallel, one GeoParquet file per typename in a directory.
 
@@ -2121,7 +2125,8 @@ def from_wfs_layers(
         parallel_layers: Number of layers to extract concurrently (default: 1)
         axis_order: Bbox axis order ('auto', 'xy', 'latlon'), as in from_wfs
         strict_crs: If True, fail when the server returns a different CRS than requested
-        auto_tile: Tile when the server caps responses (default: True). False can truncate silently.
+        auto_tile: Tile when the server caps responses (default: True). False warns if truncated.
+        sort_by: Attribute to order pages by; a unique one is safest (default: the first one)
         skip_hilbert: Skip Hilbert curve sorting (default: False)
         skip_bbox: Skip adding bbox column (default: False)
         compression: Compression algorithm (default: 'ZSTD')
@@ -2150,6 +2155,7 @@ def from_wfs_layers(
         overwrite=overwrite,
         auto_tile=auto_tile,
         repair_geometry=repair_geometry,
+        sort_by=sort_by,
     )
     # Convert Path to str for simpler API
     return {k: str(v) for k, v in results.items()}

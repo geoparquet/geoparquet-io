@@ -1103,6 +1103,13 @@ _MAX_CRS_LABEL_CHARS = 1024
 #: The WMS-style ``CRS:84`` label, which pyproj does not read.
 _CRS_84_LABEL = re.compile(r"^\s*CRS:84\s*$", re.IGNORECASE)
 
+#: An OGC URL or URN, such as ``http://www.opengis.net/def/crs/ESRI/0/102100``.
+_OGC_CRS_NAME = re.compile(
+    r"^(?:https?://(?:www\.)?opengis\.net/def/crs/|urn:ogc:def:crs:)"
+    r"([^/:,]+)(?:[/:][^/:,]*)?[/:]([^/:,]+)$",
+    re.IGNORECASE,
+)
+
 
 #: Codes EPSG does not define that name Web Mercator: Google's 900913 and Esri's WKIDs.
 #: For numeric codes read off a service; a label is read as written.
@@ -1137,7 +1144,7 @@ def _label_authority_pair(label: str) -> tuple[str, str] | None:
     elif _CRS_84_LABEL.match(label):
         pair = ("OGC", "CRS84")
     else:
-        text = label.strip()
+        text = _OGC_CRS_NAME.sub(r"\1:\2", label.strip())
         if text.lower().startswith(("srid:", "projjson:")) or not AUTHORITY_CODE_CRS.match(text):
             return None
         authority, _, code = text.partition(":")
