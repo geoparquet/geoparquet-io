@@ -695,6 +695,13 @@ detected. The returned `Table` carries the name actually used, so read it off
 | CSV, or Parquet with WKT / lat-lon columns | `geom` — the geometry is *built* here, so it can take the name. A column the source carries through that already has that name keeps it, and the built one moves aside to `geom_1` with a warning. |
 | GeoPackage, Shapefile, GeoJSON, FlatGeobuf, FileGDB, GeoParquet | `geometry` — the read aliases `ST_AsWKB(...) AS geometry`, so the request cannot be honored and the actual name is reported instead. This is also why `gpio.convert()` on a `the_geom` GeoParquet hands back `geometry`, where the CLI above keeps the name. |
 
+For a spatial source, `gpio.convert()` keeps a text property named `geom`.
+If a property already uses `geometry` (ignoring ASCII case), the API warns
+and adds the first free suffix to the property name. For example, if
+`geometry_1` is taken, the text goes to `geometry_2` and the coordinates
+stay in `geometry`. This also applies when converting the CLI's GeoParquet
+output back to a Python table.
+
 === "Python"
 
     <!-- doctest: skip="names 'geom', a geometry column the sample data does not use" -->

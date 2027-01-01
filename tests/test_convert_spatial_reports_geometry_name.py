@@ -1,11 +1,15 @@
 """The spatial read reports the geometry column it emitted, not the one requested."""
 
 import json
+import struct
 
 import duckdb
 import pyarrow.parquet as pq
 import pytest
+from click.testing import CliRunner
 
+import geoparquet_io as gpio
+from geoparquet_io.cli.main import cli
 from geoparquet_io.core.convert import read_spatial_to_arrow
 from geoparquet_io.core.duckdb_utils import fetch_one
 
@@ -71,11 +75,8 @@ def _invalid_count(table, geometry_column):
 
 class TestSpatialReadReportsTheNameItEmitted:
     def test_gpkg_reports_geometry_not_the_requested_name(self, gpkg):
-        _table, _crs, geometry_column = read_spatial_to_arrow(gpkg, geometry_column="geom")
-        assert geometry_column == "geometry"
-
-    def test_the_reported_name_is_a_column_of_the_table(self, gpkg):
         table, _crs, geometry_column = read_spatial_to_arrow(gpkg, geometry_column="geom")
+        assert geometry_column == "geometry"
         assert geometry_column in table.column_names, (
             f"reported {geometry_column!r}, table has {table.column_names}"
         )
@@ -91,11 +92,42 @@ class TestSpatialReadReportsTheNameItEmitted:
 
 
 class TestConvertApiHandsBackAWritableTable:
-    def test_write_succeeds_and_declares_the_real_column(self, gpkg, tmp_path):
-        from geoparquet_io.api.table import convert
+    def test_geojson_properties_survive_direct_and_parquet_conversion(self, tmp_path, caplog):
+        source = tmp_path / "point.geojson"
+        properties = {"geom": "keep", "geometry": "label", "GEOMETRY_1": "taken"}
+        feature = {
+            "type": "Feature",
+            "properties": properties,
+            "geometry": {"type": "Point", "coordinates": [20, 10]},
+        }
+        source.write_text(json.dumps({"type": "FeatureCollection", "features": [feature]}))
+        point = struct.pack("<BIdd", 1, 1, 20, 10)
 
+        def check_api(path):
+            caplog.clear()
+            converted = gpio.convert(path)
+            assert converted.geometry_column == "geometry"
+            assert 'Renamed property "geometry" to "geometry_2"' in caplog.text
+            table = converted.to_arrow()
+            assert json.loads(table.schema.metadata[b"geo"])["primary_column"] == "geometry"
+            assert len({name.lower() for name in table.column_names}) == table.num_columns
+            assert table.select(["geom", "GEOMETRY_1", "geometry_2", "geometry"]).to_pylist() == [
+                {"geom": "keep", "GEOMETRY_1": "taken", "geometry_2": "label", "geometry": point}
+            ]
+
+        check_api(source)
+        output = tmp_path / "point.parquet"
+        result = CliRunner().invoke(cli, ["convert", "geoparquet", str(source), str(output)])
+        assert result.exit_code == 0, result.output
+        written = pq.read_table(output)
+        primary = json.loads(written.schema.metadata[b"geo"])["primary_column"]
+        assert written.select(list(properties)).to_pylist() == [properties]
+        assert written[primary].to_pylist() == [point]
+        check_api(output)
+
+    def test_write_succeeds_and_declares_the_real_column(self, gpkg, tmp_path):
         output = tmp_path / "out.parquet"
-        convert(gpkg, geometry_column="geom").write(str(output))
+        gpio.convert(gpkg, geometry_column="geom").write(str(output))
 
         geo = json.loads(pq.read_schema(str(output)).metadata[b"geo"].decode("utf-8"))
         assert geo["primary_column"] == "geometry"

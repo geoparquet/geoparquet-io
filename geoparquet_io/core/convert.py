@@ -2254,16 +2254,19 @@ def _tabular_geometry_to_arrow(
     return result.arrow().read_all(), geometry_name
 
 
-def _spatial_properties(columns, geom_column):
-    """Reserve the WKB output name without discarding a same-named property."""
-    projection = f"* EXCLUDE ({quote_identifier(geom_column)})"
-    carried = [name for name, _ in columns if not same_column(name, geom_column)]
+def _spatial_arrow_table(result):
+    """Keep a property named like the WKB column both queries append last."""
+    table = result.arrow().read_all()
+    # Use positions before looking up "geometry" by name. This also avoids a second
+    # schema query for Parquet.
+    carried = table.column_names[:-1]
     taken = find_column(BUILT_GEOMETRY_COLUMN, carried)
     if taken is None:
-        return projection
+        return table
     alias = unique_name(taken, carried)
     warn(f'Renamed property "{taken}" to "{alias}" to make room for the geometry column')
-    return f"{projection} RENAME ({quote_identifier(taken)} AS {quote_identifier(alias)})"
+    carried[carried.index(taken)] = alias
+    return table.rename_columns([*carried, BUILT_GEOMETRY_COLUMN])
 
 
 def _read_spatial_to_arrow(
@@ -2333,14 +2336,14 @@ def _read_spatial_to_arrow(
             geometry_expr, _native = _parquet_geometry_expr(con, table_expr, geom_column)
         geometry_expr = f"ST_Force2D({geometry_expr})"
     query = f"""
-        SELECT {_spatial_properties(columns, geom_column)},
+        SELECT * EXCLUDE ({quoted_geom}),
                {as_wkb_sql(geometry_expr)} AS geometry
         FROM {table_expr}
     """
 
     try:
         result = con.sql(query)
-        return result.arrow().read_all()
+        return _spatial_arrow_table(result)
     except duckdb.Error as e:
         # DuckDB's GEOMETRY type cannot hold curves, so linearize them at the WKB boundary. This
         # covers formats the pre-scan skips, such as FileGDB; Parquet has no keep_wkb read.
@@ -2484,7 +2487,7 @@ def _read_spatial_linearized(
         f"{as_wkb_sql(geometry_expr)} AS geometry "
         f"FROM _gpio_linearized_src"
     )
-    return result.arrow().read_all()
+    return _spatial_arrow_table(result)
 
 
 def _register_linearized_view(
