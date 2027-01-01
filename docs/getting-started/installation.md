@@ -52,7 +52,7 @@ uv sync --all-extras
 ## Requirements
 
 - **Python**: 3.11+
-- **PyArrow**: >=23.0.1,<27 (gpio writes wrong CRSs with PyArrow 27)
+- **PyArrow**: >=23.0.1 (on Python 3.12+ the `raster` extra needs <27, because contourrs does)
 - **DuckDB**: >=1.5.6,<1.6 (the range the `geography` extension is published for)
 
 All dependencies are installed automatically.
@@ -134,7 +134,7 @@ uv add --upgrade duckdb
 ### PyArrow Compatibility
 
 ```bash
-uv add --upgrade "pyarrow>=23.0.1,<27"
+uv add --upgrade "pyarrow>=23.0.1"
 ```
 
 ## Next Steps

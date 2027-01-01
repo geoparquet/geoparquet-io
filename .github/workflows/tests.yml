@@ -112,7 +112,7 @@ jobs:
       - name: Build a bare venv (pyarrow only — no duckdb, no click)
         run: |
           uv venv bare-venv --python 3.11
-          uv pip install -p bare-venv/bin/python 'pyarrow>=23.0.1,<27'
+          uv pip install -p bare-venv/bin/python 'pyarrow>=23.0.1'
 
       - name: Import the embeddable surface without duckdb or click
         env:
