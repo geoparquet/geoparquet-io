@@ -1,6 +1,6 @@
 # Limits for tests/test_suite_budget.py. They only go down; raising one needs a reason in the PR.
 [fast_suite]
-max_collected = 15742
+max_collected = 15721
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
@@ -130,7 +130,6 @@ slow_mark_sites = [
   "test_table_write_geoarrow_encodings.py::test_sort_hilbert_reads_every_native_encoding",
   "test_table_write_geoarrow_encodings.py::test_sort_str_reads_every_native_encoding",
   "test_uncoded_crs_paths.py::test_pmtiles_create_lands_in_tokyo",
-  "test_wfs.py::TestDuckDBNativeWFS",
   "test_wfs.py::TestGMLOnlyServerEndToEnd",
   "test_wfs.py::TestProjectedCRSPreservedIntegration",
   "test_wfs.py::TestSrsNameWithoutBbox",
