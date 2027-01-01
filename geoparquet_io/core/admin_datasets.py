@@ -17,7 +17,12 @@ import duckdb
 
 from geoparquet_io.core import duckdb_utils
 from geoparquet_io.core.compression import resolve_codec
-from geoparquet_io.core.crs_utils import reproject_to_source_sql, transform_geom_sql
+from geoparquet_io.core.crs_utils import (
+    DEFAULT_TARGET_CRS,
+    reproject_to_source_sql,
+    transform_source_crs,
+)
+from geoparquet_io.core.date_line import reproject_sql
 from geoparquet_io.core.duckdb_metadata import get_per_row_group_bbox_stats
 from geoparquet_io.core.duckdb_utils import (
     build_spatial_join_condition,
@@ -1016,6 +1021,14 @@ def admin_input_reprojected(source_crs: str | None, admin_bbox_col: str | None) 
     return bool(source_crs) and not admin_side_reprojected(source_crs, admin_bbox_col)
 
 
+def _input_to_lonlat_sql(geom: str, source_crs: str | None) -> str:
+    """The input geometry in the admin CRS (OGC:CRS84), whole at the date line.
+    A polygon that cannot be drawn there is joined as its transformed vertices are.
+    """
+    src = transform_source_crs(source_crs)
+    return geom if src is None else reproject_sql(geom, src, DEFAULT_TARGET_CRS, refused="pc['g']")
+
+
 def _admin_input_extent(
     con: duckdb.DuckDBPyConnection,
     input_relation: str,
@@ -1030,7 +1043,7 @@ def _admin_input_extent(
         source = QuerySource(con, f"SELECT * FROM {input_relation}")
         bbox = bounds_of(source, input_geom_col, bbox_column=input_bbox_col)
     else:
-        geom = transform_geom_sql(quote_identifier(input_geom_col), source_crs)
+        geom = _input_to_lonlat_sql(quote_identifier(input_geom_col), source_crs)
         source = QuerySource(con, f"SELECT {geom} AS __geometry FROM {input_relation}")
         bbox = bounds_of(source, "__geometry")
     return None if bbox is None else (bbox[0], bbox[2], bbox[1], bbox[3])
@@ -1138,7 +1151,7 @@ def build_admin_join_query(
     reproject_admin = admin_side_reprojected(source_crs, admin_bbox_col)
     input_geom_sql = None
     if admin_input_reprojected(source_crs, admin_bbox_col):
-        input_geom_sql = transform_geom_sql(
+        input_geom_sql = _input_to_lonlat_sql(
             f"{input_alias}.{quote_identifier(input_geom_col)}", source_crs
         )
     admin_relation = build_admin_subquery(

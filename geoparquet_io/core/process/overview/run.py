@@ -20,6 +20,7 @@ from geoparquet_io.core.duckdb_utils import (
     register_arrow,
     sql_path,
 )
+from geoparquet_io.core.edges import PLANAR, representative_point_sql
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.file_utils import handle_output_overwrite, resolve_file_url
 from geoparquet_io.core.geo_metadata import (
@@ -121,7 +122,7 @@ def _admin_cells_probe_sql(con, info: AggregateInfo, source_sql: str, level: str
     geom_expr = geometry_to_geom_expr(con, f"({source_sql})", BUILT_GEOMETRY_COLUMN)
     centroids = (
         f"SELECT {qcol}, ST_X(__c) AS lon, ST_Y(__c) AS lat FROM ("
-        f"SELECT {qcol}, ST_Centroid({geom_expr}) AS __c FROM ({source_sql}) "
+        f"SELECT {qcol}, {representative_point_sql(geom_expr, PLANAR)} AS __c FROM ({source_sql}) "
         f"WHERE geometry IS NOT NULL AND {qcol} != 'unassigned')"
     )
     if level == "region":

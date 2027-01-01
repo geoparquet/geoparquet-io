@@ -77,6 +77,13 @@ The `add` commands enhance GeoParquet files with spatial indices, geometry metri
     `gpio convert reproject` first. Inputs without a declared CRS are treated as
     OGC:CRS84 per the GeoParquet spec.
 
+    A shape in a projected CRS that crosses longitude ±180, or a lon/lat one that is
+    cut there into parts, is keyed by the middle of the whole shape. Four cases are
+    still keyed by the middle of their coordinates: a single lon/lat ring that jumps
+    from +180 to -180, a cut shape over 180 degrees wide, parts on both
+    sides of ±180 of which none touches it, and a cut shape in a
+    GeoArrow-encoded file.
+
 ## Bounding Boxes
 
 Add precomputed bounding boxes for faster spatial queries:

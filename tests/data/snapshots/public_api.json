@@ -399,6 +399,7 @@
     "requests_planar",
     "require_planar_export",
     "set_edges",
+    "spans_seam_sql",
     "state_edges",
     "strip_edges",
     "without_edges"

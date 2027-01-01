@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from geoparquet_io.core.admin_datasets import resolve_admin_dataset
 from geoparquet_io.core.duckdb_utils import as_wkb_sql, quote_identifier, register_arrow
+from geoparquet_io.core.edges import PLANAR, representative_point_sql
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.geo_metadata import (
     bbox_struct_array,
@@ -116,7 +117,7 @@ def build_admin_rollup_sql(
         f"FROM {country_ref} GROUP BY {country_code_col}"
     )
     polygon = as_wkb_sql("c.__country_geom")
-    centroid = as_wkb_sql("ST_Centroid(c.__country_geom)")
+    centroid = as_wkb_sql(representative_point_sql("c.__country_geom", PLANAR))
     if info.out_geometry == "polygon":
         geom_cols = f"{polygon} AS geometry"
     elif info.out_geometry == "centroid":

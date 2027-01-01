@@ -22,10 +22,15 @@ from pyproj import CRS, Transformer
 from shapely.affinity import rotate, translate
 
 from geoparquet_io.api import ops
+from geoparquet_io.api.table import Table
 from geoparquet_io.cli.main import cli
+from geoparquet_io.core.add.kdtree import add_kdtree_column
+from geoparquet_io.core.add.quadkey import add_quadkey_column
+from geoparquet_io.core.admin_datasets import _admin_input_extent, build_admin_join_query
 from geoparquet_io.core.date_line import reproject_sql
-from geoparquet_io.core.duckdb_utils import _prepared_query
+from geoparquet_io.core.duckdb_utils import _prepared_query, get_duckdb_connection
 from geoparquet_io.core.exceptions import GeometryError
+from geoparquet_io.core.index_ops import index_point
 from geoparquet_io.core.parquet_writer import WriteOptions
 from geoparquet_io.core.process.simplify import simplify_file
 from geoparquet_io.core.reproject import _reproject_streaming, reproject
@@ -711,3 +716,130 @@ def test_a_shape_near_the_date_line_comes_back_the_same(crs, shapes, centimetres
         # Straight lon/lat edges between the same vertices: the same region, cut or not.
         same = _east(result) if result.bounds[2] > 0 else translate(result, 360)
         assert same.symmetric_difference(shape).area < 1e-4
+
+
+#: 3 degrees wide, middle at -179.5, as a file cut at +/-180 holds it.
+SPLIT = shapely.MultiPolygon([shapely.box(179, -17, 180, -16), shapely.box(-180, -17, -178, -16)])
+#: The same shape, and one that touches, in a CRS that is continuous there; then each middle.
+KEYED = [
+    (SPLIT, "OGC:CRS84", (-179.5, -16.5)),
+    (_projected(shapely.box(179, -17, 182, -16), "EPSG:3832"), "EPSG:3832", (-179.5, -16.5)),
+    (_projected(WEST_TOUCHING, "EPSG:2193"), "EPSG:2193", (-179.75, -43.75)),
+    (_projected(SPLIT, "EPSG:3857"), "EPSG:3857", (-179.5, -16.5)),
+    # NAD83: a shift of the datum moves its vertices off +/-180.
+    (translate(SPLIT, 0, 68), "EPSG:4269", (-179.5, 51.5)),
+    # Two places that are nearer each other over the Pacific, but not one cut there.
+    (shapely.MultiPoint([(-74, 40), (140, 36)]), "OGC:CRS84", (33, 38)),
+]
+
+
+@pytest.mark.parametrize(
+    ("index", "size"),
+    [("h3", "resolution"), ("s2", "level"), ("a5", "resolution"), ("quadkey", "resolution")],
+)
+def test_a_cell_key_is_where_the_shape_is(index, size):
+    add = getattr(ops, f"add_{index}")
+    shapes = [_table([shape], crs) for shape, crs, _ in KEYED]
+    points = [_table([shapely.Point(p)], "OGC:CRS84") for _, _, p in KEYED]
+    kept = ("bbox", "geometry")
+    keys, expected = (
+        [add(t, **{size: 6}).drop_columns(kept).to_pylist() for t in side]
+        for side in (shapes, points)
+    )
+    assert keys == expected
+
+
+def test_the_name_of_a_file_does_not_change_its_keys(tmp_path):
+    (tmp_path / "out").mkdir()
+    out = str(tmp_path / "out" / "out.parquet")
+    for edges in ("planar", "spherical"):
+        keys = set()
+        for name in ("plain", *NAMES):
+            source = str(tmp_path / f"{name}.parquet")
+            pq.write_table(_table([SPLIT], "OGC:CRS84", name="geom", edges=edges), source)
+            add_quadkey_column(source, out, resolution=6, use_centroid=True, overwrite=True)
+            keys |= set(pq.read_table(out)["quadkey"].to_pylist())
+        assert len(keys) == 1, edges
+
+
+def test_other_keys_and_centroids_are_where_the_shape_is(tmp_path):
+    """The kd-tree, the admin join, and a polygon that is refused elsewhere."""
+    west = [shapely.Point(-105 + i, -16.5) for i in range(6)]
+    east = [shapely.Point(-65 + i, -16.5) for i in range(6)]
+    source, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    pq.write_table(_table([SPLIT, *west, *east], "OGC:CRS84"), source)
+    add_kdtree_column(str(source), str(out), iterations=1, sample_size=None)
+    sides = pq.read_table(out)["kdtree_cell"].to_pylist()
+    assert sides[0] == sides[1] != sides[-1]
+    add_quadkey_column(str(source), str(out), resolution=6, overwrite=True)  # from the bbox
+    keys = pq.read_table(out)["quadkey"].to_pylist()
+    assert keys[0] == "200020"
+    # GeoArrow coordinates are no GEOMETRY to DuckDB, but the bbox still keys them.
+    native = tmp_path / "native.parquet"
+    Table(_table(west, "OGC:CRS84")).write(native, geoparquet_version="1.1-geoarrow")
+    add_quadkey_column(str(native), str(out), resolution=6, overwrite=True)
+    assert pq.read_table(out)["quadkey"].to_pylist() == keys[1:7]
+
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        con.register("rows", _table([KEYED[2][0]], "EPSG:2193"))
+        con.execute(
+            "CREATE TEMP TABLE input AS SELECT ST_GeomFromWKB(geometry) AS geometry FROM rows"
+        )
+        con.execute(
+            "CREATE TEMP TABLE admin AS SELECT * FROM (VALUES "
+            "('there', ST_MakeEnvelope(-180, -44, -179.6, -43)), "
+            "('far', ST_MakeEnvelope(0, -44, 1, -43))) t(code, geometry)"
+        )
+        query = build_admin_join_query(
+            input_relation="input",
+            admin_table_ref="admin",
+            admin_select_clause="b.code",
+            input_geom_col="geometry",
+            admin_geom_col="geometry",
+            input_bbox_col=None,
+            admin_bbox_col=None,
+            boundary_columns=["code"],
+            source_crs="EPSG:2193",
+        )
+        assert [row[-1] for row in con.execute(query).fetchall()] == ["there"]
+        # The join reads only boundaries that meet this extent.
+        extent = _admin_input_extent(con, "input", None, "geometry", "EPSG:2193")
+        assert extent[0] == -180
+
+        # Not even one that cannot be drawn in lon/lat is without a key.
+        cap = shapely.Polygon([(0, 0), (1, 1), (1, -1), (0, 0), (-1, -1), (-1, 1)]).wkt
+        point = index_point(f"ST_GeomFromText('{cap}')", "EPSG:3031")
+        assert con.execute(f"SELECT ST_Y({point})").fetchall()[0][0] < -85
+        # One without an area is not cut, and its middle is not that of the torn one.
+        # DuckDB has no centroid if its area is 0, which for the first ring depends on the CPU.
+        west, east = (179.8, -44), (180.1, -44)
+        for ring in ([west, east, east], [west, west, east]):
+            flat = _projected(shapely.Polygon(ring), "EPSG:2193")
+            point = index_point(f"ST_GeomFromText('{flat.wkt}')", "EPSG:2193")
+            assert abs(con.execute(f"SELECT ST_X({point})").fetchall()[0][0] or 0) > 179
+    finally:
+        con.close()
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    crs=st.sampled_from(["EPSG:2193", "EPSG:3832", "EPSG:3994"]),
+    shapes=st.lists(_near_the_date_line(), min_size=1, max_size=8),
+)
+def test_a_key_point_is_the_centroid_before_the_cut(crs, shapes):
+    projected = _table([_projected(shape, crs) for shape in shapes], crs)
+    lonlat = ops.reproject(projected)
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        for table, source_crs in ((projected, crs), (lonlat, None)):
+            con.register("rows", table.select(["geometry"]))
+            point = index_point("ST_GeomFromWKB(geometry)", source_crs)
+            found = con.execute(
+                f"SELECT ST_X(p), ST_Y(p) FROM (SELECT {point} AS p FROM rows)"
+            ).fetchall()
+            for shape, (x, y) in zip(shapes, found, strict=True):
+                assert -180 <= x <= 180
+                assert (x % 360, y) == pytest.approx(shape.centroid.coords[0], abs=1e-6)
+    finally:
+        con.close()

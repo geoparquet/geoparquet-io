@@ -6,23 +6,27 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 
 from geoparquet_io.core.bbox_parse import crosses_antimeridian_sql
 from geoparquet_io.core.bbox_structure import get_bbox_advice
 from geoparquet_io.core.column_selection import find_column, has_column
 from geoparquet_io.core.crs_utils import (
+    DEFAULT_TARGET_CRS,
     crs_of,
     is_geographic,
     source_crs_string,
     transform_geom_sql,
     transform_source_crs,
 )
+from geoparquet_io.core.date_line import reproject_sql
 from geoparquet_io.core.duckdb_metadata import get_usable_column_names
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     describe_query,
     get_duckdb_connection,
+    get_duckdb_connection_for_s3,
     load_community_extension,
     query_schema,
     quote_identifier,
@@ -30,7 +34,7 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
     uses_aws_profile,
 )
-from geoparquet_io.core.edges import is_nonplanar, representative_point_sql
+from geoparquet_io.core.edges import is_nonplanar, representative_point_sql, spans_seam_sql
 from geoparquet_io.core.exceptions import InvalidParameterError, PartitionError
 from geoparquet_io.core.file_utils import (
     handle_output_overwrite,
@@ -41,11 +45,11 @@ from geoparquet_io.core.file_utils import (
 from geoparquet_io.core.geo_metadata import sanitized_carried_geo
 from geoparquet_io.core.geometry_detection import (
     create_geometry_view,
-    file_geometry_value_sql,
     geometry_value_sql,
     primary_geometry_column,
     require_geometry_column,
     resolve_geometry_column,
+    resolve_geometry_read,
 )
 from geoparquet_io.core.geometry_repair import nonplanar_edges_of_arrow_table
 from geoparquet_io.core.logging_config import (
@@ -165,22 +169,52 @@ def _bbox_midpoint_lon(qbox: str, source_crs) -> str:
     return f"CASE WHEN {crosses} THEN {wrapped} ELSE {plain} END"
 
 
+def _geometry_point(geom_sql: str, source_crs, edges) -> str:
+    """The lon/lat point of a geometry in the input CRS, the one it had before a date line cut."""
+    src = transform_source_crs(source_crs)
+    if src is None or is_nonplanar(edges):
+        return representative_point_sql(transform_geom_sql(geom_sql, src), edges)
+    if is_geographic(src):
+        # A datum shift moves the vertices at +/-180 off it, some to the other side.
+        return transform_geom_sql(representative_point_sql(geom_sql, edges), src)
+    lonlat = reproject_sql(geom_sql, src, DEFAULT_TARGET_CRS, refused="NULL::GEOMETRY")
+    # A polygon that cannot be drawn in lon/lat still has a point in the input CRS.
+    inside = representative_point_sql(geom_sql, edges, lonlat=False)
+    return f"coalesce({representative_point_sql(lonlat, edges)}, {transform_geom_sql(inside, src)})"
+
+
 def index_point(geom_sql, source_crs=None, bbox_col=None, edges=None) -> str:
     """The lon/lat POINT SQL every cell key takes, from ``bbox_col``'s midpoint when given.
     ``geom_sql`` is a GEOMETRY expression in the input CRS; ``edges`` picks its point.
     """
+    geom_point = "" if geom_sql is None else _geometry_point(geom_sql, source_crs, edges)
     if bbox_col:
         qbox = quote_identifier(bbox_col)
         lon = _bbox_midpoint_lon(qbox, source_crs)
         point = f"ST_Point({lon}, ({qbox}.ymin + {qbox}.ymax) / 2.0)"
+        if geom_point:
+            # The middle of the box of a shape cut at +/-180 is on neither side.
+            cut = spans_seam_sql(f"{qbox}.xmin", f"{qbox}.xmax")
+            point = f"CASE WHEN {cut} THEN coalesce({geom_point}, {point}) ELSE {point} END"
         return transform_geom_sql(point, source_crs)
-    return representative_point_sql(transform_geom_sql(geom_sql, source_crs), edges)
+    return geom_point
+
+
+def _key_geometry_sql(con, source: str, geom_col: str, bbox_col: str | None) -> str:
+    """``geom_col`` of SQL ``source`` as the GEOMETRY :func:`index_point` takes.
+    Beside a bbox only a cut shape is read, so GeoArrow or damaged WKB must not stop the rest.
+    """
+    if bbox_col:
+        return resolve_geometry_read(con, source, geom_col, relation=True).expr
+    return geometry_value_sql(con, source, geom_col)
 
 
 def index_expression(spec, geom_sql, resolution, source_crs=None, bbox_col=None, edges=None):
     """The one cell expression: ``spec.expression`` keyed from :func:`index_point`."""
     point = index_point(geom_sql, source_crs, bbox_col, edges)
-    return spec.expression(f"ST_X({point})", f"ST_Y({point})", resolution)
+    # Bound once: the SQL of a projected point is 20 KB, and DuckDB 2.0 takes a second to plan two.
+    cell = spec.expression("ST_X(pt)", "ST_Y(pt)", resolution)
+    return f"list_transform([{point}], lambda pt: {cell})[1]"
 
 
 def file_key_inputs(spec, input_parquet, geom_col, source_crs, use_centroid=False, verbose=False):
@@ -294,7 +328,8 @@ def add_index_column(
         method = "bbox midpoint" if bbox_col else "geometry centroid"
         description += f"\n-- Calculation method: {method}"
     source = _index_from_clause(input_path, allow_schema_diff, hive_input)
-    geom_sql = file_geometry_value_sql(input_parquet, geom_col, source)
+    with closing(get_duckdb_connection_for_s3(input_parquet)) as con:
+        geom_sql = _key_geometry_sql(con, source, geom_col, bbox_col)
     add_computed_column(
         input_parquet,
         output_parquet,
@@ -363,7 +398,7 @@ def add_index_streaming(
             column_name,
             index_expression(
                 spec,
-                geometry_value_sql(con, source, geom_col),
+                _key_geometry_sql(con, source, geom_col, bbox_col),
                 resolution,
                 source_crs,
                 bbox_col,

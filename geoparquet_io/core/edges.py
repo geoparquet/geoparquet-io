@@ -324,20 +324,55 @@ def _weighted_midpoints_sql() -> str:
     )
 
 
-def representative_point_sql(geom: str, edges: object) -> str:
-    """The SQL point a planar-only operation (a cell key) takes for a lon/lat GEOMETRY ``geom``.
+def spans_seam_sql(xmin: str, xmax: str) -> str:
+    """Whether a lon/lat range reaches both -180 and +180, as that of a shape cut there does."""
+    return f"({xmin} < -179.9999 AND {xmax} > 179.9999)"
 
-    Planar edges use ``ST_Centroid``, others a point on the sphere. Empty geometry gives NULL.
+
+def _centroid_sql(g: str) -> str:
+    """``ST_Centroid`` of the bound ``g``. DuckDB leaves it empty for a shape with no area or
+    length, which then gets the middle of its vertices."""
+    filled = f"CASE WHEN ST_IsEmpty(c) THEN ST_Centroid(ST_Points({g})) ELSE c END"
+    return f"list_transform([ST_Centroid({g})], lambda c: {filled})[1]"
+
+
+def _lonlat_centroid_sql(geom: str) -> str:
+    """The centroid of a planar lon/lat ``geom``, between its sides when it was cut at +/-180:
+    when it reaches both, and moving its western parts past +180 makes it narrower than 180."""
+    # ST_Affine, because ST_Translate of DuckDB 1.5 corrupts a geometry with Z.
+    moved = (
+        "ST_Collect(list_transform(ST_Dump(g), lambda d: CASE WHEN ST_XMax(d['geom']) <= 0 "
+        "THEN ST_Affine(d['geom'], 1, 0, 0, 1, 360, 0) ELSE d['geom'] END))"
+    )
+    wrapped = "ST_Point(ST_X(c) - CASE WHEN ST_X(c) > 180 THEN 360 ELSE 0 END, ST_Y(c))"
+    joined = (
+        f"list_transform([{moved}], lambda h: CASE WHEN ST_XMax(h) - ST_XMin(h) < 180 "
+        f"THEN list_transform([{_centroid_sql('h')}], lambda c: {wrapped})[1] "
+        f"ELSE {_centroid_sql('g')} END)[1]"
+    )
+    return (
+        f"list_transform([{geom}], lambda g: CASE WHEN {spans_seam_sql('ST_XMin(g)', 'ST_XMax(g)')} "
+        f"THEN {joined} ELSE {_centroid_sql('g')} END)[1]"
+    )
+
+
+def representative_point_sql(geom: str, edges: object, *, lonlat: bool = True) -> str:
+    """The SQL point of ``geom`` for a planar-only operation: its centroid, or one on the sphere.
+    Empty geometry gives NULL. ``lonlat`` is False in a projected CRS, which has no date line.
     """
     if not is_nonplanar(edges):
-        return f"ST_Centroid({geom})"
-    vertices = f"list_transform(ST_Dump(ST_Points(c)), lambda d: {_unit_vector_sql('d.geom')})"
+        if lonlat:
+            return _lonlat_centroid_sql(geom)
+        return f"list_transform([{geom}], lambda g: {_centroid_sql('g')})[1]"
+    # ``d['geom']``, because ``d.geom`` is column ``geom`` in a file named ``d.parquet``.
+    vector = _unit_vector_sql("d['geom']")
+    vertices = f"list_transform(ST_Dump(ST_Points(c)), lambda d: {vector})"
     segments = f"list_transform([{vertices}], lambda v: {_weighted_midpoints_sql()})[1]"
     lines = (
         "CASE ST_Dimension(g) WHEN 2 THEN list_transform(ST_Dump(g), lambda c: "
-        "ST_ExteriorRing(c.geom)) ELSE list_transform(ST_Dump(g), lambda c: c.geom) END"
+        "ST_ExteriorRing(c['geom'])) ELSE list_transform(ST_Dump(g), lambda c: c['geom']) END"
     )
-    points = f"list_transform(ST_Dump(ST_Points(g)), lambda d: {_unit_vector_sql('d.geom')})"
+    points = f"list_transform(ST_Dump(ST_Points(g)), lambda d: {vector})"
     vectors = (
         f"CASE WHEN ST_Dimension(g) = 0 THEN {points} "
         f"ELSE flatten(list_transform({lines}, lambda c: {segments})) END"
