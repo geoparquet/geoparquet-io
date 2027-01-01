@@ -113,7 +113,7 @@ def scratch_env(scratch: str) -> dict[str, str]:
     from geoparquet_io.core.aws_credentials import aws_profile_env
 
     env = {**os.environ, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
-    # tylertoo would prefer this one; gpio does not read it.
+    # tylertoo would prefer this one to the endpoint set below.
     env.pop("AWS_ENDPOINT_URL_S3", None)
     s3 = get_active_s3_config()
     if s3.get("s3_endpoint"):

@@ -118,7 +118,7 @@ class TestAddCommands:
         assert result.exit_code == 0, result.output
         assert "Copied" in result.output
         assert mock_s3store.call_args.args[0] == "bucket"
-        assert mock_s3store.call_args.kwargs["endpoint"] == "https://minio.local:9000"
+        assert mock_s3store.call_args.kwargs["aws_endpoint_url_s3"] == "https://minio.local:9000"
         assert mock_s3store.call_args.kwargs["region"] == "us-west-2"
         mock_open_writer.assert_called_once()
         assert mock_open_writer.call_args.args[1] == "out.parquet"

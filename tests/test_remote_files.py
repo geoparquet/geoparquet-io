@@ -368,7 +368,8 @@ class TestSTACRemoteBlocking:
             )
 
 
-_S3_ENV_VARS = ("AWS_ENDPOINT_URL", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE")
+_S3_ENV_VARS = ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_REGION")
+_S3_ENV_VARS += ("AWS_DEFAULT_REGION", "AWS_PROFILE")
 
 
 class TestResolveS3Config:
@@ -389,16 +390,19 @@ class TestResolveS3Config:
         assert config["profile"] is None
 
     def test_explicit_endpoint_overrides_env(self, monkeypatch):
-        """Explicit s3_endpoint param wins over AWS_ENDPOINT_URL."""
+        """Explicit s3_endpoint param wins over both endpoint variables."""
         monkeypatch.setenv("AWS_ENDPOINT_URL", "env.example.com")
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "s3-env.example.com")
         config = resolve_s3_config(s3_endpoint="explicit.example.com")
         assert config["s3_endpoint"] == "explicit.example.com"
 
     def test_falls_back_to_aws_endpoint_url(self, monkeypatch):
-        """Reads AWS_ENDPOINT_URL when no explicit param."""
+        """Reads AWS_ENDPOINT_URL when no explicit param, after the variable for S3 alone."""
         monkeypatch.setenv("AWS_ENDPOINT_URL", "env.example.com")
         config = resolve_s3_config()
         assert config["s3_endpoint"] == "env.example.com"
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "s3-env.example.com")
+        assert resolve_s3_config()["s3_endpoint"] == "s3-env.example.com"
 
     def test_region_resolution_explicit_wins(self, monkeypatch):
         """Explicit s3_region wins over AWS_REGION and AWS_DEFAULT_REGION."""

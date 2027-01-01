@@ -59,7 +59,7 @@ from geoparquet_io.core.parquet_writer import (
     sized_stream,
     version_to_describe,
 )
-from geoparquet_io.core.remote import is_remote_url
+from geoparquet_io.core.remote import is_remote_url, parquet_source, pyarrow_dataset_source
 from geoparquet_io.core.write_funnels import (
     apply_nonplanar_edges,
     ensure_located_row_groups,
@@ -712,7 +712,8 @@ def _simplify_file_in_memory(
 ) -> None:
     import geoarrow.pyarrow  # noqa: F401  -- without it pyarrow drops a native type's CRS
 
-    table = with_parquet_crs(pq.read_table(input_parquet), input_parquet)
+    source, filesystem = pyarrow_dataset_source(input_parquet)
+    table = with_parquet_crs(pq.read_table(source, filesystem=filesystem), input_parquet)
     if drop_columns:
         table = table.drop_columns(drop_columns)
     result = simplify_table(
@@ -805,7 +806,7 @@ def _simplify_file(
         return
     import geoarrow.pyarrow  # noqa: F401  -- without it pyarrow drops a native type's CRS
 
-    with pq.ParquetFile(input_parquet, pre_buffer=False) as pf:
+    with parquet_source(input_parquet) as source, pq.ParquetFile(source, pre_buffer=False) as pf:
         resolved = resolve_output_geoparquet_version(
             write.geoparquet_version,
             input_file=input_parquet,
@@ -858,7 +859,7 @@ def _simplify_then_refresh_metrics(
         add_geometry_metrics,
     )
 
-    with pq.ParquetFile(input_parquet, pre_buffer=False) as pf:
+    with parquet_source(input_parquet) as source, pq.ParquetFile(source, pre_buffer=False) as pf:
         present = [c for c in (AREA_COLUMN, PERIMETER_COLUMN) if c in pf.schema_arrow.names]
     if not present:
         warn(

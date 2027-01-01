@@ -210,11 +210,11 @@ All commands support S3-compatible endpoints (MinIO, Cloudflare R2, source.coop,
 
 ### Environment Variables
 
-Instead of flags, you can set standard AWS environment variables:
+Instead of flags, you can set standard AWS environment variables. A flag wins over them:
 
 | Variable | Equivalent Flag |
 |----------|----------------|
-| `AWS_ENDPOINT_URL` | `--s3-endpoint` |
+| `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL` | `--s3-endpoint` |
 | `AWS_REGION` / `AWS_DEFAULT_REGION` | `--s3-region` |
 | `AWS_PROFILE` | `--aws-profile` |
 

@@ -37,6 +37,7 @@ from geoparquet_io.core.parquet_writer import (
     resolve_output_geoparquet_version,
     resolve_row_group_rows,
 )
+from geoparquet_io.core.remote import parquet_source
 from geoparquet_io.core.sort_common import run_sort
 from geoparquet_io.core.write_funnels import extract_preserved_kv_metadata, open_parquet_writer
 
@@ -114,17 +115,24 @@ def _validate(levels: list[LevelInput], output_path: str) -> None:
             raise ValueError(f"the output {output_path} is also a level of the ladder")
 
 
+def _stored_schema(path: str) -> pa.Schema:
+    with parquet_source(path) as source:
+        return pq.read_schema(source)
+
+
 def _check_level_schemas(levels: list[LevelInput]) -> None:
     """Every level non-empty (7.3) and free of a column named ``level`` (4.1), in any case.
     SQL engines fold case, so a collision would win in a reader's ``WHERE level = k``.
     """
     for lv in levels:
-        if pq.read_metadata(lv.path).num_rows == 0:
+        with parquet_source(lv.path) as source:
+            rows = pq.read_metadata(source).num_rows
+        if rows == 0:
             raise ValueError(
                 f"{lv.path} has no rows; an overview file must not carry an empty level "
                 "(OVERVIEWS_SPEC 7.3)"
             )
-        collisions = matching_columns(OVERVIEW_LEVEL_COLUMN, pq.read_schema(lv.path).names)
+        collisions = matching_columns(OVERVIEW_LEVEL_COLUMN, _stored_schema(lv.path).names)
         if collisions:
             raise ValueError(
                 f"{lv.path} already has a column named {collisions[0]!r}; an overview file's "
@@ -176,7 +184,7 @@ def _union_geo(
     for pf, level in zip(files, levels, strict=True):
         measured = entry(pf.schema_arrow)
         # The level's own bbox first: only it can wrap the antimeridian.
-        bbox = entry(pq.read_schema(level.path)).get("bbox") or measured.get("bbox")
+        bbox = entry(_stored_schema(level.path)).get("bbox") or measured.get("bbox")
         parts.append(
             GeometryStats(
                 bbox if bbox_xy_or_none(bbox) else None, measured.get("geometry_types") or []
@@ -255,7 +263,7 @@ def _bbox_column(levels: list[LevelInput]) -> str:
     """The covering column every level gets: the one the finest level declares, else a new name."""
     names: list[str] = []
     for level in reversed(levels):
-        schema = pq.read_schema(level.path)
+        schema = _stored_schema(level.path)
         declared = bbox_column_to_declare(schema, sanitized_carried_geo(schema.metadata))
         if declared:
             return declared
@@ -342,7 +350,8 @@ def write_overview_file(
             located = _located_level(
                 lv, os.path.join(scratch, f"{i}.parquet"), bbox_column, memory_limit
             )
-            files.append(stack.enter_context(pq.ParquetFile(located)))
+            source = stack.enter_context(parquet_source(located))
+            files.append(stack.enter_context(pq.ParquetFile(source)))
         data_schema = _cast_plan(files, levels)
         rows_per_group = resolve_row_group_rows(None, None)
         ends = _row_group_ends([pf.metadata.num_rows for pf in files], rows_per_group)

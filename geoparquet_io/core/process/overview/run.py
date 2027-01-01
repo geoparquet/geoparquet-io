@@ -57,7 +57,7 @@ from geoparquet_io.core.process.overview.rollup import (
     validate_level,
     with_input_bbox,
 )
-from geoparquet_io.core.remote import is_http_url
+from geoparquet_io.core.remote import is_http_url, parquet_source
 from geoparquet_io.core.write_funnels import write_aggregate_table
 
 
@@ -489,7 +489,8 @@ def _refuse_overview_out(
             "use 1.1 or 2.0",
         )
     handle_output_overwrite(overview_out, force, input_parquet, flag="--force")
-    names = matching_columns("level", pq.read_schema(input_parquet).names)
+    with parquet_source(input_parquet) as source:
+        names = matching_columns("level", pq.read_schema(source).names)
     if names:
         raise InvalidParameterError(
             "input",
