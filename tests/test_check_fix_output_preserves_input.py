@@ -250,7 +250,7 @@ class TestPlaceResult:
         def never(*args, **kwargs):
             raise AssertionError(f"a file was placed on top of itself: {args}")
 
-        monkeypatch.setattr(check_fixes.shutil, "copy2", never)
+        monkeypatch.setattr(shutil, "copyfile", never)
         monkeypatch.setattr(os, "replace", never)
 
         _place_result(str(output), str(alias))
@@ -268,7 +268,7 @@ class TestPlaceResult:
             Path(dst).write_bytes(b"half")
             raise OSError("disk went away")
 
-        monkeypatch.setattr(check_fixes.shutil, "copy2", die_half_way)
+        monkeypatch.setattr(shutil, "copyfile", die_half_way)
 
         with pytest.raises(OSError, match="disk went away"):
             _place_result(str(scratch), str(output))

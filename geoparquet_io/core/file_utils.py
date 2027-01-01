@@ -658,7 +658,9 @@ def atomic_write(
                         break
             os.chmod(staged, stat.S_IMODE(previous.st_mode))
         elif mode_from is not None and not is_remote_url(str(mode_from)):
-            shutil.copymode(mode_from, staged)
+            # The umask's mode, narrowed so that a private input never gives a wider output.
+            allowed = stat.S_IMODE(os.stat(mode_from).st_mode)
+            os.chmod(staged, stat.S_IMODE(staged.stat().st_mode) & allowed)
         if previous is not None:
             staged_stat = staged.stat()
             previous_second = previous.st_mtime_ns // 1_000_000_000

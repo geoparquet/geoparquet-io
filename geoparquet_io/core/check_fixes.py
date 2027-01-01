@@ -4,7 +4,6 @@
 import contextlib
 import functools
 import os
-import shutil
 
 from geoparquet_io.core.add.bbox import add_bbox_column
 from geoparquet_io.core.add.bbox_metadata import add_bbox_metadata
@@ -472,11 +471,8 @@ def _place_result(result_file: str, output_file: str) -> None:
     """
     if is_same_file_path(result_file, output_file):
         return
-    with atomic_write(output_file) as destination:
-        if is_remote_url(result_file):
-            copy_file(result_file, destination)
-        else:
-            shutil.copy2(result_file, destination)
+    with atomic_write(output_file, mode_from=result_file) as destination:
+        copy_file(result_file, destination)
 
 
 def _apply_compression_fix(
