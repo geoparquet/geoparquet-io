@@ -25,7 +25,6 @@ from geoparquet_io.core.check_parquet_structure import (
 )
 from tests.fix_output_oracle import (
     CRS84,
-    PLACES_V11_FIXTURE_BASELINE,
     assert_fix_output_is_sound,
     assert_places_output_is_sound,
 )
@@ -131,9 +130,7 @@ class TestFixBboxMetadata:
 
         assert fix_result["success"] is True
         assert "bbox" in fix_result["fix_applied"].lower()
-        assert_places_output_is_sound(
-            test_file, version="1.1", covering=True, known_spec_failures=PLACES_V11_FIXTURE_BASELINE
-        )
+        assert_places_output_is_sound(test_file, version="1.1", covering=True)
 
     def test_copies_file_if_output_different(self, places_v11_file, temp_output_dir):
         """Test that file is copied when output differs from input."""
@@ -147,7 +144,6 @@ class TestFixBboxMetadata:
             output_file,
             version="1.1",
             covering=True,
-            known_spec_failures=PLACES_V11_FIXTURE_BASELINE,
         )
         # Copied, not moved: the caller's input is still where it was.
         assert os.path.exists(places_v11_file)
@@ -159,9 +155,7 @@ class TestFixBboxMetadata:
 
         fix_result = fix_bbox_metadata(test_file, test_file, verbose=True)
         assert fix_result["success"] is True
-        assert_places_output_is_sound(
-            test_file, version="1.1", covering=True, known_spec_failures=PLACES_V11_FIXTURE_BASELINE
-        )
+        assert_places_output_is_sound(test_file, version="1.1", covering=True)
 
 
 class TestFixRowGroups:

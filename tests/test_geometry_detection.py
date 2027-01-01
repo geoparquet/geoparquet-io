@@ -280,7 +280,7 @@ class TestGeometryDetectionEdgeCases:
 
         # Should fall back to schema-based detection
         result = primary_geometry_column(output_path)
-        assert result in ["geometry", None] or result is not None
+        assert result == "geometry"
 
     def test_malformed_geo_metadata(self, tmp_path):
         """Handles malformed geo metadata gracefully."""

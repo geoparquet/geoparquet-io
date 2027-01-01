@@ -69,7 +69,7 @@ EXPECTED_COUNTS = {
     "G13.options": 12,
     "G13.bbox_parsers": 0,
     "G4.whitelist": 155,  # +1: ICEBERG_ZSTD_LEVEL, public constant with no in-module reader
-    "G4.tests_whitelist": 85,
+    "G4.tests_whitelist": 84,
 }
 
 
@@ -3395,6 +3395,14 @@ def test_g4_vulture_runs_at_60_with_the_whitelist():
     vulture = _pyproject()["tool"]["vulture"]
     assert vulture["min_confidence"] == 60
     assert vulture["paths"] == ["geoparquet_io", load_exemptions()["G4"]["whitelist"]]
+
+
+def test_linters_stay_out_of_the_corpus_submodule():
+    """A run over a directory must not report or reformat the submodule's own code."""
+    tool = _pyproject()["tool"]
+    corpus = "tests/data/geoparquet-testing"
+    assert corpus in tool["ruff"]["extend-exclude"]
+    assert corpus in tool["vulture"]["exclude"]
 
 
 def test_g4_the_tests_run_has_its_own_hook_and_whitelist():

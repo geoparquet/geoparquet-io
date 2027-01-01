@@ -23,11 +23,11 @@ DOCS_ROOT = GUIDE_DIR.parent
 GUIDE_PAGES = sorted(GUIDE_DIR.glob("*.md"))
 
 #: Fences this check cannot judge: they need the network, credentials, a plugin or a tool. The
-#: installers must stay here, because the audit runs candidates for real.
+#: installers and --clear-cache must stay here, because the audit runs candidates for real.
 UNJUDGEABLE = re.compile(
     r"s3://|gs://|az://|r2://|https?://|bigquery|carto|arcgis|wfs|source\.coop"
     r"|docker|xclip|tippecanoe|fiboa|myplugin|pyproject|Set-Clipboard|uv (pip|add|init)"
-    r"|pbcopy|uv tool|pipx|pip (install|uninstall)|sudo|brew|apt(-get)? ",
+    r"|pbcopy|--clear-cache|uv tool|pipx|pip (install|uninstall)|sudo|brew|apt(-get)? ",
     re.I,
 )
 

@@ -94,14 +94,16 @@ def logical_crs_id(path, column: str = "geometry"):
 
 
 def spec_failures(path) -> dict[str, str]:
-    """``{check name: message}`` for every FAILED check, straight from the validator.
+    """``{check name: message and details}`` for every FAILED check, straight from the validator.
     Uses the defaults of ``gpio check spec``; :func:`spec_problems` goes through the CLI instead.
     """
     from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 
     result = validate_geoparquet(str(path))
     return {
-        check.name: check.message for check in result.checks if check.status == CheckStatus.FAILED
+        check.name: f"{check.message}: {check.details}"
+        for check in result.checks
+        if check.status == CheckStatus.FAILED
     }
 
 

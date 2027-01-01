@@ -7,7 +7,6 @@ from geoparquet_io.core.crs_utils import (
     crs_is_explicitly_null,
     crs_of,
     geoparquet_crs_is_null,
-    reset_null_crs_warnings,
 )
 from geoparquet_io.core.geo_metadata import parse_column_meta
 from geoparquet_io.core.parquet_writer import WriteOptions
@@ -224,7 +223,6 @@ def _null_crs_warnings(records):
 def test_warn_on_null_crs_emitted_once(null_crs_parquet, caplog):
     import logging
 
-    reset_null_crs_warnings()
     with caplog.at_level(logging.WARNING):
         crs_of(null_crs_parquet)
         crs_of(null_crs_parquet)
@@ -234,7 +232,6 @@ def test_warn_on_null_crs_emitted_once(null_crs_parquet, caplog):
 def test_no_warn_on_absent_crs(absent_crs_parquet, caplog):
     import logging
 
-    reset_null_crs_warnings()
     with caplog.at_level(logging.WARNING):
         crs_of(absent_crs_parquet)
     assert _null_crs_warnings(caplog.records) == []
@@ -256,7 +253,6 @@ def test_warn_on_two_distinct_null_files(null_crs_parquet, buildings_test_file, 
     second_path = str(tmp_path / "second_null.parquet")
     pq.write_table(second.replace_schema_metadata(meta), second_path)
 
-    reset_null_crs_warnings()
     with caplog.at_level(logging.WARNING):
         crs_of(null_crs_parquet)
         crs_of(second_path)

@@ -299,10 +299,15 @@ def places_with_covering_file():
 def places_v11_file(tmp_path):
     """A real GeoParquet 1.1 copy of the places file: bbox column, no covering key.
 
-    Written through DuckDB without spatial, so the WKB geometry column is copied as a BLOB.
+    DuckDB would read the WKB as GEOMETRY and write the 2.0-only native type, so that is off.
     """
-    from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+    from geoparquet_io.core.duckdb_utils import (
+        disable_geoparquet_conversion,
+        get_duckdb_connection,
+        sql_path,
+    )
     from geoparquet_io.core.geo_metadata import read_raw_geo
+    from tests.native_geo_probes import logical_geo_types
 
     path = tmp_path / "places_v11.parquet"
 
@@ -313,9 +318,10 @@ def places_v11_file(tmp_path):
     geo_json = json.dumps(geo).replace("'", "''")
 
     con = get_duckdb_connection(load_spatial=False)
+    disable_geoparquet_conversion(con)
     con.execute(f"""
-        COPY (SELECT * FROM '{PLACES_TEST_FILE.as_posix()}')
-        TO '{path.as_posix()}'
+        COPY (SELECT * FROM {sql_path(PLACES_TEST_FILE)})
+        TO {sql_path(path)}
         (FORMAT PARQUET, GEOPARQUET_VERSION 'NONE', KV_METADATA {{geo: '{geo_json}'}})
     """)
     con.close()
@@ -326,6 +332,7 @@ def places_v11_file(tmp_path):
     written_geo = read_raw_geo(written).value
     assert written_geo, "places_v11_file lost its geo metadata"
     assert written_geo["version"].startswith("1.1"), written_geo["version"]
+    assert logical_geo_types(path) == {}, "places_v11_file has a 2.0-only native geometry type"
     primary = written_geo["primary_column"]
     assert "covering" not in written_geo["columns"][primary]
     assert "bbox" in pq.ParquetFile(str(path)).schema_arrow.names

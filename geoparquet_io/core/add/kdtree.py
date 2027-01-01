@@ -367,8 +367,8 @@ def add_kdtree_column(
     row_group_size_mb: float | None = None,
     row_group_rows: int | None = None,
     force: bool = False,
-    sample_size: int = 100000,
-    auto_target_rows: int | None = None,
+    sample_size: int | None = 100000,
+    auto_target_rows: int | tuple | None = None,
     profile: str | None = None,
     geoparquet_version: str | None = None,
     overwrite: bool = False,
@@ -572,7 +572,7 @@ def _add_kdtree_streaming(
     iterations: int | None,
     verbose: bool,
     write: WriteOptions,
-    sample_size: int,
+    sample_size: int | None,
     auto_target_rows: int | tuple | None = None,
 ) -> None:
     """Handle streaming input/output for add_kdtree."""

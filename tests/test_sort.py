@@ -326,8 +326,8 @@ class TestSortByColumnTable:
     def test_sort_metadata_preserved(self, sample_table):
         """Test that GeoParquet metadata is preserved."""
         result = sort_by_column_table(sample_table, columns="name")
-        if sample_table.schema.metadata and b"geo" in sample_table.schema.metadata:
-            assert b"geo" in result.schema.metadata
+        assert b"geo" in sample_table.schema.metadata
+        assert result.schema.metadata[b"geo"] == sample_table.schema.metadata[b"geo"]
 
 
 class TestSortByColumnStreaming:

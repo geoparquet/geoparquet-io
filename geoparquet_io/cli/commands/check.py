@@ -7,7 +7,7 @@ import traceback
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import click
 from click.core import ParameterSource
@@ -941,8 +941,11 @@ def _spatial_with_pushdown(file_path, random_sample_size, limit_rows, verbose, *
     """``check spatial``'s verdict: spatial order, with pushdown readiness folded in."""
     from geoparquet_io.core.check_spatial_order import with_pushdown
 
-    spatial = check_spatial_impl(
-        file_path, random_sample_size, limit_rows, verbose, return_results=True, quiet=quiet
+    spatial = cast(
+        dict,
+        check_spatial_impl(
+            file_path, random_sample_size, limit_rows, verbose, return_results=True, quiet=quiet
+        ),
     )
     return with_pushdown(file_path, spatial, verbose=verbose)
 
@@ -1303,7 +1306,7 @@ def check_bbox_cmd(
                     # V2 or parquet-geo-only: remove bbox column
                     bbox_column_name = result.get("bbox_column_name")
 
-                    def bbox_fix_func(
+                    def remove_bbox(
                         input_path, output_path, verbose_flag, profile_name, _col=bbox_column_name
                     ):
                         return fix_bbox_removal(
@@ -1311,7 +1314,7 @@ def check_bbox_cmd(
                         )
 
                     applied = runner.fix_file(
-                        file_path, bbox_fix_func, verbose=verbose, recheck=bbox_recheck
+                        file_path, remove_bbox, verbose=verbose, recheck=bbox_recheck
                     )
                     if applied is not None and show_output:
                         runner.echo_fixed(
@@ -1325,7 +1328,7 @@ def check_bbox_cmd(
                     needs_column = result.get("needs_bbox_column", False)
                     needs_metadata = result.get("needs_bbox_metadata", False)
 
-                    def bbox_fix_func(
+                    def add_bbox(
                         input_path,
                         output_path,
                         verbose_flag,
@@ -1343,7 +1346,7 @@ def check_bbox_cmd(
                         )
 
                     applied = runner.fix_file(
-                        file_path, bbox_fix_func, verbose=verbose, recheck=bbox_recheck
+                        file_path, add_bbox, verbose=verbose, recheck=bbox_recheck
                     )
                     if applied is not None and show_output:
                         runner.echo_fixed(

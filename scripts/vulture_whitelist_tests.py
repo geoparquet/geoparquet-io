@@ -60,7 +60,6 @@ _.stub_reader_cli  # unused method (tests/test_process_polygonize_validity.py:29
 _._clean_s3_env  # unused method (tests/test_remote_files.py:359) -- dynamic: pytest fixture, requested by name
 _fresh_warnings  # unused function (tests/test_unknown_crs_reads.py:44) -- dynamic: pytest fixture, requested by name
 undeclared_bbox_file  # unused function (tests/test_check_fix_inplace_handles.py:167) -- dynamic: pytest fixture, requested by name
-_fresh_warning_cache  # unused function (tests/test_crs_source_disagreement.py:104) -- dynamic: pytest fixture, requested by name
 _.forbid_native  # unused method (tests/test_geojson_native_writer.py:601) -- dynamic: pytest fixture, requested by name
 _clear_overture_cache  # unused function (tests/test_overture_release.py:11) -- dynamic: pytest fixture, requested by name
 DocExampleFile  # unused class (tests/docs_examples/collector.py:78) -- dynamic: root conftest.py imports the pytest collector (outside the tests-only scan)

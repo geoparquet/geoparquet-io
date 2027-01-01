@@ -1,26 +1,11 @@
-# GeoParquet Tools Test Suite
+# geoparquet-io test suite
 
-This directory contains the comprehensive test suite for geoparquet-tools.
+One test module per command, core module or behavior, named `test_<subject>.py`.
+`tests/e2e/` holds whole-pipeline journeys and `tests/docs_examples/` runs the
+fenced examples in `docs/guide/`. See the
+[development guide](../docs/development.md) for the CI tiers.
 
-## Overview
-
-The test suite covers all major commands and functionality:
-- **Check commands**: Testing validation and inspection of GeoParquet files
-- **Sort commands**: Testing Hilbert curve spatial ordering
-- **Add commands**: Testing adding bbox columns and admin divisions
-- **Format commands**: Testing bbox metadata formatting
-- **Partition commands**: Testing partitioning by string columns and admin boundaries
-
-## Test Files
-
-- `test_check.py` - Tests for check commands (all, spatial, compression, bbox, row-group)
-- `test_sort.py` - Tests for sort commands (hilbert)
-- `test_add.py` - Tests for add commands (bbox, admin-divisions)
-- `test_format.py` - Tests for format commands (bbox-metadata)
-- `test_partition.py` - Tests for partition commands (string, admin)
-- `conftest.py` - Shared fixtures and configuration
-
-### Shared helpers
+## Shared helpers
 
 - `conftest.py` - fixtures, the DuckDB thread cap, and the per-test logger and cache isolation
 - `native_geo_probes.py` - paired CRS readers (`geo_block_crs_id` reads only the `geo`
@@ -57,47 +42,16 @@ confirmed gpio bug in `KNOWN_VALIDATION_BUGS` and a corpus bug in
 
 ## Running Tests
 
-### Run all tests
+Install the test tools first with `uv sync --all-extras`.
+
 ```bash
-pytest
+uv run pytest -n auto -m "not slow and not network and not meta"  # the fast lane
+uv run pytest tests/test_check.py                                 # one file
+uv run pytest tests/test_check.py -k compression                  # some of its tests
 ```
 
-### Run with verbose output
-```bash
-pytest -v
-```
-
-### Run with coverage
-```bash
-pytest --cov=geoparquet_tools --cov-report=term-missing
-```
-
-### Run specific test file
-```bash
-pytest tests/test_check.py
-```
-
-### Run specific test
-```bash
-pytest tests/test_check.py::TestCheckCommands::test_check_all_places
-```
-
-## Coverage
-
-The CI floor is `[tool.coverage.report] fail_under` in `pyproject.toml`, two points under the measured combined line+branch figure recorded in the comment above it (`uv run python scripts/coverage_floor.py` re-measures). The fast suite covers:
-- CLI command interfaces
-- Core functionality for all major operations
-- Error handling for invalid inputs
-- Output file verification
-- Data preservation checks
-
-## Continuous Integration
-
-The test suite is automatically run on every commit via GitHub Actions (`.github/workflows/tests.yml`).
-
-On a pull request, the fast tests run on Ubuntu (Python 3.11 and 3.13) and
-Windows (3.13), and on 3.12 in the DuckDB 2.0 job. After merge and nightly,
-macOS (3.13) joins them.
+Local runs measure no coverage. The CI floor is `[tool.coverage.report] fail_under`
+in `pyproject.toml`; `uv run python scripts/coverage_floor.py` re-measures it.
 
 ## Adding New Tests
 

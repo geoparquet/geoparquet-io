@@ -217,16 +217,6 @@ class TestWrapQueryWithCrs:
 class TestExtractCrsFromParquet:
     """Test CRS extraction from parquet files."""
 
-    def test_extracts_crs_from_geoparquet_metadata(self, fields_5070_file):
-        """Extracts CRS from GeoParquet metadata."""
-        crs = crs_of(fields_5070_file)
-
-        # File should have non-default CRS
-        if crs:
-            identifier = _extract_crs_identifier(crs)
-            assert identifier is not None
-            assert identifier[0] == "EPSG"
-
     def test_returns_none_for_default_crs(self, places_test_file):
         """Returns None for default CRS (4326/CRS84)."""
         crs = crs_of(places_test_file)
@@ -242,11 +232,7 @@ class TestExtractCrsFromParquet:
         """Extracts CRS from Parquet native geo type."""
         crs = crs_of(fields_geom_type_only_5070_file)
 
-        # This file has EPSG:5070 stored in the geo type
-        if crs:
-            identifier = _extract_crs_identifier(crs)
-            if identifier:
-                assert identifier[0] == "EPSG"
+        assert _extract_crs_identifier(crs) == ("EPSG", 5070)
 
 
 class TestFormatCrsDisplay:
@@ -319,7 +305,7 @@ class TestGetCrsDisplayName:
         crs = {"$schema": "something"}
         result = get_crs_display_name(crs)
 
-        assert "PROJJSON" in result or result is not None
+        assert result == "PROJJSON object"
 
 
 class TestCrsUtilsIntegration:
@@ -330,38 +316,22 @@ class TestCrsUtilsIntegration:
         # Extract CRS
         crs = crs_of(fields_5070_file)
 
-        if crs:
-            # Get identifier
-            identifier = _extract_crs_identifier(crs)
-            assert identifier is not None
-
-            # Check if projected
-            assert is_geographic(crs) is False
-
-            # Format for display
-            display = get_crs_display_name(crs)
-            assert display is not None
+        assert _extract_crs_identifier(crs) == ("EPSG", 5070)
+        assert is_geographic(crs) is False
+        assert get_crs_display_name(crs) == "NAD83 / Conus Albers (EPSG:5070)"
 
     def test_crs_projjson_reference_file(self, crs_projjson_file):
         """Tests CRS extraction from file with projjson: reference."""
         crs = crs_of(crs_projjson_file)
 
-        # Should resolve the reference and return full PROJJSON
-        if crs:
-            identifier = _extract_crs_identifier(crs)
-            # Should be EPSG:5070
-            if identifier:
-                assert identifier[0] == "EPSG"
+        assert crs["name"] == "NAD83 / Conus Albers"
+        assert _extract_crs_identifier(crs) == ("EPSG", 5070)
 
     def test_crs_srid_file(self, crs_srid_file):
         """Tests CRS extraction from file with srid: format."""
         crs = crs_of(crs_srid_file)
 
-        # Should resolve srid:5070 to EPSG:5070
-        if crs:
-            identifier = _extract_crs_identifier(crs)
-            if identifier:
-                assert identifier[0] == "EPSG"
+        assert _extract_crs_identifier(crs) == ("EPSG", 5070)
 
 
 class TestProjjsonFromWkt:

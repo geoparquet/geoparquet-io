@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -390,3 +393,8 @@ def test_every_docs_example_is_slow(tmp_path, directive):
     names = {mark.name for mark in marks}
     assert {"docs_example", "slow"} <= names
     assert ("network" in names) == (directive == "network")
+
+
+def test_gpio_on_path_is_the_one_under_test():
+    """Pipe tests run `gpio` by name; another install first on PATH would be tested instead."""
+    assert Path(shutil.which("gpio")).parent == Path(sys.executable).parent

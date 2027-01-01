@@ -35,7 +35,7 @@ The `sort` command reorders GeoParquet files for optimal performance and query e
     <!-- doctest: skip="needs cloud credentials" -->
     ```python
     # With upload to S3
-    gpio.read('https://example.com/data.parquet') \
+    gpio.read_partition('https://example.com/data.parquet') \
         .sort_hilbert() \
         .upload(
             's3://bucket/sorted.parquet',

@@ -67,6 +67,11 @@ def gate_step(aggregator: dict[str, Any]) -> dict[str, Any]:
     return steps[0]
 
 
+def _run_script(jobs: dict[str, Any], job_id: str) -> str:
+    """Every ``run:`` script of one job, joined."""
+    return "\n".join(step.get("run", "") for step in jobs[job_id]["steps"])
+
+
 def _needs(job: dict[str, Any]) -> list[str]:
     needs = job.get("needs", [])
     return [needs] if isinstance(needs, str) else list(needs)
@@ -173,6 +178,60 @@ class TestAllChecksJob:
         assert (proc.returncode == 0) is passes, (
             f"results {overrides or 'all success'}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}"
         )
+
+
+class TestLanes:
+    def test_the_network_lane_can_name_every_failure(self, tests_jobs: dict[str, Any]):
+        """A hang or a segfault costs one worker, and the lane goes on to the next test.
+        pytest-forked breaks every report, and xdist gives up after four crashes by default.
+        """
+        script = _run_script(tests_jobs, "network-tests")
+        assert "--forked" not in script
+        assert "-p no:xdist" not in script
+        for flag in ("-n 2", "--dist worksteal", "--timeout-method=thread", "-rfE", "--signal=INT"):
+            assert flag in script, flag
+        assert int(re.search(r"--max-worker-restart=(\d+)", script).group(1)) > 100
+        # A manual run on a branch must not close or rewrite the issue about main.
+        steps = tests_jobs["network-tests"]["steps"]
+        guards = [step["if"] for step in steps if "rest.issues" in str(step.get("with"))]
+        assert len(guards) == 2
+        assert all("&& github.ref == 'refs/heads/main'" in guard for guard in guards), guards
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on ubuntu")
+    def test_the_network_lane_names_the_test_it_was_stopped_in(self, tests_jobs, tmp_path):
+        """The tracking issue lists FAILED and ERROR lines, and an interrupt prints none.
+        The warnings summary comes last and names tests too, without the space after the name.
+        """
+        steps = tests_jobs["network-tests"]["steps"]
+        script = next(step["run"] for step in steps if step.get("id") == "nettests")
+        stub = tmp_path / "timeout"
+        stub.write_text(
+            "#!/bin/sh\nprintf '%s\\n' 'tests/a.py::one ' 'docs/b.md::b:L1[bash] ' "
+            "'[gw0] [ 50%] PASSED tests/a.py::one ' 'tests/a.py::two ' "
+            "'[gw1] [ 75%] PASSED docs/b.md::b:L1[bash] ' 'tests/a.py::three ' "
+            "'[gw1] [ 75%] RERUN tests/a.py::three ' '! KeyboardInterrupt !' 'tests/a.py::one'\nexit 124\n"
+        )
+        stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+        done = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, check=False)
+        assert done.returncode == 124
+        errors = [
+            line
+            for line in (tmp_path / "network-test-output.txt").read_text().splitlines()
+            if line.startswith("ERROR")
+        ]
+        stopped = "ERROR stopped by the 35-minute limit in: tests/a.py::"
+        assert sorted(errors) == [f"{stopped}three ", f"{stopped}two "]
+
+    def test_the_meta_lane_blocks_a_pull_request(self, tests_jobs: dict[str, Any]):
+        """A job outside SKIPPABLE_JOBS runs it, so a change to scripts/ is tested before merge."""
+        steps = [
+            step
+            for job in tests_jobs.keys() - SKIPPABLE_JOBS
+            for step in tests_jobs[job]["steps"]
+            if '-m "meta and not' in step.get("run", "")
+        ]
+        assert [step.keys() & {"if", "continue-on-error"} for step in steps] == [set()]
 
 
 class TestTriggers:

@@ -9,6 +9,7 @@ import importlib
 import json
 import shutil
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -488,12 +489,8 @@ class TestAnExpectedFailureStaysExactlyOneFailure:
     The explicit baseline fails the test on a second failure, or when this one disappears.
     """
 
-    OUT_OF_AREA = {
-        "coordinates_valid_for_crs_geometry": (
-            "the fixture's coordinates are over Europe while its CRS is EPSG:5070 "
-            "(CONUS); the fix cannot repair data that never matched its label"
-        )
-    }
+    # Only the projected check says "far above"; with the CRS lost, the lon/lat check fires.
+    OUT_OF_AREA = {"coordinates_valid_for_crs_geometry": "far above expected"}
 
     def test_compression_fix_adds_no_second_failure(
         self, fields_geom_type_only_5070_file, tmp_path
@@ -505,13 +502,17 @@ class TestAnExpectedFailureStaysExactlyOneFailure:
 
         run_cli("check", "compression", target, "--fix", "--fix-output", fixed)
 
-        assert_fix_output_is_sound(
+        judge = partial(
+            assert_fix_output_is_sound,
             fixed,
             expected_rows=100,
             expected_crs={"authority": "EPSG", "code": 5070},
             expects_covering=False,
-            known_spec_failures=self.OUT_OF_AREA,
         )
+        judge(known_spec_failures=self.OUT_OF_AREA)
+        assert spec_failures(fixed) == spec_failures(target), "the one report says the same"
+        with pytest.raises(AssertionError, match="failed for another reason"):
+            judge(known_spec_failures=dict.fromkeys(self.OUT_OF_AREA, "outside -180"))
 
 
 #: Every public entry point in ``core/check_fixes.py`` and the test that judges
@@ -553,7 +554,7 @@ def test_every_fix_entry_point_is_covered():
     public = {
         name
         for name, value in vars(check_fixes).items()
-        if (name.startswith("fix_") or name == "apply_all_fixes")
+        if not name.startswith("_")
         and callable(value)
         and getattr(value, "__module__", None) == check_fixes.__name__
     }

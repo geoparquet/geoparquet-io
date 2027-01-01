@@ -78,7 +78,6 @@ dev = [
     "pytest-xdist>=3.5.0",
     "pytest-timeout>=2.3",  # per-test caps for live-network tests in CI
     "pytest-rerunfailures>=14",  # retry transient network failures in CI
-    "pytest-forked>=1.6",  # isolate segfault-prone live-service tests
     "hypothesis>=6.179",  # property-based tests
     "diff-cover>=9.0",  # changed-lines coverage gate in CI
     "nbmake>=1.5.0",
@@ -164,6 +163,11 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["tests/data/geoparquet-testing"]  # a git submodule, not our code
+
+# The pre-commit hook formats Python only; newer ruff versions also format Markdown.
+[tool.ruff.format]
+exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = [
@@ -308,24 +312,6 @@ module = [
 ]
 ignore_errors = true
 
-# Click passes `float | None` or `tuple[float, ...] | None` where the core annotations are
-# narrower than the implementations. Widening those annotations removes this override.
-[[tool.mypy.overrides]]
-module = [
-    "geoparquet_io.cli.commands.add",
-    "geoparquet_io.cli.commands.extract",
-    "geoparquet_io.cli.commands.partition",
-]
-disable_error_code = ["arg-type", "index"]
-
-# `check_spatial_order` is annotated `float | dict | None` but callers treat it as a dict,
-# and `check bbox --fix` defines `bbox_fix_func` once per branch with different defaults.
-[[tool.mypy.overrides]]
-module = [
-    "geoparquet_io.cli.commands.check",
-]
-disable_error_code = ["arg-type", "index", "misc", "union-attr"]
-
 # numpy's stubs use PEP 695 `type` statements, which mypy's 3.11 target cannot parse.
 # `follow_imports` alone does not cover .pyi stubs; follow_imports_for_stubs is needed too.
 [[tool.mypy.overrides]]
@@ -377,6 +363,7 @@ ignore-imports = true
 [tool.vulture]
 min_confidence = 60
 paths = ["geoparquet_io", "scripts/vulture_whitelist.py"]
+exclude = ["tests/data/geoparquet-testing"]
 sort_by_size = true
 verbose = false
 
@@ -397,9 +384,9 @@ omit = [
 ]
 
 [tool.coverage.report]
-# Two points under the combined line+branch fast-suite figure (89.243% on 2026-09-13, rounded down).
+# Two points under the combined line+branch fast-suite figure (94.520% on 2026-12-31, rounded down).
 # `scripts/coverage_floor.py --apply` raises it and its echoes. Never lower it or pass --cov-fail-under.
-fail_under = 87
+fail_under = 92
 show_missing = true
 skip_covered = false
 exclude_lines = [

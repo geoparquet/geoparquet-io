@@ -4,7 +4,12 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
+
+# Subprocess tests run `gpio` by name: make that this environment's, not another install.
+os.environ["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]])
 
 DOCS_GUIDE = Path(__file__).parent / "docs" / "guide"
 
