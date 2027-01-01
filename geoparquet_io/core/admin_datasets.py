@@ -4,6 +4,7 @@
 
 import hashlib
 import os
+import re
 import shutil
 import time
 from abc import ABC, abstractmethod
@@ -35,6 +36,7 @@ from geoparquet_io.core.duckdb_utils import (
 from geoparquet_io.core.exceptions import (
     FileNotFoundGeoParquetError,
     InvalidParameterError,
+    RemoteAccessError,
 )
 from geoparquet_io.core.file_utils import (
     _SPILL_LOCK_NAME,
@@ -49,7 +51,11 @@ from geoparquet_io.core.file_utils import (
 from geoparquet_io.core.geo_metadata import QuerySource, bounds_of
 from geoparquet_io.core.logging_config import debug, info, warn
 from geoparquet_io.core.memory_limits import open_bounded_connection, scoped_write_memory_limit
-from geoparquet_io.core.overture import OVERTURE_FALLBACK_RELEASE, get_latest_overture_release
+from geoparquet_io.core.overture import (
+    OVERTURE_RELEASE_PATTERN,
+    get_latest_overture_release,
+    release_order,
+)
 from geoparquet_io.core.remote import is_remote_url
 
 
@@ -385,7 +391,7 @@ class AdminDataset(ABC):
     """Base class for administrative partition datasets with hierarchical levels."""
 
     # Version identifier for this dataset release.
-    # Subclasses MUST define this attribute with their release version.
+    # A subclass defines it, or overrides get_version() when the release changes.
     VERSION: str = "unknown"
 
     # The --write-memory limit for this dataset's cache downloads. Set by the commands that
@@ -676,21 +682,16 @@ class OvertureAdminDataset(AdminDataset):
     See https://docs.overturemaps.org/guides/divisions/
     """
 
-    VERSION = OVERTURE_FALLBACK_RELEASE
+    def __init__(self, source_path: str | None = None, verbose: bool = False):
+        super().__init__(source_path, verbose)
+        # Kept so that an outage warns once for each level.
+        self._outage_caches: dict[str, Path] = {}
 
     def get_dataset_name(self) -> str:
         return "Overture Maps Divisions"
 
     def get_version(self) -> str:
-        import re
-
-        release = get_latest_overture_release(verbose=self.verbose)
-        if not re.match(r"^\d{4}-\d{2}-\d{2}\.\d+$", release):
-            from geoparquet_io.core.logging_config import warn
-
-            warn(f"Unexpected Overture release format: {release!r}, using fallback")
-            return self.VERSION
-        return release
+        return get_latest_overture_release(verbose=self.verbose)
 
     def get_default_source(self) -> str:
         from geoparquet_io.core.overture import get_overture_divisions_url
@@ -764,14 +765,33 @@ class OvertureAdminDataset(AdminDataset):
         return True
 
     def get_cached_path_for_level(self, level: str) -> Path:
-        cache_dir = get_cache_dir()
-        version = self.get_version()
+        """The level's cache file for the latest release, whether or not it exists yet.
+        During an outage of Overture it is the newest one on disk, if there is any.
+        """
         # The filename encodes the filters baked into the file, so a cache built with other
         # filters is never reused. An unknown level raises here.
         config = _level_cache_config(level)
         extra = [s for s in config["subtypes"] if s != level]
         suffix = f"-{'-'.join(extra)}" if extra else ""
-        return cache_dir / f"overture-{version}-{level}{suffix}-land.parquet"
+        if level in self._outage_caches:
+            return self._outage_caches[level]
+        try:
+            version = self.get_version()
+        except RemoteAccessError:
+            pattern = re.compile(
+                rf"overture-({OVERTURE_RELEASE_PATTERN})-{level}{suffix}-land\.parquet"
+            )
+            cached = {
+                match[1]: path
+                for path in get_cache_dir().glob("overture-*.parquet")
+                if (match := pattern.fullmatch(path.name)) and path.stat().st_size > 0
+            }
+            if not cached:
+                raise
+            version = max(cached, key=release_order)
+            warn(f"Overture Maps is not answering, using the cached {level} data of {version}")
+            self._outage_caches[level] = cached[version]
+        return get_cache_dir() / f"overture-{version}-{level}{suffix}-land.parquet"
 
     def _build_level_cache_query(
         self, level: str, source: str, extent: tuple[float, float, float, float] | None = None
@@ -1390,6 +1410,8 @@ def resolve_admin_dataset(
     source = None
     if cache and not dataset.supports_per_level_sources():
         source = get_or_cache_dataset(dataset, no_cache=no_cache, verbose=verbose)
-    if verbose:
+    if verbose and source_path is None and dataset.supports_per_level_sources():
+        debug("Data source: resolved for each level")
+    elif verbose:
         debug(f"Data source: {source or dataset.get_source()}")
     return dataset, boundary_columns, source

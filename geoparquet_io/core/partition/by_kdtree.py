@@ -36,7 +36,7 @@ def _add_kdtree_column_to_temp(
     verbose: bool,
     force: bool,
     sample_size: int | None,
-    auto_target_rows: tuple | None,
+    auto_target_rows: tuple[str, int] | None,
 ) -> str:
     """Add KD-tree column to input and return path to temp file; raises PartitionError on failure.
     ``iterations`` None sizes the tree from the row count.
@@ -122,7 +122,7 @@ def partition_by_kdtree(
     force: bool = False,
     skip_analysis: bool = False,
     sample_size: int | None = 100000,
-    auto_target_rows: tuple | None = None,
+    auto_target_rows: tuple[str, int] | None = None,
     filename_prefix: str | None = None,
     profile: str | None = None,
     geoparquet_version: str | None = None,

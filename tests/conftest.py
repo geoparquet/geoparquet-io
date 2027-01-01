@@ -151,6 +151,7 @@ def _reset_module_state() -> None:
     convert.set_csv_max_line_size(None)
     duckdb_utils._clear_s3_cache()
     overture._cached_release = None
+    overture._outage = None
 
 
 def clear_package_caches() -> None:

@@ -125,7 +125,9 @@ def _run_partition_quadkey(input_path: Path, output_dir: Path) -> dict[str, Any]
     from geoparquet_io.core.partition.by_quadkey import partition_by_quadkey
 
     output_path = output_dir / "partitioned"
-    partition_by_quadkey(str(input_path), str(output_path), partition_resolution=4)
+    partition_by_quadkey(
+        str(input_path), str(output_path), resolution=4, partition_resolution=4, force=True
+    )
     output_files = get_all_parquet_files(str(output_path))
     return {"partitions": len(output_files)}
 
@@ -238,7 +240,7 @@ def _run_chain_filter_reproject_partition(input_path: Path, output_dir: Path) ->
     # Step 3: Partition by quadkey (requires WGS84)
     partition_output = output_dir / "partitioned"
     partition_by_quadkey(
-        str(step2b_output), str(partition_output), resolution=4, partition_resolution=4
+        str(step2b_output), str(partition_output), resolution=4, partition_resolution=4, force=True
     )
     output_files = get_all_parquet_files(str(partition_output))
 

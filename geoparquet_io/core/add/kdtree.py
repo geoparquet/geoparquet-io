@@ -7,11 +7,13 @@ import os
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from geoparquet_io.core.column_selection import unique_name
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
     planar_view,
+    query_schema,
     quote_identifier,
     sql_path,
 )
@@ -68,7 +70,7 @@ def _file_size_mb(path: str) -> float:
 
 
 def require_iterations_or_auto(
-    iterations: int | None, auto_target_rows: int | tuple | None
+    iterations: int | None, auto_target_rows: int | tuple[str, int] | None
 ) -> None:
     """Raise InvalidParameterError unless exactly one of the two is given; never guess a size."""
     if iterations is not None and auto_target_rows is not None:
@@ -79,7 +81,7 @@ def require_iterations_or_auto(
 
 def resolve_auto_iterations(
     total_count: int,
-    auto_target_rows: int | tuple,
+    auto_target_rows: int | tuple[str, int],
     file_size_mb: float,
     verbose: bool = False,
     announce: bool = True,
@@ -299,13 +301,83 @@ def _build_sampling_query(
     return full_query
 
 
+def _build_exact_query(input_path, geom_col, kdtree_column_name, iterations, con):
+    """Build a query that splits on every row; https://duckdb.org/2024/09/09/spatial-extension.html
+    ``input_path`` and ``kdtree_column_name`` are RAW: they are escaped here, exactly once.
+    """
+    centroid = _centroid_sql(con, input_path, geom_col)
+    columns = query_schema(con, f"SELECT * FROM {sql_path(input_path)}").names
+    row_id = quote_identifier(unique_name("_kdtree_row_id", columns))
+    return f"""
+        WITH RECURSIVE kdtree(iteration, x, y, partition_id, row_id) AS (
+            SELECT
+                0 AS iteration,
+                ST_X({centroid}) AS x,
+                ST_Y({centroid}) AS y,
+                '0' AS partition_id,
+                ROW_NUMBER() OVER () AS row_id
+            FROM {sql_path(input_path)}
+
+            UNION ALL
+
+            SELECT
+                iteration + 1 AS iteration,
+                x,
+                y,
+                IF(
+                    IF(MOD(iteration, 2) = 0, x, y) < APPROX_QUANTILE(
+                        IF(MOD(iteration, 2) = 0, x, y),
+                        0.5
+                    ) OVER (
+                        PARTITION BY partition_id
+                    ),
+                    partition_id || '0',
+                    partition_id || '1'
+                ) AS partition_id,
+                row_id
+            FROM kdtree
+            WHERE
+                iteration < {iterations}
+        ),
+        kdtree_final AS (
+            SELECT row_id, partition_id
+            FROM kdtree
+            WHERE iteration = {iterations}
+        ),
+        original_with_rownum AS (
+            SELECT *, ROW_NUMBER() OVER () AS {row_id}
+            FROM {sql_path(input_path)}
+        )
+        SELECT original_with_rownum.* EXCLUDE ({row_id}),
+            kdtree_final.partition_id AS {quote_identifier(kdtree_column_name)}
+        FROM original_with_rownum
+        JOIN kdtree_final ON original_with_rownum.{row_id} = kdtree_final.row_id
+    """
+
+
+def _build_query(
+    input_path, geom_col, kdtree_column_name, iterations, sample_size, con, verbose=False
+):
+    """The KD-tree query: exact when ``sample_size`` is None, else split on a sample."""
+    if sample_size is None:
+        if verbose:
+            debug(f"Computing KD-tree partitions (exact mode: {iterations} iterations)...")
+            debug("  This will process the full dataset recursively...")
+        return _build_exact_query(input_path, geom_col, kdtree_column_name, iterations, con)
+    if verbose:
+        debug(f"Step 1/2: Computing split boundaries from {sample_size:,} sample points...")
+    return _build_sampling_query(
+        input_path, geom_col, kdtree_column_name, iterations, sample_size, con, verbose
+    )
+
+
 def add_kdtree_table(
     table: pa.Table,
     kdtree_column_name: str = "kdtree_cell",
     iterations: int | None = None,
     sample_size: int = 100000,
     geometry_column: str | None = None,
-    auto_target_rows: int | tuple | None = None,
+    auto_target_rows: int | tuple[str, int] | None = None,
 ) -> pa.Table:
     """Add a KD-tree cell ID column to an Arrow Table.
     Takes exactly one of iterations (1-20) and auto_target_rows, else InvalidParameterError.
@@ -368,7 +440,7 @@ def add_kdtree_column(
     row_group_rows: int | None = None,
     force: bool = False,
     sample_size: int | None = 100000,
-    auto_target_rows: int | tuple | None = None,
+    auto_target_rows: int | tuple[str, int] | None = None,
     profile: str | None = None,
     geoparquet_version: str | None = None,
     overwrite: bool = False,
@@ -452,66 +524,9 @@ def add_kdtree_column(
             f"Processing {total_count:,} features with {partition_count} partitions ({mode_str})..."
         )
 
-    # Choose algorithm based on sample_size
-    if sample_size is None:
-        # Exact mode: use full recursive CTE (slower but deterministic)
-        if verbose:
-            debug(f"Computing KD-tree partitions (exact mode: {iterations} iterations)...")
-            debug("  This will process the full dataset recursively...")
-        # https://duckdb.org/2024/09/09/spatial-extension.html
-        centroid = _centroid_sql(con, input_path, geom_col)
-        query = f"""
-            WITH RECURSIVE kdtree(iteration, x, y, partition_id, row_id) AS (
-                SELECT
-                    0 AS iteration,
-                    ST_X({centroid}) AS x,
-                    ST_Y({centroid}) AS y,
-                    '0' AS partition_id,
-                    ROW_NUMBER() OVER () AS row_id
-                FROM {sql_path(input_path)}
-
-                UNION ALL
-
-                SELECT
-                    iteration + 1 AS iteration,
-                    x,
-                    y,
-                    IF(
-                        IF(MOD(iteration, 2) = 0, x, y) < APPROX_QUANTILE(
-                            IF(MOD(iteration, 2) = 0, x, y),
-                            0.5
-                        ) OVER (
-                            PARTITION BY partition_id
-                        ),
-                        partition_id || '0',
-                        partition_id || '1'
-                    ) AS partition_id,
-                    row_id
-                FROM kdtree
-                WHERE
-                    iteration < {iterations}
-            ),
-            kdtree_final AS (
-                SELECT row_id, partition_id
-                FROM kdtree
-                WHERE iteration = {iterations}
-            ),
-            original_with_rownum AS (
-                SELECT *, ROW_NUMBER() OVER () AS row_id
-                FROM {sql_path(input_path)}
-            )
-            SELECT original_with_rownum.* EXCLUDE (row_id),
-                kdtree_final.partition_id AS {quote_identifier(kdtree_column_name)}
-            FROM original_with_rownum
-            JOIN kdtree_final ON original_with_rownum.row_id = kdtree_final.row_id
-        """
-    else:
-        # Approximate mode: compute boundaries on sample, apply to full dataset (faster)
-        if verbose:
-            debug(f"Step 1/2: Computing split boundaries from {sample_size:,} sample points...")
-        query = _build_sampling_query(
-            input_path, geom_col, kdtree_column_name, iterations, sample_size, con, verbose
-        )
+    query = _build_query(
+        input_path, geom_col, kdtree_column_name, iterations, sample_size, con, verbose
+    )
 
     # Prepare KD-tree metadata for GeoParquet spec
     partition_count = 2**iterations
@@ -573,7 +588,7 @@ def _add_kdtree_streaming(
     verbose: bool,
     write: WriteOptions,
     sample_size: int | None,
-    auto_target_rows: int | tuple | None = None,
+    auto_target_rows: int | tuple[str, int] | None = None,
 ) -> None:
     """Handle streaming input/output for add_kdtree."""
     # Suppress verbose when streaming to stdout
@@ -622,8 +637,7 @@ def _add_kdtree_streaming(
             if verbose:
                 debug(f"Computing KD-tree partitions ({iterations} iterations)...")
 
-            # Build query using sampling approach
-            query = _build_sampling_query(
+            query = _build_query(
                 working_path, geom_col, kdtree_column_name, iterations, sample_size, con, verbose
             )
 

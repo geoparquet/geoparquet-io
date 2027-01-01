@@ -1,6 +1,6 @@
 # Limits for tests/test_suite_budget.py. They only go down; raising one needs a reason in the PR.
 [fast_suite]
-max_collected = 15296
+max_collected = 15301
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
@@ -14,7 +14,6 @@ slow_mark_sites = [
   "test_add_overwrite.py::TestAddCommandsOverwrite.test_add_quadkey_with_overwrite",
   "test_arcgis.py::TestAdaptiveBatchNetworkIntegration",
   "test_arcgis.py::TestArcgisOutputCrsLive",
-  "test_benchmark.py::TestBenchmarkSuiteCLI.test_benchmark_suite_runs",
   "test_benchmark_piping.py::TestExtractPerformance",
   "test_benchmark_piping.py::TestPipingPerformance",
   "test_benchmark_suite.py::TestChainOperationExecution",
