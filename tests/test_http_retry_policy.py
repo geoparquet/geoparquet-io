@@ -5,6 +5,10 @@ Retries transport failures and 408/429/5xx; nothing waits longer than ``MAX_RETR
 
 from __future__ import annotations
 
+from http.server import ThreadingHTTPServer
+from socketserver import StreamRequestHandler
+from threading import Thread
+
 import httpx
 import pytest
 
@@ -13,8 +17,10 @@ from geoparquet_io.core.http_retry import (
     MAX_RETRY_AFTER,
     RetryExhaustedError,
     RetryVerdict,
+    get_shared_http_client,
     is_retryable_status,
     make_request_with_retry,
+    reset_http_client,
     retry_wait,
     run_with_retry,
 )
@@ -160,3 +166,33 @@ def test_run_with_retry_reports_exhaustion_with_the_last_failure(monkeypatch):
     assert str(excinfo.value.last_exception) == "again"
     assert excinfo.value.verdict.detail == "again"
     assert http.sleeps == [1.0]
+
+
+def test_requests_share_one_connection_and_follow_redirects():
+    """A server that keeps the connection open sees one of them, whatever the number of requests."""
+    connections, paths = [], []
+
+    class Handler(StreamRequestHandler):
+        def handle(self):
+            connections.append(self)
+            while line := self.rfile.readline():
+                paths.append(line.split()[1].decode())
+                while self.rfile.readline() != b"\r\n":
+                    pass
+                status = b"302 Found" if paths[-1] == "/moved" else b"200 OK"
+                headers = b"\r\nLocation: /new\r\nContent-Length: 2\r\n\r\n"
+                self.wfile.write(b"HTTP/1.1 " + status + headers + b"{}")
+
+    reset_http_client()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        for path in ("/a", "/b", "/moved"):
+            assert make_request_with_retry("GET", base + path) == {}
+        first = get_shared_http_client()
+        reset_http_client()
+        server.shutdown()
+
+    assert paths == ["/a", "/b", "/moved", "/new"]
+    assert len(connections) == 1
+    assert get_shared_http_client() is not first

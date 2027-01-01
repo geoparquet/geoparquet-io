@@ -1,7 +1,6 @@
 """ArcGIS Feature Service conversion over mocked HTTP; tests of live services are marked network."""
 
 import datetime
-import json
 import tempfile
 import uuid
 from copy import deepcopy
@@ -133,61 +132,6 @@ def feature_page_requests(http):
     ]
 
 
-class TestResolveToken:
-    """Tests for token resolution."""
-
-    def test_direct_token(self):
-        """Test direct token is used as-is."""
-        from geoparquet_io.core.arcgis import ArcGISAuth, resolve_token
-
-        auth = ArcGISAuth(token="direct_token")
-        result = resolve_token(auth, "https://example.com")
-        assert result == "direct_token"
-
-    def test_token_file(self, tmp_path):
-        """Test token is read from file."""
-        from geoparquet_io.core.arcgis import ArcGISAuth, resolve_token
-
-        token_file = tmp_path / "token.txt"
-        token_file.write_text("file_token\n")
-
-        auth = ArcGISAuth(token_file=str(token_file))
-        result = resolve_token(auth, "https://example.com")
-        assert result == "file_token"
-
-    @patch("geoparquet_io.core.arcgis.generate_token")
-    def test_username_password(self, mock_generate):
-        """Test token generation from username/password."""
-        from geoparquet_io.core.arcgis import ArcGISAuth, resolve_token
-
-        mock_generate.return_value = "generated_token"
-
-        auth = ArcGISAuth(username="user", password="pass")
-        result = resolve_token(auth, "https://example.com")
-
-        assert result == "generated_token"
-        mock_generate.assert_called_once()
-
-    def test_priority_token_over_file(self, tmp_path):
-        """Test direct token takes priority over token file."""
-        from geoparquet_io.core.arcgis import ArcGISAuth, resolve_token
-
-        token_file = tmp_path / "token.txt"
-        token_file.write_text("file_token")
-
-        auth = ArcGISAuth(token="direct_token", token_file=str(token_file))
-        result = resolve_token(auth, "https://example.com")
-        assert result == "direct_token"
-
-    def test_no_auth(self):
-        """Test None returned when no auth provided."""
-        from geoparquet_io.core.arcgis import ArcGISAuth, resolve_token
-
-        auth = ArcGISAuth()
-        result = resolve_token(auth, "https://example.com")
-        assert result is None
-
-
 class TestValidateArcgisUrl:
     """Tests for URL validation."""
 
@@ -235,110 +179,6 @@ class TestValidateArcgisUrl:
 
         with pytest.raises(InvalidParameterError, match="(?i)missing layer id"):
             validate_arcgis_url("https://example.com/rest/services/Test/FeatureServer")
-
-
-class TestGenerateToken:
-    """Tests for token generation."""
-
-    @patch("geoparquet_io.core.arcgis.make_request_with_retry")
-    def test_successful_generation(self, mock_request):
-        """Test successful token generation."""
-        from geoparquet_io.core.arcgis import generate_token
-
-        mock_request.return_value = {"token": "new_token", "expires": 3600}
-
-        result = generate_token("user", "pass")
-
-        assert result == "new_token"
-        mock_request.assert_called_once()
-
-    @patch("geoparquet_io.core.arcgis.make_request_with_retry")
-    def test_invalid_credentials(self, mock_request):
-        """Test error on invalid credentials."""
-        from geoparquet_io.core.arcgis import generate_token
-        from geoparquet_io.core.exceptions import GeoParquetError
-
-        mock_request.return_value = {
-            "error": {"code": 400, "message": "Invalid credentials", "details": []}
-        }
-
-        with pytest.raises(GeoParquetError, match="(?i)invalid credentials"):
-            generate_token("user", "wrong_pass")
-
-
-class TestGetLayerInfo:
-    """Tests for layer info retrieval."""
-
-    @patch("geoparquet_io.core.arcgis.make_request_with_retry")
-    @patch("geoparquet_io.core.arcgis.get_feature_count")
-    def test_successful_info(self, mock_count, mock_request):
-        """Test successful layer info retrieval."""
-        from geoparquet_io.core.arcgis import get_layer_info
-
-        mock_request.return_value = MOCK_LAYER_INFO
-        mock_count.return_value = 100
-
-        result = get_layer_info("https://example.com/FeatureServer/0")
-
-        assert result.name == "Test Layer"
-        assert result.geometry_type == "esriGeometryPoint"
-        assert result.max_record_count == 1000
-        assert result.total_count == 100
-
-    @patch("geoparquet_io.core.arcgis.make_request_with_retry")
-    @patch("geoparquet_io.core.arcgis.get_feature_count")
-    def test_spatial_reference_from_extent(self, mock_count, mock_request):
-        """Many servers advertise the layer SR only under extent.spatialReference."""
-        from geoparquet_io.core.arcgis import get_layer_info
-
-        mock_count.return_value = 1
-        mock_request.return_value = {
-            "name": "Madrid",
-            "geometryType": "esriGeometryPolygon",
-            "extent": {"spatialReference": {"wkid": 25830, "latestWkid": 25830}},
-            "fields": [],
-            "maxRecordCount": 1000,
-        }
-
-        result = get_layer_info("https://example.com/MapServer/0")
-
-        assert result.spatial_reference == {"wkid": 25830, "latestWkid": 25830}
-
-    @patch("geoparquet_io.core.arcgis.make_request_with_retry")
-    @patch("geoparquet_io.core.arcgis.get_feature_count")
-    def test_spatial_reference_from_source_sr(self, mock_count, mock_request):
-        from geoparquet_io.core.arcgis import get_layer_info
-
-        mock_count.return_value = 1
-        mock_request.return_value = {
-            "name": "Layer",
-            "geometryType": "esriGeometryPolygon",
-            "sourceSpatialReference": {"wkid": 4269},
-            "fields": [],
-            "maxRecordCount": 1000,
-        }
-
-        result = get_layer_info("https://example.com/MapServer/0")
-
-        assert result.spatial_reference == {"wkid": 4269}
-
-    @patch("geoparquet_io.core.arcgis.make_request_with_retry")
-    @patch("geoparquet_io.core.arcgis.get_feature_count")
-    def test_spatial_reference_missing_is_empty_not_4326(self, mock_count, mock_request):
-        """No advertised SR must not silently default to 4326 (native would lie)."""
-        from geoparquet_io.core.arcgis import get_layer_info
-
-        mock_count.return_value = 1
-        mock_request.return_value = {
-            "name": "Layer",
-            "geometryType": "esriGeometryPolygon",
-            "fields": [],
-            "maxRecordCount": 1000,
-        }
-
-        result = get_layer_info("https://example.com/MapServer/0")
-
-        assert result.spatial_reference == {}
 
 
 class TestTimeout:
@@ -578,291 +418,6 @@ class TestCrsExtraction:
         ) as excinfo:
             _tag_output_crs(table, {"wkid": 999999}, 26918, "esriGeometryPoint", False)
         assert not isinstance(excinfo.value, InvalidParameterError)
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_output_crs_is_wgs84_regardless_of_native_sr(
-        self, mock_get_layer, mock_stream, tmp_path
-    ):
-        """Output CRS is WGS84 even when the layer's native SR is 3857.
-        ArcGIS f=geojson always returns WGS84 per RFC 7946.
-        """
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, arcgis_to_table
-
-        # Layer advertises Web Mercator (EPSG:3857), but f=geojson returns WGS84
-        layer_info = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPoint",
-            spatial_reference={"wkid": 102100, "latestWkid": 3857},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=1000,
-            total_count=3,
-        )
-        mock_get_layer.return_value = layer_info
-
-        # Create a temp parquet with test data that _stream_features_to_parquet would produce
-        temp_parquet = str(tmp_path / "temp.parquet")
-        test_table = pa.table(
-            {
-                "geometry": [
-                    b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-                ],
-                "OBJECTID": [1],
-                "name": ["Test Point"],
-            }
-        )
-        pq.write_table(test_table, temp_parquet)
-
-        def mock_stream_side_effect(*args, **kwargs):
-            # Copy our test parquet to where arcgis_to_table expects it
-            import shutil
-
-            output_path = kwargs.get("output_path") or args[2]
-            shutil.copy(temp_parquet, output_path)
-            return 1, None
-
-        mock_stream.side_effect = mock_stream_side_effect
-
-        # Call arcgis_to_table which sets CRS metadata
-        result = arcgis_to_table("https://example.com/FeatureServer/0")
-
-        # Verify output CRS is WGS84, not 3857
-        geo_meta = json.loads(result.schema.metadata[b"geo"])
-        crs = geo_meta["columns"]["geometry"]["crs"]
-
-        # CRS84 is WGS84 with lon/lat axis order (matches GeoJSON)
-        assert crs["id"]["authority"] == "OGC"
-        assert crs["id"]["code"] == "CRS84"
-
-
-class TestArcgisToTableOutputCrs:
-    def _layer(self, wkid, latest):
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo
-
-        return ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPolygon",
-            spatial_reference={"wkid": wkid, "latestWkid": latest},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=1000,
-            total_count=1,
-        )
-
-    def _stub_stream(self, tmp_path, detected_sr):
-        """Stand in for the download, yielding one point and a server-returned SR."""
-        import shutil
-        import struct
-
-        temp_parquet = str(tmp_path / "temp.parquet")
-        wkb_point = b"\x01" + struct.pack("<I", 1) + struct.pack("<dd", 0.0, 0.0)
-        pq.write_table(
-            pa.table(
-                {
-                    "geometry": [wkb_point],
-                    "OBJECTID": [1],
-                    "name": ["Zone 1"],
-                }
-            ),
-            temp_parquet,
-        )
-
-        def side_effect(*args, **kwargs):
-            output_path = kwargs.get("output_path") or args[2]
-            shutil.copy(temp_parquet, output_path)
-            return 1, detected_sr
-
-        return side_effect
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_explicit_output_crs_tags_returned_sr(self, mock_layer, mock_stream, tmp_path):
-        from geoparquet_io.core.arcgis import arcgis_to_table
-
-        mock_layer.return_value = self._layer(25830, 25830)
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 25830, "latestWkid": 25830})
-
-        result = arcgis_to_table("https://example.com/FeatureServer/0", output_crs="EPSG:25830")
-
-        crs = json.loads(result.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
-        assert crs["id"]["authority"] == "EPSG"
-        assert crs["id"]["code"] == 25830
-        assert mock_stream.call_args.kwargs["output_wkid"] == 25830
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_native_resolves_to_layer_sr(self, mock_layer, mock_stream, tmp_path):
-        from geoparquet_io.core.arcgis import arcgis_to_table
-
-        mock_layer.return_value = self._layer(25830, 25830)
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 25830, "latestWkid": 25830})
-
-        result = arcgis_to_table("https://example.com/FeatureServer/0", output_crs="native")
-
-        assert mock_stream.call_args.kwargs["output_wkid"] == 25830
-        crs = json.loads(result.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
-        assert crs["id"]["code"] == 25830
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_no_warning_for_esri_legacy_wkid_alias(self, mock_layer, mock_stream, tmp_path, caplog):
-        """Server echoing legacy wkid 102100 for EPSG:3857 must not warn."""
-        import logging
-
-        from geoparquet_io.core.arcgis import arcgis_to_table
-
-        mock_layer.return_value = self._layer(102100, 3857)
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 102100, "latestWkid": 3857})
-
-        with caplog.at_level(logging.WARNING):
-            result = arcgis_to_table("https://example.com/FeatureServer/0", output_crs="EPSG:3857")
-
-        assert not any("server returned" in r.message for r in caplog.records)
-        crs = json.loads(result.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
-        assert crs["id"]["authority"] == "EPSG"
-        assert crs["id"]["code"] == 3857
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_native_esri_only_wkid_tags_esri_authority(self, mock_layer, mock_stream, tmp_path):
-        """ESRI-authority WKIDs (no EPSG equivalent) must not be tagged as EPSG."""
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, arcgis_to_table
-
-        mock_layer.return_value = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPolygon",
-            spatial_reference={"wkid": 102039},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=1000,
-            total_count=1,
-        )
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 102039})
-
-        result = arcgis_to_table("https://example.com/FeatureServer/0", output_crs="native")
-
-        assert mock_stream.call_args.kwargs["output_wkid"] == 102039
-        crs = json.loads(result.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
-        assert crs["id"]["authority"] == "ESRI"
-        assert int(crs["id"]["code"]) == 102039
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_native_wkt_only_resolves_via_epsg(self, mock_layer, mock_stream, tmp_path):
-        """Native SR advertised only as WKT must resolve to its EPSG code."""
-        from pyproj import CRS
-
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, arcgis_to_table
-
-        wkt = CRS.from_epsg(25830).to_wkt()
-        mock_layer.return_value = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPolygon",
-            spatial_reference={"wkt": wkt},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=1000,
-            total_count=1,
-        )
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 25830, "latestWkid": 25830})
-
-        result = arcgis_to_table("https://example.com/FeatureServer/0", output_crs="native")
-
-        assert mock_stream.call_args.kwargs["output_wkid"] == 25830
-        crs = json.loads(result.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
-        assert crs["id"]["code"] == 25830
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_native_wkt_only_unresolvable_raises(self, mock_layer, mock_stream, tmp_path):
-        """A WKT-only native SR with no EPSG equivalent raises an accurate error."""
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, arcgis_to_table
-        from geoparquet_io.core.exceptions import GeoParquetError
-
-        wkt = (
-            'LOCAL_CS["Custom",LOCAL_DATUM["Custom",0],UNIT["metre",1.0],'
-            'AXIS["X",EAST],AXIS["Y",NORTH]]'
-        )
-        mock_layer.return_value = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPolygon",
-            spatial_reference={"wkt": wkt},
-            fields=[{"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False}],
-            max_record_count=1000,
-            total_count=1,
-        )
-
-        with pytest.raises(GeoParquetError, match="could not match the layer's WKT"):
-            arcgis_to_table("https://example.com/FeatureServer/0", output_crs="native")
-
-        mock_stream.assert_not_called()
-
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_invalid_output_crs_raises_before_network(self, mock_layer):
-        from geoparquet_io.core.arcgis import arcgis_to_table
-        from geoparquet_io.core.exceptions import GeoParquetError
-
-        with pytest.raises(GeoParquetError, match="output_crs"):
-            arcgis_to_table("https://example.com/FeatureServer/0", output_crs="ESRI:102100")
-
-        mock_layer.assert_not_called()
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_max_allowable_offset_threads_to_stream(self, mock_layer, mock_stream, tmp_path):
-        from geoparquet_io.core.arcgis import arcgis_to_table
-
-        mock_layer.return_value = self._layer(25830, 25830)
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 25830, "latestWkid": 25830})
-
-        arcgis_to_table(
-            "https://example.com/FeatureServer/0",
-            output_crs="EPSG:25830",
-            max_allowable_offset=0.005,
-        )
-
-        assert mock_stream.call_args.kwargs["max_allowable_offset"] == 0.005
-
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_invalid_max_allowable_offset_raises_before_network(self, mock_layer):
-        from geoparquet_io.core.arcgis import arcgis_to_table
-        from geoparquet_io.core.exceptions import GeoParquetError
-
-        with pytest.raises(GeoParquetError, match="max_allowable_offset"):
-            arcgis_to_table("https://example.com/FeatureServer/0", max_allowable_offset=0)
-
-        with pytest.raises(GeoParquetError, match="max_allowable_offset"):
-            arcgis_to_table("https://example.com/FeatureServer/0", max_allowable_offset=-1.0)
-
-        mock_layer.assert_not_called()
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_server_ignores_outsr_tags_returned_and_warns(
-        self, mock_layer, mock_stream, tmp_path, caplog
-    ):
-        import logging
-
-        from geoparquet_io.core.arcgis import arcgis_to_table
-
-        mock_layer.return_value = self._layer(25830, 25830)
-        mock_stream.side_effect = self._stub_stream(tmp_path, {"wkid": 4326, "latestWkid": 4326})
-
-        with caplog.at_level(logging.WARNING):
-            result = arcgis_to_table("https://example.com/FeatureServer/0", output_crs="EPSG:25830")
-
-        crs = json.loads(result.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
-        assert crs["id"]["code"] == 4326
-        assert any("25830" in r.message and "4326" in r.message for r in caplog.records)
 
 
 class TestSchemaBuilding:
@@ -1129,30 +684,39 @@ class TestArcgisCliOutputCrs:
         assert page.params["f"] == "json"  # outSR is honored only for EsriJSON
         assert geo_block_crs_id(out) == {"authority": "EPSG", "code": 25830}
 
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_cli_invalid_output_crs_fails_cleanly(self, mock_layer, tmp_path):
-        """A bad --output-crs must fail with a clean message before any network call."""
-        from click.testing import CliRunner
+    @pytest.mark.parametrize(
+        ("option", "value", "named"),
+        [
+            ("--output-crs", "not-a-crs", "output_crs"),
+            ("--max-allowable-offset", "0", "max_allowable_offset"),
+        ],
+    )
+    def test_a_bad_value_fails_before_any_request(
+        self, option, value, named, monkeypatch, tmp_path
+    ):
+        http = FakeTransport.install(monkeypatch)
+        url = "https://example.com/FeatureServer/0"
+        command = ["extract", "arcgis", url, str(tmp_path / "out.parquet"), option, value]
+        result = CliRunner().invoke(cli, command)
 
-        from geoparquet_io.cli.main import cli
+        assert result.exit_code == 2
+        assert named in result.output
+        assert http.requests == []
 
-        out = str(tmp_path / "out.parquet")
-        result = CliRunner().invoke(
-            cli,
-            [
-                "extract",
-                "arcgis",
-                "https://example.com/FeatureServer/0",
-                out,
-                "--output-crs",
-                "not-a-crs",
-            ],
-        )
+    def test_an_existing_file_needs_the_overwrite_flag(self, monkeypatch, tmp_path):
+        http = stub_arcgis_service(FakeTransport.install(monkeypatch))
+        out = tmp_path / "out.parquet"
+        out.write_text("existing content")
+        command = ["extract", "arcgis", "https://example.com/FeatureServer/0", str(out)]
 
-        assert result.exit_code != 0
-        assert "output_crs" in result.output
-        assert not isinstance(result.exception, ValueError)
-        mock_layer.assert_not_called()
+        refused = CliRunner().invoke(cli, command)
+        assert refused.exit_code != 0
+        assert "already exists" in refused.output
+        assert http.requests == []
+
+        replaced = CliRunner().invoke(cli, [*command, "--overwrite"])
+        assert replaced.exit_code == 0, replaced.output
+        assert pq.read_metadata(out).num_rows == 3
 
     def test_cli_passes_max_allowable_offset(self, monkeypatch, tmp_path):
         from click.testing import CliRunner
@@ -1218,101 +782,6 @@ class TestArcgisCliOutputCrs:
         assert result.exit_code == 0, result.output
         assert {request.timeout for request in http.requests} == {60.0}
 
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    def test_cli_invalid_max_allowable_offset_fails_cleanly(self, mock_layer, tmp_path):
-        from click.testing import CliRunner
-
-        from geoparquet_io.cli.main import cli
-
-        out = str(tmp_path / "out.parquet")
-        result = CliRunner().invoke(
-            cli,
-            [
-                "extract",
-                "arcgis",
-                "https://example.com/FeatureServer/0",
-                out,
-                "--max-allowable-offset",
-                "0",
-            ],
-        )
-
-        assert result.exit_code != 0
-        assert "max_allowable_offset" in result.output
-        mock_layer.assert_not_called()
-
-
-class TestPythonAPI:
-    """Tests for Python API functions."""
-
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_extract_arcgis_function(self, mock_arcgis_to_table):
-        """Test extract_arcgis API function."""
-        from geoparquet_io.api.table import extract_arcgis
-
-        # Create mock table
-        mock_table = pa.table({"geometry": [b"test"], "name": ["Point 1"]})
-        mock_arcgis_to_table.return_value = mock_table
-
-        result = extract_arcgis("https://example.com/FeatureServer/0")
-
-        assert result.num_rows == 1
-        mock_arcgis_to_table.assert_called_once()
-
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_ops_from_arcgis_function(self, mock_arcgis_to_table):
-        """Test ops.from_arcgis function."""
-        from geoparquet_io.api import ops
-
-        # Create mock table
-        mock_table = pa.table({"geometry": [b"test"], "name": ["Point 1"]})
-        mock_arcgis_to_table.return_value = mock_table
-
-        result = ops.from_arcgis("https://example.com/FeatureServer/0")
-
-        assert isinstance(result, pa.Table)
-        assert result.num_rows == 1
-
-
-class TestApiOutputCrs:
-    """Tests for output_crs forwarding through the Python API."""
-
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_ops_from_arcgis_forwards_output_crs(self, mock_to_table):
-        from geoparquet_io.api import ops
-
-        mock_to_table.return_value = pa.table({"geometry": pa.array([], type=pa.binary())})
-        ops.from_arcgis("https://example.com/FeatureServer/0", output_crs="native")
-
-        assert mock_to_table.call_args.kwargs["output_crs"] == "native"
-
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_extract_arcgis_forwards_output_crs(self, mock_to_table):
-        from geoparquet_io.api.table import extract_arcgis
-
-        mock_to_table.return_value = pa.table({"geometry": pa.array([], type=pa.binary())})
-        extract_arcgis("https://example.com/FeatureServer/0", output_crs="EPSG:25830")
-
-        assert mock_to_table.call_args.kwargs["output_crs"] == "EPSG:25830"
-
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_ops_from_arcgis_forwards_max_allowable_offset(self, mock_to_table):
-        from geoparquet_io.api import ops
-
-        mock_to_table.return_value = pa.table({"geometry": pa.array([], type=pa.binary())})
-        ops.from_arcgis("https://example.com/FeatureServer/0", max_allowable_offset=0.005)
-
-        assert mock_to_table.call_args.kwargs["max_allowable_offset"] == 0.005
-
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_extract_arcgis_forwards_max_allowable_offset(self, mock_to_table):
-        from geoparquet_io.api.table import extract_arcgis
-
-        mock_to_table.return_value = pa.table({"geometry": pa.array([], type=pa.binary())})
-        extract_arcgis("https://example.com/FeatureServer/0", max_allowable_offset=0.005)
-
-        assert mock_to_table.call_args.kwargs["max_allowable_offset"] == 0.005
-
 
 def _api_doors():
     """The two Python front doors, by name, so a parametrize id reads as one."""
@@ -1323,6 +792,19 @@ def _api_doors():
         pytest.param(ops.from_arcgis, id="ops.from_arcgis"),
         pytest.param(extract_arcgis, id="extract_arcgis"),
     ]
+
+
+@pytest.mark.parametrize("door", _api_doors())
+def test_the_python_api_forwards_the_output_crs_and_the_offset(door, monkeypatch):
+    http = stub_arcgis_service(FakeTransport.install(monkeypatch), page=MOCK_ESRI_FEATURES_PAGE)
+
+    table = door(
+        "https://example.com/FeatureServer/0", output_crs="EPSG:25830", max_allowable_offset=0.005
+    )
+
+    page = feature_page_requests(http)[0]
+    assert (page.params["outSR"], page.params["maxAllowableOffset"]) == ("25830", "0.005")
+    assert table.num_rows == 1
 
 
 class TestApiBatchSize:
@@ -1367,13 +849,6 @@ class TestApiBatchSize:
 
 class TestStreamingConversion:
     """Tests for memory-efficient streaming conversion."""
-
-    @pytest.fixture
-    def output_file(self):
-        """Create temp output file path."""
-        tmp_path = Path(tempfile.gettempdir()) / f"test_arcgis_stream_{uuid.uuid4()}.parquet"
-        yield str(tmp_path)
-        safe_unlink(tmp_path)
 
     def test_geojson_page_to_table(self):
         """Test converting a single page of GeoJSON features to Arrow table."""
@@ -1428,179 +903,6 @@ class TestStreamingConversion:
         assert os.environ["OGR_GEOJSON_MAX_OBJ_SIZE"] == "200", (
             "the GDAL size limit leaked out of the page conversion"
         )
-
-    @patch("geoparquet_io.core.arcgis.fetch_all_features")
-    def test_stream_features_to_parquet_single_page(self, mock_fetch, output_file):
-        """Test streaming a single page to parquet."""
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
-
-        # Mock single page
-        mock_fetch.return_value = iter([MOCK_FEATURES_PAGE])
-
-        layer_info = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPoint",
-            spatial_reference={"wkid": 4326},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=1000,
-            total_count=3,
-        )
-
-        total, _ = _stream_features_to_parquet(
-            service_url="https://example.com/FeatureServer/0",
-            layer_info=layer_info,
-            output_path=output_file,
-        )
-
-        assert total == 3
-        assert Path(output_file).exists()
-
-        # Verify parquet content
-        table = pq.read_table(output_file)
-        assert table.num_rows == 3
-        assert "geometry" in table.column_names
-
-    @patch("geoparquet_io.core.arcgis.fetch_all_features")
-    def test_stream_features_to_parquet_multi_page(self, mock_fetch, output_file):
-        """Test streaming multiple pages to parquet."""
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
-
-        # Create two pages of features
-        page1 = {
-            "type": "FeatureCollection",
-            "features": [
-                {
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [-122.4, 37.8]},
-                    "properties": {"OBJECTID": 1, "name": "Point 1"},
-                },
-                {
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [-122.5, 37.9]},
-                    "properties": {"OBJECTID": 2, "name": "Point 2"},
-                },
-            ],
-        }
-        page2 = {
-            "type": "FeatureCollection",
-            "features": [
-                {
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [-122.6, 38.0]},
-                    "properties": {"OBJECTID": 3, "name": "Point 3"},
-                },
-            ],
-        }
-
-        mock_fetch.return_value = iter([page1, page2])
-
-        layer_info = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPoint",
-            spatial_reference={"wkid": 4326},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=2,
-            total_count=3,
-        )
-
-        total, _ = _stream_features_to_parquet(
-            service_url="https://example.com/FeatureServer/0",
-            layer_info=layer_info,
-            output_path=output_file,
-        )
-
-        assert total == 3
-
-        # Verify all rows are present
-        table = pq.read_table(output_file)
-        assert table.num_rows == 3
-
-    @patch("geoparquet_io.core.arcgis.fetch_all_features")
-    def test_stream_features_handles_empty_pages(self, mock_fetch, output_file):
-        """Test streaming handles pages with no features."""
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
-
-        # First page has features, second is empty
-        page1 = MOCK_FEATURES_PAGE
-        page2 = {"type": "FeatureCollection", "features": []}
-
-        mock_fetch.return_value = iter([page1, page2])
-
-        layer_info = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPoint",
-            spatial_reference={"wkid": 4326},
-            fields=[
-                {"name": "OBJECTID", "type": "esriFieldTypeOID", "nullable": False},
-                {"name": "name", "type": "esriFieldTypeString", "nullable": True},
-            ],
-            max_record_count=1000,
-            total_count=3,
-        )
-
-        total, _ = _stream_features_to_parquet(
-            service_url="https://example.com/FeatureServer/0",
-            layer_info=layer_info,
-            output_path=output_file,
-        )
-
-        assert total == 3  # Only features from page1
-
-    @patch("geoparquet_io.core.arcgis._stream_features_to_parquet")
-    @patch("geoparquet_io.core.arcgis.get_layer_info")
-    @patch("geoparquet_io.core.arcgis.validate_arcgis_url")
-    def test_arcgis_to_table_cleans_temp_file(
-        self, mock_validate, mock_layer_info, mock_stream, monkeypatch, tmp_path
-    ):
-        """The temp file is cleaned up after conversion.
-        The temp dir points at ``tmp_path``, or the glob sees other xdist workers' staging files.
-        """
-        import glob
-        import os
-
-        from geoparquet_io.core.arcgis import ArcGISLayerInfo, arcgis_to_table
-
-        monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-
-        mock_validate.return_value = ("https://example.com/FeatureServer/0", 0)
-        mock_layer_info.return_value = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPoint",
-            spatial_reference={"wkid": 4326},
-            fields=[],
-            max_record_count=1000,
-            total_count=3,
-        )
-
-        # Create a real temp file that stream would create
-        temp_dir = tempfile.gettempdir()
-
-        def mock_stream_impl(service_url, layer_info, output_path, **kwargs):
-            # Write a minimal parquet file
-            table = pa.table({"geometry": [b"test1", b"test2", b"test3"], "name": ["a", "b", "c"]})
-            pq.write_table(table, output_path)
-            return 3, None
-
-        mock_stream.side_effect = mock_stream_impl
-
-        # Count temp files before
-        temp_files_before = set(glob.glob(os.path.join(temp_dir, "arcgis_stream_*.parquet")))
-
-        # Run conversion
-        result = arcgis_to_table("https://example.com/FeatureServer/0")
-
-        # Count temp files after
-        temp_files_after = set(glob.glob(os.path.join(temp_dir, "arcgis_stream_*.parquet")))
-
-        # Should have same number (temp file cleaned up)
-        assert temp_files_before == temp_files_after
-        assert result.num_rows == 3
 
 
 class TestStreamOutputCrs:
@@ -2471,77 +1773,6 @@ class TestBatchTooLargeError:
         assert "secret123" not in error.url
 
 
-class TestAdaptiveBatchWithMock:
-    """Tests for adaptive batch size behavior using mocks."""
-
-    def test_batch_reduces_on_json_error(self):
-        """Test that batch size reduces when server returns non-JSON."""
-        from unittest.mock import patch
-
-        from geoparquet_io.core.arcgis import (
-            ArcGISLayerInfo,
-            fetch_all_features,
-        )
-        from geoparquet_io.core.exceptions import BatchTooLargeError
-
-        # Mock layer info
-        layer_info = ArcGISLayerInfo(
-            name="Test",
-            geometry_type="esriGeometryPoint",
-            spatial_reference={"wkid": 4326},
-            fields=[],
-            max_record_count=1000,
-            total_count=100,
-        )
-
-        call_count = 0
-        batch_sizes_used = []
-
-        def mock_fetch_page(service_url, offset, limit, *args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            batch_sizes_used.append(limit)
-
-            # First call with large batch fails
-            if limit > 50:
-                raise BatchTooLargeError(
-                    url=service_url,
-                    batch_size=limit,
-                    reason="Simulated server error",
-                )
-
-            # Smaller batches succeed
-            return {
-                "type": "FeatureCollection",
-                "features": [
-                    {
-                        "type": "Feature",
-                        "geometry": {"type": "Point", "coordinates": [0, 0]},
-                        "properties": {"id": i},
-                    }
-                    for i in range(offset, min(offset + limit, 100))
-                ],
-            }
-
-        with patch(
-            "geoparquet_io.core.arcgis.fetch_features_page",
-            side_effect=mock_fetch_page,
-        ):
-            pages = list(
-                fetch_all_features(
-                    "https://example.com/FeatureServer/0",
-                    layer_info,
-                    batch_size=100,
-                )
-            )
-
-        # Should have reduced batch size and succeeded
-        assert len(pages) > 0
-        # First attempt was 100, then reduced to 50
-        assert 100 in batch_sizes_used
-        assert 50 in batch_sizes_used
-
-
 @pytest.mark.network
 @pytest.mark.slow
 @pytest.mark.integration
@@ -2639,26 +1870,6 @@ class TestEsriJsonPageToTable:
         from geoparquet_io.core.arcgis import _esrijson_page_to_table
 
         assert _esrijson_page_to_table({"features": []}) is None
-
-
-class TestConvertOutputCrs:
-    @patch("geoparquet_io.core.arcgis.write_geoparquet_table")
-    @patch("geoparquet_io.core.arcgis.arcgis_to_table")
-    def test_convert_forwards_output_crs(self, mock_to_table, _mock_write, tmp_path):
-        from geoparquet_io.core.arcgis import convert_arcgis_to_geoparquet
-
-        mock_to_table.return_value = pa.table({"geometry": pa.array([], type=pa.binary())})
-        out = str(tmp_path / "out.parquet")
-
-        convert_arcgis_to_geoparquet(
-            "https://example.com/FeatureServer/0",
-            out,
-            output_crs="EPSG:25830",
-            skip_hilbert=True,
-            skip_bbox=True,
-        )
-
-        assert mock_to_table.call_args.kwargs["output_crs"] == "EPSG:25830"
 
 
 @pytest.mark.network

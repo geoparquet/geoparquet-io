@@ -323,9 +323,6 @@ def test_an_unset_level_is_the_same_on_copy_and_pyarrow(context, name, level):
 def test_a_copy_that_cannot_write_the_level_says_which_it_writes(caplog, codec, level, written):
     import logging
 
-    from geoparquet_io.core import compression
-
-    compression._WARNED_COPY_LEVELS.clear()
     resolved = resolve_codec(codec, level, context="write")
     with caplog.at_level(logging.WARNING, logger="geoparquet_io"):
         assert resolved.duckdb_copy_options() == [f"COMPRESSION {codec}"]
@@ -1189,9 +1186,6 @@ def test_copy_description_is_the_level_a_copy_writes():
 def test_the_copy_level_warning_is_given_once_per_codec_and_level(caplog):
     import logging
 
-    from geoparquet_io.core import compression
-
-    compression._WARNED_COPY_LEVELS.clear()
     with caplog.at_level(logging.WARNING, logger="geoparquet_io"):
         for _ in range(3):
             resolve_codec("GZIP", 8, context="write").duckdb_copy_options()

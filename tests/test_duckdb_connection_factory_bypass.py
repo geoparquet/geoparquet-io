@@ -168,8 +168,8 @@ class TestGetColumnStatistics:
 
         captured = _kwargs_only_spy(monkeypatch, inspect_utils)
 
-        # Empty columns_info: the connection is built before the per-column
-        # loop, so no query (and no network access) is ever issued.
+        # Even an empty column list queries the file, and that would leave the machine.
+        monkeypatch.setattr(inspect_utils, "compute_column_statistics", lambda *args: {})
         inspect_utils.get_column_statistics("s3://example-bucket/data.parquet", [])
 
         assert captured == [{"load_httpfs": True}]

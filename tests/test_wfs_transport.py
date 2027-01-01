@@ -42,6 +42,7 @@ from tests.http_transport import (
     error_reply,
     geojson_reply,
     protocol_error,
+    reply,
     timeout_error,
     wfs_capabilities,
     xml_reply,
@@ -450,15 +451,23 @@ def test_a_countless_answer_is_not_a_failure(monkeypatch, caplog):
     assert caplog.text == ""
 
 
-def test_a_failed_probe_says_what_it_costs(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("answer", "requests"),
+    [
+        pytest.param(error_reply(500), 3, id="server error"),
+        # httpx raises TooManyRedirects, and the retry helper passes it on as it is.
+        pytest.param(reply(302, headers={"Location": SERVICE + "?resultType=hits"}), 21, id="loop"),
+    ],
+)
+def test_a_failed_probe_says_what_it_costs(monkeypatch, caplog, answer, requests):
     http = FakeTransport.install(monkeypatch)
-    http.respond(_is_hits, error_reply(500))
+    http.respond(_is_hits, answer)
 
     with caplog.at_level("WARNING"):
         assert _get_feature_count(SERVICE, TYPENAME, "1.1.0") is None
 
     assert "auto-tiling and pagination cannot engage" in caplog.text
-    assert len(http.requests) == 3
+    assert len(http.requests) == requests
 
 
 def test_a_speculative_probe_failure_stays_quiet(monkeypatch, caplog):
@@ -496,11 +505,13 @@ def test_an_unparseable_cap_falls_back_to_50000(monkeypatch):
     assert _probe_startindex_limit(SERVICE, TYPENAME, "1.1.0") == 50000
 
 
-def test_a_server_with_no_cap_returns_none(monkeypatch):
+def test_a_server_with_no_cap_returns_none_quietly(monkeypatch, caplog):
     http = FakeTransport.install(monkeypatch)
     http.respond(_is_startindex_probe, geojson_reply(_geojson(0)))
 
-    assert _probe_startindex_limit(SERVICE, TYPENAME, "1.1.0") is None
+    with caplog.at_level("WARNING"):
+        assert _probe_startindex_limit(SERVICE, TYPENAME, "1.1.0") is None
+    assert caplog.text == ""
 
 
 def test_a_failed_startindex_probe_warns_about_unbounded_pagination(monkeypatch, caplog):

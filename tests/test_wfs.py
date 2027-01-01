@@ -3,7 +3,6 @@
 import contextlib
 import itertools
 import logging
-import os
 import re
 import time
 from datetime import UTC, date, datetime
@@ -38,7 +37,6 @@ from geoparquet_io.core.wfs import (
     _normalize_crs,
     _validate_identifier,
     get_layer_info,
-    get_wfs_capabilities,
     list_available_layers,
 )
 from tests.http_transport import FakeTransport, geojson_reply, xml_reply
@@ -411,116 +409,6 @@ def mock_minimal_capabilities_xml():
     return MOCK_MINIMAL_CAPABILITIES_XML
 
 
-class TestCapabilityParsing:
-    """Tests for OWSLib-based capability parsing via mocked WebFeatureService."""
-
-    def _create_mock_wfs(self):
-        """Create a mock OWSLib WebFeatureService object."""
-        mock_wfs = MagicMock()
-
-        # Mock layer contents
-        cities_layer = MagicMock()
-        cities_layer.id = "test:cities"
-        cities_layer.title = "Cities"
-        cities_layer.crsOptions = [
-            "urn:ogc:def:crs:EPSG::4326",
-            "urn:ogc:def:crs:EPSG::3857",
-        ]
-        cities_layer.boundingBoxWGS84 = (-180.0, -90.0, 180.0, 90.0)
-
-        roads_layer = MagicMock()
-        roads_layer.id = "test:roads"
-        roads_layer.title = "Road Network"
-        roads_layer.crsOptions = ["urn:ogc:def:crs:EPSG::4326"]
-        roads_layer.boundingBoxWGS84 = (-125.0, 24.0, -66.0, 50.0)
-
-        mock_wfs.contents = {
-            "test:cities": cities_layer,
-            "test:roads": roads_layer,
-        }
-        mock_wfs.getfeature_output_formats = [
-            "application/json",
-            "application/geo+json",
-            "text/xml; subtype=gml/3.1.1",
-        ]
-
-        return mock_wfs
-
-    @patch("owslib.wfs.WebFeatureService")
-    def test_parses_layer_list(self, mock_wfs_class):
-        """Test that GetCapabilities returns WFS with layer contents."""
-        mock_wfs_class.return_value = self._create_mock_wfs()
-
-        wfs = get_wfs_capabilities("http://mock.wfs.server/wfs")
-
-        # WFS object should have contents with 2 layers
-        assert len(wfs.contents) == 2
-        assert "test:cities" in wfs.contents
-        assert "test:roads" in wfs.contents
-
-    @patch("owslib.wfs.WebFeatureService")
-    def test_extracts_layer_info(self, mock_wfs_class):
-        """Test extraction of layer info via OWSLib interface."""
-        mock_wfs_class.return_value = self._create_mock_wfs()
-
-        wfs = get_wfs_capabilities("http://mock.wfs.server/wfs")
-
-        # Verify cities layer metadata via OWSLib interface
-        cities = wfs.contents["test:cities"]
-        assert cities.title == "Cities"
-        assert "urn:ogc:def:crs:EPSG::4326" in cities.crsOptions
-        assert cities.boundingBoxWGS84 == (-180.0, -90.0, 180.0, 90.0)
-
-        # Verify roads layer
-        roads = wfs.contents["test:roads"]
-        assert roads.boundingBoxWGS84 == (-125.0, 24.0, -66.0, 50.0)
-
-    @patch("owslib.wfs.WebFeatureService")
-    def test_extracts_supported_formats(self, mock_wfs_class):
-        """Test extraction of supported output formats."""
-        mock_wfs_class.return_value = self._create_mock_wfs()
-
-        wfs = get_wfs_capabilities("http://mock.wfs.server/wfs")
-
-        # Check formats via OWSLib interface
-        assert "application/json" in wfs.getfeature_output_formats
-        assert "application/geo+json" in wfs.getfeature_output_formats
-
-    @patch("owslib.wfs.WebFeatureService")
-    def test_handles_connection_error(self, mock_wfs_class):
-        """Test handling of connection errors."""
-        mock_wfs_class.side_effect = Exception("Connection refused")
-        from geoparquet_io.core.wfs import WFSError
-
-        with pytest.raises(WFSError, match="Could not connect|Connection"):
-            get_wfs_capabilities("http://mock.wfs.server/wfs")
-
-
-class TestErrorHandling:
-    """Tests for error handling in WFS module."""
-
-    def test_wfs_error_raised_for_invalid_url(self):
-        """Test that WFSError is raised for connection failures."""
-        from geoparquet_io.core.wfs import WFSError
-
-        # Invalid URL should raise WFSError
-        with pytest.raises(WFSError):
-            get_wfs_capabilities("http://localhost:99999/invalid")
-
-    @patch("owslib.wfs.WebFeatureService")
-    def test_layer_not_found_error(self, mock_wfs_class):
-        """Test error when requested layer doesn't exist."""
-        mock_wfs = MagicMock()
-        # Only "ns:cities" exists, not "nonexistent:data"
-        mock_wfs.contents = {"ns:cities": MagicMock()}
-        mock_wfs_class.return_value = mock_wfs
-
-        from geoparquet_io.core.wfs import WFSError
-
-        with pytest.raises(WFSError, match="not found"):
-            get_layer_info("http://mock.wfs.server/wfs", "nonexistent:data")
-
-
 class TestWFSExceptionHierarchy:
     """Test typed WFS exception subclasses for downstream consumers."""
 
@@ -571,20 +459,6 @@ class TestWFSExceptionHierarchy:
         assert err.url == "http://example.com/wfs"
         assert err.status_code == 401
         assert "Auth required" in str(err)
-
-    @patch("owslib.wfs.WebFeatureService")
-    def test_layer_not_found_raises_typed_error(self, mock_wfs_class):
-        """LayerNotFoundError is raised when layer doesn't exist."""
-        mock_wfs = MagicMock()
-        mock_wfs.contents = {"ns:cities": MagicMock(), "ns:roads": MagicMock()}
-        mock_wfs_class.return_value = mock_wfs
-
-        with pytest.raises(LayerNotFoundError) as exc_info:
-            get_layer_info("http://mock.wfs.server/wfs", "nonexistent:data")
-
-        assert exc_info.value.typename == "nonexistent:data"
-        assert "ns:cities" in exc_info.value.available
-        assert "ns:roads" in exc_info.value.available
 
 
 # Helper Data Structures for Tests
@@ -1109,7 +983,8 @@ MOCK_CAPABILITIES_UPPERCASE_FORMAT_XML = """<?xml version="1.0"?>
 class TestCapabilityOutputFormatCase:
     """get_layer_info finds outputFormat however the server capitalizes it."""
 
-    def _nextgis_wfs(self):
+    def test_uppercase_output_format_parameter_is_found(self):
+        """``<ows:Parameter name="OutputFormat">`` yields the GML format, which detection keeps."""
         from owslib.wfs import WebFeatureService
 
         wfs = WebFeatureService(
@@ -1117,27 +992,15 @@ class TestCapabilityOutputFormatCase:
             version="2.0.0",
             xml=MOCK_CAPABILITIES_UPPERCASE_FORMAT_XML.encode(),
         )
-        # DescribeFeatureType would hit the network; the geometry-column and
-        # sortable-attribute probes both tolerate a failure here.
-        wfs.get_schema = MagicMock(side_effect=Exception("offline"))
-        return wfs
-
-    def test_uppercase_output_format_parameter_is_found(self):
-        """``<ows:Parameter name="OutputFormat">`` yields the advertised format."""
-        wfs = self._nextgis_wfs()
-        with patch.object(wfs_module, "get_wfs_capabilities", return_value=wfs):
+        with (
+            patch.object(wfs_module, "get_wfs_capabilities", return_value=wfs),
+            # DescribeFeatureType would hit the network; the probes that send it tolerate this.
+            patch("owslib.feature.schema.get_schema", side_effect=ConnectionError("offline")),
+        ):
             layer_info = get_layer_info(
                 "http://mock.wfs.server/wfs", "Vector_Layer__UK_Cities", "2.0.0"
             )
         assert layer_info.available_formats == ["application/gml+xml;version=3.2"]
-
-    def test_detected_format_is_the_advertised_gml(self):
-        """The advertised GML format survives detection instead of becoming JSON."""
-        wfs = self._nextgis_wfs()
-        with patch.object(wfs_module, "get_wfs_capabilities", return_value=wfs):
-            layer_info = get_layer_info(
-                "http://mock.wfs.server/wfs", "Vector_Layer__UK_Cities", "2.0.0"
-            )
         assert (
             _detect_best_output_format(layer_info.available_formats)
             == "application/gml+xml;version=3.2"
@@ -1395,61 +1258,6 @@ class TestWFSCLIErgonomics:
         assert "--workers" in result.output
         # Click displays IntRange as [1<=x<=10]
         assert "[1<=x<=10]" in result.output
-
-
-@pytest.mark.network
-@pytest.mark.slow
-class TestDuckDBNativeWFS:
-    """Test DuckDB-native WFS fetching using httpfs and read_json_auto."""
-
-    # Use Transport for Cairo GeoServer (known to support GeoJSON)
-    WFS_URL = (
-        "https://data.transportforcairo.com/geoserver/geonode/ows?"
-        "service=WFS&version=1.1.0&request=GetFeature"
-        "&typeName=geonode:cairo_od_stats"
-        "&outputFormat=application/json"
-        "&maxFeatures=10"
-    )
-
-    @pytest.mark.network
-    @pytest.mark.xfail(
-        reason="External WFS service (transportforcairo.com) unreliable",
-        raises=WFSError,
-        strict=False,
-    )
-    def test_fetch_wfs_page_returns_arrow_table(self):
-        """DuckDB-native fetch should return an Arrow table with geometry."""
-        from geoparquet_io.core.wfs import _fetch_wfs_page
-
-        table = _fetch_wfs_page(self.WFS_URL)
-
-        # Should return Arrow table
-        import pyarrow as pa
-
-        assert isinstance(table, pa.Table)
-        # Should have geometry column
-        assert "geometry" in table.column_names
-        # Should have some rows
-        assert table.num_rows > 0
-        assert table.num_rows <= 10
-
-    @pytest.mark.network
-    @pytest.mark.xfail(
-        reason="External WFS service (transportforcairo.com) unreliable",
-        raises=WFSError,
-        strict=False,
-    )
-    def test_fetch_wfs_page_geometry_is_wkb(self):
-        """Geometry should be WKB binary format."""
-        from geoparquet_io.core.wfs import _fetch_wfs_page
-
-        table = _fetch_wfs_page(self.WFS_URL)
-
-        # Geometry should be binary (WKB)
-        import pyarrow as pa
-
-        geom_type = table.schema.field("geometry").type
-        assert pa.types.is_binary(geom_type) or pa.types.is_large_binary(geom_type)
 
 
 @pytest.mark.network
@@ -2217,224 +2025,6 @@ class TestEmptyProperties:
             assert result.column_names == exact_columns
         for column in required_columns:
             assert column in result.column_names
-
-
-@pytest.mark.usefixtures("offline_wfs_probes")
-class TestAutoPageSingleWorker:
-    """Single-worker mode auto-paginates for large datasets.
-
-    The startIndex probe drives httpx itself, so it is stubbed as well as the page fetcher.
-    """
-
-    def test_single_worker_paginates_when_count_exceeds_page_size(self):
-        """With max_workers=1 and total > page_size, should paginate sequentially."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import fetch_all_features_duckdb
-
-        # Each page must have page_size rows so adaptive pagination doesn't
-        # mistake 1-row results for a server-side maxFeatures cap.
-        page1 = pa.table(
-            {
-                "geometry": pa.array([b"\x01\x02"] * 10000, type=pa.binary()),
-                "name": pa.array(["a"] * 10000),
-            }
-        )
-        page2 = pa.table(
-            {
-                "geometry": pa.array([b"\x01\x03"] * 10000, type=pa.binary()),
-                "name": pa.array(["b"] * 10000),
-            }
-        )
-
-        call_count = 0
-
-        def mock_fetch(url, extract_fid=False, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return page1
-            return page2
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=20000),
-            patch("geoparquet_io.core.wfs._fetch_wfs_page", side_effect=mock_fetch),
-        ):
-            result = fetch_all_features_duckdb(
-                "https://mock.wfs/wfs",
-                "layer",
-                max_workers=1,
-                page_size=10000,
-            )
-
-        assert call_count == 2
-        assert result.num_rows == 20000
-
-    def test_single_worker_no_pagination_when_count_within_page_size(self):
-        """With max_workers=1 and total <= page_size, should use single request."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import fetch_all_features_duckdb
-
-        mock_table = pa.table(
-            {
-                "geometry": pa.array([b"\x01\x02"] * 5000, type=pa.binary()),
-                "name": pa.array(["a"] * 5000),
-            }
-        )
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=5000),
-            patch("geoparquet_io.core.wfs._fetch_wfs_page", return_value=mock_table) as mock_fetch,
-        ):
-            result = fetch_all_features_duckdb(
-                "https://mock.wfs/wfs",
-                "layer",
-                max_workers=1,
-                page_size=10000,
-            )
-
-        mock_fetch.assert_called_once()
-        assert result.num_rows == 5000
-
-    def test_single_worker_no_pagination_when_count_unknown(self):
-        """With max_workers=1 and unknown count, should use single request."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import fetch_all_features_duckdb
-
-        mock_table = pa.table(
-            {
-                "geometry": pa.array([b"\x01\x02"], type=pa.binary()),
-                "name": pa.array(["a"]),
-            }
-        )
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=None),
-            patch("geoparquet_io.core.wfs._fetch_wfs_page", return_value=mock_table) as mock_fetch,
-        ):
-            result = fetch_all_features_duckdb(
-                "https://mock.wfs/wfs",
-                "layer",
-                max_workers=1,
-                page_size=10000,
-            )
-
-        mock_fetch.assert_called_once()
-        assert result.num_rows == 1
-
-    def test_single_worker_pagination_respects_max_features(self):
-        """Auto-pagination should respect max_features limit."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import fetch_all_features_duckdb
-
-        call_count = 0
-
-        def mock_fetch(url, extract_fid=False, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            first, n = (0, 10000) if call_count == 1 else (10000, 5000)
-            return pa.table(
-                {
-                    "geometry": pa.array([b"\x01\x02"] * n, type=pa.binary()),
-                    "name": pa.array(range(first, first + n)),
-                }
-            )
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=100000),
-            patch("geoparquet_io.core.wfs._fetch_wfs_page", side_effect=mock_fetch),
-        ):
-            result = fetch_all_features_duckdb(
-                "https://mock.wfs/wfs",
-                "layer",
-                max_workers=1,
-                max_features=15000,
-                page_size=10000,
-            )
-
-        assert call_count == 2
-        assert result.num_rows == 15000
-
-    def test_startindex_limit_raises_clear_error(self):
-        """When server has startIndex limit, should raise with actionable guidance."""
-        from geoparquet_io.core.wfs import WFSError, fetch_all_features_duckdb
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=11000000),
-            patch("geoparquet_io.core.wfs._probe_startindex_limit", return_value=50000),
-        ):
-            with pytest.raises(WFSError, match="startIndex.*50,000"):
-                fetch_all_features_duckdb(
-                    "https://mock.wfs/wfs",
-                    "layer",
-                    max_workers=1,
-                    page_size=10000,
-                )
-
-    @pytest.mark.skipif(
-        os.environ.get("PYTEST_XDIST_WORKER") is not None,
-        reason="DuckDB resource contention crashes pytest-xdist workers",
-    )
-    def test_startindex_limit_allows_small_datasets(self):
-        """When total features fit within the startIndex limit, should proceed."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import fetch_all_features_duckdb
-
-        page = pa.table(
-            {
-                "geometry": pa.array([b"\x01\x02"], type=pa.binary()),
-                "name": pa.array(["a"]),
-            }
-        )
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=30000),
-            patch("geoparquet_io.core.wfs._probe_startindex_limit", return_value=50000),
-            patch("geoparquet_io.core.wfs._fetch_wfs_page", return_value=page),
-        ):
-            result = fetch_all_features_duckdb(
-                "https://mock.wfs/wfs",
-                "layer",
-                max_workers=1,
-                page_size=10000,
-            )
-
-        assert result.num_rows > 0
-
-    @pytest.mark.skipif(
-        os.environ.get("PYTEST_XDIST_WORKER") is not None,
-        reason="DuckDB resource contention crashes pytest-xdist workers",
-    )
-    def test_no_startindex_limit_proceeds_normally(self):
-        """When server has no startIndex limit, pagination should proceed."""
-        import pyarrow as pa
-
-        from geoparquet_io.core.wfs import fetch_all_features_duckdb
-
-        page = pa.table(
-            {
-                "geometry": pa.array([b"\x01\x02"], type=pa.binary()),
-                "name": pa.array(["a"]),
-            }
-        )
-
-        with (
-            patch("geoparquet_io.core.wfs._get_feature_count", return_value=20000),
-            patch("geoparquet_io.core.wfs._probe_startindex_limit", return_value=None),
-            patch("geoparquet_io.core.wfs._fetch_wfs_page", return_value=page),
-        ):
-            result = fetch_all_features_duckdb(
-                "https://mock.wfs/wfs",
-                "layer",
-                max_workers=1,
-                page_size=10000,
-            )
-
-        assert result.num_rows > 0
 
 
 class TestAxisOrder:
@@ -3552,7 +3142,6 @@ class TestResolveCRSForOutput:
         # The point is retained because the bbox was reprojected to EPSG:22174.
         assert result.num_rows == 1
 
-    @pytest.mark.usefixtures("offline_wfs_probes")
     def _wfs_to_table_with_server_crs(self, server_crs: str, x: float, y: float):
         from unittest.mock import MagicMock, patch
 
@@ -3580,6 +3169,7 @@ class TestResolveCRSForOutput:
                 auto_tile=False,
             )
 
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_strips_server_crs_marker(self):
         """The internal server-CRS marker never leaks into the output schema."""
         from geoparquet_io.core.wfs import _SERVER_CRS_METADATA_KEY
@@ -3592,6 +3182,7 @@ class TestResolveCRSForOutput:
         "server_crs",
         ["urn:EPSG:geographicCRS:25830", "urn:EPSG:def:crs:::25830"],
     )
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_resolves_legacy_urns(self, server_crs):
         """Both legacy URN forms are EPSG:25830, not a CRS84 default."""
         import json
@@ -3601,6 +3192,7 @@ class TestResolveCRSForOutput:
         geo = json.loads(result.schema.metadata[b"geo"])
         assert geo["columns"]["geometry"]["crs"]["id"] == {"authority": "EPSG", "code": 25830}
 
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_resolves_a_non_epsg_crs_through_pyproj(self):
         """A CRS that is not an EPSG code still resolves when pyproj knows it."""
         import json
@@ -3618,6 +3210,7 @@ class TestResolveCRSForOutput:
             pytest.param("x" * 5000, id="oversized"),
         ],
     )
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_refuses_a_crs_it_cannot_resolve(self, server_crs):
         """An unresolvable server CRS is refused, never written as CRS84."""
         with pytest.raises(WFSError, match="could not resolve") as excinfo:
@@ -4604,43 +4197,6 @@ class TestGetFeatureCountPreservesQueryParams:
 class TestGetFeatureCountErrorVisibility:
     """A failed count probe is visible, not a silent loss of auto-tiling."""
 
-    def test_wfs_error_returns_none_and_warns(self, caplog):
-        """A WFSError from the probe returns None but logs a warning naming the cause."""
-        from geoparquet_io.core.wfs import _get_feature_count
-
-        with (
-            patch(
-                "geoparquet_io.core.wfs.make_request_with_retry",
-                side_effect=WFSError("Request failed after 3 attempts: connection refused"),
-            ),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _get_feature_count("http://mock/wfs", "layer", "1.1.0")
-
-        assert result is None
-        warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any("connection refused" in m for m in warnings), warnings
-        assert any("count" in m.lower() for m in warnings), warnings
-
-    def test_transport_error_returns_none_and_warns(self, caplog):
-        """An httpx transport error is expected — warn and degrade, do not raise."""
-        import httpx
-
-        from geoparquet_io.core.wfs import _get_feature_count
-
-        with (
-            patch(
-                "geoparquet_io.core.wfs.make_request_with_retry",
-                side_effect=httpx.ConnectError("nodename nor servname provided"),
-            ),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _get_feature_count("http://mock/wfs", "layer", "2.0.0")
-
-        assert result is None
-        warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any("nodename nor servname provided" in m for m in warnings), warnings
-
     def test_programming_error_propagates(self):
         """A TypeError is a bug in gpio, not a server problem — it must surface."""
         from geoparquet_io.core.wfs import _get_feature_count
@@ -4655,37 +4211,6 @@ class TestGetFeatureCountErrorVisibility:
             pytest.raises(TypeError),
         ):
             _get_feature_count("http://mock/wfs", "layer", "1.1.0")
-
-    def test_successful_probe_does_not_warn(self, caplog):
-        """The happy path is unchanged and silent."""
-        from geoparquet_io.core.wfs import _get_feature_count
-
-        with (
-            patch(
-                "geoparquet_io.core.wfs.make_request_with_retry", return_value=b'numberMatched="7"'
-            ),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _get_feature_count("http://mock/wfs", "layer", "2.0.0")
-
-        assert result == 7
-        assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
-
-    def test_server_without_count_returns_none_without_warning(self, caplog):
-        """ "Server reports no count" is a normal answer, distinct from a failed probe."""
-        from geoparquet_io.core.wfs import _get_feature_count
-
-        with (
-            patch(
-                "geoparquet_io.core.wfs.make_request_with_retry",
-                return_value=b"<wfs:FeatureCollection/>",
-            ),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _get_feature_count("http://mock/wfs", "layer", "1.1.0")
-
-        assert result is None
-        assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
 
     def test_auto_tiling_still_engages_when_probe_succeeds(self):
         """Regression guard: a working probe still drives the auto-tiling decision."""
@@ -4715,22 +4240,6 @@ class TestGetFeatureCountErrorVisibility:
             )
 
         assert len(tiles) == 4
-
-    def test_warn_on_failure_false_stays_silent(self):
-        """Speculative callers can opt out of the warning but still get None."""
-        from geoparquet_io.core.wfs import _get_feature_count
-
-        with (
-            patch(
-                "geoparquet_io.core.wfs.make_request_with_retry",
-                side_effect=WFSError("HTTP error 400: version not supported"),
-            ),
-            patch("geoparquet_io.core.wfs.warn") as mock_warn,
-        ):
-            result = _get_feature_count("http://mock/wfs", "layer", "2.0.0", warn_on_failure=False)
-
-        assert result is None
-        mock_warn.assert_not_called()
 
 
 def _mock_layer_info():
@@ -5319,26 +4828,6 @@ class TestStartIndexProbeErrorVisibility:
     `None` means "no cap known", which allows unbounded paging against a server that truncates it.
     """
 
-    def test_transport_error_returns_none_and_warns(self, caplog):
-        """A transport failure degrades to "no cap known" but says so."""
-        import httpx
-
-        from geoparquet_io.core.wfs import _probe_startindex_limit
-
-        with (
-            patch(
-                "geoparquet_io.core.wfs.get_shared_http_client",
-                side_effect=httpx.ConnectError("nodename nor servname provided"),
-            ),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _probe_startindex_limit("http://mock/wfs", "layer", "2.0.0")
-
-        assert result is None
-        warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any("nodename nor servname provided" in m for m in warnings), warnings
-        assert any("startindex" in m.lower() for m in warnings), warnings
-
     def test_programming_error_propagates(self):
         """A bug inside the probe must surface, not be reported as "no cap"."""
         from geoparquet_io.core.wfs import _probe_startindex_limit
@@ -5349,40 +4838,3 @@ class TestStartIndexProbeErrorVisibility:
         ):
             with pytest.raises(AttributeError, match="rstrip"):
                 _probe_startindex_limit("http://mock/wfs", "layer", "2.0.0")
-
-    def test_server_without_a_cap_returns_none_without_warning(self, caplog):
-        """A healthy server that imposes no cap is not a failure — stay quiet."""
-        from geoparquet_io.core.wfs import _probe_startindex_limit
-
-        response = MagicMock()
-        response.status_code = 200
-        client = MagicMock()
-        client.get.return_value = response
-
-        with (
-            patch("geoparquet_io.core.wfs.get_shared_http_client", return_value=client),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _probe_startindex_limit("http://mock/wfs", "layer", "2.0.0")
-
-        assert result is None
-        assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
-
-    def test_detected_cap_is_returned_without_warning(self, caplog):
-        """The success path still parses the cap out of the 400 body."""
-        from geoparquet_io.core.wfs import _probe_startindex_limit
-
-        response = MagicMock()
-        response.status_code = 400
-        response.text = "startIndex must not exceed 50,000"
-        client = MagicMock()
-        client.get.return_value = response
-
-        with (
-            patch("geoparquet_io.core.wfs.get_shared_http_client", return_value=client),
-            caplog.at_level(logging.WARNING, logger="geoparquet_io"),
-        ):
-            result = _probe_startindex_limit("http://mock/wfs", "layer", "2.0.0")
-
-        assert result == 50000
-        assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []

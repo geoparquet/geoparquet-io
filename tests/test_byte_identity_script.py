@@ -369,6 +369,7 @@ def _offline_source(case, side, monkeypatch):
 
         table = pq.read_table(side.inputs / case.inputs[0])
         monkeypatch.setattr(carto, "_get_row_count", lambda *a, **k: table.num_rows)
+        monkeypatch.setattr(carto, "_probe_schema", lambda *a, **k: None)
         monkeypatch.setattr(carto, "_fetch_with_retry", lambda *a, **k: table)
         monkeypatch.setattr(
             carto, "_resolve_table_crs", lambda *a, **k: projjson_for_label("OGC:CRS84")

@@ -6,11 +6,13 @@ The oracle is the request the extractor issued and the file it wrote.
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyproj import CRS
 
 from geoparquet_io.core.arcgis import (
     DEFAULT_PAGE_SIZE,
@@ -220,7 +222,8 @@ def test_expired_token_code_gets_the_reauthenticate_message(monkeypatch):
 
 def test_resolve_token_prefers_a_direct_token_over_the_network(monkeypatch):
     http = FakeTransport.install(monkeypatch)
-    assert resolve_token(ArcGISAuth(token="direct"), SERVICE, verbose=True) == "direct"
+    auth = ArcGISAuth(token="direct", token_file="absent.txt", username="u", password="p")
+    assert resolve_token(auth, SERVICE, verbose=True) == "direct"
     assert http.requests == []
 
 
@@ -267,13 +270,14 @@ def test_a_resolved_token_rides_on_every_query(monkeypatch):
 
 def test_layer_info_reads_the_metadata_the_server_returned(monkeypatch):
     http = FakeTransport.install(monkeypatch)
-    stub_service(http, total=17, layer=_layer_json(max_record_count=250, wkid=3857))
+    layer = _layer_json(max_record_count=250, wkid=3857, geometry_type="esriGeometryPolygon")
+    stub_service(http, total=17, layer=layer)
 
     info = get_layer_info(SERVICE, where="pop > 10", bbox=(-123, 37, -121, 38), verbose=True)
 
     assert info == ArcGISLayerInfo(
         name="Cities",
-        geometry_type="esriGeometryPoint",
+        geometry_type="esriGeometryPolygon",
         spatial_reference={"wkid": 3857, "latestWkid": 3857},
         fields=FIELDS,
         max_record_count=250,
@@ -292,13 +296,24 @@ def test_layer_info_reads_the_metadata_the_server_returned(monkeypatch):
     }
 
 
-def test_layer_info_falls_back_through_the_spatial_reference_carriers(monkeypatch):
+@pytest.mark.parametrize(
+    ("carriers", "expected"),
+    [
+        ({"extent": {"spatialReference": {"wkid": 25830}}}, {"wkid": 25830}),
+        ({"sourceSpatialReference": {"wkid": 4269}}, {"wkid": 4269}),
+        # Never a 4326 default: --output-crs native would then label the file wrongly.
+        ({}, {}),
+    ],
+)
+def test_layer_info_falls_back_through_the_spatial_reference_carriers(
+    monkeypatch, carriers, expected
+):
     http = FakeTransport.install(monkeypatch)
     layer = _layer_json()
-    del layer["spatialReference"]
-    stub_service(http, total=1, layer=layer)
+    del layer["spatialReference"], layer["extent"]
+    stub_service(http, total=1, layer=layer | carriers)
 
-    assert get_layer_info(SERVICE).spatial_reference == {"wkid": 4326}
+    assert get_layer_info(SERVICE).spatial_reference == expected
 
 
 def test_a_layer_without_max_record_count_defaults_to_1000(monkeypatch):
@@ -1484,16 +1499,20 @@ def test_a_bad_output_crs_fails_before_any_request(monkeypatch):
 
 def test_a_non_positive_generalization_tolerance_fails_before_any_request(monkeypatch):
     http = FakeTransport.install(monkeypatch)
-    with pytest.raises(InvalidParameterError, match="max_allowable_offset"):
-        arcgis_to_table(SERVICE, max_allowable_offset=0)
+    for tolerance in (0, -1.0):
+        with pytest.raises(InvalidParameterError, match="max_allowable_offset"):
+            arcgis_to_table(SERVICE, max_allowable_offset=tolerance)
     assert http.requests == []
 
 
-def test_the_default_path_tags_the_table_crs84(monkeypatch):
+def test_the_default_path_tags_the_table_crs84(monkeypatch, tmp_path):
+    """f=geojson is WGS84 whatever the layer stores. The download leaves no temp file behind."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     http = FakeTransport.install(monkeypatch)
-    stub_service(http, total=4)
+    stub_service(http, total=4, layer=_layer_json(wkid=3857))
 
     table = arcgis_to_table(SERVICE)
+    assert list(tmp_path.rglob("arcgis_*")) == []
     geo = json.loads(table.schema.metadata[b"geo"])
 
     assert geo["version"] == "1.1.0"
@@ -1750,6 +1769,48 @@ def test_native_output_crs_requires_an_advertised_spatial_reference(monkeypatch)
 
     with pytest.raises(GeoParquetError, match="advertises no spatial reference"):
         arcgis_to_table(SERVICE, output_crs="native")
+
+
+@pytest.mark.parametrize(
+    ("layer_sr", "code", "crs_id"),
+    [
+        ({"wkid": 25830, "latestWkid": 25830}, 25830, {"authority": "EPSG", "code": 25830}),
+        ({"wkt": CRS.from_epsg(25830).to_wkt()}, 25830, {"authority": "EPSG", "code": 25830}),
+        # No EPSG equivalent, so it must not be labelled as an EPSG code.
+        ({"wkid": 102039}, 102039, {"authority": "ESRI", "code": 102039}),
+        # Esri's legacy code for EPSG:3857 is the same CRS, so nothing to warn about.
+        ({"wkid": 102100, "latestWkid": 3857}, 3857, {"authority": "EPSG", "code": 3857}),
+    ],
+    ids=["epsg", "wkt-only", "esri-only", "legacy-alias"],
+)
+def test_native_asks_for_and_writes_the_crs_of_the_layer(
+    monkeypatch, caplog, layer_sr, code, crs_id
+):
+    http = FakeTransport.install(monkeypatch)
+    layer = _layer_json() | {"spatialReference": layer_sr}
+    page = json_reply(_esri_page(layer_sr if "wkid" in layer_sr else {"wkid": code}, count=3))
+    stub_service(http, total=3, layer=layer, page_replies=(page,))
+
+    with caplog.at_level("WARNING"):
+        table = arcgis_to_table(SERVICE, output_crs="native")
+
+    assert http.last.params["outSR"] == str(code)
+    written = json.loads(table.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]["id"]
+    assert written | {"code": int(written["code"])} == crs_id
+    assert "server returned" not in caplog.text
+
+
+def test_a_layer_wkt_that_matches_no_crs_is_refused_under_native(monkeypatch):
+    http = FakeTransport.install(monkeypatch)
+    wkt = (
+        'LOCAL_CS["Custom",LOCAL_DATUM["Custom",0],UNIT["metre",1.0],'
+        'AXIS["X",EAST],AXIS["Y",NORTH]]'
+    )
+    stub_service(http, total=2, layer=_layer_json() | {"spatialReference": {"wkt": wkt}})
+
+    with pytest.raises(GeoParquetError, match="could not match the layer's WKT"):
+        arcgis_to_table(SERVICE, output_crs="native")
+    assert http.matching(_is_query) == []
 
 
 #: A projection no authority registers: UTM 18N with its meridian moved half a degree.
