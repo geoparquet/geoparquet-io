@@ -127,6 +127,18 @@ def test_a_2_0_write_keeps_a_primary_with_an_unusual_name(command, tmp_path):
     assert _geo(out)["primary_column"] == "centroid"
 
 
+@pytest.mark.parametrize("version", ["1.1", "2.0"])
+def test_add_bbox_declares_the_covering_on_the_column_it_measured(version, tmp_path):
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    declared = {**_declared_block("2.0.0", "WKB"), "primary_column": "centroid"}
+    _copy(src, f"SELECT id, geometry, centroid FROM ({_SELECT})", "NONE", declared)
+    _run("add", "bbox", src, out, "--geoparquet-version", version)
+    columns = _geo(out)["columns"]
+    assert [name for name, entry in columns.items() if "covering" in entry] == ["centroid"]
+    box = pq.read_table(out).column("bbox")[0].as_py()
+    assert box == pytest.approx({"xmin": 0.5, "ymin": 0.5, "xmax": 0.5, "ymax": 0.5})
+
+
 def test_the_table_api_keeps_the_declared_primary(v2_input, tmp_path):
     import geoparquet_io as gpio
 
