@@ -13,6 +13,7 @@ import pytest
 
 import geoparquet_io as gpio
 from geoparquet_io.api.check import CheckResult
+from geoparquet_io.core import parquet_writer
 
 CHECKS = [
     "check",
@@ -154,6 +155,7 @@ def test_a_remote_source_is_answered_prospectively_not_refetched(monkeypatch, un
     monkeypatch.setattr(
         pq, "read_table", lambda path, **kwargs: real_read_table(unsorted_test_file)
     )
+    monkeypatch.setattr(parquet_writer, "_version_of_file", lambda *args: "1.1")
     table = gpio.read("s3://bucket/x.parquet")
 
     assert table.source_path == "s3://bucket/x.parquet"

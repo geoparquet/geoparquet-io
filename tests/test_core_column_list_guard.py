@@ -161,6 +161,7 @@ class TestCartoBlankEntries:
         """``--include-cols "$COLS"`` with COLS unset must keep working."""
         with (
             _patch_carto_probes(),
+            mock.patch.object(carto, "_get_row_count", return_value=1),
             mock.patch.object(
                 carto, "_build_carto_query", side_effect=SystemExit("query built")
             ) as build,
@@ -184,6 +185,7 @@ class TestCartoSchemaCheck:
         """Carto is Postgres: a quoted "OWNER" would not match the column ``Owner``."""
         with (
             _patch_carto_probes(),
+            mock.patch.object(carto, "_get_row_count", return_value=1),
             mock.patch.object(
                 carto, "_build_carto_query", side_effect=SystemExit("query built")
             ) as build,

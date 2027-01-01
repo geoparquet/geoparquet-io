@@ -6,6 +6,7 @@ Caps DuckDB threads per connection, so parallel xdist workers do not oversubscri
 # CRITICAL: patch duckdb.connect before any geoparquet_io module is imported.
 import duckdb
 
+from tests import egress_guard
 from tests.inplace_probe import fix_probe as fix_probe
 
 _DUCKDB_TEST_THREADS = 2  # Threads per DuckDB connection during tests
@@ -52,6 +53,31 @@ try:
 except ImportError:  # pragma: no cover - click < 8.2
     UNSET = object()
     CLICK_HAS_UNSET = False
+
+
+egress_guard.install()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item):
+    """Keep a test, and the fixtures it builds, off the internet.
+
+    ``slow`` is exempt too: one of its docs checks runs skipped fences, and some of those reach out.
+    """
+    if item.get_closest_marker("network") or item.get_closest_marker("slow"):
+        return (yield)
+    with egress_guard.armed():
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item):
+    """Fail the test that tried to leave the machine, even if it swallowed the refusal."""
+    try:
+        return (yield)
+    finally:
+        if attempts := egress_guard.drain():
+            pytest.fail("the test reached for the internet:\n  " + "\n  ".join(attempts))
 
 
 # ``--verbose`` raises the process-global package logger one-way, so each test starts from a known

@@ -138,12 +138,12 @@ class TestReadPreservedKvMetadata:
         assert preserved == {"fiboa": FIBOA_VALUE, "custom_note": CUSTOM_VALUE}
 
     def test_unreadable_input_warns_and_returns_empty(self, caplog, monkeypatch):
-        from geoparquet_io.core import duckdb_metadata
+        from geoparquet_io.core import write_funnels
 
         def _boom(*args, **kwargs):
             raise OSError("simulated metadata read failure")
 
-        monkeypatch.setattr(duckdb_metadata, "get_kv_metadata", _boom)
+        monkeypatch.setattr(write_funnels, "get_kv_metadata", _boom)
 
         with caplog.at_level(logging.WARNING, logger="geoparquet_io"):
             assert read_preserved_kv_metadata("s3://bucket/unreachable.parquet") == {}

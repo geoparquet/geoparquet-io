@@ -1109,7 +1109,8 @@ MOCK_CAPABILITIES_UPPERCASE_FORMAT_XML = """<?xml version="1.0"?>
 class TestCapabilityOutputFormatCase:
     """get_layer_info finds outputFormat however the server capitalizes it."""
 
-    def _nextgis_wfs(self):
+    def test_uppercase_output_format_parameter_is_found(self):
+        """``<ows:Parameter name="OutputFormat">`` yields the GML format, which detection keeps."""
         from owslib.wfs import WebFeatureService
 
         wfs = WebFeatureService(
@@ -1117,27 +1118,15 @@ class TestCapabilityOutputFormatCase:
             version="2.0.0",
             xml=MOCK_CAPABILITIES_UPPERCASE_FORMAT_XML.encode(),
         )
-        # DescribeFeatureType would hit the network; the geometry-column and
-        # sortable-attribute probes both tolerate a failure here.
-        wfs.get_schema = MagicMock(side_effect=Exception("offline"))
-        return wfs
-
-    def test_uppercase_output_format_parameter_is_found(self):
-        """``<ows:Parameter name="OutputFormat">`` yields the advertised format."""
-        wfs = self._nextgis_wfs()
-        with patch.object(wfs_module, "get_wfs_capabilities", return_value=wfs):
+        with (
+            patch.object(wfs_module, "get_wfs_capabilities", return_value=wfs),
+            # DescribeFeatureType would hit the network; the probes that send it tolerate this.
+            patch("owslib.feature.schema.get_schema", side_effect=ConnectionError("offline")),
+        ):
             layer_info = get_layer_info(
                 "http://mock.wfs.server/wfs", "Vector_Layer__UK_Cities", "2.0.0"
             )
         assert layer_info.available_formats == ["application/gml+xml;version=3.2"]
-
-    def test_detected_format_is_the_advertised_gml(self):
-        """The advertised GML format survives detection instead of becoming JSON."""
-        wfs = self._nextgis_wfs()
-        with patch.object(wfs_module, "get_wfs_capabilities", return_value=wfs):
-            layer_info = get_layer_info(
-                "http://mock.wfs.server/wfs", "Vector_Layer__UK_Cities", "2.0.0"
-            )
         assert (
             _detect_best_output_format(layer_info.available_formats)
             == "application/gml+xml;version=3.2"
@@ -3552,7 +3541,6 @@ class TestResolveCRSForOutput:
         # The point is retained because the bbox was reprojected to EPSG:22174.
         assert result.num_rows == 1
 
-    @pytest.mark.usefixtures("offline_wfs_probes")
     def _wfs_to_table_with_server_crs(self, server_crs: str, x: float, y: float):
         from unittest.mock import MagicMock, patch
 
@@ -3580,6 +3568,7 @@ class TestResolveCRSForOutput:
                 auto_tile=False,
             )
 
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_strips_server_crs_marker(self):
         """The internal server-CRS marker never leaks into the output schema."""
         from geoparquet_io.core.wfs import _SERVER_CRS_METADATA_KEY
@@ -3592,6 +3581,7 @@ class TestResolveCRSForOutput:
         "server_crs",
         ["urn:EPSG:geographicCRS:25830", "urn:EPSG:def:crs:::25830"],
     )
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_resolves_legacy_urns(self, server_crs):
         """Both legacy URN forms are EPSG:25830, not a CRS84 default."""
         import json
@@ -3601,6 +3591,7 @@ class TestResolveCRSForOutput:
         geo = json.loads(result.schema.metadata[b"geo"])
         assert geo["columns"]["geometry"]["crs"]["id"] == {"authority": "EPSG", "code": 25830}
 
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_resolves_a_non_epsg_crs_through_pyproj(self):
         """A CRS that is not an EPSG code still resolves when pyproj knows it."""
         import json
@@ -3618,6 +3609,7 @@ class TestResolveCRSForOutput:
             pytest.param("x" * 5000, id="oversized"),
         ],
     )
+    @pytest.mark.usefixtures("offline_wfs_probes")
     def test_wfs_to_table_refuses_a_crs_it_cannot_resolve(self, server_crs):
         """An unresolvable server CRS is refused, never written as CRS84."""
         with pytest.raises(WFSError, match="could not resolve") as excinfo:

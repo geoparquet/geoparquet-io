@@ -33,6 +33,7 @@ from geoparquet_io.core.carto import (
 )
 from geoparquet_io.core.duckdb_utils import fetch_one
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
+from tests.http_transport import FakeTransport, json_reply
 
 
 class TestValidateCartoUrl:
@@ -450,6 +451,7 @@ class TestWhereClauseValidation:
 
         import geoparquet_io.core.carto as carto_module
 
+        FakeTransport.install(monkeypatch).respond("/sql", json_reply({"fields": {}, "rows": []}))
         dummy_table = pa.table({"x": [1]})
         monkeypatch.setattr(
             carto_module, "_carto_plain_table", lambda *_args, **_kwargs: dummy_table
@@ -1814,7 +1816,6 @@ def test_carto_request_and_probe_never_log_credentials(monkeypatch, caplog):
     import httpx
 
     from geoparquet_io.core.logging_config import CLIFormatter
-    from tests.http_transport import FakeTransport, json_reply
 
     http = FakeTransport.install(monkeypatch)
     secret = "SORTSECRET"
