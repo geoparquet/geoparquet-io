@@ -8,17 +8,22 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from geoparquet_io.core.column_selection import fold
+import pyarrow as pa
+
+from geoparquet_io.core.column_selection import find_column, fold
+from geoparquet_io.core.duckdb_metadata import get_column_names
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_type_is_integer,
     fetch_one,
     fetch_row,
+    query_schema,
     quote_identifier,
     sql_path,
 )
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.file_utils import resolve_file_url
+from geoparquet_io.core.geo_metadata import bbox_column_to_declare
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.index_ops import get_index_spec, load_index
 from geoparquet_io.core.logging_config import warn
@@ -68,6 +73,7 @@ class AggregateInfo:
     rollup_columns: tuple[RollupColumn, ...]
     out_geometry: str  # "polygon" | "centroid" | "both" | "none"
     dropped_columns: tuple[str, ...] = ()
+    bbox_field: pa.Field | None = None  # rebuilt over each parent cell, so not dropped
 
     @property
     def num_attributes(self) -> int:
@@ -94,30 +100,26 @@ def _detect_scheme(
     scheme: str | None = None,
 ):
     """Return (cell_column, scheme)."""
-    if scheme is not None:
-        if scheme not in VALID_SCHEMES:
+    if scheme is not None and scheme not in VALID_SCHEMES:
+        raise InvalidParameterError(
+            "scheme", f"invalid scheme '{scheme}'. Valid: {', '.join(VALID_SCHEMES)}"
+        )
+    requested = (cell_column or DEFAULT_CELL_COLUMNS[scheme]) if scheme else cell_column
+    if requested is not None:
+        found = find_column(requested, columns, option_name="cell_column")
+        if found is None:
             raise InvalidParameterError(
-                "scheme", f"invalid scheme '{scheme}'. Valid: {', '.join(VALID_SCHEMES)}"
+                "cell_column", f"column '{requested}' not found in the input"
             )
-        cell_col = cell_column or DEFAULT_CELL_COLUMNS[scheme]
-        if cell_col not in columns:
-            raise InvalidParameterError(
-                "cell_column", f"column '{cell_col}' not found in the input"
-            )
-        return cell_col, scheme
-    if cell_column is not None:
-        if cell_column not in columns:
-            raise InvalidParameterError(
-                "cell_column", f"column '{cell_column}' not found in the input"
-            )
-        return cell_column, _scheme_for_column(con, relation, cell_column, columns[cell_column])
+        return found, scheme or _scheme_for_column(con, relation, found, columns[found])
     for name, grid in GRID_SCHEMES.items():
-        dtype = columns.get(grid.default_column)
-        if dtype is not None and _stores_cells(grid.spec, dtype):
-            return grid.default_column, name
+        found = find_column(grid.default_column, columns)
+        if found is not None and _stores_cells(grid.spec, columns[found]):
+            return found, name
     admin_column = DEFAULT_CELL_COLUMNS[ADMIN_SCHEME]
-    if admin_column in columns:
-        return admin_column, ADMIN_SCHEME
+    found = find_column(admin_column, columns)
+    if found is not None:
+        return found, ADMIN_SCHEME
     expected = ", ".join([*(g.default_column for g in GRID_SCHEMES.values()), admin_column])
     expected = expected.replace(", " + admin_column, ", or " + admin_column)
     raise InvalidParameterError(
@@ -270,11 +272,15 @@ def _detect_admin_base_level(con, relation: str, cell_column: str) -> str:
 
 
 def detect_aggregate_info(
-    con, relation: str, cell_column: str | None = None, scheme: str | None = None
+    con,
+    relation: str,
+    cell_column: str | None = None,
+    scheme: str | None = None,
+    geo: dict | None = None,
 ) -> AggregateInfo:
     """Detect scheme, base level, column roles, and output geometry.
 
-    ``con`` needs spatial loaded. ``scheme`` skips inference, e.g. for H3 ids stored as integers.
+    ``con`` needs spatial loaded. ``scheme`` skips inference; ``geo`` may name a bbox column.
     """
     ordered = _describe_columns(con, relation)
     columns = dict(ordered)
@@ -285,6 +291,14 @@ def detect_aggregate_info(
             "input",
             "aggregate input must have a count column; re-run gpio process aggregate",
         )
+    out_geometry = _infer_out_geometry(con, relation, columns)
+    bbox_field = None
+    if out_geometry != "none":
+        schema = query_schema(con, f"SELECT * FROM {relation}")
+        bbox = bbox_column_to_declare(schema, geo)
+        if bbox:
+            bbox_field = schema.field(bbox)
+            ordered = [column for column in ordered if column[0] != bbox]
     rollups, dropped = _classify_columns(ordered, cell_col, scheme)
     if dropped:
         warn(f"Ignoring columns that cannot be rolled up: {', '.join(dropped)}")
@@ -294,7 +308,6 @@ def detect_aggregate_info(
     else:
         base_level = _detect_grid_base_level(con, relation, scheme, cell_col)
 
-    out_geometry = _infer_out_geometry(con, relation, columns)
     return AggregateInfo(
         scheme=scheme,
         cell_column=cell_col,
@@ -302,7 +315,17 @@ def detect_aggregate_info(
         rollup_columns=rollups,
         out_geometry=out_geometry,
         dropped_columns=dropped,
+        bbox_field=bbox_field,
     )
+
+
+def refuse_case_twins(names: list[str]) -> None:
+    """Raise on two names that differ only in case.
+    DuckDB renames the second one, so check a file's or table's own names, not a query's.
+    """
+    if len({fold(name) for name in names}) < len(names):
+        for name in names:
+            find_column(name, names, option_name="input")
 
 
 @contextmanager
@@ -319,6 +342,7 @@ def aggregate_connection(
     )
     try:
         con.execute("SET geometry_always_xy = true")
+        refuse_case_twins(get_column_names(url, con))
         yield (
             con,
             f"read_parquet({sql_path(url)}, hive_partitioning=false, union_by_name=true)",

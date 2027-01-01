@@ -151,6 +151,18 @@ class TestOverviewFile:
         with pytest.raises(ValueError, match="LEVEL"):
             write_overview_file([LevelInput(path=str(p), gsd=1000.0)], str(tmp_path / "o.parquet"))
 
+    def test_a_null_in_the_base_survives_a_coarse_column_that_is_not_null(self, tmp_path):
+        """DuckDB 2.0 writes NOT NULL for a column without nulls, one level at a time."""
+        levels = _levels(tmp_path, [(5, 0), (9, 4)])
+        for level, value in zip(levels, (1, None), strict=True):
+            table = pq.read_table(level.path)
+            field = pa.field("v", pa.int64(), nullable=value is None)
+            column = pa.array([value] * table.num_rows, pa.int64())
+            pq.write_table(table.append_column(field, column), level.path)
+        out = tmp_path / "ov.parquet"
+        write_overview_file(levels, str(out))
+        assert pq.read_table(out).column("v").to_pylist() == [1] * 5 + [None] * 9
+
     def test_rejects_an_empty_level(self, tmp_path):
         """7.3: an empty level MUST NOT be written."""
         levels = _levels(tmp_path, [(5, 0), (9, 4)])
@@ -274,7 +286,8 @@ class TestCreateOverviewFile:
         _assert_footer_matches_column(out)
         tbl = pq.read_table(out)
         finest = tbl.filter(pc.equal(tbl.column("level"), 3)).drop_columns(["level"])
-        assert finest.equals(pq.read_table(cells).select(finest.schema.names))
+        base = pq.read_table(cells)
+        assert finest.select(base.schema.names).sort_by("h3_cell").equals(base.sort_by("h3_cell"))
 
     def test_cell_detail_scales_every_gsd(self, tmp_path, cells):
         a = create_overview_file(str(cells), str(tmp_path / "a.parquet"), levels="8", cell_detail=2)

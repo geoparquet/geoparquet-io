@@ -3,6 +3,7 @@
 import json
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
@@ -11,6 +12,7 @@ from geoparquet_io.core.crs_utils import column_is_geographic, is_geographic
 from geoparquet_io.core.duckdb_metadata import (
     detect_geometry_columns,
     get_file_metadata,
+    get_kv_metadata,
     get_per_row_group_bbox_stats,
     get_per_row_group_native_geo_stats,
     get_row_group_bbox_stats,
@@ -19,10 +21,14 @@ from geoparquet_io.core.duckdb_metadata import (
 )
 from geoparquet_io.core.edges import declares_edges, edges_of, logical_type_edges, state_edges
 from geoparquet_io.core.geo_metadata import (
+    OVERVIEWS_KEY,
+    RawGeo,
     bbox_xy,
     declared_version,
     geo_info_of_file,
+    read_raw_geo,
     row_group_geometry_stats,
+    short_repr,
 )
 from geoparquet_io.core.json_output import dumps_json
 from geoparquet_io.core.parquet_schema import root_schema_columns
@@ -714,6 +720,38 @@ def format_geoparquet_metadata(parquet_file: str, json_output: bool) -> None:
         console.print()
 
 
+def _print_overviews_metadata(raw: RawGeo) -> None:
+    """Print the ``geo:overviews`` footer key, or nothing when the file has none."""
+    if not raw.present:
+        return
+
+    def shown(entry: dict, key: str) -> str:
+        return escape(short_repr(entry[key]).strip("'")) if key in entry else "-"
+
+    console = Console()
+    console.print("[bold]Overviews Metadata[/bold]")
+    console.print("━" * 60)
+    if raw.block is None:
+        console.print(f"[yellow]'{OVERVIEWS_KEY}' is not a valid JSON object.[/yellow]\n")
+        return
+    for label, key in (
+        ("Version", "version"),
+        ("Mode", "mode"),
+        ("Canonical Level", "canonical_level"),
+    ):
+        console.print(f"{label}: [cyan]{shown(raw.block, key)}[/cyan]")
+    levels = raw.block.get("levels")
+    table = Table(show_header=True, header_style="bold")
+    fields = ("row_group_end", "gsd", "zoom")
+    for heading in ("Level", "Last Row Group", "GSD (m)", "Zoom"):
+        table.add_column(heading, justify="right")
+    for index, level in enumerate(levels if isinstance(levels, list) else []):
+        entry = level if isinstance(level, dict) else {}
+        table.add_row(str(index), *(shown(entry, field) for field in fields))
+    console.print(table)
+    console.print()
+
+
 def format_all_metadata(
     parquet_file: str, json_output: bool, row_groups_limit: int | None = 1
 ) -> None:
@@ -730,6 +768,7 @@ def format_all_metadata(
             "parquet_metadata": "See --parquet flag for full output",
             "parquet_geo_metadata": "See --parquet-geo flag for full output",
             "geoparquet_metadata": geo_meta,
+            "overviews_metadata": read_raw_geo(get_kv_metadata(parquet_file), OVERVIEWS_KEY).value,
         }
         print(dumps_json(output, indent=2))
     else:
@@ -742,6 +781,9 @@ def format_all_metadata(
 
         # Section 3: GeoParquet Metadata
         format_geoparquet_metadata(parquet_file, False)
+
+        # Section 4: only a levelled overview file has one
+        _print_overviews_metadata(read_raw_geo(get_kv_metadata(parquet_file), OVERVIEWS_KEY))
 
 
 def format_row_group_geo_stats(

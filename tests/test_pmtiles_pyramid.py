@@ -1,13 +1,16 @@
 """Tests for `gpio pmtiles pyramid` (banded multi-level PMTiles archives)."""
 
 import logging
+import os
 import random
 import shutil
 import sys
+from pathlib import Path as _Path
 
 import pytest
 from click.testing import CliRunner
 
+import geoparquet_io as gpio
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError
 from geoparquet_io.core.pmtiles_pyramid import (
@@ -229,8 +232,6 @@ def fake_country_cache(tmp_path, monkeypatch):
 @pytest.fixture
 def fake_tools(monkeypatch):
     """Fake out every external tool so orchestration runs without tippecanoe."""
-    from pathlib import Path as _Path
-
     import geoparquet_io.core.pmtiles_pyramid as pp
 
     calls = {"tiles": [], "tile_join": [], "metadata": []}
@@ -259,6 +260,26 @@ _BAND_FORCING = {"backend": "tippecanoe", "bytes_per_cell": 200000.0, "max_zoom"
 
 @pytest.mark.usefixtures("fake_country_cache")
 class TestOrchestration:
+    def test_failed_tippecanoe_join_keeps_the_existing_archive(
+        self, tmp_path, fake_tools, monkeypatch
+    ):
+        import geoparquet_io.core.pmtiles_pyramid as pp
+
+        src = tmp_path / "by_region.parquet"
+        out = tmp_path / "pyramid.pmtiles"
+        _write_admin_region_aggregate(src)
+        out.write_bytes(b"previous archive")
+
+        def half_join(cmd, *_):
+            _Path(cmd[cmd.index("-o") + 1]).write_bytes(b"stub")
+            raise RuntimeError("tile-join failed with exit code 101")
+
+        monkeypatch.setattr(pp, "_run_tile_join", half_join)
+        with pytest.raises(RuntimeError, match="tile-join failed"):
+            pp.create_pmtiles_pyramid(str(src), str(out), force=True, **_BAND_FORCING)
+        assert out.read_bytes() == b"previous archive"
+        assert not list(tmp_path.glob(".gpio-stage-*"))
+
     def test_admin_pyramid_bands_layers_and_metadata(self, tmp_path, fake_tools):
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
 
@@ -282,12 +303,14 @@ class TestOrchestration:
 
         (cmd,) = fake_tools["tile_join"]
         assert cmd[0] == "tile-join"
-        assert cmd[1:3] == ["-o", str(out)]
+        assert cmd[1] == "-o"
+        joined = _Path(cmd[2])
+        assert joined.name == out.name and joined != out  # staged, then moved into place
         assert "--name=pyramid" in cmd
-        assert len([arg for arg in cmd if arg.endswith(".pmtiles") and arg != str(out)]) == 2
+        assert len([arg for arg in cmd if arg.endswith(".pmtiles") and arg != cmd[2]]) == 2
 
         ((meta_path, pyramid),) = fake_tools["metadata"]
-        assert meta_path == str(out)
+        assert meta_path == cmd[2]
         assert pyramid["scheme"] == "admin"
         assert [band["level"] for band in pyramid["bands"]] == ["country", "region"]
         assert pyramid["bands"][0] == {
@@ -414,13 +437,38 @@ class TestOrchestration:
             )
         assert "Ignoring --bytes-per-cell" in caplog.text
 
-    def test_existing_overview_sibling_is_reused(self, tmp_path, fake_tools):
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"bands": "country:0,region:9", "max_zoom": 7},
+            {"bands": "country:0,region:9", "features_min_zoom": 8},
+            {"bytes_per_cell": 200000.0, "max_zoom": 0},
+        ],
+    )
+    def test_band_above_the_top_zoom_is_refused(self, tmp_path, fake_tools, options):
+        from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
+
+        src = tmp_path / "by_region.parquet"
+        _write_admin_region_aggregate(src)
+        features = {"include_features": True, "features_source": str(src)}
+        options |= {"backend": "tippecanoe", **(features if "features_min_zoom" in options else {})}
+        with pytest.raises(InvalidParameterError, match="level region starts at zoom .* end at zo"):
+            create_pmtiles_pyramid(str(src), str(tmp_path / "out.pmtiles"), **options)
+        assert not fake_tools["tiles"]
+
+    @pytest.mark.parametrize("boxed", [None, "bounds"])
+    def test_existing_overview_sibling_is_reused(self, tmp_path, fake_tools, caplog, boxed):
         from geoparquet_io.core.pmtiles_pyramid import create_pmtiles_pyramid
         from geoparquet_io.core.process.overview import create_overviews
 
         src = tmp_path / "by_region.parquet"
         out = tmp_path / "pyramid.pmtiles"
         _write_admin_region_aggregate(src)
+        if boxed:
+            gpio.read(str(src)).add_bbox(column_name=boxed).write(str(src))
+        # A file replaced twice in a second is dated ahead of the clock (atomic_write).
+        ahead = src.stat().st_mtime + 2
+        os.utime(src, (ahead, ahead))
         # Pre-build the sibling like `gpio process overview` would.
         (sibling,) = [path for _, path in create_overviews(str(src), levels="country")]
         assert sibling == str(tmp_path / "by_region_country.parquet")
@@ -428,6 +476,7 @@ class TestOrchestration:
         create_pmtiles_pyramid(str(src), str(out), **_BAND_FORCING)
 
         assert fake_tools["tiles"][0]["input"] == sibling
+        assert "cannot be rolled up" not in caplog.text
 
     def test_stale_overview_sibling_is_rebuilt(self, tmp_path, fake_tools):
         """A sibling older than the input aggregate would bake stale data into
@@ -588,10 +637,19 @@ class TestRunTileJoin:
             self.returncode = returncode
             self.stderr = stderr
 
+        def communicate(self):
+            return "", self.stderr
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
     def test_failure_raises_with_stderr(self, monkeypatch):
         import geoparquet_io.core.tile_join as tj
 
-        monkeypatch.setattr(tj.subprocess, "run", lambda *a, **k: self._FakeProc(1, "boom\n"))
+        monkeypatch.setattr(tj.subprocess, "Popen", lambda *a, **k: self._FakeProc(1, "boom\n"))
         with pytest.raises(RuntimeError, match="(?s)tile-join failed.*boom") as exc:
             tj._run_tile_join(["tile-join", "-o", "x"], verbose=False)
         assert "exit code 1" in str(exc.value)
@@ -602,7 +660,7 @@ class TestRunTileJoin:
         messages = []
         monkeypatch.setattr(tj, "debug", messages.append)
         monkeypatch.setattr(
-            tj.subprocess, "run", lambda *a, **k: self._FakeProc(0, "joined 2 tilesets\n")
+            tj.subprocess, "Popen", lambda *a, **k: self._FakeProc(0, "joined 2 tilesets\n")
         )
         tj._run_tile_join(["tile-join", "-o", "x"], verbose=True)
         assert "joined 2 tilesets" in messages
@@ -827,8 +885,6 @@ def _write_points(path):
 def _read_pyramid_metadata(path):
     """Read header + metadata via MemorySource: no mmap, so no lingering
     file lock on Windows (an mmap survives its file object until GC)."""
-    from pathlib import Path as _Path
-
     from pmtiles.reader import MemorySource, Reader
 
     reader = Reader(MemorySource(_Path(path).read_bytes()))

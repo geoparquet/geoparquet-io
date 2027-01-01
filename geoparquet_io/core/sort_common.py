@@ -9,8 +9,8 @@ from geoparquet_io.core.bbox_structure import get_bbox_advice
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
+    file_relation,
     get_duckdb_connection,
-    sql_path,
     uses_aws_profile,
 )
 from geoparquet_io.core.exceptions import RemoteAccessError
@@ -84,7 +84,7 @@ def _file_source(input_path, verbose, allow_schema_diff, *, advise):
                 info(f"Tip: {suggestion}")
     show_remote_read_message(input_path, verbose)
     source = (
-        f"read_parquet({sql_path(resolve_file_url(input_path, verbose))})"
+        file_relation(resolve_file_url(input_path, verbose))
         if allow_schema_diff is None
         else build_read_parquet_expr(
             input_path, allow_schema_diff=allow_schema_diff, verbose=verbose
@@ -117,6 +117,7 @@ def run_sort(
     allow_schema_diff=None,
     success_message=None,
     report=True,
+    bbox_column_name="bbox",
 ):
     """Validate before dispatch, then build and write one ordering query.
 
@@ -180,7 +181,7 @@ def run_sort(
                     bbox_query, _, _, custom_metadata = prepare_streaming_bbox(
                         source,
                         con,
-                        "bbox",
+                        bbox_column_name,
                         force=False,
                         reuse_existing=True,
                         geoparquet_version=write.geoparquet_version,

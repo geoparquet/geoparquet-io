@@ -12,9 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from geoparquet_io.core.bbox_structure import dataset_bounds
+from geoparquet_io.core.column_selection import has_column
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.compression import resolve_codec
+from geoparquet_io.core.duckdb_metadata import get_row_count
 from geoparquet_io.core.duckdb_utils import (
+    file_relation,
     get_duckdb_connection,
     query_schema,
     quote_identifier,
@@ -27,6 +30,7 @@ from geoparquet_io.core.file_utils import (
     atomic_write,
     handle_output_overwrite,
     resolve_file_url,
+    scratch_dir,
     unlink_released_file,
 )
 from geoparquet_io.core.geo_metadata import is_levelled_overview, sanitized_carried_geo
@@ -34,7 +38,7 @@ from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
     require_geometry_column,
 )
-from geoparquet_io.core.logging_config import debug, success, warn
+from geoparquet_io.core.logging_config import debug, info, success, warn
 from geoparquet_io.core.parquet_writer import WriteOptions, resolve_output_geoparquet_version
 from geoparquet_io.core.partition.staging import (
     PartitionWriteOptions,
@@ -45,8 +49,11 @@ from geoparquet_io.core.partition.staging import (
     run_partitioned_copy,
 )
 from geoparquet_io.core.pmtiles import (
+    _build_gpio_commands,
+    _run_file_commands,
     create_pmtiles_from_geoparquet,
     resolve_scratch_directory,
+    scratch_env,
 )
 from geoparquet_io.core.remote import is_remote_url, needs_httpfs
 from geoparquet_io.core.tile_join import (
@@ -132,6 +139,7 @@ def _manifest(
     *,
     where: str | None,
     include_cols: str | None,
+    layer: str | None,
     tiling: dict[str, Any],
 ) -> dict[str, Any]:
     """What the parts were built from; anything here changing invalidates them."""
@@ -140,6 +148,7 @@ def _manifest(
         "chunks": f"{nx}x{ny}",
         "where": where,
         "include_cols": include_cols,
+        "layer": layer,
         "tiling": {k: v for k, v in tiling.items() if k != "temporary_directory"},
     }
     if not is_remote_url(input_path):
@@ -169,9 +178,9 @@ def _prepare_parts_dir(parts_dir: str, manifest: dict[str, Any]) -> bool:
         if existing != manifest:
             raise InvalidParameterError(
                 "chunks",
-                f"{parts_dir} holds parts built from a different input, grid, filter or "
-                "tiling options. Re-run with the options they were built with, or delete "
-                "the directory to start over.",
+                f"{parts_dir} holds parts built from a different input, grid, filter, layer or "
+                "tiling options, or by an older gpio. Delete the directory to start over, or "
+                "resume with the options and the gpio version that made it.",
             )
         return split_complete
     os.makedirs(parts_dir)
@@ -191,7 +200,7 @@ def _projection_sql(include_cols: str | None, geometry_column: str, layer_by_col
         return "*"
     names = [c.strip() for c in include_cols.split(",") if c.strip()]
     for required in (geometry_column, layer_by_column):
-        if required and required not in names:
+        if required and not has_column(names, required):
             names.append(required)
     return ", ".join(quote_identifier(n) for n in names)
 
@@ -206,11 +215,14 @@ def _split_input(
     projection: str,
     scratch: str,
     verbose: bool,
+    own_copy: bool = False,
 ) -> None:
     """One partitioned COPY of the input into ``<parts_dir>/chunk_<iy>_<ix>.parquet``.
     Each cell is rewritten with the input's metadata, because ``--src-crs`` tiling needs its CRS.
     """
     input_url = resolve_file_url(input_path, verbose)
+    # A ``key=value`` directory in gpio's own scratch path is not a partition of the data.
+    relation = file_relation(input_url) if own_copy else sql_path(input_url)
     metadata, _ = get_parquet_metadata(input_path, verbose)
     col = quote_identifier(geometry_column)
     predicate = f"{col} IS NOT NULL AND NOT ST_IsEmpty({col})"
@@ -224,9 +236,9 @@ def _split_input(
     )
     staging = create_staging_dir(parts_dir)
     try:
-        input_cols = query_schema(con, f"SELECT {projection} FROM {sql_path(input_url)}").names
+        input_cols = query_schema(con, f"SELECT {projection} FROM {relation}").names
         alias = make_partition_aliases(1, input_cols)[0]
-        select_sql = f"SELECT {projection}, {key_sql} AS {alias} FROM {sql_path(input_url)} WHERE {predicate}"
+        select_sql = f"SELECT {projection}, {key_sql} AS {alias} FROM {relation} WHERE {predicate}"
         run_partitioned_copy(con, select_sql, [alias], staging, verbose)
 
         options = PartitionWriteOptions(
@@ -247,6 +259,35 @@ def _split_input(
     finally:
         con.close()
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def _filter_in_lonlat(
+    input_path: str,
+    output_path: str,
+    geometry_column: str,
+    where: str | None,
+    tiling: dict[str, Any],
+    scratch: str,
+    profile: str | None,
+    verbose: bool,
+) -> None:
+    """Write the rows of ``input_path`` that match ``where``, reprojected from ``--src-crs`` first.
+    The same commands as without ``--chunks``. A row that no cell could hold is left out.
+    """
+    col = quote_identifier(geometry_column)
+    commands = _build_gpio_commands(
+        input_path,
+        None,
+        f"{col} IS NOT NULL AND NOT ST_IsEmpty({col}) AND ({where})",
+        None,
+        6,
+        verbose,
+        profile,
+        tiling["src_crs"],
+        repair_geometry=tiling.get("repair_geometry", True),
+        parquet_output=output_path,
+    )
+    _run_file_commands(commands, scratch_env(scratch), info if verbose else None, {})
 
 
 def _tile_chunks(
@@ -331,24 +372,49 @@ def create_pmtiles_chunked(
     geometry_column = require_geometry_column(
         primary_geometry_column(input_path, verbose=verbose), input_path
     )
-    bounds = _dataset_bounds(input_path, metadata, geometry_column, verbose)
-    debug(f"Dataset bounds: {bounds}; chunking {nx}x{ny}")
-
-    manifest = _manifest(input_path, nx, ny, where=where, include_cols=include_cols, tiling=tiling)
+    # --where sees lon/lat geometry when --src-crs is given, so the split reads a lon/lat copy.
+    lonlat_filter = bool(where and tiling.get("src_crs"))
+    stem = Path(output_path).stem
+    layer = None if layer_by_column else (layer or stem)
+    manifest = _manifest(
+        input_path,
+        nx,
+        ny,
+        where=where,
+        include_cols=include_cols,
+        layer=layer,
+        tiling=tiling,
+    )
     parts_dir = f"{output_path}.parts"
+    bounds = None
+    if not lonlat_filter:  # first, so a file without an extent leaves no parts directory
+        bounds = _dataset_bounds(input_path, metadata, geometry_column, verbose)
     if not _prepare_parts_dir(parts_dir, manifest):
         for stale in glob.glob(os.path.join(parts_dir, f"{_CHUNK_PREFIX}*")):
             unlink_released_file(stale)
-        _split_input(
-            input_path,
-            parts_dir,
-            geometry_column=geometry_column,
-            key_sql=chunk_key_sql(geometry_column, bounds, nx, ny),
-            where=where,
-            projection=_projection_sql(include_cols, geometry_column, layer_by_column),
-            scratch=scratch,
-            verbose=verbose,
-        )
+        with scratch_dir(directory=scratch) as private:
+            source, rest = input_path, where
+            if lonlat_filter:
+                source, rest = os.path.join(private, "lonlat.parquet"), None
+                _filter_in_lonlat(
+                    input_path, source, geometry_column, where, tiling, scratch, profile, verbose
+                )
+                metadata, _ = get_parquet_metadata(source, verbose)
+                if get_row_count(source):
+                    bounds = _dataset_bounds(source, metadata, geometry_column, verbose)
+            if bounds:
+                debug(f"Dataset bounds: {bounds}; chunking {nx}x{ny}")
+                _split_input(
+                    source,
+                    parts_dir,
+                    geometry_column=geometry_column,
+                    key_sql=chunk_key_sql(geometry_column, bounds, nx, ny),
+                    where=rest,
+                    projection=_projection_sql(include_cols, geometry_column, layer_by_column),
+                    scratch=scratch,
+                    verbose=verbose,
+                    own_copy=lonlat_filter,
+                )
         _write_manifest(parts_dir, manifest, split_complete=True)
 
     chunk_files = sorted(glob.glob(os.path.join(parts_dir, f"{_CHUNK_PREFIX}*.parquet")))
@@ -356,11 +422,10 @@ def create_pmtiles_chunked(
         shutil.rmtree(parts_dir, ignore_errors=True)
         raise RuntimeError(f"No chunk of {input_path} contained any features; nothing to tile")
 
-    stem = Path(output_path).stem
     parts = _tile_chunks(
         chunk_files,
-        layer=None if layer_by_column else (layer or stem),
-        tiling=tiling,
+        layer=layer,
+        tiling={**tiling, "src_crs": None} if lonlat_filter else tiling,
         verbose=verbose,
     )
 

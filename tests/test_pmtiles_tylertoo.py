@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from functools import partial
@@ -23,6 +24,10 @@ from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
 DATA = Path(__file__).parent / "data"
+needs_tippecanoe = pytest.mark.skipif(
+    not (shutil.which("tippecanoe") and shutil.which("tile-join")),
+    reason="needs tippecanoe and tile-join",
+)
 FIELDS_5070 = DATA / "fields_pgo_5070_snappy.parquet"
 
 
@@ -144,6 +149,50 @@ def test_gpio_filter_projection_and_layers(points, tmp_path):
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        pytest.param({"backend": "tippecanoe"}, marks=needs_tippecanoe),
+        pytest.param(
+            {"backend": "tippecanoe", "chunks": "2x1", "include_cols": "NAME,KIND"},
+            marks=needs_tippecanoe,
+        ),
+    ],
+    ids=["tylertoo", "tippecanoe", "chunks"],
+)
+def test_layer_column_is_matched_like_any_other_column(points, tmp_path, options):
+    output = tmp_path / "layers.pmtiles"
+    ops.create_pmtiles(points, output, layer_by_column="Kind", max_zoom=1, **options)
+    layers = metadata(output)["vector_layers"]
+    assert sorted(layer["id"] for layer in layers) == ["a", "b"]
+    with pytest.raises(InvalidParameterError, match="layer_by_column.*nope"):
+        ops.create_pmtiles(points, output, layer_by_column="nope", force=True, **options)
+    table = pq.read_table(points)
+    if "chunks" not in options:  # --chunks takes one file
+        for name in ("x", "y"):
+            part = tmp_path / "hive" / f"region={name}" / "part.parquet"
+            part.parent.mkdir(parents=True)
+            pq.write_table(table, part)
+        hive = tmp_path / "hive.pmtiles"
+        ops.create_pmtiles(part.parents[1], hive, layer_by_column="REGION", max_zoom=1, **options)
+        assert sorted(layer["id"] for layer in metadata(hive)["vector_layers"]) == ["x", "y"]
+        # A plain directory is read one level deep, so a deeper file has no say.
+        older = tmp_path / "nested" / "a" / "older.parquet"
+        older.parent.mkdir(parents=True)
+        pq.write_table(table.drop_columns(["kind"]), older)
+        pq.write_table(table, older.parents[1] / "z.parquet")
+        read = {"layer_by_column": "Kind", "where": "true", "force": True, **options}
+        ops.create_pmtiles(older.parents[1], output, max_zoom=1, **read)
+        assert sorted(layer["id"] for layer in metadata(output)["vector_layers"]) == ["a", "b"]
+        if "backend" in options:  # and without a filter tippecanoe gets every depth
+            with pytest.raises(InvalidParameterError, match="layer_by_column.*Kind"):
+                ops.create_pmtiles(older.parents[1], output, max_zoom=1, **read | {"where": None})
+    pq.write_table(table.append_column("KIND", table["name"]), points)
+    with pytest.raises(InvalidParameterError, match="KIND matches KIND, kind"):
+        ops.create_pmtiles(points, output, layer_by_column="KIND", force=True, **options)
+
+
+@pytest.mark.parametrize(
     "filename", ["fields_pgo_5070_snappy.parquet", "fields_geom_type_only_5070_30.parquet"]
 )
 def test_uncoded_projected_input(filename, tmp_path):
@@ -238,46 +287,96 @@ def test_child_environment_and_diagnostic_redaction(points, tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT semantics")
-def test_interrupt_reaps_child_before_staging_cleanup(points, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("pipeline", "started", "moment"),
+    [
+        ("tylertoo", 1, "starting"),
+        ("tylertoo", 1, "waiting"),
+        ("tippecanoe", 1, "starting"),
+        ("tippecanoe", 2, "starting"),
+        ("by column", 2, "starting"),
+        ("tile-join", 1, "starting"),
+    ],
+)
+def test_interrupt_reaps_child_before_staging_cleanup(
+    points, tmp_path, tmp_path_factory, monkeypatch, fake_tippecanoe, pipeline, started, moment
+):
+    """The interrupt hits the main thread while child ``started`` runs: before gpio
+    has the process object, or once gpio waits for it."""
     import signal
-    import threading
     import time
 
-    from geoparquet_io.core import pmtiles
+    from geoparquet_io.core import tile_join
 
     output = tmp_path / "old.pmtiles"
     output.write_bytes(b"previous archive")
-    real_popen = subprocess.Popen
+    running = tmp_path_factory.mktemp("running")
     children = []
 
-    def slow_tiler(command, **kwargs):
-        child = real_popen(
-            [
-                sys.executable,
-                "-c",
-                "import os,pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); "
-                "pathlib.Path(os.environ['TMPDIR'], 'spill').write_bytes(b'x'); time.sleep(60)",
-                command[command.index(str(points)) + 1],
-            ],
-            **kwargs,
-        )
-        children.append(child)
-
-        def interrupt_once_spilling():
-            spill = Path(kwargs["env"]["TMPDIR"], "spill")
-            while not spill.exists() and child.poll() is None:
+    class SlowChild(subprocess.Popen):
+        def __init__(self, args, env=None, executable=None, **kwargs):
+            files = [running / str(len(children))]
+            if pipeline == "tylertoo":
+                staged = args[args.index(str(points)) + 1]
+                files = [staged, Path(env["TMPDIR"], "spill"), *files]
+            script = (
+                "import pathlib, sys, time\n"
+                "for name in sys.argv[1:]: pathlib.Path(name).write_bytes(b'partial')\n"
+                "time.sleep(60)"
+            )
+            super().__init__([sys.executable, "-c", script, *map(str, files)], env=env, **kwargs)
+            children.append(self)
+            while not files[-1].exists() and self.poll() is None:
                 time.sleep(0.02)
-            os.kill(os.getpid(), signal.SIGINT)
+            self.interrupt_at("starting")
 
-        threading.Thread(target=interrupt_once_spilling, daemon=True).start()
-        return child
+        def wait(self, timeout=None):
+            self.interrupt_at("waiting")
+            return super().wait(timeout)
 
-    monkeypatch.setattr(pmtiles.subprocess, "Popen", slow_tiler)
+        def interrupt_at(self, now):
+            if now == moment and len(children) == started and not signalled:
+                signalled.append(now)
+                signal.raise_signal(signal.SIGINT)
+
+    signalled = []
+    monkeypatch.setattr(subprocess, "Popen", SlowChild)
+    options = {
+        "tylertoo": {},
+        "tippecanoe": {"backend": "tippecanoe"},
+        "by column": {"backend": "tippecanoe", "layer_by_column": "kind"},
+    }
     with pytest.raises(KeyboardInterrupt):
-        ops.create_pmtiles(points, output, force=True, temporary_directory=tmp_path)
-    assert children and all(child.poll() is not None for child in children)
+        if pipeline == "tile-join":
+            tile_join._run_tile_join(["tile-join", "-o", str(output)], verbose=False)
+        else:
+            ops.create_pmtiles(
+                points, output, force=True, temporary_directory=tmp_path, **options[pipeline]
+            )
+    assert len(children) == started and all(child.poll() is not None for child in children)
     assert output.read_bytes() == b"previous archive"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["old.pmtiles", "points.parquet"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT semantics")
+def test_held_interrupt_reaches_an_asyncio_handler_once(monkeypatch):
+    import asyncio
+    import signal
+
+    from geoparquet_io.core.tile_join import start_child
+
+    monkeypatch.setattr(subprocess, "Popen", lambda: signal.raise_signal(signal.SIGINT))
+    calls = []
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGINT, calls.append, "interrupt")
+        start_child([])
+        await asyncio.sleep(0.1)
+        loop.remove_signal_handler(signal.SIGINT)
+
+    asyncio.run(serve())
+    assert calls == ["interrupt"]
 
 
 def test_levelled_and_empty_inputs(points, tmp_path):
@@ -347,9 +446,10 @@ def test_layer_injection_interrupt_reaps_tiler(monkeypatch):
         [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE, text=True
     )
     monkeypatch.setattr(pmtiles, "_pump_features", Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr(subprocess, "Popen", lambda **kwargs: child)
     try:
         with pytest.raises(KeyboardInterrupt):
-            pmtiles._run_with_layer_injection([upstream], lambda **kwargs: child, "kind")
+            pmtiles._run_with_layer_injection([upstream], {}, "kind")
         assert child.poll() is not None
     finally:
         if child.poll() is None:
@@ -616,10 +716,10 @@ def test_tippecanoe_defaults_are_the_historical_ones(points, tmp_path, fake_tipp
     assert result.exit_code == 0, result.output
     # fmt: off
     assert fake_tippecanoe() == [
-        "-P", "-o", "map.pmtiles", "--name=map", "-l", "map",
+        "-P", "-o", str(Path("out/map.pmtiles")), "--name=map", "-l", "map",
         '--attribution=<a href="https://geoparquet.io/" target="_blank">geoparquet-io</a>',
         "-zg", "--simplify-only-low-zooms", "--no-simplification-of-shared-nodes",
-        "--no-tile-size-limit", "--drop-densest-as-needed", "-t", str(tmp_path),
+        "--no-tile-size-limit", "--drop-densest-as-needed", "-t", "tmp",
     ]
     # fmt: on
 

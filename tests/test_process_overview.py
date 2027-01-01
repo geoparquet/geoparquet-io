@@ -1069,6 +1069,11 @@ class TestAdminRollup:
         # The country join keyed on the custom column still attaches geometry.
         assert out.column("geometry")[rows["US"]].as_py() is not None
 
+    def test_glob_input_is_read(self, tmp_path):
+        _write_admin_region_aggregate(tmp_path / "by_region.parquet")
+        ((_, out),) = create_overviews(str(tmp_path / "by_[r]egion.parquet"), levels="country")
+        assert sum(pq.read_table(out).column("count").to_pylist()) == 10
+
     def test_explicit_levels_country(self, tmp_path):
         src = tmp_path / "by_region.parquet"
         _write_admin_region_aggregate(src)

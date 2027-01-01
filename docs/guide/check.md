@@ -877,6 +877,13 @@ Validates file structure and metadata against the GeoParquet specification:
   so a bad box cannot hide behind a file-wide union, and the edges are
   densified independently with `pyproj.Geod` rather than by gpio's writer.
   gpio's own 2.0 GEOGRAPHY outputs pass both.
+- **Overview levels**: a levelled file from
+  [`gpio process overview --overview-out`](process-overview.md#one-levelled-file-overview-out)
+  carries a `geo:overviews` footer key. The `overviews_*` checks compare it with
+  the file: the levels cover every row group in order, `gsd` decreases,
+  `canonical_level` fits the `mode`, and each row group holds only the `level`
+  the footer gives it. A footer with a newer major version is skipped.
+  `tylertoo validate` runs the full overviews checklist.
 
 **Exit codes:** `0` when no check failed, `1` when one did; warnings exit `0`,
 or `1` with `--strict` (see [Exit Codes](#exit-codes)). `check spec` used to

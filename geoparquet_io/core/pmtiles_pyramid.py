@@ -20,6 +20,7 @@ from geoparquet_io.core.geo_metadata import (
     geoarrow_primary_encoding,
     geometry_types_of,
     raw_geo_of_file,
+    sanitized_carried_geo_of_file,
 )
 from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT
 from geoparquet_io.core.geometry_detection import (
@@ -120,6 +121,18 @@ def _resolve_feature_zooms(
             "aggregate bands",
         )
     return max_zoom, features_min_zoom
+
+
+def _check_band_zooms(bands: list[Band], top: int | None) -> None:
+    """Refuse a band that starts above ``top``, the last zoom of the aggregate bands."""
+    for band in bands:
+        if top is not None and band.minzoom > top:
+            raise InvalidParameterError(
+                "max_zoom",
+                f"level {band.level} starts at zoom {band.minzoom}, but the aggregate bands end "
+                f"at zoom {top}. Raise --max-zoom (and --features-min-zoom, which must be higher), "
+                "or start the level at a lower zoom.",
+            )
 
 
 def _merge_pyramid_metadata(pmtiles_path: str, pyramid: dict) -> None:
@@ -323,7 +336,7 @@ def _detect_and_plan(
 ) -> tuple[AggregateInfo, list[Band]]:
     """Detect the aggregate's shape and select zoom bands for the pyramid."""
     with aggregate_connection(input_path, verbose, memory_limit) as (con, relation):
-        info = detect_aggregate_info(con, relation)
+        info = detect_aggregate_info(con, relation, geo=sanitized_carried_geo_of_file(input_path))
         if info.out_geometry == "none":
             raise InvalidParameterError(
                 "input",
@@ -432,13 +445,14 @@ def create_pmtiles_pyramid(
     # Fail fast before any tiling work, not when the archive is written.
     handle_output_overwrite(output_path, force, flag="--force")
     base_max, feat_min = _resolve_feature_zooms(max_zoom, features_min_zoom, include_features)
+    _check_band_zooms(stated_bands or [], base_max)
     feat_max = None
     if backend == "tippecanoe":
         if not _check_tippecanoe():
             raise TippecanoeNotFoundError()
         if not _check_tile_join():
             raise TileJoinNotFoundError()
-    elif not is_remote_url(output_path):
+    if not is_remote_url(output_path):
         # A killed run cannot remove its own stage beside the output.
         sweep_orphaned_staging_dirs(Path(output_path).resolve().parent)
 
@@ -465,6 +479,7 @@ def create_pmtiles_pyramid(
             stated_bands,
             memory_limit=memory_limit,
         )
+        _check_band_zooms(plan, base_max)
         # First, because it also refuses a stated level that the grid does not have.
         sources = _resolve_band_sources(input_path, info, plan, tmpdir, verbose, memory_limit)
         if backend == "tylertoo":
@@ -539,8 +554,8 @@ def create_pmtiles_pyramid(
             band_files.append(features_file)
 
         pyramid = _pyramid_metadata(info, plan, base_max, layer_mode, stem, feat_min, feat_max)
-        if backend == "tylertoo":
-            with atomic_write(output_path, suffix=".pmtiles", reclaim_staging=True) as building:
+        with atomic_write(output_path, suffix=".pmtiles", reclaim_staging=True) as building:
+            if backend == "tylertoo":
                 command = ["pyramid", building, *band_specs, f"--work-dir={tmpdir}"]
                 command += [f"--name={stem}", f"--attribution={_attribution(attribution)}"]
                 if not verbose:
@@ -548,13 +563,12 @@ def create_pmtiles_pyramid(
                 _run_tylertoo(
                     command, building, output_path, env, names, verbose, _warn_about_bands
                 )
-                _merge_pyramid_metadata(building, pyramid)
-        else:
-            _run_tile_join(
-                _build_tile_join_command(
-                    output_path, band_files, name=stem, attribution=attribution, force=force
-                ),
-                verbose,
-            )
-            _merge_pyramid_metadata(output_path, pyramid)
+            else:
+                _run_tile_join(
+                    _build_tile_join_command(
+                        building, band_files, name=stem, attribution=attribution, force=True
+                    ),
+                    verbose,
+                )
+            _merge_pyramid_metadata(building, pyramid)
     success(f"Created {output_path} with {len(plan)} aggregate band(s)")

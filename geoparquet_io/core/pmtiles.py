@@ -9,17 +9,23 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
-from functools import partial
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
-from geoparquet_io.core.column_selection import split_column_list
-from geoparquet_io.core.duckdb_metadata import get_kv_metadata
+from geoparquet_io.core.column_selection import (
+    find_column,
+    has_column,
+    resolve_columns_against_schema,
+    split_column_list,
+)
+from geoparquet_io.core.duckdb_metadata import get_column_names, get_kv_metadata
 from geoparquet_io.core.duckdb_utils import get_active_s3_config, uses_aws_profile
 from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError, redact_credentials
+from geoparquet_io.core.extract import get_schema_columns
 from geoparquet_io.core.file_utils import (
     atomic_write,
     get_all_parquet_files,
+    get_first_parquet_file,
     glob_matches,
     handle_output_overwrite,
     has_glob_pattern,
@@ -34,8 +40,10 @@ from geoparquet_io.core.geojson_stream import GEOJSON_EXPORT, refuse_extent_outs
 from geoparquet_io.core.geometry_detection import resolve_geometry_column
 from geoparquet_io.core.geometry_repair import require_planar_export_file
 from geoparquet_io.core.logging_config import debug, info, success, warn
+from geoparquet_io.core.partition.reader import resolve_read_path
 from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.streaming import is_stdin
+from geoparquet_io.core.tile_join import start_child, terminate_children, tiler_without_paths
 
 
 class TippecanoeNotFoundError(Exception):
@@ -152,12 +160,14 @@ def _build_gpio_commands(
 
     if parquet_output is None:
         convert = ["convert", "geojson", "-", "--precision", str(precision)]
-        if not repair_geometry:
-            convert.append("--no-repair-geometry")
         stages.append(convert)
     else:
         stages = stages or [["extract", "geoparquet", "-", "-"]]
         stages[-1][3] = parquet_output
+    if not repair_geometry:
+        for stage in stages:
+            if stage[:2] != ["convert", "reproject"]:
+                stage.append("--no-repair-geometry")
 
     # Only the first stage opens the input; the others read the previous one's stdout.
     stages[0][2] = input_path
@@ -301,34 +311,24 @@ def _log_pipeline(
 
 
 def _spawn_gpio_chain(
+    processes: list["subprocess.Popen"],
     gpio_commands: list[list[str]],
     verbose: bool,
     env: dict[str, str] | None = None,
-) -> list["subprocess.Popen"]:
-    """Spawn the gpio commands as a connected stdin→stdout chain.
-    Cleans up already-spawned processes if a later spawn fails.
-    """
-    processes: list[subprocess.Popen] = []
-    try:
-        for i, cmd in enumerate(gpio_commands):
-            stdin_source = processes[-1].stdout if processes else None
-
-            proc = subprocess.Popen(
-                cmd,
-                stdin=stdin_source,
-                stdout=subprocess.PIPE,
-                stderr=None if verbose else subprocess.PIPE,
-                env=env,
-            )
-            processes.append(proc)
-
-            if i > 0 and processes[-2].stdout:
-                processes[-2].stdout.close()
-    except BaseException:
-        _terminate_processes(processes)
-        raise
-
-    return processes
+) -> None:
+    """Spawn the gpio commands as a connected stdin→stdout chain, listed in ``processes``."""
+    for cmd in gpio_commands:
+        upstream = processes[-1].stdout if processes else None
+        start_child(
+            processes,
+            cmd,
+            stdin=upstream,
+            stdout=subprocess.PIPE,
+            stderr=None if verbose else subprocess.PIPE,
+            env=env,
+        )
+        if upstream:
+            upstream.close()
 
 
 def _collect_upstream_errors(procs: list["subprocess.Popen"]) -> list[str]:
@@ -377,42 +377,29 @@ def _pump_features(
     return wrote_any
 
 
-def _terminate_processes(processes: list["subprocess.Popen"]) -> None:
-    """Reap every child before an output or scratch context can remove its files."""
-    for proc in processes:
-        if proc.poll() is None:
-            proc.terminate()
-    for proc in processes:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
 def _run_with_layer_injection(
     processes: list["subprocess.Popen"],
-    start_tiler: Callable[..., subprocess.Popen],
+    tiler: dict[str, Any],
     layer_by_column: str,
 ) -> None:
     """Stream gpio output through layer injection into tippecanoe."""
     last_proc = processes[-1]
-
-    tippecanoe_proc: subprocess.Popen[str] = start_tiler(
-        stdin=subprocess.PIPE,
-        stdout=None,
-        stderr=None,
-        text=True,  # work with strings instead of bytes
-    )
-
-    if last_proc.stdout is None:
-        raise RuntimeError("last process has no stdout")
-    if tippecanoe_proc.stdin is None:
-        raise RuntimeError("tippecanoe has no stdin")
-
-    geojson_stream = io.TextIOWrapper(last_proc.stdout, encoding="utf-8")
-
+    started: list[subprocess.Popen[str]] = []
     try:
+        tippecanoe_proc = start_child(
+            started,
+            **tiler,
+            stdin=subprocess.PIPE,
+            stdout=None,
+            stderr=None,
+            text=True,  # work with strings instead of bytes
+        )
+        if last_proc.stdout is None:
+            raise RuntimeError("last process has no stdout")
+        if tippecanoe_proc.stdin is None:
+            raise RuntimeError("tippecanoe has no stdin")
+
+        geojson_stream = io.TextIOWrapper(last_proc.stdout, encoding="utf-8")
         wrote_any = _pump_features(geojson_stream, layer_by_column, tippecanoe_proc)
 
         # Signal EOF to tippecanoe, then drain the gpio chain.
@@ -436,22 +423,23 @@ def _run_with_layer_injection(
             raise RuntimeError(f"tippecanoe failed with exit code {tippecanoe_proc.returncode}")
 
     except BaseException:
-        _terminate_processes([tippecanoe_proc, last_proc])
+        terminate_children([*started, last_proc])
         raise
 
 
 def _run_simple(
     processes: list["subprocess.Popen"],
-    start_tiler: Callable[..., subprocess.Popen],
+    tiler: dict[str, Any],
     verbose: bool,
 ) -> None:
     """Pipe gpio output straight into tippecanoe (no layer injection)."""
-    tippecanoe_proc = start_tiler(
+    tippecanoe_proc = start_child(
+        processes,
+        **tiler,
         stdin=processes[-1].stdout if processes else None,
         stdout=None if verbose else subprocess.PIPE,
         stderr=None,
     )
-    processes.append(tippecanoe_proc)
     if len(processes) > 1 and processes[-2].stdout:
         processes[-2].stdout.close()
 
@@ -484,33 +472,23 @@ def _run_pipeline(
     if verbose:
         _log_pipeline(gpio_commands, tippecanoe_cmd, layer_by_column)
 
-    # tippecanoe records argv (including -o) in generator_options, so only the tiler runs beside
-    # the archive. Resolve the executable first in case PATH has relative entries.
-    output_directory = None
-    executable = None
-    if "-o" in tippecanoe_cmd:
-        index = tippecanoe_cmd.index("-o") + 1
-        directory, filename = os.path.split(tippecanoe_cmd[index])
-        if directory:
-            binary = shutil.which(tippecanoe_cmd[0])
-            if not binary:
+    with ExitStack() as stack:
+        run: dict[str, Any] = {"args": tippecanoe_cmd}
+        if "-o" in tippecanoe_cmd:
+            run = stack.enter_context(tiler_without_paths(tippecanoe_cmd, scratch=scratch))
+            if not run["executable"]:
                 raise TippecanoeNotFoundError()
-            executable = os.path.abspath(binary)
-            output_directory = directory
-            tippecanoe_cmd = tippecanoe_cmd.copy()
-            tippecanoe_cmd[index] = filename
-    start_tiler = partial(
-        subprocess.Popen, tippecanoe_cmd, cwd=output_directory, executable=executable
-    )
-    processes = _spawn_gpio_chain(gpio_commands, verbose, scratch_env(scratch) if scratch else None)
-
-    try:
-        if layer_by_column:
-            _run_with_layer_injection(processes, start_tiler, layer_by_column)
-        else:
-            _run_simple(processes, start_tiler, verbose)
-    finally:
-        _terminate_processes(processes)
+        processes: list[subprocess.Popen] = []
+        try:
+            _spawn_gpio_chain(
+                processes, gpio_commands, verbose, scratch_env(scratch) if scratch else None
+            )
+            if layer_by_column:
+                _run_with_layer_injection(processes, run, layer_by_column)
+            else:
+                _run_simple(processes, run, verbose)
+        finally:
+            terminate_children(processes)
 
 
 def _addressed_tiles(archive_path: str) -> int | None:
@@ -592,20 +570,18 @@ def _run_file_commands(
             for command in commands:
                 stderr = stack.enter_context(tempfile.TemporaryFile(dir=env["TMPDIR"]))
                 diagnostics.append(stderr)
-                proc = subprocess.Popen(
+                last = len(diagnostics) == len(commands)
+                upstream = processes[-1].stdout if processes else None
+                start_child(
+                    processes,
                     command,
                     env=env,
-                    stdin=processes[-1].stdout if processes else None,
-                    stdout=subprocess.PIPE
-                    if len(processes) < len(commands) - 1
-                    else subprocess.DEVNULL,
-                    stderr=subprocess.PIPE
-                    if live and len(processes) == len(commands) - 1
-                    else stderr,
+                    stdin=upstream,
+                    stdout=subprocess.DEVNULL if last else subprocess.PIPE,
+                    stderr=subprocess.PIPE if live and last else stderr,
                 )
-                if processes and processes[-1].stdout:
-                    processes[-1].stdout.close()
-                processes.append(proc)
+                if upstream:
+                    upstream.close()
             errors = []
             for proc, stderr in zip(processes, diagnostics, strict=True):
                 if proc.stderr:
@@ -624,7 +600,7 @@ def _run_file_commands(
             if errors:
                 raise RuntimeError("\n\n".join(errors))
         finally:
-            _terminate_processes(processes)
+            terminate_children(processes)
 
 
 def _tylertoo_source(
@@ -882,9 +858,25 @@ def create_pmtiles_from_geoparquet(
         # A killed run cannot remove its own stage beside the output.
         sweep_orphaned_staging_dirs(Path(output_path).resolve().parent)
 
-    if backend == "tylertoo":
-        if layer_by_column and cols and layer_by_column not in cols:
+    if layer_by_column:
+        # The file's own names show case twins; a read renames one, but adds partition columns.
+        source = input_path
+        if is_partition_path(input_path):
+            # Without a filter, tippecanoe's converter reads a directory at every depth.
+            deep = backend == "tippecanoe" and not (bbox or where or cols or src_crs)
+            read = input_path if deep else resolve_read_path(input_path)[0]
+            source = get_first_parquet_file(read) or input_path
+        find_column(layer_by_column, get_column_names(source), option_name="layer_by_column")
+        found = resolve_columns_against_schema(
+            [layer_by_column], get_schema_columns(source), "layer_by_column"
+        )
+        # The file's spelling: both tilers match it exactly.
+        (layer_by_column,) = found or []
+        if cols and not has_column(cols, layer_by_column):
             cols.append(layer_by_column)
+    include_cols = ",".join(cols) if cols else None
+
+    if backend == "tylertoo":
         _create_with_tylertoo(
             input_path,
             output_path,
@@ -892,7 +884,7 @@ def create_pmtiles_from_geoparquet(
             profile=profile,
             bbox=bbox,
             where=where,
-            include_cols=",".join(cols) if cols else include_cols,
+            include_cols=include_cols,
             src_crs=src_crs,
             layer=layer,
             layer_by_column=layer_by_column,
@@ -949,20 +941,11 @@ def create_pmtiles_from_geoparquet(
         )
         return
 
-    # If layer_by_column is set, ensure that the group by column is always included
-    include_cols_with_layer_by_column: str | None
-    if layer_by_column and cols:
-        if layer_by_column not in cols:
-            cols = [*cols, layer_by_column]
-        include_cols_with_layer_by_column = ",".join(cols)
-    else:
-        include_cols_with_layer_by_column = include_cols
-
     gpio_commands = _build_gpio_commands(
         input_path,
         bbox,
         where,
-        include_cols_with_layer_by_column,
+        include_cols,
         precision,
         verbose,
         profile,
@@ -986,7 +969,8 @@ def create_pmtiles_from_geoparquet(
             drop_densest_as_needed=drop_densest_as_needed,
             maximum_tile_bytes=maximum_tile_bytes,
             force=force,
-            temporary_directory=scratch,
+            # The link to ``scratch`` that _run_pipeline gives tippecanoe.
+            temporary_directory="tmp",
         )
 
         # Only the file is staged: the layer and tileset names are the output's.

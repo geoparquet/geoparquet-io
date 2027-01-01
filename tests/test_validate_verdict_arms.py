@@ -630,6 +630,7 @@ FAILED_ARMS = {
     "_check_version_matches": HERE,
     "_run_geoparquet_checks": HERE,
     "_check_geo_key_unique": HERE,
+    "_overview_checks": "tests/test_overviews_footer_readers.py",
     "_check_geo_key_exists": ELSEWHERE,
     "_check_metadata_is_json": ELSEWHERE,
     "_check_version_present": ELSEWHERE,

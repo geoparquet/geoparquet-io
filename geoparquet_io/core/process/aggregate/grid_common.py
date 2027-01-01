@@ -572,20 +572,20 @@ def _resolve_bbox_column_for_file(
     return detected
 
 
-def _validate_bbox_column_in_table(table, bbox_column: str) -> None:
-    """Ensure an explicit table-path ``bbox_column`` exists and is a bbox struct."""
+def _validate_bbox_column_in_table(table, bbox_column: str) -> str:
+    """The table's own name for an explicit ``bbox_column``, which must be a bbox struct."""
 
-    try:
-        field = table.schema.field(bbox_column)
-    except KeyError:
+    found = find_column(bbox_column, table.schema.names, option_name="bbox-column")
+    if found is None:
         raise InvalidParameterError(
             "bbox-column", f"bbox column '{bbox_column}' not found in the table"
-        ) from None
-    if not is_bbox_struct_field(field):
+        )
+    if not is_bbox_struct_field(table.schema.field(found)):
         raise InvalidParameterError(
             "bbox-column",
             f"column '{bbox_column}' is not a bbox covering struct with xmin/ymin/xmax/ymax fields",
         )
+    return found
 
 
 def _resolve_bbox_column_for_table(table, bbox_column: str | None) -> str:
@@ -594,8 +594,7 @@ def _resolve_bbox_column_for_table(table, bbox_column: str | None) -> str:
     """
 
     if bbox_column:
-        _validate_bbox_column_in_table(table, bbox_column)
-        return bbox_column
+        return _validate_bbox_column_in_table(table, bbox_column)
     detected = _detect_bbox_column_from_table(table)
     if not detected:
         raise InvalidParameterError(
