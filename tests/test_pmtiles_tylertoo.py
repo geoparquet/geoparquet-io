@@ -762,12 +762,10 @@ def test_s3_endpoint_reaches_every_process(
     for name in ("HTTPS_PROXY", "https_proxy"):
         monkeypatch.setenv(name, "http://127.0.0.1:9")
     with fake_s3({"bucket/points.parquet": points.read_bytes()}) as (endpoint, _seen):
-        monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
         flags = ["--s3-endpoint", endpoint, "--s3-no-ssl"] if by_flag else []
-        if not by_flag:
-            monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://{endpoint}")
-        # gpio does not read this one, so it must not send tylertoo elsewhere.
-        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:9")
+        dead = "http://127.0.0.1:9"
+        monkeypatch.setenv("AWS_ENDPOINT_URL", dead)
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", dead if by_flag else f"http://{endpoint}")
         output = tmp_path / "out.pmtiles"
         source = "s3://bucket/points.parquet"
         command = [*flags, "pmtiles", "create", source, str(output), "--backend", backend]

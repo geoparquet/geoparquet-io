@@ -326,7 +326,9 @@ def add_admin_divisions(
 @any_extension_option
 @show_sql_option
 @pack_write_options
+@click.pass_context
 def add_geometry_metrics_cmd(
+    ctx,
     input_parquet,
     output_parquet,
     no_vecorel,
@@ -374,17 +376,18 @@ def add_geometry_metrics_cmd(
 
     from geoparquet_io.core.add.geometry_metrics import add_geometry_metrics
 
-    add_geometry_metrics(
-        input_parquet,
-        output_parquet,
-        vecorel=not no_vecorel,
-        dry_run=dry_run,
-        verbose=verbose,
-        **write.funnel_kwargs(),
-        profile=None,
-        overwrite=overwrite,
-        show_sql=show_sql,
-    )
+    with activate_remote(ctx):
+        add_geometry_metrics(
+            input_parquet,
+            output_parquet,
+            vecorel=not no_vecorel,
+            dry_run=dry_run,
+            verbose=verbose,
+            **write.funnel_kwargs(),
+            profile=None,
+            overwrite=overwrite,
+            show_sql=show_sql,
+        )
 
 
 @add.command(name="bbox", cls=SingleFileCommand)

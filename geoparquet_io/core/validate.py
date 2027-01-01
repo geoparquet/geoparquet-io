@@ -121,7 +121,7 @@ from geoparquet_io.core.parquet_schema import (
     schema_name_indexes,
 )
 from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version
-from geoparquet_io.core.remote import is_remote_url, needs_httpfs
+from geoparquet_io.core.remote import is_remote_url, needs_httpfs, parquet_source
 
 
 class CheckStatus(Enum):
@@ -796,7 +796,8 @@ def _check_version_features(parquet_file: str, geo_meta: dict) -> ValidationChec
     try:
         import pyarrow.parquet as pq
 
-        schema = pq.ParquetFile(parquet_file).metadata.schema
+        with parquet_source(parquet_file) as source:
+            schema = pq.read_metadata(source).schema
         native_cols = [
             schema.column(i).name
             for i in range(len(schema))
@@ -2435,7 +2436,7 @@ def _geodesic_escapes(
     groups, rows, edge_quota = _oracle_plan(sorted(boxes), sample_size)
     problems: list[str] = []
     checked = 0
-    with pq.ParquetFile(parquet_file) as reader:
+    with parquet_source(parquet_file) as source, pq.ParquetFile(source) as reader:
         for group in groups:
             points, edges, count = _group_samples(reader, group, geom_col, con, rows, edge_quota)
             if not count:

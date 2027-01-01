@@ -18,7 +18,7 @@ from geoparquet_io.core.exceptions import (
     sanitize_url_for_logging,
 )
 from geoparquet_io.core.logging_config import debug, info, progress, success
-from geoparquet_io.core.sizing import bytes_to_mb
+from geoparquet_io.core.sizing import bytes_to_mb, mb_to_bytes
 
 #: Every URL scheme gpio reads or writes, and its store family. The one scheme table:
 #: nothing outside this module spells a scheme out. Case-sensitive, as DuckDB's matching is.
@@ -83,7 +83,7 @@ def canonical_store_url(url: str) -> str:
 @contextmanager
 def open_url(path, mode: str = "rb", *, s3_block_size: int | None = None):
     """Open a local path or a remote URL as a file object; s3fs reads 50 MB ahead by default.
-    The one place gpio hands a URL to fsspec.
+    The one place gpio opens a URL with fsspec.
     """
     import fsspec
 
@@ -92,6 +92,27 @@ def open_url(path, mode: str = "rb", *, s3_block_size: int | None = None):
         options["default_block_size"] = s3_block_size
     with fsspec.open(path, mode, **options) as handle:
         yield handle
+
+
+@contextmanager
+def parquet_source(path: str):
+    """What to hand PyArrow for ``path``: an S3 object opened by gpio, anything else as it is.
+    PyArrow's own S3 client knows nothing of gpio's endpoint, region and profile.
+    """
+    if not is_s3_url(path):
+        yield path
+        return
+    with open_url(path, s3_block_size=mb_to_bytes(5)) as handle:
+        yield handle
+
+
+def pyarrow_dataset_source(path: str) -> tuple[str, Any]:
+    """``(path, filesystem)`` for ``pq.read_table``, which also takes a folder of files."""
+    if not is_s3_url(path):
+        return path, None
+    import fsspec
+
+    return path.partition("://")[2], fsspec.filesystem("s3", **_fsspec_s3_options(path))
 
 
 def _fsspec_s3_options(path) -> dict:
@@ -168,7 +189,12 @@ def resolve_s3_config(
     """Resolve S3 configuration: explicit params, then AWS env vars, then defaults.
     ``profile_from_env`` matters: env keys beat an exported ``AWS_PROFILE`` but not ``--profile``.
     """
-    endpoint = s3_endpoint or os.environ.get("AWS_ENDPOINT_URL") or None
+    endpoint = (
+        s3_endpoint
+        or os.environ.get("AWS_ENDPOINT_URL_S3")
+        or os.environ.get("AWS_ENDPOINT_URL")
+        or None
+    )
     region = s3_region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
     profile = aws_profile or os.environ.get("AWS_PROFILE")
 

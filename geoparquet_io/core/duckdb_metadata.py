@@ -57,6 +57,7 @@ from geoparquet_io.core.remote import (
     is_remote_url,
     is_s3_url,
     needs_httpfs,
+    parquet_source,
 )
 
 
@@ -835,8 +836,9 @@ def resolve_crs_reference(parquet_file: str, crs_value: Any) -> Any:
         try:
             import pyarrow.parquet as pq
 
-            pf = pq.ParquetFile(parquet_file)
-            try:
+            # Callers rewrite the file in place next; a lingering read handle
+            # makes os.replace fail on Windows.
+            with parquet_source(parquet_file) as source, pq.ParquetFile(source) as pf:
                 file_metadata = pf.metadata.metadata
                 if file_metadata:
                     # Keys are bytes in PyArrow metadata
@@ -844,10 +846,6 @@ def resolve_crs_reference(parquet_file: str, crs_value: Any) -> Any:
                     if key_bytes in file_metadata:
                         projjson_str = file_metadata[key_bytes].decode("utf-8")
                         return json.loads(projjson_str)
-            finally:
-                # Callers rewrite the file in place next; a lingering read handle
-                # makes os.replace fail on Windows.
-                pf.close()
         except Exception:
             pass  # Fall through to return the reference string
         return crs_value  # Return the reference string if resolution failed

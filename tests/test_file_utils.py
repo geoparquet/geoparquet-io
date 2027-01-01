@@ -631,7 +631,7 @@ class TestCopyFile:
         mock_creds.assert_called_once_with("my-minio")
         assert mock_s3store.call_args.args[0] == "bucket"
         store_kwargs = mock_s3store.call_args.kwargs
-        assert store_kwargs["endpoint"] == "http://minio.local:9000"
+        assert store_kwargs["aws_endpoint_url_s3"] == "http://minio.local:9000"
         assert store_kwargs["region"] == "us-west-2"
         credentials = store_kwargs["credential_provider"]()
         assert credentials["access_key_id"] == "AKIA-TEST"

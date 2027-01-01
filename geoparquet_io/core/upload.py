@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import obstore as obs
+from obstore.exceptions import UnknownConfigurationKeyError
 from obstore.store import AzureStore, S3Store
 
 from geoparquet_io.core.aws_credentials import (
@@ -283,16 +284,21 @@ def _setup_store_and_kwargs(
             provided = {**credentials, "token": None, "expires_at": None}
             store_kwargs["credential_provider"] = lambda: provided
 
+        endpoint = {}
         if s3_endpoint:
             protocol = "https" if s3_use_ssl else "http"
-            store_kwargs["endpoint"] = f"{protocol}://{s3_endpoint}"
+            # Not ``endpoint``: an exported AWS_ENDPOINT_URL_S3 would beat that key.
+            endpoint = {"aws_endpoint_url_s3": f"{protocol}://{s3_endpoint}"}
             if not s3_use_ssl:
                 # obstore refuses a plain-HTTP endpoint unless told to allow it.
                 store_kwargs["client_options"] = {"allow_http": True}
             if not region:
                 store_kwargs["region"] = "us-east-1"  # Default for custom endpoints
 
-        store = S3Store(bucket, **store_kwargs)
+        try:
+            store = S3Store(bucket, **endpoint, **store_kwargs)
+        except UnknownConfigurationKeyError:  # obstore before 0.11 has neither key nor variable
+            store = S3Store(bucket, endpoint=endpoint["aws_endpoint_url_s3"], **store_kwargs)
     elif is_account_first_azure_url(bucket_url):
         # obstore reads az:// as container-first, so from_url() cannot serve account-first URLs.
         store = _build_azure_store(bucket_url)
@@ -548,7 +554,7 @@ def _upload_directory(
 
 
 def _with_active_s3_config(
-    profile: str | None, s3_region: str | None, s3_use_ssl: bool
+    profile: str | None, s3_region: str | None, s3_use_ssl: bool | None
 ) -> tuple[str | None, str | None, str | None, bool]:
     """The upload's S3 settings: what the caller passes wins, the rest from the active config."""
     from geoparquet_io.core.duckdb_utils import get_active_s3_config
@@ -557,8 +563,8 @@ def _with_active_s3_config(
     endpoint = active.get("s3_endpoint")
     if endpoint is not None:
         s3_region = s3_region or active.get("s3_region")
-        s3_use_ssl = active.get("s3_use_ssl", s3_use_ssl)
-    return profile or active.get("profile"), endpoint, s3_region, s3_use_ssl
+        s3_use_ssl = active.get("s3_use_ssl") if s3_use_ssl is None else s3_use_ssl
+    return profile or active.get("profile"), endpoint, s3_region, s3_use_ssl is not False
 
 
 def upload(
@@ -587,15 +593,14 @@ def upload(
         s3_region=s3_region,
         s3_use_ssl=s3_use_ssl,
     )
-    profile = asked.profile
-    s3_endpoint = asked.s3_endpoint
-    s3_region = asked.s3_region
-    s3_use_ssl = True if asked.s3_use_ssl is None else asked.s3_use_ssl
-
-    if s3_endpoint is None:
+    profile, s3_region = asked.profile, asked.s3_region
+    if asked.s3_endpoint is None:
         profile, s3_endpoint, s3_region, s3_use_ssl = _with_active_s3_config(
-            profile, s3_region, s3_use_ssl
+            profile, s3_region, asked.s3_use_ssl
         )
+    else:
+        config = asked.resolved()  # takes ``http://`` off the endpoint
+        s3_endpoint, s3_use_ssl = config["s3_endpoint"], config["s3_use_ssl"]
     bucket_url, prefix = parse_object_store_url(destination)
 
     if source.is_file():
