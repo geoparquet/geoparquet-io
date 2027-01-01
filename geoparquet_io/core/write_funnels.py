@@ -41,6 +41,8 @@ from geoparquet_io.core.duckdb_metadata import (
 )
 from geoparquet_io.core.duckdb_utils import (
     _get_query_columns,
+    describe_query,
+    duckdb_type_is_geometry,
     get_duckdb_connection,
     sql_path,
     uses_aws_profile,
@@ -104,7 +106,7 @@ from geoparquet_io.core.logging_config import (
     progress,
     warn,
 )
-from geoparquet_io.core.memory_limits import scoped_write_memory_limit
+from geoparquet_io.core.memory_limits import scan_memory_limit, scoped_write_memory_limit
 from geoparquet_io.core.parquet_footer import patch_or_rewrite
 from geoparquet_io.core.parquet_schema import root_schema_columns
 from geoparquet_io.core.parquet_writer import (
@@ -471,13 +473,17 @@ def _ensure_v2_geo_metadata(
     primary_column: str | None = None,
     defer: bool = False,
     refresh_stats: bool = False,
+    memory_limit: str | None = None,
 ) -> dict | None:
     """Patch in the 2.0 geo metadata DuckDB 1.5.4 omits for M/ZM, or fix its ``primary_column``.
 
     With ``defer``, returns the pending block instead of patching, for the caller's edges patch.
     """
     geo_meta = derive_v2_geo_metadata(
-        output_path, primary_column=primary_column, refresh_stats=refresh_stats
+        output_path,
+        primary_column=primary_column,
+        refresh_stats=refresh_stats,
+        memory_limit=memory_limit,
     )
     if geo_meta is None:
         return None
@@ -580,6 +586,7 @@ def _plain_copy_to(
             primary_column=geometry_column,
             defer=defer_v2_geo_repair,
             refresh_stats=carry_geo_metadata is not None,
+            memory_limit=scan_memory_limit(con, memory_limit),
         )
 
     return pending_v2_geo
@@ -1009,6 +1016,38 @@ def _secondary_geo_columns(carried_geo_block: dict | None, geometry_info: dict |
     return (carried_geo_block or {}).get("columns") or (geometry_info or {}).get("metadata")
 
 
+def _types_duckdb_describes(
+    con, query: str, rewrite_needed: bool, carried_geo_block: dict | None
+) -> dict[str, str] | None:
+    """The query's column types when DuckDB's own ``geo`` block is what the write keeps."""
+    if rewrite_needed or carried_geo_block is not None:
+        return None
+    return dict(describe_query(con, query))
+
+
+def _secondaries_need_describing(
+    query_types: dict[str, str] | None,
+    geometry_column: str | None,
+    geometry_info: dict | None,
+    input_file: str | None,
+) -> bool:
+    """Whether the write must state secondaries itself: only DuckDB's own block needs no help.
+
+    Even that lacks a CRS that is just an id or ``srid:0``; the input's footer has it.
+    """
+    if query_types is None:
+        return True
+    if not input_file:
+        return False
+    declared = (geometry_info or {}).get("metadata") or {}
+    return any(
+        name != geometry_column
+        and "crs" not in (declared.get(name) or {})
+        and duckdb_type_is_geometry(type_, allow_crs=False)
+        for name, type_ in query_types.items()
+    )
+
+
 def _unknown_secondary_needs_rewrite(
     carried_geo_block: dict | None,
     secondary_geo_columns: dict | None,
@@ -1054,6 +1093,7 @@ def _write_strategy_output(strategy, kwargs: dict) -> dict | None:
             crs=kwargs["input_crs"],
             geometry_info=kwargs["geometry_info"],
         ),
+        memory_limit=scan_memory_limit(kwargs["con"], kwargs["memory_limit"]),
     )
 
 
@@ -1192,9 +1232,8 @@ def write_parquet_with_metadata(
     # The fast path replaces DuckDB's whole `geo` key, so a block it cannot write verbatim
     # needs the rewrite. Ask only while the fast path is still possible: it costs schema probes.
     carried_geo_block = None
-    carried_geo_needs_rewrite = False
     if not rewrite_needed:
-        carried_geo_block, carried_geo_needs_rewrite = _fast_path_geo_decision(
+        carried_geo_block, rewrite_needed = _fast_path_geo_decision(
             original_metadata,
             geometry_column,
             effective_version,
@@ -1205,12 +1244,11 @@ def write_parquet_with_metadata(
             input_file=input_file,
             output_columns=output_columns,
         )
-        if carried_geo_needs_rewrite:
-            rewrite_needed = True
 
     # Ask only where the answer is used: this may read a remote input's footer again. DuckDB's
-    # own V2 block already describes every geometry column.
-    if rewrite_needed or carried_geo_block is not None:
+    # own V2 block describes every geometry column, but only by the CRS that DuckDB could read.
+    query_types = _types_duckdb_describes(con, query, rewrite_needed, carried_geo_block)
+    if _secondaries_need_describing(query_types, geometry_column, geometry_info, input_file):
         geometry_info, output_columns = _resolve_geometry_info(
             con, query, geometry_info, geometry_column, input_file, output_columns, verbose
         )
@@ -1219,6 +1257,7 @@ def write_parquet_with_metadata(
         query,
         resolve_geometry_columns(geometry_column, geometry_info),
         native_output=effective_version in NATIVE_GEOMETRY_VERSIONS,
+        types=query_types,
     )
     if carried_geo_block is not None:
         # The carried block REPLACES DuckDB's, and 2.0 needs an entry per geometry column, so add
@@ -1263,7 +1302,7 @@ def write_parquet_with_metadata(
 
     # Do not mutate AWS_PROFILE here: this block writes a local temp file, and upload() takes
     # profile= directly.
-    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+    with _staged_output(output_file, verbose=verbose) as (
         actual_output,
         is_remote,
     ):
@@ -1320,6 +1359,9 @@ def write_parquet_with_metadata(
                 "duckdb-kv" if write_strategy in (None, "auto") else write_strategy
             )
             strategy = WriteStrategyFactory.get_strategy(strategy_enum)
+            if not is_remote:
+                # The caller's path: the staged one is absolute and hides a "..".
+                strategy.validate_output_path(output_file)
 
             debug(f"Writing GeoParquet version: {effective_version}")
             debug(f"Using write strategy: {strategy.name}")
@@ -1505,6 +1547,20 @@ def ensure_located_row_groups(
         )
 
 
+@contextlib.contextmanager
+def _staged_output(output_file: str, *, verbose: bool) -> Iterator[tuple[str, bool]]:
+    """``(path to write, is_remote)``, published only when the whole block succeeds.
+
+    A write is not finished at the COPY: the ``geo`` block, layout and edges are patched after it.
+    """
+    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+        local,
+        is_remote,
+    ):
+        with contextlib.nullcontext(local) if is_remote else atomic_write(local) as staged:
+            yield staged, is_remote
+
+
 def _write_table_with_strategy(strategy, **kwargs) -> None:
     """Give every table strategy the same declared block and surviving KV keys.
 
@@ -1519,7 +1575,9 @@ def _write_table_with_strategy(strategy, **kwargs) -> None:
     )
     destination = kwargs["output_path"]
     profile = kwargs.pop("profile", None)
-    with remote_write_context(destination, verbose=kwargs["verbose"]) as (local, _):
+    with _staged_output(destination, verbose=kwargs["verbose"]) as (local, is_remote):
+        if not is_remote:
+            strategy.validate_output_path(destination)
         kwargs["output_path"] = local
         strategy.write_from_table(**kwargs)
         ensure_located_row_groups(
@@ -1642,7 +1700,7 @@ def write_geoparquet_table(
 
     # Do not mutate AWS_PROFILE here: this block writes a local temp file, and upload() takes
     # profile= directly.
-    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+    with _staged_output(output_file, verbose=verbose) as (
         actual_output,
         is_remote,
     ):
@@ -1726,7 +1784,7 @@ def write_plain_parquet_table(
     # Validated before any staging, so a bad value fails the same way it does
     # on every other write.
     resolve_row_group_rows(row_group_rows, row_group_size_mb)
-    with remote_write_context(output_file, is_directory=False, verbose=verbose) as (
+    with _staged_output(output_file, verbose=verbose) as (
         actual_output,
         is_remote,
     ):

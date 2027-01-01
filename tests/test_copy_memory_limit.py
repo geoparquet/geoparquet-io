@@ -5,6 +5,7 @@ The default is a share of the cgroup ceiling, not of free memory, which counts p
 
 from __future__ import annotations
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -923,3 +924,45 @@ class TestDirectCopyRegressions:
                 assert seen == [limit]
         finally:
             con.close()
+
+
+@pytest.mark.parametrize("strategy", ["duckdb-kv", "streaming", "disk-rewrite", "plain-copy"])
+def test_the_scan_of_the_written_file_takes_the_writes_limit(tmp_path, monkeypatch, strategy):
+    """``--write-memory``, or a stricter limit the caller set, reaches the scan of the output."""
+    from geoparquet_io.core import write_funnels
+
+    limits = []
+    scan = memory_limits.scoped_bounded_connection
+
+    def recording(**kwargs):
+        limits.append(kwargs["memory_limit"])
+        return scan(**kwargs)
+
+    monkeypatch.setattr(memory_limits, "scoped_bounded_connection", recording)
+    monkeypatch.setattr(memory_limits, "memory_ceiling", lambda: 64 * 1024**3)
+    plain_copy = strategy == "plain-copy"
+    if plain_copy:
+        monkeypatch.setattr(write_funnels, "_write_strategy_output", None)
+    # No located row leaves the 2.0 footer statistics empty, so that write has to scan as well.
+    column = {"encoding": "WKB", "geometry_types": ["Point"], "bbox": [0, 0, 0, 0], "epoch": 2020.0}
+    geo = {"version": "2.0.0", "primary_column": "geometry", "columns": {"geometry": column}}
+    geometry = "'POINT EMPTY'::GEOMETRY" if plain_copy else "ST_Point(i, i)"
+    con = memory_limits.open_bounded_connection(memory_limit="1GiB")
+    try:
+        for memory_limit in ("517MB", None):
+            write_parquet_with_metadata(
+                con,
+                f"SELECT i AS id, {geometry} AS geometry FROM range(10) t(i)",
+                str(tmp_path / "out.parquet"),
+                original_metadata={b"geo": json.dumps(geo).encode()} if plain_copy else None,
+                geoparquet_version="2.0" if plain_copy else "1.1",
+                write_strategy="duckdb-kv" if plain_copy else strategy,
+                memory_limit=memory_limit,
+            )
+            assert limits
+            assert {parse_size_string(x) for x in limits} == {
+                parse_size_string(memory_limit or "1GiB")
+            }
+            limits.clear()
+    finally:
+        con.close()

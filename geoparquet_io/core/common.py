@@ -125,7 +125,7 @@ def add_computed_column(
     # For the dry-run header only (no SQL here reads it), so None stays None.
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
 
-    source = from_clause or sql_path(input_path)
+    source = from_clause or f"read_parquet({sql_path(input_path)})"
 
     # Dry-run mode header
     if dry_run:

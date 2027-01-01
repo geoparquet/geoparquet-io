@@ -303,7 +303,7 @@ class BaseWriteStrategy(ABC):
             **forwarded,
         )
 
-    def _validate_output_path(self, output_path: str) -> None:
+    def validate_output_path(self, output_path: str) -> None:
         """Validate output path against traversal, symlinks and SQL injection; raises ValueError."""
         # Check for dangerous characters that could break SQL or cause issues
         if re.search(r"[;\x00]", output_path):

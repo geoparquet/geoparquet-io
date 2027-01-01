@@ -35,6 +35,11 @@ from geoparquet_io.core.remote import (
 _STAGE_PREFIX = ".gpio-stage-"
 
 
+def _unlisted(name: str) -> str:
+    """The staged name of ``name``: a killed write leaves it, and ``*.parquet`` must not match."""
+    return f"{name}.partial" if name.endswith(".parquet") else name
+
+
 def _has_glob_characters(text: str) -> bool:
     """Whether *text* holds a character a glob reads as magic: ``*``, ``?``, ``[``."""
     return any(c in text for c in ("*", "?", "["))
@@ -606,6 +611,15 @@ def atomic_write(
                 upload_if_remote(local, str(destination))
         return
     final = Path(os.path.realpath(destination))
+    for directory in (os.path.dirname(destination) or ".", str(final.parent)):
+        if not os.path.isdir(directory):
+            raise FileNotFoundGeoParquetError(directory, "output directory")
+    if final.exists() and not os.path.exists(destination):
+        # realpath folds "missing/../out", here or in a link, into a file the caller did not name.
+        raise FileNotFoundGeoParquetError(str(destination), "a directory in its path is missing")
+    if final.exists() and not final.is_file():
+        # The final move would put a regular file where a pipe, device or directory was.
+        raise GeoParquetError(f"Output is not a regular file: {destination}")
     # Only cache stages opt into reclamation; ordinary writes retain their old cost.
     marker = None
     with contextlib.ExitStack() as locks:
@@ -625,7 +639,8 @@ def atomic_write(
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
-    staged = stage_dir / f"{final.stem}{suffix}"
+    # A constant name for Parquet: the output's own can already be as long as the disk allows.
+    staged = stage_dir / _unlisted(f"{'staged' if suffix == '.parquet' else final.stem}{suffix}")
     try:
         yield str(staged)
         if not staged.exists():
@@ -635,6 +650,12 @@ def atomic_write(
         except FileNotFoundError:
             previous = None
         if previous is not None:
+            if hasattr(os, "chown"):
+                # The mode means the old file's owner and group. Only root may give a file away.
+                for owner in (previous.st_uid, -1):
+                    with contextlib.suppress(OSError):
+                        os.chown(staged, owner, previous.st_gid)
+                        break
             os.chmod(staged, stat.S_IMODE(previous.st_mode))
         elif mode_from is not None and not is_remote_url(str(mode_from)):
             shutil.copymode(mode_from, staged)
@@ -673,7 +694,8 @@ def scratch_file(
     The file is not created. The directory is removed when the block exits.
     """
     with scratch_dir(prefix=prefix, directory=directory) as scratch:
-        yield str(Path(scratch) / f"scratch{suffix}")
+        name = f"scratch{suffix}"
+        yield str(Path(scratch) / (name if directory is None else _unlisted(name)))
 
 
 @contextlib.contextmanager

@@ -6,11 +6,14 @@ import io
 import json
 import logging
 import sys
+from contextlib import nullcontext
 from unittest import mock
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from geoparquet_io.core.crs_utils import crs_of
 from geoparquet_io.core.duckdb_utils import fetch_one
@@ -19,6 +22,7 @@ from geoparquet_io.core.geometry_detection import primary_geometry_column
 from geoparquet_io.core.streaming import (
     STREAM_MARKER,
     StreamingError,
+    _arrow_stream_batches,
     _rebatch_wkb_under_byte_limit,
     _split_array_under_byte_limit,
     _wkb_chunk_data_nbytes,
@@ -163,6 +167,107 @@ class TestArrowStreamIO:
         result = reader.read_all()
 
         assert result.equals(sample_table)
+
+    @settings(max_examples=50, deadline=None)
+    @given(
+        sizes=st.lists(st.integers(min_value=0, max_value=5), max_size=4),
+        fail_after=st.none() | st.integers(min_value=0, max_value=4),
+        failure=st.sampled_from([RuntimeError, MemoryError, KeyboardInterrupt]),
+    )
+    @example(sizes=[], fail_after=None, failure=RuntimeError)
+    @example(sizes=[], fail_after=0, failure=RuntimeError)
+    @example(sizes=[2, 2], fail_after=1, failure=MemoryError)
+    def test_a_stream_reads_whole_or_not_at_all(self, sizes, fail_after, failure):
+        """A producer that fails after any batch leaves a stream no reader accepts."""
+        schema = pa.schema([("id", pa.int64())])
+        ready = [pa.record_batch([pa.array(range(n), pa.int64())], schema=schema) for n in sizes]
+
+        def batches():
+            for index, batch in enumerate(ready):
+                if index == fail_after:
+                    raise failure("injected")
+                yield batch
+            if fail_after is not None and fail_after >= len(sizes):
+                raise failure("injected")
+
+        output, source = mock.MagicMock(buffer=io.BytesIO()), mock.MagicMock()
+        source.isatty.return_value = False
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sys, "stdout", output)
+            mp.setattr(sys, "stdin", source)
+            with nullcontext() if fail_after is None else pytest.raises(failure):
+                write_arrow_stream(pa.RecordBatchReader.from_batches(schema, batches()))
+            source.buffer = io.BytesIO(output.buffer.getvalue())
+            with (
+                nullcontext()
+                if fail_after is None
+                else pytest.raises(StreamingError, match="stopped before it finished")
+            ):
+                rows = sum(batch.num_rows for batch in _arrow_stream_batches(read_arrow_stream()))
+                assert rows == sum(sizes)
+
+    @settings(max_examples=50, deadline=None)
+    @given(cut=st.integers(min_value=0, max_value=1000))
+    @example(cut=8)
+    def test_a_write_cut_short_is_never_completed_by_the_mark(self, cut):
+        """An interrupt inside a batch leaves ``cut`` bytes of it unwritten."""
+        size = 200_000
+
+        class Interrupted(io.BytesIO):
+            def write(self, data):
+                if len(data) != size:
+                    assert len(data) <= 65536, "the mark needs as much memory as the batch"
+                    return super().write(data)
+                super().write(memoryview(data)[: size - cut])
+                raise KeyboardInterrupt
+
+        schema = pa.schema([("raw", pa.binary(size))])
+        batch = pa.record_batch([pa.array([b"x" * size], schema.field(0).type)], schema=schema)
+        output = mock.MagicMock(buffer=Interrupted())
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(sys, "stdout", output)
+            with pytest.raises(KeyboardInterrupt):
+                write_arrow_stream(pa.Table.from_batches([batch]))
+        with pytest.raises((pa.ArrowInvalid, OSError)):
+            ipc.open_stream(output.buffer.getvalue()).read_all()
+
+    @pytest.mark.parametrize("ended", [True, False])
+    def test_a_stream_with_no_end_mark_is_read_with_a_warning(
+        self, sample_table, monkeypatch, caplog, ended
+    ):
+        """Arrow reads a stream cut between messages, as SIGKILL leaves one, as complete."""
+        import pyarrow.parquet as pq
+
+        from geoparquet_io.core.file_utils import unlink_released_file
+        from geoparquet_io.core.write_funnels import read_stdin_to_temp_file
+
+        sent = io.BytesIO()
+        writer = ipc.new_stream(sent, sample_table.schema)
+        writer.write_table(sample_table)
+        if ended:
+            writer.close()
+        source = mock.MagicMock(buffer=io.BytesIO(sent.getvalue()))
+        source.isatty.return_value = False
+        monkeypatch.setattr(sys, "stdin", source)
+        path = read_stdin_to_temp_file()
+        try:
+            assert pq.read_metadata(path).num_rows == sample_table.num_rows
+        finally:
+            unlink_released_file(path)
+        assert ("may have been cut off" in caplog.text) is not ended
+
+    def test_a_batch_arrow_refuses_to_send_breaks_the_stream(self, monkeypatch):
+        """A list past Arrow's 32-bit length fails before its message, after a good batch."""
+        lists = [
+            pa.LargeListArray.from_arrays(pa.array([0, n], pa.int64()), pa.nulls(n))
+            for n in (1, 2**31)
+        ]
+        output = mock.MagicMock(buffer=io.BytesIO())
+        monkeypatch.setattr(sys, "stdout", output)
+        with pytest.raises(pa.ArrowException):
+            write_arrow_stream(pa.table({"values": pa.chunked_array(lists)}))
+        with pytest.raises(pa.ArrowInvalid):
+            ipc.open_stream(output.buffer.getvalue()).read_all()
 
     def test_read_arrow_stream_raises_on_invalid_data(self, monkeypatch, tmp_path, sample_table):
         """Test that invalid data raises StreamingError."""
@@ -354,6 +459,42 @@ class TestStreamIO:
         query = "SELECT * FROM data"
         result = _wrap_query_with_wkb_conversion(query, None)
         assert result == query
+
+    def test_a_failed_command_fails_the_next_one_in_a_real_pipe(self, tmp_path):
+        """The reader exits non-zero and leaves its old output; a healthy or empty pipe works."""
+        import subprocess
+        from pathlib import Path
+
+        import pyarrow.parquet as pq
+
+        data = Path(__file__).parent / "data"
+        out = tmp_path / "out.parquet"
+        gpio = [sys.executable, "-m", "geoparquet_io.cli.main", "extract", "geoparquet"]
+
+        def pipe(*args):
+            upstream = subprocess.Popen([*gpio, *args, "-"], stdout=subprocess.PIPE)
+            downstream = subprocess.run(
+                [*gpio, "-", str(out), "--overwrite"],
+                stdin=upstream.stdout,
+                capture_output=True,
+                text=True,
+            )
+            upstream.stdout.close()
+            return upstream.wait(), downstream
+
+        buildings = str(data / "buildings_test.parquet")
+        for args, rows in (([buildings], 42), ([buildings, "--where", "id = 'absent'"], 0)):
+            code, reader = pipe(*args)
+            assert (code, reader.returncode) == (0, 0), reader.stderr
+            assert pq.read_metadata(out).num_rows == rows
+        before = out.read_bytes()
+        # DuckDB binds this file's GeoArrow struct as no type gpio can stream, after the schema
+        # is already on the pipe.
+        code, reader = pipe(str(data / "data-point-encoding_native.parquet"))
+        assert code != 0
+        assert reader.returncode != 0
+        assert "stopped before it finished" in reader.stderr + reader.stdout
+        assert out.read_bytes() == before
 
     def test_open_input_with_file(self, tmp_path, sample_geo_table, geo_metadata):
         """Test open_input with a file path."""

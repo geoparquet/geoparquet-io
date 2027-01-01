@@ -140,7 +140,8 @@ def run_partitioned_copy(con, select_sql, partition_cols, staging_dir, verbose, 
     copy_sql = (
         f"COPY ({select_sql}) TO {sql_path(staging_dir)} "
         f"(FORMAT PARQUET, PARTITION_BY ({part_cols}), "
-        f"{staging_codec}, GEOPARQUET_VERSION 'NONE', OVERWRITE_OR_IGNORE)"
+        # Not *.parquet: a killed run leaves these files where a recursive glob can find them.
+        f"{staging_codec}, GEOPARQUET_VERSION 'NONE', OVERWRITE_OR_IGNORE, FILE_EXTENSION 'partial')"
     )
     # threads=1: one file per partition (and bounded memory); insertion order
     # is not needed for the split.
@@ -198,7 +199,7 @@ def finalize_partition_file(
 
     # hive_partitioning=false: DuckDB would otherwise detect ``__gpio_part=value/`` in the path
     # and add the dropped alias back as a data column.
-    staging_glob = os.path.join(partition_dir, "*.parquet")
+    staging_glob = os.path.join(partition_dir, "*.partial")
     query = f"SELECT * FROM read_parquet({sql_path(staging_glob)}, hive_partitioning=false)"
     with options.write_kwargs() as write_kwargs:
         write_parquet_with_metadata(

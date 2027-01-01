@@ -243,6 +243,12 @@ def _resolve_limit(con: duckdb.DuckDBPyConnection, memory_limit: str | None) -> 
     return validate_memory_limit(default)
 
 
+def scan_memory_limit(con: duckdb.DuckDBPyConnection, memory_limit: str | None) -> str | None:
+    """The limit a write on *con* runs under, for a scan of its output on another connection."""
+    with _settings_lock:  # else a write on another thread shows its own limit here
+        return _resolve_limit(con, memory_limit) or str(_current_setting(con, "memory_limit"))
+
+
 @contextmanager
 def scoped_write_memory_limit(
     con: duckdb.DuckDBPyConnection,

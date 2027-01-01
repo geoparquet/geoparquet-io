@@ -10,6 +10,7 @@ from geoparquet_io.core.crs_utils import (
     is_default_crs,
     is_geographic,
     is_unknown_type_crs,
+    normalize_projjson_crs,
 )
 from geoparquet_io.core.duckdb_metadata import (
     get_schema_info,
@@ -149,7 +150,8 @@ def _native_secondary_meta(logical: str, declared: dict | None, input_file: str)
             debug(f"Could not resolve the CRS of a native secondary column ({logical}): {e}")
             crs_present, crs = True, None
         if crs_present:
-            col_meta["crs"] = crs
+            # DuckDB cannot type a column with a bare id, so it needs the full definition.
+            col_meta["crs"] = normalize_projjson_crs(crs, input_file)
     if not declares_edges(declared):
         edges = _geography_edges_from_logical(logical)
         if edges:
@@ -229,7 +231,13 @@ def _with_primary_column(
     )
 
 
-def written_geo_block(path: str, metadata: dict | None, options: GeoBlockOptions) -> dict:
+def written_geo_block(
+    path: str,
+    metadata: dict | None,
+    options: GeoBlockOptions,
+    *,
+    memory_limit: str | None = None,
+) -> dict:
     """Compose output facts from the written file, without re-running the user's query."""
     schema = pq.read_schema(path)
     primary = options.geometry_column
@@ -255,7 +263,7 @@ def written_geo_block(path: str, metadata: dict | None, options: GeoBlockOptions
             pending[name] = not geographic
         else:
             stats[name] = {"bbox": measured.bbox, "geometry_types": measured.geometry_types}
-    for name, measured in _file_stats_many(path, pending).items():
+    for name, measured in _file_stats_many(path, pending, memory_limit=memory_limit).items():
         stats[name] = {"bbox": measured.bbox, "geometry_types": measured.geometry_types}
     options = replace(
         options,
@@ -270,6 +278,7 @@ def derive_v2_geo_metadata(
     primary_column: str | None = None,
     *,
     refresh_stats: bool = False,
+    memory_limit: str | None = None,
 ) -> dict | None:
     """The 2.0 ``geo`` block a written file needs, or None if its own is right or none applies.
 
@@ -289,6 +298,7 @@ def derive_v2_geo_metadata(
                 output_path,
                 kv,
                 GeoBlockOptions(geometry_column=primary, primary_column=primary, version="2.0"),
+                memory_limit=memory_limit,
             )
         schema = pf.metadata.schema
         geo_cols: dict[int, tuple[str, str]] = {}

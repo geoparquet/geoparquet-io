@@ -11,6 +11,8 @@ import json
 import duckdb
 import pyarrow as pa
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from geoparquet_io.core.geo_metadata import (
     DETECT_BBOX_COLUMN,
@@ -366,3 +368,45 @@ def test_the_self_evident_bbox_shortcut_is_the_owners():
     assert may_hold_a_self_evident_bbox(["id", "bbox", "geometry"])
     assert not may_hold_a_self_evident_bbox(["id", "geometry"])
     assert "SELF_EVIDENT_BBOX_COLUMN" not in vars(write_funnels)
+
+
+_ORDERED_COLUMN = {
+    "encoding": "WKB",
+    "geometry_types": ["Point"],
+    "crs": None,
+    "orientation": "counterclockwise",
+    "edges": "spherical",
+    "bbox": [0.0, 0.0, 1.0, 1.0],
+    "epoch": 2020.0,
+    "covering": {"bbox": build_bbox_covering("bbox")},
+    "another_vendor": 1,
+    "vendor": 1,
+}
+
+
+@given(
+    keys=st.permutations(list(_ORDERED_COLUMN)),
+    covering_added=st.booleans(),
+    remeasured=st.booleans(),
+)
+def test_a_column_entry_has_one_key_order_however_its_keys_arrived(
+    keys, covering_added, remeasured
+):
+    """Two files with the same content differ in no byte of their ``geo`` block."""
+    geo = copy.deepcopy(CARRIED)
+    carried = {key: _ORDERED_COLUMN[key] for key in keys}
+    covering = carried.pop("covering") if covering_added else None
+    geo["columns"]["geometry"] = carried
+    measured = {key: _ORDERED_COLUMN[key] for key in ("bbox", "geometry_types")}
+
+    block = compose_geo_block(
+        ArrowTableSource(_table(geo=geo)),
+        GeoBlockOptions(
+            "geometry",
+            version="1.1",
+            custom_metadata={"covering": covering} if covering_added else None,
+            stats={"geometry": measured} if remeasured else None,
+        ),
+    )
+
+    assert list(block["columns"]["geometry"].items()) == list(_ORDERED_COLUMN.items())

@@ -192,7 +192,7 @@ def test_remote_witness_is_read_once_per_run(source_fixture, request, tmp_path, 
             directory.mkdir()
             con.execute(
                 f"COPY (SELECT * FROM {sql_path(str(source))}) TO "
-                f"{sql_path(str(directory / 'part.parquet'))} "
+                f"{sql_path(str(directory / 'part.partial'))} "
                 "(FORMAT PARQUET, GEOPARQUET_VERSION 'NONE')"
             )
             output = tmp_path / f"out{i}.parquet"

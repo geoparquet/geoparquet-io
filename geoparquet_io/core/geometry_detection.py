@@ -572,11 +572,17 @@ def resolve_geometry_read(
     return GeometryRead.for_type(column, _find_described_type(described, column))
 
 
-def _query_with_native_geometry(con, query: str, columns, *, native_output: bool) -> str:
-    """Decode surviving WKB/WKT declarations before native output or query statistics."""
+def _query_with_native_geometry(
+    con, query: str, columns, *, native_output: bool, types: dict[str, str] | None = None
+) -> str:
+    """Decode surviving WKB/WKT declarations before native output or query statistics.
+
+    ``types`` is the query's DESCRIBE, when the caller already has it.
+    """
     if not native_output:
         return query
-    types = dict(describe_query(con, query))
+    if types is None:
+        types = dict(describe_query(con, query))
     replacements = []
     for name in sorted(column for column in columns if column in types):
         read = GeometryRead.for_type(name, types[name])

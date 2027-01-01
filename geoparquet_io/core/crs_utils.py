@@ -447,10 +447,11 @@ def warn_srid0_crs_once(key: str) -> None:
 
 
 def reset_null_crs_warnings() -> None:
-    """Clear the null, empty and ``srid:0`` warn-once caches. Intended for tests."""
+    """Clear the null, empty, ``srid:0`` and rebuilt-CRS warn-once caches. Intended for tests."""
     _emit_null_crs_warning.cache_clear()
     _emit_empty_crs_warning.cache_clear()
     _emit_srid0_crs_warning.cache_clear()
+    _emit_rebuilt_crs_warning.cache_clear()
 
 
 # CRS type values allowed by the PROJJSON v0.7 schema's "crs" definition. validate.py reads
@@ -516,6 +517,12 @@ def _projjson_from_authority(authority: str, code: str) -> str | None:
         return None
 
 
+@lru_cache(maxsize=256)
+def _emit_rebuilt_crs_warning(described: str, rebuilt_from: str) -> None:
+    """Emit the rebuilt-CRS warning once per CRS: a partitioning asks again for every file."""
+    warn(f'CRS ({described}) carries no PROJJSON "type" member; rebuilt it from {rebuilt_from}')
+
+
 def normalize_projjson_crs(crs, source_description: str):
     """Return a CRS that is valid PROJJSON, repairing or rejecting one that is not.
     Repairs only a missing ``type`` when the ``id`` resolves; ``source_description`` is for errors.
@@ -525,7 +532,7 @@ def normalize_projjson_crs(crs, source_description: str):
         return crs
 
     crs_type = crs.get("type")
-    if crs_type in PROJJSON_CRS_TYPES:
+    if isinstance(crs_type, str) and crs_type in PROJJSON_CRS_TYPES:
         return crs
 
     authority_code = _projjson_authority_code(crs)
@@ -540,10 +547,7 @@ def normalize_projjson_crs(crs, source_description: str):
     if crs_type is None and authority_code is not None and not defining_members:
         repaired = _projjson_from_authority(*authority_code)
         if repaired is not None:
-            warn(
-                f'CRS ({described}) carries no PROJJSON "type" member; '
-                f"rebuilt it from {authority_code[0]}:{authority_code[1]}"
-            )
+            _emit_rebuilt_crs_warning(described, ":".join(authority_code))
             return json.loads(repaired)
 
     if crs_type is None and defining_members:

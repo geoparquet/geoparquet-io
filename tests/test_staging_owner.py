@@ -14,8 +14,13 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from geoparquet_io.cli.main import cli
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+from geoparquet_io.core.exceptions import GeoParquetError
+from geoparquet_io.core.file_utils import atomic_write
 
 DATA = Path(__file__).parent / "data"
 BUILDINGS = DATA / "buildings_test.parquet"
@@ -108,6 +113,8 @@ def test_a_failed_publish_leaves_the_destination_and_no_temp(name, failure, tmp_
     def refuse(*_args, **_kwargs):
         raise failure("injected publish failure")
 
+    # The process database keeps a spill directory; open it outside the watched one.
+    get_duckdb_connection().close()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     for module, attr in ((os, "replace"), (os, "rename"), (shutil, "move")):
         monkeypatch.setattr(module, attr, refuse)
@@ -245,3 +252,217 @@ def test_scratch_dir_retries_a_released_leftover(monkeypatch):
     assert failures
     assert not leftover.exists()
     assert not Path(directory).exists()
+
+
+#: What runs once a funnel starts writing. Each call can fail on its way in and on its way out.
+_FUNNEL_STEPS = (
+    "_plain_copy_to",
+    "_write_strategy_output",
+    "write_arrow_table",
+    "written_geo_block",
+    "ensure_located_row_groups",
+    "apply_nonplanar_edges",
+    "patch_or_rewrite",
+    "_auto_fix_vecorel_if_needed",
+)
+_STRATEGIES = ("auto", "duckdb-kv", "in-memory", "streaming", "disk-rewrite")
+
+
+def _run_funnel(funnel: str, strategy: str, version: str, out: str) -> None:
+    from geoparquet_io.core import write_funnels
+    from geoparquet_io.core.duckdb_utils import sql_path
+
+    options = {"geoparquet_version": version}
+    # The file's own 1.0 block sends every version to a rewrite; without it 2.0 is a plain COPY.
+    carried = None if version == "2.0" else pq.read_schema(BUILDINGS).metadata
+    if funnel == "query":
+        with get_duckdb_connection() as con:
+            write_funnels.write_parquet_with_metadata(
+                con,
+                f"SELECT * FROM {sql_path(str(BUILDINGS))}",
+                out,
+                original_metadata=carried,
+                write_strategy=strategy,
+                **options,
+            )
+        return
+    table = pq.read_table(BUILDINGS)
+    if funnel == "plain":
+        write_funnels.write_plain_parquet_table(table.select(["id"]), out)
+    else:
+        write_funnels.write_geoparquet_table(table, out, write_strategy=strategy, **options)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    funnel=st.sampled_from(("query", "table", "plain")),
+    strategy=st.sampled_from(_STRATEGIES),
+    version=st.sampled_from(("1.0", "1.1", "2.0", "parquet-geo-only")),
+    fail_at=st.integers(min_value=1, max_value=12),
+    failure=st.sampled_from((RuntimeError, KeyboardInterrupt)),
+)
+@example("query", "auto", "1.1", 2, RuntimeError)
+@example("query", "auto", "2.0", 2, RuntimeError)
+@example("table", "auto", "1.1", 2, RuntimeError)
+@example("table", "duckdb-kv", "1.1", 1, RuntimeError)
+@example("plain", "auto", "1.1", 2, KeyboardInterrupt)
+def test_a_funnel_write_completes_or_leaves_the_old_file(
+    funnel, strategy, version, fail_at, failure
+):
+    """Whatever step fails, the old bytes stay and nothing is left beside them."""
+    from geoparquet_io.core import write_funnels
+
+    calls = 0
+    reached = []
+    injected = failure("injected")
+
+    def reach_failure_point():
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise injected
+
+    def failing(name, step):
+        def run(*args, **kwargs):
+            reached.append(name)
+            reach_failure_point()
+            result = step(*args, **kwargs)
+            reach_failure_point()
+            return result
+
+        return run
+
+    with tempfile.TemporaryDirectory() as work, pytest.MonkeyPatch.context() as mp:
+        out = Path(work) / "out.parquet"
+        out.write_bytes(b"precious")
+        for name in _FUNNEL_STEPS:
+            mp.setattr(write_funnels, name, failing(name, getattr(write_funnels, name)))
+        try:
+            _run_funnel(funnel, strategy, version, str(out))
+        except failure as raised:
+            assert raised is injected
+            assert out.read_bytes() == b"precious"
+        else:
+            assert calls < fail_at
+            assert pq.read_metadata(out).num_rows == pq.read_metadata(BUILDINGS).num_rows
+        assert os.listdir(work) == ["out.parquet"]
+        assert ("_plain_copy_to" in reached) == (funnel == "query" and version == "2.0")
+
+
+def test_a_failed_streamed_simplify_leaves_the_old_file(tmp_path, monkeypatch):
+    from geoparquet_io.core.process import simplify
+
+    out = tmp_path / "out.parquet"
+    out.write_bytes(b"precious")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(simplify, "ensure_located_row_groups", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        simplify.simplify_file(str(BUILDINGS), str(out), 0.00001)
+    assert out.read_bytes() == b"precious"
+
+
+@pytest.mark.parametrize("funnel", ["query", "table"])
+def test_a_funnel_write_judges_the_path_the_caller_gave(funnel):
+    """The staged path is absolute, so only the caller's own path can show a ``..``."""
+    with pytest.raises(ValueError, match="traversal"):
+        _run_funnel(funnel, "duckdb-kv", "1.1", "../out.parquet")
+
+
+def test_a_missing_output_directory_is_a_plain_error(tmp_path):
+    out = tmp_path / "missing" / "out.parquet"
+    result = CliRunner().invoke(cli, ["extract", "geoparquet", str(BUILDINGS), str(out)])
+    assert result.exit_code == 1
+    assert "missing - output directory" in result.output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX groups")
+def test_a_replaced_file_keeps_its_group(tmp_path):
+    out = tmp_path / "out.parquet"
+    out.write_bytes(b"old")
+    other = next((g for g in os.getgroups() if g != out.stat().st_gid), None)
+    if other is None:
+        pytest.skip("the user has one group")
+    os.chown(out, -1, other)
+    out.chmod(0o640)
+    _run_funnel("plain", "auto", "1.1", str(out))
+    assert (out.stat().st_gid, stat.S_IMODE(out.stat().st_mode)) == (other, 0o640)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows folds the path itself")
+@pytest.mark.parametrize("through_link", [False, True])
+def test_a_path_through_a_missing_directory_names_no_file(tmp_path, through_link):
+    out = tmp_path / "out.parquet"
+    out.write_bytes(b"precious")
+    target = f"{tmp_path}/missing/../out.parquet"
+    if through_link:
+        os.symlink(target, tmp_path / "link.parquet")
+        target = str(tmp_path / "link.parquet")
+    with pytest.raises(GeoParquetError, match="missing"), atomic_write(target) as staged:
+        Path(staged).write_bytes(b"new")
+    assert out.read_bytes() == b"precious"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX pipes")
+def test_a_named_pipe_is_not_replaced_by_a_file(tmp_path):
+    pipe = tmp_path / "out.parquet"
+    os.mkfifo(pipe)
+    with pytest.raises(GeoParquetError, match="not a regular file"):
+        _run_funnel("query", "auto", "1.1", str(pipe))
+    assert stat.S_ISFIFO(pipe.stat().st_mode)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX modes and symlinks")
+def test_a_funnel_write_through_a_symlink_keeps_the_link_and_the_mode(tmp_path):
+    real = tmp_path / "real.parquet"
+    real.write_bytes(b"old")
+    real.chmod(0o640)
+    link = tmp_path / "link.parquet"
+    link.symlink_to(real)
+    _run_funnel("query", "auto", "1.1", str(link))
+    assert link.is_symlink()
+    assert pq.read_metadata(real).num_rows == pq.read_metadata(BUILDINGS).num_rows
+    assert stat.S_IMODE(real.stat().st_mode) == 0o640
+
+
+@pytest.mark.parametrize("pattern", ["*.parquet", "**/*.parquet", ""])
+def test_what_a_killed_write_leaves_is_never_read_as_data(tmp_path, monkeypatch, pattern):
+    """A killed process cleans nothing up, and its staged copy can already be a whole file."""
+    from geoparquet_io.core import file_utils
+    from geoparquet_io.core.duckdb_utils import sql_path
+    from geoparquet_io.core.partition.staging import create_staging_dir, run_partitioned_copy
+
+    data = tmp_path / "data"
+    data.mkdir()
+    shutil.copy(BUILDINGS, data / "a.parquet")
+    with monkeypatch.context() as killed:
+        killed.setattr(file_utils.shutil, "rmtree", lambda *args, **kwargs: None)
+        killed.setattr(file_utils, "unlink_released_file", lambda path: None)
+        with pytest.raises(KeyboardInterrupt), atomic_write(str(data / "a.parquet")) as staged:
+            shutil.copy(BUILDINGS, staged)
+            raise KeyboardInterrupt
+        with file_utils.scratch_file(directory=str(data)) as scratch:
+            shutil.copy(BUILDINGS, scratch)
+        with get_duckdb_connection() as con:
+            select = f"SELECT *, 1 AS part FROM {sql_path(str(BUILDINGS))}"
+            run_partitioned_copy(con, select, ["part"], create_staging_dir(data / "out"), False)
+    assert len(list(data.glob(".gpio*"))) == 3
+
+    out = tmp_path / "out.parquet"
+    source = f"{data}/{pattern}" if pattern else str(data)
+    result = CliRunner().invoke(cli, ["extract", "geoparquet", source, str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert pq.read_metadata(out).num_rows == pq.read_metadata(BUILDINGS).num_rows
+
+
+def test_an_output_name_as_long_as_the_disk_allows_is_written(tmp_path):
+    """A sort stages, and so do the funnel and the footer patch inside it."""
+    out = tmp_path / ("n" * 247 + ".parquet")
+
+    result = CliRunner().invoke(cli, ["sort", "hilbert", str(BUILDINGS), str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert out.exists()

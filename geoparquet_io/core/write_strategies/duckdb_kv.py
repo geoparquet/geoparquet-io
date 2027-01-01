@@ -193,7 +193,6 @@ class DuckDBKVStrategy(BaseWriteStrategy):
         """Write query results to GeoParquet using DuckDB COPY TO with KV_METADATA."""
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         codec = resolve_codec(compression, compression_level, context="write")
 
@@ -462,7 +461,6 @@ class DuckDBKVStrategy(BaseWriteStrategy):
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
         configure_verbose(verbose)
-        self._validate_output_path(output_path)
 
         # Handle non-geo tables: write plain Parquet without geo metadata
         if geometry_column is None:

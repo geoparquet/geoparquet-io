@@ -486,6 +486,7 @@ def reproject_impl(
                         original_metadata=original_metadata,
                         verbose=verbose,
                         input_crs=target_crs_projjson,
+                        geometry_info={"primary": geom_col},
                         **write.funnel_kwargs(),
                         input_file=read_source,
                         invalidate_derived_stats=True,

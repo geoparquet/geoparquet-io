@@ -11,7 +11,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from geoparquet_io.core.duckdb_utils import get_duckdb_connection, register_arrow
+from geoparquet_io.core.duckdb_utils import (
+    get_duckdb_connection,
+    pin_duckdb_settings,
+    register_arrow,
+)
 from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.geo_metadata import (
     GeometryStats,
@@ -268,30 +272,42 @@ def test_wrapped_footer_bounds_fall_back_to_cartesian_scan(tmp_path, monkeypatch
     assert bounds_of(path, "geometry", bbox_column="bbox") == [-170, 10, 170, 10]
 
 
-def test_file_scan_bounds_working_memory_at_the_owner(tmp_path, monkeypatch):
+def test_file_scan_runs_under_the_callers_limit_with_few_threads(tmp_path, monkeypatch):
+    """A fixed limit fails files the write could hold; one thread per 16 GiB keeps RSS low."""
     import geoparquet_io.core.geo_metadata as owner
-    from geoparquet_io.core.memory_limits import parse_size_string
+    from geoparquet_io.core import memory_limits
 
-    original = owner._query_stats
     observed = []
 
-    def measure(con, *args):
-        settings = con.execute(
-            "SELECT current_setting('threads'), current_setting('memory_limit'), "
-            "current_setting('preserve_insertion_order')"
-        ).fetchall()[0]
-        observed.append(settings)
-        return original(con, *args)
+    def recording(query_stats):
+        def measure(con, *args):
+            observed.append(
+                con.execute(
+                    "SELECT current_setting('memory_limit'), current_setting('threads'), "
+                    "current_setting('preserve_insertion_order')"
+                ).fetchall()[0]
+            )
+            return query_stats(con, *args)
 
-    monkeypatch.setattr(owner, "_query_stats", measure)
+        return measure
+
+    monkeypatch.setattr(memory_limits, "memory_ceiling", lambda: 64 * 1024**3)
     path = _file(tmp_path, [_pt(1, 2), _pt(3, 4)])
-    assert geometry_types_of(path, "geometry") == ["Point"]
-    assert bounds_of(path, "geometry") == [1, 2, 3, 4]
-    assert observed
-    for threads, limit, preserve_order in observed:
-        assert threads == 1
-        assert parse_size_string(limit) <= 256 * 1024 * 1024
-        assert not preserve_order
+    # The scan only ever lowers what the process database already has.
+    with (
+        get_duckdb_connection() as con,
+        pin_duckdb_settings(con, {"memory_limit": "64GiB", "threads": 4}),
+        monkeypatch.context() as spy,
+    ):
+        for name in ("_query_stats", "_query_stats_many"):
+            spy.setattr(owner, name, recording(getattr(owner, name)))
+        assert bounds_of(path, "geometry") == [1, 2, 3, 4]
+        assert observed == [("32.0 GiB", 2, False)]
+        assert geometry_types_of(path, "geometry", memory_limit="1GiB") == ["Point"]
+        assert geometry_stats_of(path, "geometry", memory_limit="1GiB").bbox == [1, 2, 3, 4]
+        owner._file_stats_many(path, {"geometry": True}, memory_limit="1GiB")
+    assert len(observed) > 3
+    assert set(observed[1:]) == {("1.0 GiB", 1, False)}
 
     # The batched path shares the same empty, NULL, EMPTY and non-finite policy.
     for case, (geoms, bbox, types, _) in CASES.items():
