@@ -1,31 +1,28 @@
-# Benchmark Suite Workflow
-# Runs performance benchmarks on-demand via workflow_dispatch or when 'benchmark' label is added to PRs
-name: Benchmark Suite
+# Times matrix commands on a base and a head revision, interleaved on one runner. It runs on
+# demand and is not a required check; tests/test_counter_gates.py is the gate on pull requests.
+name: Benchmark
 
 on:
   workflow_dispatch:
     inputs:
-      iterations:
-        description: 'Number of iterations per operation'
-        required: false
-        default: '3'
+      base:
+        description: 'Tag or commit to compare the selected branch with, e.g. v1.8.0'
+        required: true
+        type: string
+      commands:
+        description: 'Command IDs from scripts/profile_matrix/matrix.py, separated by spaces'
+        default: 'sort-hilbert convert-geoparquet extract-bbox add-bbox'
         type: string
       size:
-        description: 'Seeded workload size'
-        required: false
+        description: 'Input size'
         default: 'full'
         type: choice
         options: [small, full]
-      command:
-        description: 'Matrix command ID (must exist on both versions)'
-        required: false
-        default: 'sort-hilbert'
-        type: string
-      compare_version:
-        description: 'Version to compare against (e.g., v0.9.0, main)'
-        required: false
-        default: ''
-        type: string
+      pairs:
+        description: 'Runs of each revision per command'
+        default: '3'
+        type: choice
+        options: ['3', '5', '10']
 
   pull_request:
     types: [labeled]
@@ -34,70 +31,21 @@ permissions:
   contents: read
 
 jobs:
-  check-trigger:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      should_run: ${{ steps.check.outputs.should_run }}
-    steps:
-      - id: check
-        env:
-          # Pass attacker-controllable label name via env, not template expansion,
-          # to avoid shell injection.
-          EVENT_NAME: ${{ github.event_name }}
-          LABEL_NAME: ${{ github.event.label.name }}
-        run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$LABEL_NAME" == "benchmark" ]]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-          fi
-
   benchmark:
-    needs: check-trigger
-    if: needs.check-trigger.outputs.should_run == 'true'
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Only the benchmark job posts PR comments, so scope the write here rather
-    # than at the top level (least privilege).
-    permissions:
-      contents: read
-      pull-requests: write
     env:
-      # Use environment variables to safely pass user inputs to shell commands
-      ITERATIONS: ${{ inputs.iterations || '3' }}
+      # A pull request checks out its merge commit, whose first parent is the base branch.
+      BASE: ${{ inputs.base || 'HEAD^1' }}
+      COMMANDS: ${{ inputs.commands || 'sort-hilbert convert-geoparquet extract-bbox add-bbox' }}
       SIZE: ${{ inputs.size || 'full' }}
-      COMMAND: ${{ inputs.command || 'sort-hilbert' }}
-      CURRENT_SHA: ${{ github.sha }}
-      COMPARE_VERSION: ${{ inputs.compare_version }}
+      PAIRS: ${{ inputs.pairs || '3' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-
-      - name: Validate inputs
-        run: |
-          # Validate iterations is a positive integer
-          if ! [[ "$ITERATIONS" =~ ^[0-9]+$ ]] || [[ "$ITERATIONS" -lt 1 ]]; then
-            echo "Error: iterations must be a positive integer"
-            exit 1
-          fi
-          if ! [[ "$SIZE" =~ ^(small|full)$ ]]; then
-            echo "Error: size must be small or full"
-            exit 1
-          fi
-          if ! [[ "$COMMAND" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
-            echo "Error: command must be one matrix command ID"
-            exit 1
-          fi
-          # Validate compare_version if provided (git ref format)
-          if [[ -n "$COMPARE_VERSION" ]] && ! [[ "$COMPARE_VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ ]]; then
-            echo "Error: compare_version must be a valid git ref"
-            exit 1
-          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -105,137 +53,29 @@ jobs:
           enable-cache: true
 
       - name: Set up Python
-        run: uv python install 3.11
+        run: uv python install 3.13
 
-      - name: Install system dependencies (GDAL for import operations)
+      - name: Time base and head, interleaved
+        env:
+          UV_PYTHON: '3.13'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgdal-dev gdal-bin
+          read -ra commands <<< "$COMMANDS"
+          bash scripts/run_matrix.sh "$BASE" HEAD benchmark-results "$SIZE" "$PAIRS" "${commands[@]}"
 
-      - name: Install dependencies
-        run: uv sync --all-extras
-
-      - name: Pre-install DuckDB extensions
+      - name: Compare
+        shell: bash  # adds pipefail, or `tee` would hide a regression
         run: |
-          uv run python -c "import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL httpfs')"
+          read -ra commands <<< "$COMMANDS"
+          python3 scripts/benchmark_compare.py benchmark-results "${commands[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Save profiling harness for historical checkouts
-        run: |
-          bash scripts/run_matrix.sh save
-
-      - name: Run benchmarks (current)
-        run: |
-          bash scripts/run_matrix.sh run "$COMMAND" "$SIZE" "$ITERATIONS" "$CURRENT_SHA" current results_current.json
-
-      - name: Checkout and benchmark comparison version
-        if: inputs.compare_version != ''
-        run: |
-          bash scripts/run_matrix.sh checkout "$COMPARE_VERSION"
-
-          # An unsupported historical command fails visibly; partial measurements
-          # and logs are retained rather than treated as successful comparisons.
-          bash scripts/run_matrix.sh run "$COMMAND" "$SIZE" "$ITERATIONS" "$COMPARE_VERSION" baseline results_baseline.json
-
-          bash scripts/run_matrix.sh checkout "$CURRENT_SHA"
-          {
-            echo "## Benchmark Comparison"
-            echo ""
-            echo '```'
-            uv run python -m scripts.benchmark_history \
-              --compare results_baseline.json results_current.json
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Generate summary (no comparison)
-        if: inputs.compare_version == ''
-        run: |
-          {
-            echo "## Benchmark Results"
-            echo ""
-            echo "Version: ${{ github.sha }}"
-            echo ""
-            echo "\`\`\`json"
-            cat results_current.json
-            echo "\`\`\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Check for regressions and run profiling
-        if: inputs.compare_version != ''
-        run: |
-          # Parse comparison output to detect regressions > 10%
-          COMPARISON_OUTPUT=$(uv run python -m scripts.benchmark_history \
-            --compare results_baseline.json results_current.json 2>&1)
-
-          echo "$COMPARISON_OUTPUT"
-
-          # compare_results() prints per-operation deltas as "+{delta:.1f}% slower";
-          # extract the largest and fail when it reaches 10%.
-          MAX_REGRESSION=$(echo "$COMPARISON_OUTPUT" \
-            | grep -oE '\+[0-9]+\.[0-9]+% slower' \
-            | grep -oE '[0-9]+\.[0-9]+' \
-            | sort -rn | head -1 || true)
-
-          if [ -n "$MAX_REGRESSION" ] && awk "BEGIN { exit !($MAX_REGRESSION >= 10) }"; then
-            echo "::error::Performance regression detected: ${MAX_REGRESSION}% slower (threshold: 10%)"
-            echo ""
-            echo "To diagnose, run profiling locally:"
-            echo "  python -m scripts.profile_costs current/matrix.json"
-            exit 1
-          fi
-
-      - name: Upload results
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload measurements and logs
         if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: benchmark-results-${{ github.sha }}
+          name: benchmark-results
           path: |
-            results_*.json
-            current/**/*.json
-            current/**/*.log
-            baseline/**/*.json
-            baseline/**/*.log
+            benchmark-results/base/**/*.json
+            benchmark-results/base/**/*.log
+            benchmark-results/head/**/*.json
+            benchmark-results/head/**/*.log
           retention-days: 30
-
-      - name: Comment on PR
-        # Run even when the regression gate above fails, so benchmark numbers
-        # still get posted to the PR alongside the failure.
-        if: always() && github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const fs = require('fs');
-            // With `always()`, this step can run even if benchmarks never produced
-            // results (e.g. an earlier hard failure). Bail out quietly in that case.
-            if (!fs.existsSync('results_current.json')) {
-              core.warning('results_current.json not found — skipping PR comment.');
-              return;
-            }
-            const results = JSON.parse(fs.readFileSync('results_current.json', 'utf8'));
-
-            let body = '## Benchmark Results\n\n';
-            body += `**Version:** \`${results.version}\`\n`;
-            body += `**GPIO Version:** ${results.gpio_version}\n`;
-            body += `**Iterations:** ${results.iterations}\n\n`;
-            body += '| Operation | File | Avg Time | Min | Max |\n';
-            body += '|-----------|------|----------|-----|-----|\n';
-
-            for (const b of results.benchmarks) {
-              if (b.avg_time !== null) {
-                body += `| ${b.operation} | ${b.file_size} | ${b.avg_time.toFixed(3)}s | ${b.min_time.toFixed(3)}s | ${b.max_time.toFixed(3)}s |\n`;
-              } else {
-                body += `| ${b.operation} | ${b.file_size} | FAILED | - | - |\n`;
-              }
-            }
-
-            body += '\n\n---\n';
-            body += '💡 **Profiling available**: To diagnose performance bottlenecks, run:\n';
-            body += '```bash\n';
-            body += 'python -m scripts.profile_costs current/matrix.json\n';
-            body += '```\n';
-
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body
-            });

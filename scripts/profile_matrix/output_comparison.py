@@ -18,6 +18,10 @@ def comparable_bytes(path, command):
         del report["total_time"]
         for operator in report["operators"]:
             del operator["timing"]
+            # Two checkouts read the same input from different directories.
+            operator["extra_info"] = re.sub(
+                r"(?m)^(Filename\(s\): ).*[/\\]", r"\1", operator["extra_info"]
+            )
         return json.dumps(report, sort_keys=True).encode()
     if command == "convert-shapefile" and path.suffix == ".dbf":
         # DBF header offsets 1..3 are the year/month/day of the write.

@@ -224,11 +224,10 @@ required checks and review rules as GitHub rulesets, and an admin re-runs it
 whenever the list changes. If your PR is blocked on a check, that's the system
 working as intended: fix the check.
 
-One heavier gate exists but doesn't run on every PR, so it won't slow down
-day-to-day contributions:
-
-- **Benchmark regression** — label-triggered; fails if performance drops
-  10% or more against the baseline.
+One check runs only on demand and is not required: the **Benchmark** workflow, started
+with the `benchmark` label, compares wall time with the base branch. On every pull request
+the fast tests already count connections, statements and footer reads per command
+([counter gates](guide/benchmarks.md#counter-gates)).
 
 The repository also maintains itself where it can:
 

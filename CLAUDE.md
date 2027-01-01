@@ -206,6 +206,8 @@ The collected-count ratchet in `tests/test_suite_budget.py` limits the fast suit
 The per-test time cap is `timeout = 60` in `pyproject.toml` (the fast lane's); the slow and
 docs-examples jobs pass `--timeout=600`, and explicit timeout marks are ratcheted by
 `max_timeout_marks` in `tests/suite_budget.toml`.
+`tests/test_counter_gates.py` limits connections, spatial loads, statements and footer reads per
+command through `tests/counter_budget.toml`; raising a number needs a reason in the PR.
 The duplicate-body gate in `tests/test_duplicate_tests.py` checks test bodies and their
 execution context to prevent identical tests from growing back.
 
