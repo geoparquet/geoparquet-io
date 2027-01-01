@@ -2318,6 +2318,9 @@ arrow_table = pq.read_table('input.parquet')
 table = Table(arrow_table)
 result = table.add_bbox().sort_hilbert()
 
+# The table states no CRS, and you know it
+table = Table(arrow_table, crs='EPSG:5070')
+
 # To PyArrow Table
 arrow_result = result.to_arrow()
 

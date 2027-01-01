@@ -9,12 +9,15 @@ import json
 import struct
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import geoarrow.pyarrow as ga
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
+from pyproj import CRS
 
 import geoparquet_io as gpio
 from geoparquet_io.api import ops
@@ -270,3 +273,163 @@ def test_an_export_through_a_temp_file_warns_too(export, tmp_path, caplog):
     wkb = pa.array([struct.pack("<BIdd", 1, 1, 500_000.0, 60.0)] * 100, pa.binary())
     export(pa.table({"geometry": ga.wkb().wrap_array(wkb), "name": ["a"] * 100}), tmp_path / "out")
     assert sum("names no CRS" in r.message for r in caplog.records) == 1
+
+
+def _written(tmp_path, write) -> list:
+    """Every file ``write`` makes, as ``(relative path, Arrow table or text)``."""
+    with tempfile.TemporaryDirectory(dir=tmp_path) as root:
+        write(Path(root))
+        files = sorted(path for path in Path(root).rglob("*") if path.is_file())
+        return [
+            (
+                str(path.relative_to(root)),
+                pq.ParquetFile(path).read() if path.suffix == ".parquet" else path.read_text(),
+            )
+            for path in files
+        ]
+
+
+#: Every other Table method whose result depends on the CRS. The last four write files.
+CRS_OPERATIONS = {
+    **OPERATIONS,
+    "reproject": lambda t: t.reproject("EPSG:4326"),
+    "chained": lambda t: t.sort_column("id").head(2).reproject("EPSG:4326"),
+    "simplify_crs": lambda t: t.simplify(1.0, simplify_crs="EPSG:3857"),
+    "add_a5": lambda t: t.add_a5(resolution=8),
+    "add_h3": lambda t: t.add_h3(resolution=5),
+    "add_s2": lambda t: t.add_s2(level=8),
+    "add_geometry_metrics": lambda t: t.add_geometry_metrics(),
+    "aggregate_a5": lambda t: t.aggregate_a5(6),
+    "aggregate_h3": lambda t: t.aggregate_h3(4),
+    "write 1.1": lambda t: lambda d: t.write(d / "o.parquet", geoparquet_version="1.1"),
+    "write 2.0": lambda t: lambda d: t.write(d / "o.parquet", geoparquet_version="2.0"),
+    "write geojson": lambda t: lambda d: t.write(d / "o.geojson"),
+    "partition_by_h3": lambda t: lambda d: t.partition_by_h3(d, resolution=4),
+}
+
+
+@pytest.mark.parametrize("states", ["no type", "bare type", "srid:0", "block", "block null"])
+def test_every_method_uses_the_given_crs(states, tmp_path):
+    """``Table(table, crs=...)`` is for a table with none: it equals one that states that CRS."""
+    # Three groups of 100: partition_by_h3 refuses smaller files.
+    xs = [5e5 + i % 3 * 1e5 + i for i in range(300)]
+    points = pa.array([struct.pack("<BIdd", 1, 1, x, 1e5) for x in xs], pa.binary())
+    types = {"bare type": ga.wkb(), "srid:0": ga.wkb().with_crs("srid:0")}
+    column = types[states].wrap_array(points) if states in types else points
+    table = pa.table({"id": range(300, 0, -1), "geometry": column})
+    if states.startswith("block"):
+        entry = {"encoding": "WKB", "geometry_types": ["Point"]}
+        entry |= {"crs": None} if states == "block null" else {}
+        geo = {"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": entry}}
+        table = table.replace_schema_metadata({"geo": json.dumps(geo)})
+    typed = ga.wkb().with_crs(projjson(5070)).wrap_array(points)
+    stated = gpio.Table(table.replace_schema_metadata(None).set_column(1, "geometry", typed))
+
+    def outcome(source, operation) -> list:
+        result = operation(source)
+        results = _written(tmp_path, result) if callable(result) else [("", result.to_arrow())]
+        described = []
+        for name, data in results:
+            if isinstance(data, pa.Table):
+                crs = crs_of(data, quiet=True)
+                columns = [column.combine_chunks() for column in data.columns]
+                values = [getattr(array, "storage", array).to_pylist() for array in columns]
+                # An aggregate's rows come in no fixed order.
+                rows = (
+                    sorted(map(repr, zip(*values, strict=True)))
+                    if "count" in data.column_names
+                    else values
+                )
+                data = (crs and crs["id"], data.column_names, rows)
+            described.append((name, data))
+        return described
+
+    wrong = []
+    for name, operation in CRS_OPERATIONS.items():
+        expected = outcome(stated, operation)
+        try:
+            actual = outcome(gpio.Table(table, crs="EPSG:5070"), operation)
+        except Exception as exc:
+            actual = exc
+        if actual != expected:
+            wrong.append(f"{name}: {actual}"[:200])
+    assert not wrong, "\n".join(wrong)
+
+
+def test_a_given_crs_does_not_replace_the_one_the_table_states(caplog):
+    typed = ga.wkb().with_crs("EPSG:5070").wrap_array(pa.array(WKB, pa.binary()))
+    table = pa.table({"geometry": typed})
+    assert gpio.Table(table, crs="EPSG:5070").crs["id"] == EPSG_5070
+    assert not caplog.records
+    assert gpio.Table(table, crs="EPSG:3857").crs["id"] == EPSG_5070
+    assert "EPSG:3857" in caplog.text
+
+
+@pytest.mark.parametrize("given", ["crs", "reproject"])
+@pytest.mark.parametrize("other_crs", [None, "EPSG:3035"])
+def test_the_given_crs_stays_with_its_own_column(given, other_crs, caplog):
+    wkb = pa.array([struct.pack("<BIdd", 1, 1, 10.0, 50.0)], pa.binary())
+    other = ga.wkb().with_crs(other_crs).wrap_array(wkb) if other_crs else wkb
+    data = pa.table({"geometry": wkb, "other": other})
+    if not other_crs:
+        entry = {"encoding": "WKB", "geometry_types": ["Point"]}
+        block = {"version": "1.1.0", "primary_column": "geometry", "columns": {}}
+        block["columns"] = {"geometry": entry, "other": entry}
+        data = data.replace_schema_metadata({"geo": json.dumps(block)})
+    table = gpio.Table(data, geometry_column="geometry", crs="EPSG:5070")
+    if given == "reproject":
+        table = gpio.Table(data, geometry_column="geometry").reproject("EPSG:5070")
+    rest = table.extract(exclude_columns=["geometry"])
+    assert rest.geometry_column == "other"
+    assert (rest.crs or {}).get("id", {}).get("code") == (3035 if other_crs else None)
+    assert "is ignored" not in caplog.text
+
+
+def test_a_given_crs_goes_on_a_native_geoarrow_type():
+    points = ga.as_geoarrow(["POINT (500000 100000)"])
+    table = gpio.Table(pa.table({"geometry": points}), crs="EPSG:5070")
+    assert table.crs["id"]["code"] == 5070
+    assert b"geo" not in (table.to_arrow().schema.metadata or {})  # as before
+    assert table.to_arrow().column("geometry").type.extension_name == "geoarrow.point"
+
+
+@pytest.mark.parametrize("given", [CRS.from_epsg(5070).to_wkt(), CRS.from_epsg(5070)], ids=type)
+def test_a_crs_given_in_another_form_is_the_one_the_table_then_states(given, caplog):
+    wkb = pa.array([struct.pack("<BIdd", 1, 1, 500_000.0, 100_000.0)], pa.binary())
+    table = gpio.Table(pa.table({"id": [1], "geometry": wkb}), crs=given).sort_column("id")
+    assert table.crs["id"]["code"] == 5070
+    table.reproject(CRS.from_epsg(3857).to_wkt()).sort_column("id")
+    assert "is ignored" not in caplog.text
+
+
+@pytest.mark.parametrize("stated", ["NAD83", "Local Grid"])
+def test_a_free_form_crs_is_not_called_ignored(stated, tmp_path, caplog):
+    wkb = pa.array([struct.pack("<BIdd", 1, 1, 5.0, 50.0)], pa.binary())
+    typed = pa.table({"id": [1], "geometry": ga.wkb().with_crs(stated).wrap_array(wkb)})
+    pq.write_table(typed, tmp_path / "in.parquet")
+    gpio.convert(tmp_path / "in.parquet").sort_column("id")
+    if stated == "NAD83":
+        gpio.Table(typed, crs="EPSG:4269").sort_column("id")
+    assert "is ignored" not in caplog.text
+
+
+@pytest.mark.parametrize("first", ["metres", "not WKB", "geoarrow"])
+def test_a_crs_given_for_a_second_column_says_nothing_about_the_first(first, tmp_path):
+    wkb = pa.array([struct.pack("<BIdd", 1, 1, 500_000.0, 1e5)], pa.binary())
+    columns = {"geometry": wkb, "other": wkb}
+    if first == "not WKB":
+        columns["geometry"] = pa.array([b"photo"])
+    elif first == "geoarrow":
+        points = ga.as_geoarrow(["POINT (4000000 3000000)"])
+        columns["geometry"] = points.type.with_crs("EPSG:3035").wrap_array(points.storage)
+    table = gpio.Table(pa.table(columns), geometry_column="other", crs="EPSG:5070")
+    table.sort_column("other").write(tmp_path / "sorted.parquet")
+    table.write(tmp_path / "out.parquet", geoparquet_version=None if first == "geoarrow" else "2.0")
+    for name in ("sorted", "out"):
+        file = pq.ParquetFile(tmp_path / f"{name}.parquet")
+        described = json.loads(file.metadata.metadata[b"geo"])["columns"]
+        assert described["other"]["crs"]["id"] == EPSG_5070
+        entry = described.get("geometry")
+        assert entry is None or (first == "geoarrow" and entry["crs"]["id"]["code"] == 3035)
+        if first != "geoarrow":
+            assert "Geometry" not in str(file.schema.column(0).logical_type)

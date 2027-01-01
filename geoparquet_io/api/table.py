@@ -473,9 +473,17 @@ class Table:
         Args:
             table: PyArrow Table containing GeoParquet data
             geometry_column: Name of geometry column (auto-detected if None)
-            crs: CRS (PROJJSON dict or string) for a table with none; else OGC:CRS84 is written
+            crs: CRS (PROJJSON dict or string) if the table states none; one it states wins
         """
         self._table = table
+        from geoparquet_io.core.arrow_geo_metadata import with_given_crs
+        from geoparquet_io.core.crs_utils import (
+            _as_comparable,
+            crs_equal,
+            crs_of,
+            get_crs_display_name,
+            load_crs,
+        )
         from geoparquet_io.core.geometry_detection import primary_geometry_column
 
         # A derived table may lack the named column: ``write()`` refuses that name, so only the
@@ -490,6 +498,18 @@ class Table:
         # _wrap: a transformed table is different bytes.
         self._source_path: str | None = None
         self._source_stat: tuple[int, int] | None = None
+        crs = _as_comparable(crs)
+        column = self._geometry_column
+        if crs is not None and column is not None and column in table.column_names:
+            stated = crs_of(table, geometry_column=column, quiet=True)
+            if stated is None:
+                self._table = with_given_crs(table, column, crs)
+            elif not crs_equal(load_crs(stated) or stated, load_crs(crs) or crs):
+                warn(
+                    f"crs={get_crs_display_name(crs)} is ignored: the table states "
+                    f"{get_crs_display_name(stated)}. To change coordinates, use Table.reproject()."
+                )
+                crs = None
         self._crs_hint: dict | str | None = crs
 
     _KEEP_CRS_HINT = object()
@@ -506,6 +526,8 @@ class Table:
         # The sentinel default widens `crs` to `object`; past the identity test
         # only the declared CRS shapes remain, which the cast states.
         hint = self._crs_hint if crs is Table._KEEP_CRS_HINT else cast("dict | str | None", crs)
+        if crs is Table._KEEP_CRS_HINT and geometry_column != self._geometry_column:
+            hint = None  # it describes the other column
         derived = Table(table, geometry_column=geometry_column, crs=hint)
         derived._auto_version_hint = self._auto_version_hint
         # `_source_path` is deliberately not carried: a derived table is
@@ -782,11 +804,7 @@ class Table:
         """
         from geoparquet_io.core.crs_utils import crs_of
 
-        embedded: dict | str | None = crs_of(
-            self._table,
-            geometry_column=self._geometry_column,
-            fallback=self._crs_hint is not None,
-        )
+        embedded: dict | str | None = crs_of(self._table, geometry_column=self._geometry_column)
         if embedded is not None:
             return embedded
         return self._crs_hint
@@ -1937,9 +1955,11 @@ class Table:
             assume_crs84=assume_crs84,
             primary_column=None if declared else self._geometry_column,
         )
-        # The source-CRS hint would mislabel transformed coordinates; the
-        # reprojected table's CRS is target_crs by construction.
-        return self._wrap(result, self._geometry_column, crs=target_crs)
+        # The result states target_crs, so the constructor has nothing to add. The hint covers
+        # a geo block too broken to hold it.
+        reprojected = self._wrap(result, self._geometry_column, crs=None)
+        reprojected._crs_hint = target_crs
+        return reprojected
 
     def partition_by_quadkey(
         self,

@@ -645,9 +645,7 @@ def _wrap_query_with_crs(
     """
 
 
-def _crs_of_table(
-    table, geometry_column: str | None = None, *, quiet: bool = False, fallback: bool = False
-):
+def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = False):
     """Return the CRS of ``geometry_column`` in a pyarrow table or schema, as stated.
     The block is sanitized first, because the answer decides how an output is keyed.
     """
@@ -667,7 +665,7 @@ def _crs_of_table(
     crs = col_meta["crs"] if "crs" in col_meta else _crs_from_geoarrow_field(table, col)
     if not quiet and _table_unknown_by_field_only(table, geo_meta, col):
         warn_srid0_crs_once(f"table:{col}:{id(table)}")
-    if crs is None and not quiet and not fallback:
+    if crs is None and not quiet:
         _warn_if_bare_type_hides_a_crs(table, col)
     if isinstance(crs, str) and _is_srid_text(crs) and not is_unknown_type_crs(crs):
         from geoparquet_io.core.duckdb_metadata import resolve_crs_reference
@@ -680,9 +678,9 @@ def _crs_of_table(
     return crs or None
 
 
-def crs_of(source, verbose=False, geometry_column=None, *, quiet=False, fallback=False):
-    """The CRS of a RAW Parquet path or Arrow table's primary geometry column: ``geo``, then type.
-    ``None``: null, unnamed or file default. ``fallback``: the caller has a CRS for an unnamed one.
+def crs_of(source, verbose=False, geometry_column=None, *, quiet=False):
+    """The CRS of a RAW Parquet path or an Arrow table's primary geometry column. The one reader.
+    The ``geo`` key wins, null included, then the type. ``None``: null, unnamed or file default.
     """
     if isinstance(source, os.PathLike):
         source = os.fspath(source)
@@ -691,7 +689,7 @@ def crs_of(source, verbose=False, geometry_column=None, *, quiet=False, fallback
     if isinstance(source, pa.Schema):
         return _crs_of_table(source, geometry_column, quiet=quiet)
     if hasattr(source, "schema") and hasattr(source, "column_names"):
-        return _crs_of_table(source, geometry_column, quiet=quiet, fallback=fallback)
+        return _crs_of_table(source, geometry_column, quiet=quiet)
     return _crs_of_file(source, verbose, geometry_column, quiet=quiet)
 
 

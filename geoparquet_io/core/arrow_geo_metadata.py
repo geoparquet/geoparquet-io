@@ -14,6 +14,7 @@ from geoparquet_io.core.crs_utils import (
     is_default_crs,
     is_empty_crs_value,
     projjson_for_label,
+    table_crs_is_unknown,
 )
 from geoparquet_io.core.duckdb_utils import geoarrow_extension, planar_view
 from geoparquet_io.core.edges import (
@@ -26,6 +27,7 @@ from geoparquet_io.core.geo_metadata import (
     DETECT_BBOX_COLUMN,
     GEOPARQUET_VERSIONS,
     SELF_EVIDENT_BBOX_COLUMN,
+    ArrowTableSource,
     GeoBlockOptions,
     SchemaSource,
     _bbox_claimed_by_another_column,
@@ -36,6 +38,7 @@ from geoparquet_io.core.geo_metadata import (
     is_bbox_struct_field,
     missing_geometry_types,
     sanitized_carried_geo,
+    with_geo_block,
     with_geo_key,
 )
 from geoparquet_io.core.geoarrow_encoding import (
@@ -51,6 +54,7 @@ from geoparquet_io.core.parquet_writer import (
     _CARRIED_SCHEMA_METADATA_KEYS_BYTES,
     output_schema_metadata,
     resolve_output_geoparquet_version,
+    version_to_describe,
 )
 from geoparquet_io.core.write_strategies.base import (
     native_geometry_crs,
@@ -163,6 +167,30 @@ def with_stated_type_crs(table, geo_meta: dict | None = None):
     return with_field_crs(
         table, {name: type_crs_for(columns.get(name)) for name in bare_wkb_fields(table.schema)}
     )
+
+
+def with_given_crs(table, geometry_column: str, crs: dict | str):
+    """The table with ``geometry_column`` stating ``crs``, for one that states none or an unknown one.
+
+    The type and the block both say it. A plain WKB column without a block gets one.
+    """
+    crs = projjson_for_label(crs) if isinstance(crs, str) else crs
+    version = version_to_describe(table.schema)
+    if getattr(table.schema.field(geometry_column).type, "extension_name", "").startswith(
+        "geoarrow"
+    ):
+        table = with_field_crs(table, {geometry_column: crs})
+        if not sanitized_carried_geo(table.schema.metadata):
+            return table
+    elif is_default_crs(crs) and not table_crs_is_unknown(table, geometry_column):
+        return table  # plain WKB that says nothing is the default
+    options = GeoBlockOptions(
+        geometry_column=geometry_column, version=version, describe=True, covering=None, crs=crs
+    )
+    block = compose_geo_block(ArrowTableSource(table), options)
+    # DuckDB refuses a block without the key; empty means not known, and a write measures them.
+    block["columns"][geometry_column].setdefault("geometry_types", [])
+    return with_geo_block(table, block)
 
 
 def _secondary_crs_from_field(field) -> dict:
