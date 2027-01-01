@@ -4,6 +4,8 @@ That is the bbox column, its ``covering`` and the ``geo`` block's ``bbox``, on e
 """
 
 import json
+import subprocess
+import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -15,7 +17,8 @@ from pyproj import Transformer
 
 import geoparquet_io as gpio
 from geoparquet_io.api import ops
-from geoparquet_io.core.crs_utils import projjson_for_label
+from geoparquet_io.core.crs_utils import crs_of, projjson_for_label
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.extract import extract
 from geoparquet_io.core.parquet_writer import WriteOptions
@@ -291,3 +294,112 @@ def test_a_named_geometry_keeps_its_rows_under_a_bbox_filter(tmp_path, chain):
     extract(str(out), str(found), bbox=",".join(map(str, window)))
     assert pq.read_metadata(found).num_rows == 5
     assert gpio.read(out).extract(bbox=window).num_rows == 5
+
+
+@pytest.fixture
+def undeclared(tmp_path):
+    """A native file with no ``geo`` block, whose second geometry column is in EPSG:3857."""
+    path = str(tmp_path / "undeclared.parquet")
+    crs = json.dumps(projjson_for_label("EPSG:3857")).replace("'", "''")
+    with get_duckdb_connection(load_spatial=True, load_httpfs=False) as con:
+        con.execute(
+            f"COPY (SELECT ST_Point(10, 52) AS geometry, ST_SetCRS(ST_Point(1e6, 7e6), '{crs}') "
+            f"AS geom2) TO {sql_path(path)} (FORMAT parquet, GEOPARQUET_VERSION 'NONE')"
+        )
+    assert b"geo" not in (pq.read_metadata(path).metadata or {})
+    return path
+
+
+def _authority_codes(source):
+    return {
+        name: crs and crs["id"]["code"]
+        for name in ("geometry", "geom2")
+        for crs in [crs_of(source, geometry_column=name)]
+    }
+
+
+def test_a_table_without_metadata_says_its_new_crs(undeclared):
+    """The result is what the next call reads, so silence there would mean lon/lat."""
+    import geoarrow.pyarrow  # noqa: F401 - keeps the native columns' own types
+
+    out = ops.reproject(pq.read_table(undeclared), target_crs="EPSG:3035")
+    assert _authority_codes(out) == {"geometry": 3035, "geom2": 3857}
+
+    plain = pa.table({"geometry": [shapely.to_wkb(shapely.Point(10, 52))]})
+    out = ops.reproject(plain, target_crs="EPSG:3035")
+    assert crs_of(out, geometry_column="geometry")["id"]["code"] == 3035
+    assert _geo(out)["columns"]["geometry"]["bbox"] == pytest.approx([4321000, 3210000] * 2)
+
+
+@pytest.mark.parametrize("moved", ["geometry", "footprint"])
+def test_a_composed_block_keeps_the_primary_the_table_had(tmp_path, moved):
+    """``footprint`` is tagged in its field metadata only, and ``bbox`` bounds ``geometry``."""
+    wkb = pa.array([shapely.to_wkb(shapely.Point(10, 52))])
+    tag = {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{}"}
+    table = pa.table([wkb], schema=pa.schema([pa.field("footprint", pa.binary(), metadata=tag)]))
+    table = table.append_column("geometry", wkb)
+    table = table.append_column("bbox", _boxes([shapely.Point(10, 52)]))
+
+    out = ops.reproject(table, target_crs="EPSG:3035", geometry_column=moved)
+    gpio.Table(out).write(tmp_path / "out.parquet")
+    for geo in (_geo(out), _geo(pq.read_table(tmp_path / "out.parquet"))):
+        assert geo["primary_column"] == "geometry"
+        # DuckDB refuses to open a file whose block lacks the key.
+        assert all("geometry_types" in entry for entry in geo["columns"].values())
+        assert [c for c, entry in geo["columns"].items() if entry.get("crs")] == [moved]
+    assert [c for c, entry in geo["columns"].items() if "covering" in entry] == ["geometry"]
+
+
+def test_a_composed_block_says_a_native_primary_is_native(tmp_path):
+    import geoarrow.pyarrow as ga
+
+    wkb = pa.array([shapely.to_wkb(shapely.Point(10, 52))])
+    table = pa.table({"geometry": ga.as_geoarrow(ga.array(wkb)), "geom2": wkb})
+    out = ops.reproject(table, target_crs="EPSG:3035", geometry_column="geom2")
+    geo = _geo(out)
+    assert {c: entry["encoding"] for c, entry in geo["columns"].items()} == {
+        "geometry": "point",
+        "geom2": "WKB",
+    }
+    # Only 1.1 has coordinate structs, and the default write follows the block.
+    assert geo["version"] == "1.1.0"
+    gpio.Table(out).write(tmp_path / "out.parquet")
+    assert _geo(pq.read_table(tmp_path / "out.parquet"))["columns"].keys() == geo["columns"].keys()
+
+
+def test_a_composed_block_keeps_spherical_edges():
+    import geoarrow.pyarrow as ga
+
+    edges = ga.wkb().with_edge_type(ga.EdgeType.SPHERICAL)
+    wkb = pa.array([shapely.to_wkb(shapely.box(10, 50, 11, 51))])
+    table = pa.table(dict.fromkeys(["geometry", "unmoved"], edges.wrap_array(wkb)))
+    columns = _geo(ops.reproject(table, target_crs="EPSG:4269"))["columns"]
+    assert {name: column["edges"] for name, column in columns.items()} == {
+        "geometry": "spherical",
+        "unmoved": "spherical",
+    }
+    assert "bbox" not in columns["geometry"]
+
+
+def _run(*args, piped=None):
+    command = [sys.executable, "-m", "geoparquet_io.cli.main", *args]
+    done = subprocess.run(command, input=piped, capture_output=True)
+    assert done.returncode == 0, done.stderr.decode()
+    return done.stdout
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("from_stdin", [False, True])
+def test_the_command_after_a_pipe_reads_the_new_crs(tmp_path, undeclared, from_stdin):
+    out = str(tmp_path / "out.parquet")
+    piped = _run("extract", "geoparquet", undeclared, "-") if from_stdin else None
+    source = "-" if from_stdin else undeclared
+    piped = _run("convert", "reproject", source, "-", "--dst-crs", "EPSG:3035", piped=piped)
+    _run("extract", "geoparquet", "-", out, piped=piped)
+    assert _authority_codes(out) == {"geometry": 3035, "geom2": 3857}
+
+
+def test_a_stream_from_a_file_without_metadata_says_its_new_crs(undeclared, capfdbinary):
+    reproject(undeclared, "-", target_crs="EPSG:3035")
+    out = pa.ipc.open_stream(capfdbinary.readouterr().out).read_all()
+    assert _authority_codes(out) == {"geometry": 3035, "geom2": 3857}

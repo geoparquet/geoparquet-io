@@ -64,6 +64,7 @@ from geoparquet_io.core.geo_metadata import (
     strip_derived_stats,
     with_geo_key,
 )
+from geoparquet_io.core.geoarrow_encoding import is_wkb_extension_field
 from geoparquet_io.core.geometry_detection import (
     create_geometry_view,
     primary_geometry_column,
@@ -83,9 +84,10 @@ from geoparquet_io.core.remote import (
     upload_if_remote,
     validate_profile_for_urls,
 )
-from geoparquet_io.core.stream_io import write_output
+from geoparquet_io.core.stream_io import _file_stream_metadata, write_output
 from geoparquet_io.core.streaming import is_stdin, should_stream_output
 from geoparquet_io.core.write_funnels import (
+    _stream_input_metadata,
     collect_nonplanar_edges,
     read_stdin_to_temp_file,
     rewrite_footer_kv,
@@ -143,7 +145,7 @@ def _retarget_carried_geo(
     Other columns keep their declaration. An unreadable block comes back as it was.
     """
     geo_meta = sanitized_carried_geo(metadata)
-    if not geo_meta:
+    if not geo_meta and b"geo" in metadata:
         debug("Could not update CRS in geo metadata, leaving as-is")
         return metadata
     target_projjson = projjson_for_label(target_crs)
@@ -288,6 +290,12 @@ def reproject_table(
             result = con.sql(query).arrow().read_all()
 
         metadata = dict(table.schema.metadata or {})
+        if b"geo" not in metadata:
+            # Without a block the new coordinates would read as lon/lat.
+            # It names the table's own primary, or `bbox` would pass for the moved column's box.
+            wkb_typed = [f.name for f in table.schema if is_wkb_extension_field(f)]
+            described = table.select(list(dict.fromkeys([primary, geom_col, *wkb_typed])))
+            metadata = _stream_input_metadata(described, primary=primary)
         if bbox_col:
             metadata = _with_rebuilt_bbox_covering(metadata, geom_col, bbox_col)
         # Measured here because a caller may write this table without gpio.
@@ -582,6 +590,9 @@ def _reproject_streaming(
     assume_crs84: bool = False,
 ) -> None:
     """Handle streaming input/output for reproject."""
+    # Registers the GeoArrow types, without which the file's schema has no native column's CRS.
+    import geoarrow.pyarrow  # noqa: F401
+
     # Suppress verbose when streaming to stdout
     if should_stream_output(output_path):
         verbose = False
@@ -632,7 +643,13 @@ def _reproject_streaming(
             # Get original metadata for preservation
             from geoparquet_io.core.common import get_parquet_metadata
 
-            metadata, _ = get_parquet_metadata(working_file, verbose=False)
+            metadata, schema = get_parquet_metadata(working_file, verbose=False)
+            metadata = metadata or {}
+            if b"geo" not in metadata:
+                # Without a block the next command would read the new coordinates as lon/lat.
+                metadata = _file_stream_metadata(
+                    con, f"read_parquet({sql_path(working_url)})", working_file, schema, metadata
+                )
 
             # Auto version mode: same contract as the file-based path.
             # The stream funnel only sees the metadata, so the file is asked here.
@@ -647,10 +664,9 @@ def _reproject_streaming(
                 metadata = _with_rebuilt_bbox_covering(metadata, geom_col, bbox_col)
 
             # Update metadata with target CRS
-            if metadata and b"geo" in metadata:
-                metadata = _retarget_carried_geo(
-                    QuerySource(con, query, metadata), metadata, geom_col, target_crs, con
-                )
+            metadata = _retarget_carried_geo(
+                QuerySource(con, query, metadata), metadata, geom_col, target_crs, con
+            )
 
             # Reprojection makes the carried stats stale, so drop them for the transformed column
             # only: a secondary geometry column is untouched and its stats must survive.
