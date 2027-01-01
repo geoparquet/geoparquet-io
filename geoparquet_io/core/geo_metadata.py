@@ -1058,6 +1058,8 @@ class _Sentinel:
 
 #: ``GeoBlockOptions.covering``: decide the bbox covering from the source's schema.
 DETECT_BBOX_COLUMN = _Sentinel("DETECT_BBOX_COLUMN")
+#: ``custom_metadata`` that stops a column named ``bbox`` from being declared on its name alone.
+_NO_BBOX_COVERING = {"covering": {"bbox": None}}
 #: ``GeoBlockOptions.crs``: leave the carried ``crs`` exactly as it is.
 KEEP_CRS = _Sentinel("KEEP_CRS")
 
@@ -1271,6 +1273,8 @@ def _declare_bbox_covering(
     """
     if covering is None or not covering_supported(version):
         return
+    if (col_meta.get("covering") or {}).get("bbox", covering) is None:
+        return  # _NO_BBOX_COVERING; the gates remove the empty member.
     if covering is DETECT_BBOX_COLUMN:
         name = bbox_column_to_declare(view.schema, provenance, verbose=verbose)
         if name is None or _declared_bbox_column(geo_meta) == name:

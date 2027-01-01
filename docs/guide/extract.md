@@ -234,7 +234,13 @@ corners are swapped, and the bbox is refused.
     - **`--exclude-cols`** — metadata that references a dropped column is
       pruned: excluding the `bbox` column drops the `covering` entry, and
       excluding the geometry column writes plain Parquet with no `geo` metadata
-      at all.
+      at all. If another geometry column is kept, the bbox column that the
+      excluded one's `covering` names is left out too, with a message, because
+      readers would take it for the bbox of the other. Name it in `--include-cols`
+      (`columns` in Python) to keep it. A `bbox` column that no `covering` names,
+      as in every 1.0 file, stays: exclude it as well. The next gpio
+      write of an output with such a `bbox` column declares it as the covering of
+      the geometry left.
 
     An unfiltered, unrepaired, single-file column-only extract preserves the
     input's `bbox`/`geometry_types` unchanged.

@@ -10,9 +10,14 @@ from pathlib import Path
 import pyarrow as pa
 
 from geoparquet_io.core import bbox_parse
-from geoparquet_io.core.bbox_structure import check_bbox_structure, dataset_bounds
+from geoparquet_io.core.bbox_structure import (
+    bbox_covering_column_for,
+    check_bbox_structure,
+    dataset_bounds,
+)
 from geoparquet_io.core.column_selection import (
     exclude_columns,
+    fold,
     resolve_columns_against_schema,
     split_column_list,
 )
@@ -48,6 +53,8 @@ from geoparquet_io.core.file_utils import (
     resolve_file_url,
 )
 from geoparquet_io.core.geo_metadata import (
+    _NO_BBOX_COVERING,
+    SELF_EVIDENT_BBOX_COLUMN,
     backfill_derived_stats,
     prune_geo_metadata_to_columns,
     sanitized_carried_geo,
@@ -55,6 +62,7 @@ from geoparquet_io.core.geo_metadata import (
     strip_orientation,
 )
 from geoparquet_io.core.geometry_detection import (
+    _source_schema,
     create_geometry_view,
     primary_geometry_column,
     resolve_geometry_column,
@@ -356,6 +364,49 @@ def build_column_selection(
     return [c for c in all_columns if c in selected]
 
 
+def _leave_out_orphaned_bbox(
+    source, selected: list[str], listed: list[str] | None, geo: dict | None = None
+) -> tuple[list[str], dict | None]:
+    """``(columns, custom_metadata)`` without the bbox columns of a geometry left behind.
+
+    gpio reads a column named ``bbox`` as the box of whichever geometry is left, and loses rows.
+    """
+    geo, _, typed = _source_schema(source, geo, None, False)
+    entries = geo.get("columns") if isinstance(geo, dict) else None
+    if not isinstance(entries, dict) or typed is None:
+        return selected, None
+    present = {name for name, _ in typed}
+    boxes = {name: bbox_covering_column_for(geo, name) for name in entries if name in present}
+    in_use = {box for name, box in boxes.items() if name in selected}
+    orphans = {
+        box: name
+        for name, box in boxes.items()
+        if name not in selected and box in selected and box not in in_use
+    }
+    kept = [(name, kind) for name, kind in typed if name in selected and name not in orphans]
+    # With no geometry left, no reader can take the column for one's box.
+    primary = primary_geometry_column(kept, geo=geo) if orphans else None
+    if primary is None:
+        return selected, None
+    wanted = {fold(name) for name in listed or ()}
+    for box, name in orphans.items():
+        if fold(box) in wanted:
+            warn(
+                f"'{box}' measures '{name}', which is left out: kept because you listed it, with "
+                "no covering, but a later --bbox read may use it wrongly."
+            )
+        else:
+            warn(
+                f"Left out '{box}': it measures '{name}', which is left out too. "
+                "List it among the included columns to keep it."
+            )
+    dropped = {box for box in orphans if fold(box) not in wanted}
+    # A covering that the primary declares itself stays, and then no name is guessed.
+    listed_name = SELF_EVIDENT_BBOX_COLUMN in orphans.keys() - dropped
+    guessed = listed_name and boxes.get(primary) not in selected
+    return [n for n in selected if n not in dropped], _NO_BBOX_COVERING if guessed else None
+
+
 def build_spatial_filter(
     bbox: tuple[float, float, float, float] | None,
     geometry_wkt: str | None,
@@ -557,6 +608,7 @@ def extract_table(
         bbox_col,
         exclude_option="exclude_columns",
     )
+    selected_columns, _ = _leave_out_orphaned_bbox(table, selected_columns, columns)
     spatial_filter = build_spatial_filter(bbox, None, bbox_info, geom_col) if bbox else None
 
     if where:
@@ -699,6 +751,9 @@ def _extract_streaming(
         selected_columns = build_column_selection(
             all_columns, include_cols, exclude_cols, geom_col, bbox_col
         )
+        selected_columns, custom_metadata = _leave_out_orphaned_bbox(
+            described, selected_columns, include_cols, sanitized_carried_geo(metadata)
+        )
 
         # Build spatial filter
         spatial_filter = build_spatial_filter(bbox_tuple, geometry_wkt, bbox_info, geom_col)
@@ -743,6 +798,7 @@ def _extract_streaming(
             query,
             output_path,
             original_metadata=metadata,
+            custom_metadata=custom_metadata,
             geometry_column=geom_col,
             verbose=verbose,
             **write.funnel_kwargs(),
@@ -858,6 +914,7 @@ def _execute_extraction(
     write_strategy: str = "duckdb-kv",
     geometry_col: str | None = None,
     repair_geometry: bool = True,
+    custom_metadata: dict | None = None,
 ) -> None:
     """Execute the extraction query and write output."""
     if verbose:
@@ -896,6 +953,12 @@ def _execute_extraction(
             # never drop the metadata silently.
             warn(f"Could not read input metadata for preservation; skipping: {e}")
 
+        # The funnel drops the whole block with its primary, and the kept geometry's covering too.
+        # With no geometry left it has to see the block, to say that the output is plain Parquet.
+        carried = _carry_metadata_to_columns(metadata, selected_columns) if metadata else None
+        if sanitized_carried_geo(carried):
+            metadata = carried
+
         # Repair must run before the staleness decision, which depends on its outcome.
         geometry_repaired = False
         if geometry_col:
@@ -920,6 +983,7 @@ def _execute_extraction(
             query,
             output_parquet,
             original_metadata=metadata,
+            custom_metadata=custom_metadata,
             verbose=verbose,
             show_sql=show_sql,
             write_strategy=write_strategy,
@@ -1104,6 +1168,11 @@ def _extract_impl(
         include_option="--include-cols",
         exclude_option="--exclude-cols",
     )
+    custom_metadata = None
+    if len(selected_columns) < len(all_columns):  # the check reads the footer again
+        selected_columns, custom_metadata = _leave_out_orphaned_bbox(
+            input_parquet, selected_columns, include_list
+        )
     bbox_tuple = bbox_parse.parse_bbox(bbox) if bbox else None
     if bbox_tuple and not dry_run:
         _warn_if_crs_mismatch(bbox_tuple, input_parquet, geometry_col)
@@ -1156,4 +1225,5 @@ def _extract_impl(
             write_strategy,
             geometry_col=geometry_col,
             repair_geometry=repair_geometry,
+            custom_metadata=custom_metadata,
         )
