@@ -2506,6 +2506,32 @@ def build_bbox_covering(column: str) -> dict:
     return {axis: [column, axis] for axis in ("xmin", "ymin", "xmax", "ymax")}
 
 
+def _with_rebuilt_bbox_covering(
+    metadata: dict | None,
+    column: str,
+    bbox_column: str,
+    fields: Collection[str] = _ENVELOPE_ORDER,
+) -> dict | None:
+    """A copy of KV ``metadata`` for a ``bbox_column`` rebuilt with ``fields`` over ``column`` alone.
+    ``column``'s covering loses the axes the struct lacks; any other column's over it goes.
+    """
+
+    def _claim(geo_dict: dict) -> dict:
+        columns = geo_dict.get("columns")
+        for name, entry in columns.items() if isinstance(columns, dict) else ():
+            covering = entry.get("covering") if isinstance(entry, dict) else None
+            bbox = covering.get("bbox") if isinstance(covering, dict) else None
+            if _covering_column(bbox) != bbox_column:
+                continue
+            if name == column:
+                covering["bbox"] = {axis: ref for axis, ref in bbox.items() if axis in fields}
+            else:
+                del entry["covering"]
+        return geo_dict
+
+    return _rewrite_geo_metadata(metadata, _claim)
+
+
 #: The only column name a writer treats as the geometry's bounding box without provenance.
 #: Broader names (`bounds`, `*_bbox`) may be unrelated, and readers would prune matching rows.
 SELF_EVIDENT_BBOX_COLUMN = "bbox"

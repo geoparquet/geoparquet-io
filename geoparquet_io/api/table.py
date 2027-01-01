@@ -1897,12 +1897,15 @@ class Table:
         """
         from geoparquet_io.core.reproject import reproject_table
 
+        # A `geo` block names the primary itself. Without one, only this Table knows it.
+        declared = b"geo" in (self._table.schema.metadata or {})
         result = reproject_table(
             self._table,
             target_crs=target_crs,
             source_crs=source_crs,
             geometry_column=self._geometry_column,
             assume_crs84=assume_crs84,
+            primary_column=None if declared else self._geometry_column,
         )
         # The source-CRS hint would mislabel transformed coordinates; the
         # reprojected table's CRS is target_crs by construction.

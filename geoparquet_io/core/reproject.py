@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pyarrow as pa
 
+from geoparquet_io.core.arrow_geo_metadata import _table_bbox_column, _table_primary
 from geoparquet_io.core.bbox_structure import bbox_shaped_struct_columns, check_bbox_structure
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.compression import resolve_codec
@@ -46,14 +47,17 @@ from geoparquet_io.core.file_utils import (
 )
 from geoparquet_io.core.geo_metadata import (
     GeoBlockOptions,
+    GeometryStats,
     QuerySource,
     SchemaSource,
     _bbox_claimed_by_another_column,
     _finite_sql,
     _located_sql,
+    _with_rebuilt_bbox_covering,
     bbox_struct_sql,
     compose_geo_block,
     geo_key_value,
+    geometry_stats_of,
     sanitized_carried_geo,
     sanitized_carried_geo_of_file,
     strip_derived_stats,
@@ -125,7 +129,14 @@ def _edges_columns_to_drop(
     return {geom_col}
 
 
-def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str, con) -> dict:
+def _retarget_carried_geo(
+    source,
+    metadata: dict,
+    geom_col: str,
+    target_crs: str,
+    con,
+    stats: GeometryStats | None = None,
+) -> dict:
     """``metadata`` with its ``geo`` block composed for ``target_crs``.
 
     Other columns keep their declaration. An unreadable block comes back as it was.
@@ -136,9 +147,15 @@ def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str
         return metadata
     target_projjson = projjson_for_label(target_crs)
     edges = edges_of((geo_meta.get("columns") or {}).get(geom_col))
-    planar = is_geodesic(edges) and is_projected(target_crs)
+    geodesic = is_geodesic(edges)
+    planar = geodesic and is_projected(target_crs)
     if planar:
         _warn_edges_dropped(geom_col, edges, target_crs)
+    measured = {}
+    if stats is not None:
+        # A box over the vertices does not cover edges that stay geodesic.
+        bbox = None if geodesic and not planar else stats.bbox
+        measured[geom_col] = {"bbox": bbox, "geometry_types": stats.geometry_types}
     block = compose_geo_block(
         source,
         GeoBlockOptions(
@@ -149,6 +166,7 @@ def _retarget_carried_geo(source, metadata: dict, geom_col: str, target_crs: str
             covering=None,
             crs=target_projjson,
             column_edges={geom_col: PLANAR} if planar else None,
+            stats=measured,
         ),
     )
     return with_geo_key(metadata, block)
@@ -219,6 +237,8 @@ def reproject_table(
     source_crs: str | None = None,
     geometry_column: str | None = None,
     assume_crs84: bool = False,
+    # The table's own geometry, where no `geo` block says it.
+    primary_column: str | None = None,
 ) -> pa.Table:
     """Reproject an Arrow Table to a different CRS.
 
@@ -246,8 +266,10 @@ def reproject_table(
 
         source_table = create_geometry_view(con, "__input_table", geom_col, "__input_view")
 
+        primary = primary_column or _table_primary(table, geom_col)
+        bbox_col = _table_bbox_column(table, geom_col, primary)
         reprojected = _reproject_query(
-            source_table, geom_col, effective_source_crs, target_crs, None
+            source_table, geom_col, effective_source_crs, target_crs, bbox_col
         )
         quoted = quote_identifier(geom_col)
         query = f"SELECT * REPLACE ({as_wkb_sql(quoted)} AS {quoted}) FROM ({reprojected})"
@@ -255,14 +277,19 @@ def reproject_table(
         with _naming_the_target_crs(geom_col, target_crs):
             result = con.sql(query).arrow().read_all()
 
-        # Update geo metadata with new CRS
-        if table.schema.metadata:
-            metadata = dict(table.schema.metadata)
-            if b"geo" in metadata:
-                metadata = _retarget_carried_geo(
-                    SchemaSource(result.schema, metadata), metadata, geom_col, target_crs, con
-                )
-            result = result.replace_schema_metadata(metadata)
+        metadata = dict(table.schema.metadata or {})
+        if bbox_col:
+            metadata = _with_rebuilt_bbox_covering(metadata, geom_col, bbox_col)
+        # Measured here because a caller may write this table without gpio.
+        metadata = _retarget_carried_geo(
+            SchemaSource(result.schema, metadata),
+            metadata,
+            geom_col,
+            target_crs,
+            con,
+            stats=geometry_stats_of(result, geom_col),
+        )
+        result = result.replace_schema_metadata(metadata)
 
         return result
     finally:
@@ -470,6 +497,10 @@ def reproject_impl(
 
             # Read original metadata to preserve non-geo KV metadata (e.g., vecorel)
             original_metadata, _ = get_parquet_metadata(input_parquet, verbose)
+            if bbox_col:
+                original_metadata = _with_rebuilt_bbox_covering(
+                    original_metadata, geom_col, bbox_col
+                )
 
             # A projected destination makes the transformed column's edges straight lines, voiding
             # its non-planar `edges` declaration. Untransformed columns keep theirs.
@@ -598,6 +629,9 @@ def _reproject_streaming(
                     write.geoparquet_version, input_file=working_file, original_metadata=metadata
                 ),
             )
+
+            if bbox_col:
+                metadata = _with_rebuilt_bbox_covering(metadata, geom_col, bbox_col)
 
             # Update metadata with target CRS
             if metadata and b"geo" in metadata:

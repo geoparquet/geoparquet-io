@@ -24,6 +24,7 @@ from geoparquet_io.core.geo_metadata import (
     GeoBlockOptions,
     GeometryStats,
     SchemaSource,
+    _with_rebuilt_bbox_covering,
     bbox_struct_array,
     compose_geo_block,
     geometry_stats_of,
@@ -260,13 +261,28 @@ def _coverage_out(
     return shapely.from_wkb(out_wkb), out_wkb
 
 
-def _refresh_bbox_column(table: pa.Table, geom_col: str) -> pa.Table:
-    """Rebuild a declared bbox covering column over ``geom_col``'s simplified data.
+def _bbox_column_to_refresh(schema: pa.Schema, geom_col: str) -> str | None:
+    """The bbox column ``geom_col`` declares.
     A partial or dangling covering is not a declaration and must not be rewritten.
     """
-    geo = sanitized_carried_geo(table.schema.metadata)
-    bbox_col = bbox_covering_column_for(geo, geom_col)
-    if bbox_col is None or bbox_col not in table.column_names:
+    bbox_col = bbox_covering_column_for(sanitized_carried_geo(schema.metadata), geom_col)
+    return bbox_col if bbox_col in schema.names else None
+
+
+def _metadata_after_refresh(schema: pa.Schema, geom_col: str) -> dict | None:
+    """``schema``'s metadata, its refreshed bbox column covering ``geom_col`` alone."""
+    metadata: dict | None = schema.metadata
+    bbox_col = _bbox_column_to_refresh(schema, geom_col)
+    if bbox_col is None:
+        return metadata
+    fields = [field.name for field in schema.field(bbox_col).type]
+    return _with_rebuilt_bbox_covering(metadata, geom_col, bbox_col, fields)
+
+
+def _refresh_bbox_column(table: pa.Table, geom_col: str) -> pa.Table:
+    """Rebuild a declared bbox covering column over ``geom_col``'s simplified data."""
+    bbox_col = _bbox_column_to_refresh(table.schema, geom_col)
+    if bbox_col is None:
         return table
     field = table.schema.field(bbox_col)
     # Simplifying makes no new height, so a zmin/zmax range still covers its row.
@@ -328,6 +344,7 @@ def simplify_table(
     warn_planar_math("simplify", table, geom_col)
     declared_edges = table_nonplanar_edges(table, geom_col, None).get(geom_col)
     table = _with_wkb_storage(table, geom_col)
+    table = table.replace_schema_metadata(_metadata_after_refresh(table.schema, geom_col))
     column = table.column(geom_col)
     forward = inverse = None
     if simplify_crs:
@@ -452,6 +469,7 @@ def _simplify_file_streaming(
         schema = pa.schema(
             [f for f in schema if f.name not in drop_columns], metadata=schema.metadata
         )
+    schema = schema.with_metadata(_metadata_after_refresh(schema, geom_col))
     # Read at the facade's row count. The written groups follow the facade's answer for the
     # pair: a byte target is measured on the leading simplified rows.
     read_rows = resolve_row_group_rows(write.row_group_rows, None)
