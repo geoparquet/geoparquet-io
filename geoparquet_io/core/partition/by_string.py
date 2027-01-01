@@ -63,7 +63,7 @@ def partition_by_string(
     row_group_size_mb: float | None = None,
     row_group_rows: int | None = None,
     memory_limit: str | None = None,
-):
+) -> int | None:
     """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by string column values or prefixes.
     ``chars`` is the prefix length; None uses the whole value.
     """
@@ -122,7 +122,7 @@ def partition_by_string(
                 limit=preview_limit,
                 verbose=verbose,
             )
-            return
+            return None
 
         # Build description for user feedback
         if chars is not None:
@@ -148,6 +148,7 @@ def partition_by_string(
         )
 
         success(f"Successfully created {num_partitions} partition file(s)")
+        return num_partitions
     finally:
         # Clean up temporary file if created
         if temp_file_path and verbose:

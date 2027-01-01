@@ -57,6 +57,10 @@ This creates:
 - Individual Item JSONs co-located with each parquet file
 - Links between Collection and Items
 
+A file with only NULL or empty geometries has no bounding box and so gets no Item. A
+warning names it. `gpio partition h3`, `s2`, `a5` and `quadkey` write such a file when
+the input has rows without a geometry.
+
 ## Asset URL Configuration
 
 ### S3 Bucket Prefix

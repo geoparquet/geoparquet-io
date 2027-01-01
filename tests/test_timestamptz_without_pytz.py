@@ -249,9 +249,25 @@ def test_partition_string_preview_timestamptz_without_pytz(temporal_file):
 
     result = preview_partition(temporal_file, "ts_tz")
 
-    assert result["total_partitions"] == 2
-    assert result["total_records"] == 2
-    assert {value for value, _ in result["partitions"]} == {TZ_MIN, TZ_MAX}
+    assert result["total_partitions"] == 3
+    assert result["total_records"] == 3
+    assert {value for value, _ in result["partitions"]} == {TZ_MIN, TZ_MAX, None}
+
+
+def test_timestamptz_partition_names_do_not_follow_the_session_zone(temporal_file, tmp_path):
+    from geoparquet_io.core.partition.common import partition_by_column
+
+    con = get_duckdb_connection()
+    zone = fetch_one(con.execute("SELECT current_setting('TimeZone')"))[0]
+    names = []
+    try:
+        for name in ("UTC", "America/New_York"):
+            con.execute(f"SET GLOBAL TimeZone = '{name}'")
+            partition_by_column(temporal_file, str(tmp_path / name), "ts_tz", skip_analysis=True)
+            names.append(sorted(f.name for f in (tmp_path / name).iterdir()))
+    finally:
+        con.execute(f"SET GLOBAL TimeZone = '{zone}'")
+    assert names[0] == names[1] and len(names[0]) == 3
 
 
 def test_aggregate_breakdown_values_timestamptz_without_pytz(temporal_file):

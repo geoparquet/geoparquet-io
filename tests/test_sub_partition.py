@@ -667,10 +667,7 @@ class TestA5SubPartitioning:
 
 
 def _seed_with_a_null_geometry_row(directory) -> str:
-    """Write a copy of the buildings fixture with one extra NULL-geometry row.
-
-    ``partition_by_column`` drops rows whose index cell is NULL, so the output has fewer rows.
-    """
+    """Write a copy of the buildings fixture with one extra NULL-geometry row."""
     from pathlib import Path
 
     buildings = Path(__file__).parent / "data" / "buildings_test.parquet"
@@ -688,17 +685,17 @@ def _seed_with_a_null_geometry_row(directory) -> str:
 
 
 class TestInPlaceRowCountGuard:
-    """--in-place keeps the original when the output has fewer rows than the input.
+    """--in-place keeps the original unless the output holds exactly its rows."""
 
-    Rows whose partition value is NULL (NULL or empty geometry) are dropped from the output.
-    """
-
-    def test_in_place_keeps_the_original_when_rows_are_lost(self, temp_partition_dir):
+    def test_in_place_keeps_the_original_when_the_counts_differ(self, temp_partition_dir):
+        """A partition file left by an earlier run is kept, so its rows are not this source's."""
         from geoparquet_io.core.sub_partition import sub_partition_directory
 
         large_path = _seed_with_a_null_geometry_row(temp_partition_dir)
         source_rows = pq.read_metadata(large_path).num_rows
-        assert source_rows == BUILDINGS_ROWS + 1
+        stale = os.path.join(temp_partition_dir, "large_a5", "stale.parquet")
+        os.mkdir(os.path.dirname(stale))
+        pq.write_table(pq.read_table(large_path).slice(0, 2), stale)
 
         result = sub_partition_directory(
             directory=temp_partition_dir,
@@ -710,23 +707,19 @@ class TestInPlaceRowCountGuard:
             verbose=False,
         )
 
-        assert os.path.exists(large_path), "original deleted despite losing rows"
+        assert os.path.exists(large_path), "original deleted though the counts differ"
         assert result["processed"] == 0
         assert len(result["errors"]) == 1
 
         message = result["errors"][0]["error"]
-        assert str(source_rows) in message
-        assert str(BUILDINGS_ROWS) in message
+        assert f"{source_rows + 2} row(s) from a {source_rows}-row source" in message
         assert "keeping original" in message
 
     def test_in_place_still_removes_the_original_when_every_row_survives(self, temp_partition_dir):
-        from pathlib import Path
-
+        """A NULL geometry has no cell, and its row survives too."""
         from geoparquet_io.core.sub_partition import sub_partition_directory
 
-        buildings = Path(__file__).parent / "data" / "buildings_test.parquet"
-        large_path = os.path.join(temp_partition_dir, "large.parquet")
-        shutil.copy(buildings, large_path)
+        large_path = _seed_with_a_null_geometry_row(temp_partition_dir)
 
         result = sub_partition_directory(
             directory=temp_partition_dir,
@@ -1266,12 +1259,15 @@ class TestApiDirectorySubPartition:
                 temp_partition_dir, min_size="one hundred megabytes", resolution=4
             )
 
-    def test_in_place_keeps_the_original_when_rows_are_lost(self, temp_partition_dir):
-        """The row-count guard is the API's too, and a lost row is not a silent success."""
+    def test_in_place_keeps_the_original_when_the_counts_differ(self, temp_partition_dir):
+        """The row-count guard is the API's too, and a mismatch is not a silent success."""
         from geoparquet_io.api import ops
         from geoparquet_io.core.exceptions import PartitionError
 
         large = _seed_with_a_null_geometry_row(temp_partition_dir)
+        os.mkdir(os.path.join(temp_partition_dir, "large_a5"))
+        stale = os.path.join(temp_partition_dir, "large_a5", "stale.parquet")
+        pq.write_table(pq.read_table(large).slice(0, 2), stale)
 
         with pytest.raises(PartitionError) as exc:
             ops.sub_partition_by_a5(
@@ -1283,7 +1279,7 @@ class TestApiDirectorySubPartition:
             )
 
         assert "keeping original" in str(exc.value)
-        assert os.path.exists(large), "original deleted despite losing rows"
+        assert os.path.exists(large), "original deleted though the counts differ"
         assert exc.value.result["processed"] == 0
         assert len(exc.value.result["errors"]) == 1
 

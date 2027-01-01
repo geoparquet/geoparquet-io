@@ -11,14 +11,28 @@ import pystac
 from geoparquet_io.core.bbox_structure import dataset_bounds
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.crs_utils import authority_of
+from geoparquet_io.core.duckdb_utils import (
+    disable_geoparquet_conversion,
+    fetch_one,
+    get_duckdb_connection,
+    sql_path,
+)
 from geoparquet_io.core.exceptions import (
     FileNotFoundGeoParquetError,
     GeoParquetError,
     InvalidParameterError,
 )
 from geoparquet_io.core.file_utils import get_all_parquet_files
-from geoparquet_io.core.geo_metadata import sanitize_geo_metadata, sanitized_carried_geo
-from geoparquet_io.core.geometry_detection import primary_geometry_column
+from geoparquet_io.core.geo_metadata import (
+    bounds_of,
+    sanitize_geo_metadata,
+    sanitized_carried_geo,
+)
+from geoparquet_io.core.geometry_detection import (
+    primary_geometry_column,
+    require_geometry_column,
+    resolve_geometry_read,
+)
 from geoparquet_io.core.logging_config import debug, warn
 from geoparquet_io.core.remote import is_remote_url
 
@@ -334,14 +348,38 @@ def generate_stac_item(
     return item.to_dict()
 
 
+def _bounds_or_error(parquet_file: str) -> list[float] | None:
+    """Bounds of a file, None only if every geometry is NULL or empty; any other failure raises."""
+    column = require_geometry_column(primary_geometry_column(parquet_file), parquet_file)
+    relation = f"read_parquet({sql_path(parquet_file)})"
+    con = get_duckdb_connection(load_spatial=True)
+    try:
+        bounds = bounds_of(parquet_file, column)
+        disable_geoparquet_conversion(con)
+        read = resolve_geometry_read(con, relation, column, relation=True)
+        bad = f"{read.empty_sql} OR {read.unparsable_sql}"
+        damaged = fetch_one(con.execute(f"SELECT COUNT(*) FROM {relation} WHERE {bad}"))[0]
+    except Exception as exc:
+        raise GeoParquetError(f"Could not calculate bounds for {parquet_file}: {exc}") from exc
+    finally:
+        con.close()
+    if damaged and bounds is None:
+        raise GeoParquetError(
+            f"Could not calculate bounds for {parquet_file}: {damaged:,} damaged geometries"
+        )
+    return bounds
+
+
 def _generate_stac_item_no_warning(
     parquet_file: str,
     bucket_prefix: str,
     public_url: str | None = None,
     item_id: str | None = None,
     add_collection_link: bool = False,
-) -> dict:
-    """Generate a STAC Item dict without the PMTiles warning, for collection items."""
+) -> dict | None:
+    """The STAC Item dict of one collection file, without the PMTiles warning.
+    None for a file without bounds: an Item needs a bbox.
+    """
     # Get metadata
     metadata, _ = get_parquet_metadata(parquet_file, verbose=False)
     geo_meta = sanitized_carried_geo(metadata, source=parquet_file)
@@ -349,7 +387,10 @@ def _generate_stac_item_no_warning(
     # Get bounds and geometry
     bounds = dataset_bounds(parquet_file, verbose=False)
     if not bounds:
-        raise GeoParquetError(f"Could not calculate bounds for {parquet_file}")
+        # ``dataset_bounds`` is None for a failed scan or a damaged geometry too.
+        bounds = _bounds_or_error(parquet_file)
+    if not bounds:
+        return None
 
     geometry = generate_stac_geometry(parquet_file, verbose=False)
     datetime_obj = get_file_datetime(parquet_file)
@@ -481,6 +522,7 @@ def _generate_collection_items(
 ) -> tuple[list[dict], list[float]]:
     """Generate STAC items for all partition files and calculate overall bounds."""
     items = []
+    skipped = []
     overall_bounds: list[float] | None = None
 
     for parquet_file in all_files:
@@ -494,6 +536,9 @@ def _generate_collection_items(
             item_id=partition_key,
             add_collection_link=True,
         )
+        if item_dict is None:
+            skipped.append(str(parquet_file))
+            continue
         items.append(item_dict)
 
         # Update overall bounds
@@ -506,8 +551,13 @@ def _generate_collection_items(
             overall_bounds[2] = max(overall_bounds[2], item_bbox[2])  # xmax
             overall_bounds[3] = max(overall_bounds[3], item_bbox[3])  # ymax
 
-    # overall_bounds is guaranteed to be set after first iteration
-    assert overall_bounds is not None
+    if overall_bounds is None:
+        raise GeoParquetError("No partition file has bounds: every geometry is NULL or empty")
+    if skipped:
+        warn(
+            f"{len(skipped)} file(s) get no item, because every geometry is NULL or empty: "
+            f"{', '.join(skipped)}"
+        )
     return items, overall_bounds
 
 

@@ -165,7 +165,7 @@ def _enrich_with_admin(
 def _verify_enrichment_results(con, enriched_table, output_column_names):
     """Verify enrichment results and return stats.
 
-    Warns when a feature matches a coarse level but not a finer one: no partition will hold it.
+    Warns when a feature matches no level, or not every level: no partition will hold it.
     """
     any_clause = " OR ".join(
         [f"{quote_identifier(col)} IS NOT NULL" for col in output_column_names]
@@ -188,6 +188,13 @@ def _verify_enrichment_results(con, enriched_table, output_column_names):
         raise PartitionError(
             "No features matched to admin boundaries. Check that input data and boundaries "
             "are in compatible CRS and overlap geographically."
+        )
+
+    unmatched = total_count - with_admin_count
+    if unmatched:
+        warn(
+            f"  ⚠️  {unmatched:,} feature(s) matched no admin boundary; they will not appear in "
+            "any partition."
         )
 
     dropped = with_admin_count - with_all_count

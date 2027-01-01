@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import subprocess
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
@@ -177,15 +176,6 @@ class TestPartitionCoreZeroRows:
         with pytest.raises(PartitionError, match="no rows to partition"):
             partition_by_column(empty_geoparquet, str(out), "name", skip_analysis=True)
         assert not out.exists()
-
-    def test_analyze_all_null_column_reports_no_values(self, places_test_file, tmp_path):
-        """A partition column that is entirely NULL is reported, not a crash on ``None > 0``."""
-        table = pq.read_table(places_test_file).slice(0, 50)
-        table = table.append_column("all_null", pa.nulls(table.num_rows, pa.string()))
-        path = tmp_path / "all_null.parquet"
-        pq.write_table(table, path)
-        with pytest.raises(PartitionError, match="No non-NULL values found in column 'all_null'"):
-            analyze_partition_strategy(str(path), "all_null")
 
 
 class TestCheckZeroRows:

@@ -131,7 +131,7 @@ def partition_by_kdtree(
     row_group_size_mb: float | None = None,
     row_group_rows: int | None = None,
     memory_limit: str | None = None,
-) -> None:
+) -> int | None:
     """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by KD-tree cells, adding the column.
     Needs ``iterations`` (1-20) or ``auto_target_rows`` unless the input already has the column.
     """
@@ -203,7 +203,7 @@ def partition_by_kdtree(
                 _show_partition_preview(working_input, kdtree_column_name, preview_limit, verbose)
             finally:
                 unlink_released_file(temp_file)
-            return
+            return None
 
         # Build description for user feedback. In auto mode the count is not known
         # here -- `add_kdtree_column` reported the one it picked.
@@ -228,6 +228,7 @@ def partition_by_kdtree(
 
             if verbose:
                 success(f"\nCreated {num_partitions} partition(s) in {output_folder}")
+            return num_partitions
 
         finally:
             unlink_released_file(temp_file)

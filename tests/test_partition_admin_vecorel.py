@@ -190,7 +190,7 @@ class TestNonVecorelPartitionLocalIntegration:
     """
 
     def test_single_scan_reconciliation_and_dropped_admin_columns(
-        self, monkeypatch, temp_output_dir
+        self, monkeypatch, temp_output_dir, caplog
     ):
         import os
         from pathlib import Path
@@ -232,7 +232,8 @@ class TestNonVecorelPartitionLocalIntegration:
             """
             SELECT id, geometry FROM (VALUES
                 (1, ST_GeomFromText('POINT(5 5)')),
-                (2, ST_GeomFromText('POINT(15 5)'))
+                (2, ST_GeomFromText('POINT(15 5)')),
+                (3, ST_GeomFromText('POINT(50 50)'))
             ) AS t(id, geometry)
             """,
             input_file,
@@ -280,6 +281,7 @@ class TestNonVecorelPartitionLocalIntegration:
         assert len(files) == 2
         # No row multiplication from the country×region polygon matches.
         assert sum(pq.ParquetFile(str(f)).metadata.num_rows for f in files) == 2
+        assert "1 feature(s) matched no admin boundary; they will not appear" in caplog.text
 
         # Exactly one partitioned scan of the enriched data; no per-combination writes.
         partition_by_stmts = [s for s in executed if "PARTITION_BY" in s.upper()]

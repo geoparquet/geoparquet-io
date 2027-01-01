@@ -2186,9 +2186,9 @@ The return value is a dict with `processed`, `skipped`, `errors`, `candidates`
 (the files the threshold selected, with sizes and destinations) and `preview`.
 
 - `min_size` takes the CLI's `'100MB'` spelling (MB/GB are powers of 1000, MiB/GiB of 1024) or a plain byte count.
-- A file whose sub-partitions do not hold all of its rows keeps its original —
-  rows with a NULL or empty geometry get a NULL index cell and are dropped by
-  partitioning — and is reported in `errors`.
+- A file whose sub-partitions do not hold exactly its rows, for example because an
+  earlier run left files there, keeps its original and is reported in `errors`.
+  Rows with a NULL or empty geometry are in a partition of their own.
 - Any per-file failure raises `PartitionError` once the run finishes, so a
   partial run is never read as a complete one. `exc.result` carries the run dict,
   including the files that succeeded.

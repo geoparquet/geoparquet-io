@@ -6,12 +6,19 @@ import json
 import shutil
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from shapely import to_wkb
+from shapely.geometry import Point
 
+import geoparquet_io as gpio
 from geoparquet_io.core.exceptions import (
     FileNotFoundGeoParquetError,
+    GeoParquetError,
     InvalidParameterError,
 )
+from geoparquet_io.core.partition.common import partition_by_column
 from geoparquet_io.core.stac import (
     construct_asset_href,
     detect_pmtiles,
@@ -230,6 +237,65 @@ class TestGenerateStacCollection:
         collection, items = generate_stac_collection(str(d), "s3://bucket/hive")
         assert len(items) == 1
         assert items[0]["id"] == "places"
+
+    @pytest.mark.parametrize("version", ["1.1", "1.1-geoarrow", "2.0"])
+    def test_partition_without_bounds_is_skipped_and_named(self, tmp_path, caplog, version):
+        """``gpio partition`` gives rows with a NULL geometry a file that has no extent."""
+        points = [None, *(to_wkb(Point(x, x)) for x in (1, 50))]
+        table = gpio.Table(
+            pa.table({"k": [None, "a", "b"], "geometry": pa.array(points, pa.binary())}),
+            geometry_column="geometry",
+        )
+        source, parts = str(tmp_path / "in.parquet"), tmp_path / "parts"
+        table.write(source, geoparquet_version=version)
+        partition_by_column(source, str(parts), "k", hive=True, skip_analysis=True)
+
+        collection, items = generate_stac_collection(str(parts), "s3://bucket/parts")
+        assert sorted(item["id"] for item in items) == ["a", "b"]
+        assert collection["extent"]["spatial"]["bbox"] == [[1.0, 1.0, 50.0, 50.0]]
+        warnings = [r.getMessage() for r in caplog.records if "no item" in r.getMessage()]
+        assert len(warnings) == 1 and "HIVE_DEFAULT_PARTITION__.parquet" in warnings[0]
+
+        for key in "ab":
+            shutil.rmtree(parts / f"k={key}")
+        with pytest.raises(GeoParquetError, match="No partition file has bounds"):
+            generate_stac_collection(str(parts), "s3://bucket/parts")
+
+    def test_damaged_or_missing_geometry_is_an_error_not_a_skip(self, partition_dir):
+        table = pq.read_table(PLACES).drop_columns("bbox")
+        index = table.column_names.index("geometry")
+        for value in (b"\x01\x01", b""):
+            column = pa.array([value] * table.num_rows, pa.binary())
+            damaged = table.set_column(index, table.schema.field(index), column)
+            pq.write_table(damaged, partition_dir / "damaged.parquet")
+            with pytest.raises(GeoParquetError, match="bounds for .*damaged geometries"):
+                generate_stac_collection(str(partition_dir), "s3://bucket/parts")
+        pq.write_table(pa.table({"n": [1]}), partition_dir / "damaged.parquet")
+        with pytest.raises(GeoParquetError, match="geometry column"):
+            generate_stac_collection(str(partition_dir), "s3://bucket/parts")
+
+    def test_a_failed_bounds_scan_never_leaves_a_file_out(self, partition_dir, monkeypatch):
+        from geoparquet_io.core import bbox_structure, stac
+
+        scan, calls = bbox_structure.bounds_of, []
+
+        def fail_first(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                raise MemoryError("scan failed")
+            return scan(*args, **kwargs)
+
+        monkeypatch.setattr(bbox_structure, "bounds_of", fail_first)
+        _, items = generate_stac_collection(str(partition_dir), "s3://bucket/parts")
+        assert len(items) == 2
+
+        def fail(*_args, **_kwargs):
+            raise MemoryError("scan failed")
+
+        monkeypatch.setattr(bbox_structure, "bounds_of", fail)
+        monkeypatch.setattr(stac, "bounds_of", fail)
+        with pytest.raises(GeoParquetError, match="calculate bounds .* scan failed"):
+            generate_stac_collection(str(partition_dir), "s3://bucket/parts")
 
     def test_empty_directory_raises(self, tmp_path):
         with pytest.raises(FileNotFoundGeoParquetError):

@@ -48,9 +48,10 @@ When you pass a directory to a partition command with `--min-size`:
 3. Partitions each large file into a sibling subdirectory
 4. With `--in-place`, removes the original file after success
 
-An original is only removed once the sub-partitions hold every row it had. Rows
-with a NULL or empty geometry get a NULL index cell and are dropped by
-partitioning, so those files are reported as errors and left alone.
+An original is only removed once the sub-partitions hold exactly the rows it had,
+rows with a NULL or empty geometry included. Files left in the subdirectory by an
+earlier run can make the counts differ: that file is reported as an error and its
+original is left alone.
 
 ## Result Structure
 
