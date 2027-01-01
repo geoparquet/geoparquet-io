@@ -477,7 +477,10 @@ def test_a_polar_grid_converts_and_only_an_impossible_ring_is_refused(tmp_path):
     twice = [(size * (1 + i) * math.cos(i), size * (1 + i) * math.sin(i)) for i in range(13)]
     pq.write_table(_table([shapely.Polygon(twice)], "EPSG:3413"), source)
     out.unlink()
-    for command in (["convert", "reproject", str(source), str(out)],):
+    for command in (
+        ["convert", "reproject", str(source), str(out)],
+        ["convert", "geojson", str(source), "--no-repair-geometry"],
+    ):
         result = CliRunner().invoke(cli, command)
         assert (result.exit_code, type(result.exception)) == (1, SystemExit)
         assert "its ring goes around the world" in result.output
@@ -566,6 +569,24 @@ def test_a_ring_around_one_pole_may_come_nearer_the_other():
         True,
         False,
     ]
+
+
+def test_geojson_from_a_projected_file_is_whole_at_the_date_line(tmp_path):
+    """The path PMTiles input takes too."""
+    source, out = tmp_path / "in.parquet", tmp_path / "out.geojson"
+    crs = "EPSG:2193"
+    # Named like a variable of the mending SQL, which must not hide the column.
+    pq.write_table(_table([_projected(s, crs) for s, _ in CASES[:5]], crs, name="fs"), source)
+    command = ["convert", "geojson", str(source)]
+    streamed = CliRunner().invoke(cli, [*command, "--no-rs"])
+    written = CliRunner().invoke(cli, [*command, str(out)])
+    assert (streamed.exit_code, written.exit_code) == (0, 0), streamed.output + written.output
+    lines = [json.loads(line) for line in streamed.stdout.splitlines() if line.startswith("{")]
+    for features in (lines, json.loads(out.read_text())["features"]):
+        for (shape, kind), feature in zip(CASES[:5], features, strict=True):
+            result = shapely.geometry.shape(feature["geometry"])
+            assert result.geom_type == kind
+            assert shapely.hausdorff_distance(_east(result), shape) < 1e-6
 
 
 @st.composite
