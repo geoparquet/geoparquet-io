@@ -367,6 +367,7 @@ def check_prepared_fixture_identity(tmp_path, monkeypatch):
 
 def check_explain_report(tmp_path):
     import json
+    import shutil
 
     from scripts.profile_command import invoke, output_hashes
     from scripts.profile_matrix.matrix import COMMANDS
@@ -385,6 +386,19 @@ def check_explain_report(tmp_path):
     assert "report.json" in output_hashes(output, "benchmark-explain")
     first = comparable_bytes(path, "benchmark-explain")
     invoke(spec, prepared, output, None)
+    assert comparable_bytes(path, "benchmark-explain") == first
+    elsewhere = tmp_path / "elsewhere" / prepared.name
+    elsewhere.parent.mkdir()
+    shutil.copy(prepared, elsewhere)
+    invoke(spec, elsewhere, output, None)
+    assert comparable_bytes(path, "benchmark-explain") == first
+    windows = json.loads(path.read_text())
+    for operator in windows["operators"]:
+        operator["extra_info"] = operator["extra_info"].replace(
+            str(elsewhere), rf"C:\a b\{elsewhere.name}"
+        )
+    assert any(r"C:\a b" in operator["extra_info"] for operator in windows["operators"])
+    path.write_text(json.dumps(windows))
     assert comparable_bytes(path, "benchmark-explain") == first
     report["raw_plan"] = "independent plan with different timings"
     report["total_time"] += 1

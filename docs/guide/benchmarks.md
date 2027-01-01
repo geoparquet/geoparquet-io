@@ -2,16 +2,19 @@
 
 gpio includes a benchmark suite for measuring performance and detecting regressions across versions.
 
-The seeded CI harness gates wall time and comparable output hashes. CPU time and
-peak RSS are retained for diagnosis; they are not regression thresholds. Only
-#1111's breakdown PIVOT and #1123's overview rollup permit output changes.
-The existing `gpio benchmark suite` remains a separate public CLI; the seeded
-harness lives under `scripts/profile_matrix/` and is copied into historical checkouts.
+Two CI checks use the seeded inputs in `scripts/profile_matrix/`:
+
+- **Call counters** run on every pull request and can block it. They do not depend
+  on machine speed. See [Counter Gates](#counter-gates).
+- **Wall time** is compared on demand and never blocks a merge. See
+  [Timing Comparison](#timing-comparison).
+
+`gpio benchmark suite` is a separate public command.
 
 ## Quick Start
 
 The local profile harness runs seeded inputs in a fresh process for each repetition.
-Install the profiling tools and run the full matrix with at least three repetitions:
+Install the profiling tools and run the full matrix with three repetitions:
 
 <!-- doctest: skip="runs the full performance matrix" -->
 ```bash
@@ -89,85 +92,6 @@ size on both revisions, and generate outside the timed process.
     with serve_workload(path) as url:
         print(url)  # Use the URL while this context is open.
     ```
-
-Archived release JSON still supports comparison and trend analysis:
-
-<!-- doctest: skip="needs archived benchmark files" -->
-```bash
-uv run python scripts/benchmark_history.py --compare baseline.json current.json
-uv run python scripts/benchmark_history.py --trend baseline1.json baseline2.json baseline3.json
-```
-
-### Managing Historical Baselines
-
-Use the `scripts/manage_baselines.py` tool to work with baselines stored in GitHub artifacts:
-
-<!-- doctest: skip="runs a script that ships outside the guide" -->
-```bash
-# List available baselines
-uv run python scripts/manage_baselines.py list
-
-# Download specific baseline versions
-uv run python scripts/manage_baselines.py download v0.9.0 v0.8.0
-
-# Compare specific baselines (downloads if needed)
-uv run python scripts/manage_baselines.py compare v0.8.0 v0.9.0
-
-# Analyze trends across multiple versions
-uv run python scripts/manage_baselines.py trends v0.7.0 v0.8.0 v0.9.0
-
-# Use custom degradation threshold
-uv run python scripts/manage_baselines.py trends v0.7.0 v0.8.0 v0.9.0 --threshold 0.10
-```
-
-**Authentication:**
-- Requires GitHub token: set `GITHUB_TOKEN` or authenticate with `gh auth login`
-- Auto-detects repository from git remote
-- Downloads baselines to `baselines/` directory by default
-
-### Sample Output
-
-**Point-in-time comparison:**
-
-```
-======================================================================
-Comparison: v0.9.0 vs main
-======================================================================
-
-Operation                 File     v0.9.0       main         Delta
-----------------------------------------------------------------------
-inspect                   tiny     0.468s       0.440s       -5.8% faster
-extract-limit             tiny     0.543s       0.540s       -0.5% faster
-add-bbox                  large    0.378s       0.408s       +8.1% slower
-sort-hilbert              large    27.366s      26.946s      -1.5% faster
-```
-
-**Trend analysis across releases:**
-
-```
-======================================================================
-Trend Analysis Across Releases
-======================================================================
-Versions: v0.7.0 → v0.8.0 → v0.9.0
-Baselines: 3
-Operations tracked: 42
-
-Overall Statistics:
-  Average change: +1.23%
-  Max regression: +12.5%
-  Max improvement: -8.3%
-
-⚠️  Gradual Degradation Detected (2 operations):
-----------------------------------------------------------------------
-  • extract-limit (small): 7.2% avg degradation over last 2 releases
-  • partition-quadkey (medium): 6.1% avg degradation over last 2 releases
-
-🚀 Consistent Improvements (3 operations):
-----------------------------------------------------------------------
-  • add-bbox (large): 8.5% avg improvement over last 2 releases
-  • sort-hilbert (small): 5.9% avg improvement over last 2 releases
-  • inspect (tiny): 5.2% avg improvement over last 2 releases
-```
 
 ### CLI Benchmark Commands
 
@@ -343,111 +267,58 @@ writes the profile as the statement finishes.
 - Profile files are typically 50-500KB each
 - Disabled by default to keep benchmarks fast
 
-### CI Integration
+## Counter Gates
 
-The benchmark workflow automatically suggests profiling when regressions are detected:
+`tests/test_counter_gates.py` runs every matrix command on a small input and on one twice
+as large: twice the rows, row groups, files, or geometry columns. It counts connections,
+spatial-extension loads, SQL statements, PyArrow footer reads, Parquet writes and Arrow
+materializations, and compares them with `tests/counter_budget.toml`. It fails when a
+count differs from its budget. Commands that changed by the same amount share one line,
+because they usually share one cause:
 
 ```
-⚠️ Performance regression detected (+25% slower on sort-hilbert)
-
-💡 To diagnose, run locally with profiling:
-   uv run python -m scripts.profile_costs current/matrix.json
+execute +1 at small input, +1 at double, in 7 of 8 commands here: sort-str, add-bbox, ...
 ```
 
-Raw measurements and command logs are uploaded with 30-day retention. Local
-profiling provides the detailed diagnostics.
+Remove extra work. If a change is meant, write the new numbers with
+`uv run python -m tests.test_counter_gates`, and give the reason in the pull request.
+A saving also fails until its lower number is written, so it cannot be lost again. On
+DuckDB 2.0 only an increase fails. The counts do not cover work inside one DuckDB
+query, such as a slower plan; the timing comparison does.
 
-## GitHub Actions Workflows
+## Timing Comparison
 
-### PR Benchmarks (Opt-in)
+The **Benchmark** workflow times a base and a head revision on the same GitHub runner,
+in turn (base, head, base, head), and compares the least time of each. It is red when a
+command is at least 20% slower, but it is not a required check.
 
-Benchmarks run on PRs only when the `benchmark` label is added:
+- **On a pull request**, add the `benchmark` label. The base is the target branch.
+- **Before a release, or for any two revisions**, go to **Actions** → **Benchmark** →
+  **Run workflow**, select the branch to measure, and enter the base, such as `v1.8.0`.
 
-1. Add the `benchmark` label to your PR
-2. The workflow runs automatically
-3. Results are posted as a comment on the PR
+With 3 pairs at full size, unchanged code was marked slow in under 1% of trials, and a
+real 25% slowdown was missed in 16 to 33%. Use 10 pairs when a result is near the limit.
+Small inputs are less reliable: up to 5% false alarms.
+These rates were measured on a shared ARM machine, not on a GitHub runner.
 
-### Manual Benchmark Run
+Each revision writes its own prepared file for `extract-remote-bbox`, `convert-stdin` and
+the other commands that need one. Their times then include a change in how gpio writes it.
 
-Run benchmarks manually from the Actions tab:
+The table is in the run summary. It also shows peak memory and whether both revisions
+wrote the same bytes ("varies" means one revision's own runs differ). The measurements and logs are kept for 30 days.
 
-1. Go to **Actions** → **Benchmark Suite**
-2. Click **Run workflow**
-3. Configure options:
-   - **iterations**: Number of runs per operation (default: 3)
-   - **size**: Seeded workload size, `small` or `full` (default: full)
-   - **command**: One matrix command ID (default: `sort-hilbert`)
-   - **compare_version**: Optional version to compare against (e.g., `v0.9.0`)
-4. View results in the workflow summary
+To run the same comparison locally (commit first: it measures commits, in git worktrees
+inside the output directory):
 
-These existing workflows use the same seeded harness as local profiling. They
-run one command, which must be supported by both revisions. The default
-`sort-hilbert` works across historical releases; selecting a newer command on
-an older release fails visibly and retains partial measurements and logs.
-Current harness files are copied into each historical checkout, while the
-production package comes from the selected revision.
-
-### Release Benchmarks
-
-When a release is created, the workflow measures `sort-hilbert` on the full
-seeded polygon workload. Manual release runs can select another command and
-size. Benchmarks automatically:
-
-1. Run on the new release version
-2. Compare against the previous release tag
-3. Detect regressions (>25% slower)
-4. Fetch historical baselines from up to 5 previous releases
-5. Analyze performance trends across releases
-6. Append results to the release notes
-
-**Results include:**
-- Point-in-time comparison table showing performance delta
-- Performance trends across multiple releases
-- Warning for significant regressions (>25% in single release)
-- Warning for gradual degradation (>5% per release for 2+ consecutive releases)
-- Detailed benchmark data in collapsible section
-
-**Baseline Storage:**
-- Baselines are stored as GitHub Actions artifacts
-- Archived public-dataset results remain readable. Seeded results use distinct
-  workload/size keys such as `W2/full`; only matching keys are compared or
-  included in a current trend. A legacy `small` dataset is never compared with
-  the new seeded `W2/small` workload.
-- Retention: 400 days (covers ~5-10 releases)
-- Artifact naming: `release-benchmark-{version}`
-- Contains: benchmark results JSON, comparison text, trend analysis
-
-### Where Results Are Published
-
-| Trigger | Results Location |
-|---------|------------------|
-| PR with `benchmark` label | Comment on PR |
-| Manual workflow run | Workflow summary + artifacts |
-| Release | Appended to release notes |
-
-All runs also upload JSON artifacts for historical tracking.
+<!-- doctest: skip="checks out and times two revisions" -->
+```bash
+bash scripts/run_matrix.sh v1.8.0 HEAD results full 3 sort-hilbert add-bbox
+python3 scripts/benchmark_compare.py results sort-hilbert add-bbox
+git worktree remove --force results/base-tree
+git worktree remove --force results/head-tree
+```
 
 ## Interpreting Results
-
-### Regression Thresholds
-
-**Point-in-time (single release comparison):**
-
-| Severity | Threshold | Action |
-|----------|-----------|--------|
-| Normal variance | ±10% | No action needed |
-| Warning | +10-25% | Investigate cause |
-| Regression | >+25% | Flagged in release notes |
-
-**Trend analysis (across multiple releases):**
-
-| Pattern | Threshold | Action |
-|---------|-----------|--------|
-| Gradual degradation | >5% per release for 2+ consecutive releases | Warning flagged |
-| Consistent improvement | >5% per release for 2+ consecutive releases | Highlighted |
-| Single spike | One-time regression/improvement | Ignored (not a trend) |
-
-Trend analysis helps detect gradual performance drift that might be missed when comparing only adjacent releases.
 
 ### Expected Variance
 
@@ -466,14 +337,5 @@ Trend analysis helps detect gradual performance drift that might be missed when 
 
 ## Pre-Release Checklist
 
-Before releasing a new version:
-
-1. **Run the seeded matrix** in isolated clones of the previous release and
-   candidate, using the same inputs, core affinity, size and repetition count:
-   use the full matrix command in Quick Start above.
-
-2. **Check for regressions** (>25% slower on large files)
-
-3. **Document known changes** in release notes if performance differs intentionally
-
-4. **Create release** - the release-benchmark workflow will automatically verify and append results
+Before releasing a new version, run the **Benchmark** workflow on `main` with the previous
+release tag as the base. Explain an intended slowdown in the release notes.
