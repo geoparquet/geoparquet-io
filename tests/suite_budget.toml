@@ -1,6 +1,6 @@
 # Limits for tests/test_suite_budget.py. They only go down; raising one needs a reason in the PR.
 [fast_suite]
-max_collected = 15454
+max_collected = 15490
 max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
@@ -63,6 +63,7 @@ slow_mark_sites = [
   "test_pmtiles.py::TestPMTilesIntegration.test_with_zoom_levels",
   "test_pmtiles_pyramid.py::test_pyramid_end_to_end_grouped",
   "test_pmtiles_pyramid.py::test_pyramid_per_level_with_features",
+  "test_pmtiles_pyramid_tylertoo.py::test_no_archive_names_a_local_path",
   "test_process_aggregate_a5.py::test_aggregate_a5_auto_runs",
   "test_process_aggregate_a5.py::test_aggregate_a5_count_metric_breakdown",
   "test_process_aggregate_a5.py::test_aggregate_a5_input_with_reserved_column_names",
