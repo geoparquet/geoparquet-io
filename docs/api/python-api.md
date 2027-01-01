@@ -826,7 +826,12 @@ table = gpio.read('input.parquet').sort_quadkey(column_name='my_quadkey')
 
 #### `reproject(target_crs='EPSG:4326', source_crs=None, assume_crs84=False)`
 
-Reproject geometry to a different coordinate reference system.
+Reproject geometry to a different coordinate reference system. The bbox covering column
+and the `geo` metadata's `bbox` are recomputed in the target CRS. The recomputed column is
+the last one, and it is 2D: `zmin` and `zmax` fields are dropped. A geometry with an
+infinite coordinate in the target CRS, usually because it lies outside the area that CRS
+covers, raises `GeometryError`. Where edges stay spherical, the `geo` metadata has no `bbox`
+until gpio writes the file.
 
 ```python
 # Reproject to WGS84 (auto-detects source CRS from metadata)

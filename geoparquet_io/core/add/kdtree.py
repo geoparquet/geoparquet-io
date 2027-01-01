@@ -152,10 +152,10 @@ def _find_optimal_iterations(total_rows, target_rows, verbose=False):
 
 def _centroid_sql(con, input_path, geom_col) -> str:
     """``ST_Centroid`` of ``geom_col`` in the RAW ``input_path``.
-    A WKB column without a ``geo`` key reads as BLOB, which ``ST_Centroid`` does not bind.
+    ``ST_Centroid`` binds neither a BLOB nor a GeoArrow struct, so both go through the read's expr.
     """
     read = resolve_geometry_read(con, sql_path(input_path), geom_col, relation=True)
-    return representative_point_sql(read.shape_expr, PLANAR)
+    return representative_point_sql(read.expr, PLANAR)
 
 
 def _build_sampling_query(

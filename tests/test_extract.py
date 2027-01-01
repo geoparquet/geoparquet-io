@@ -8,7 +8,9 @@ from pathlib import Path
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+import shapely
 
 from geoparquet_io.core.bbox_parse import parse_bbox
 from geoparquet_io.core.duckdb_utils import fetch_one
@@ -1480,3 +1482,34 @@ class TestRepairDropsCarriedOrientation:
 
         col = _geo_of(result)["columns"]["geometry"]
         assert col["orientation"] == "counterclockwise"
+
+
+@pytest.mark.parametrize("name", ["bbox", "bounds"])
+def test_a_bbox_filter_ignores_the_box_of_another_geometry(tmp_path, monkeypatch, name):
+    """Only ``other`` declares the box, and pruning ``geometry`` on it would drop every row."""
+    import io
+    import sys
+
+    geometry, other = (
+        pa.array([shapely.to_wkb(shapely.Point(x, x))], pa.binary()) for x in (10, 50)
+    )
+    box = pa.array([{"xmin": 50.0, "ymin": 50.0, "xmax": 50.0, "ymax": 50.0}])
+    column = {"encoding": "WKB", "geometry_types": []}
+    covering = {"bbox": {f: [name, f] for f in ("xmin", "ymin", "xmax", "ymax")}}
+    geo = {
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {"geometry": column, "other": {**column, "covering": covering}},
+    }
+    table = pa.table(
+        {"geometry": geometry, "other": other, name: box}, metadata={"geo": json.dumps(geo)}
+    )
+    assert extract_table(table, bbox=(9, 9, 11, 11)).num_rows == 1
+
+    stream = io.BytesIO()
+    with pa.ipc.new_stream(stream, table.schema) as writer:
+        writer.write_table(table)
+    stream.seek(0)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stream))
+    extract("-", str(tmp_path / "out.parquet"), bbox="9,9,11,11")
+    assert pq.read_metadata(tmp_path / "out.parquet").num_rows == 1

@@ -112,6 +112,7 @@ from geoparquet_io.core.parquet_footer import patch_or_rewrite
 from geoparquet_io.core.parquet_schema import root_schema_columns
 from geoparquet_io.core.parquet_writer import (
     _CARRIED_SCHEMA_METADATA_KEYS,
+    GEOARROW_CARRIER_VERSION,
     WriteOptions,
     geoarrow_output_version,
     geoparquet_copy_options,
@@ -1846,10 +1847,12 @@ def write_aggregate_table(
     )
 
 
-def _stream_input_metadata(table: pa.Table, *, version: str | None = None) -> dict:
+def _stream_input_metadata(
+    table: pa.Table, *, version: str | None = None, primary: str | None = None
+) -> dict:
     """Carry every input geometry's CRS and resolved edges before registration.
 
-    A DuckDB source loses the Arrow field types that hold them.
+    A DuckDB source loses the Arrow field types that hold them. ``primary`` is found if not given.
     """
     from geoparquet_io.core.arrow_geo_metadata import table_geometry_info
     from geoparquet_io.core.geo_metadata import (
@@ -1867,13 +1870,20 @@ def _stream_input_metadata(table: pa.Table, *, version: str | None = None) -> di
     metadata = dict(table.schema.metadata or {})
     geo = sanitized_carried_geo(metadata)
     geometry_info = table_geometry_info(table, None, geo)
-    if geometry_info is None:
+    if geometry_info is None and primary is None:
         return metadata
-    inferred_columns = geometry_info["metadata"]
-    # Resolve over the geometry columns' own fields, so a non-geometry column with a standard
-    # name cannot win.
-    geometry_fields = pa.schema([table.schema.field(name) for name in inferred_columns])
-    primary = require_geometry_column(primary_geometry_column(geometry_fields, geo=geo))
+    inferred_columns = (geometry_info or {}).get("metadata", {})
+    encoding = None
+    if primary is not None:
+        encoding = geoarrow_encoding_of(table.schema, primary, geo)
+        # Only 1.1 has coordinate structs.
+        version = GEOARROW_CARRIER_VERSION if encoding else version
+        inferred_columns = {primary: {"geometry_types": []}, **inferred_columns}
+    else:
+        # Resolve over the geometry columns' own fields, so a non-geometry column with a standard
+        # name cannot win.
+        geometry_fields = pa.schema([table.schema.field(name) for name in inferred_columns])
+        primary = require_geometry_column(primary_geometry_column(geometry_fields, geo=geo))
     # Whatever the carried block already says wins. Record edges unmapped: the write at the end
     # of the pipe maps them, so a 2.0 output keeps an ellipsoidal algorithm.
     block = compose_geo_block(
@@ -1882,6 +1892,7 @@ def _stream_input_metadata(table: pa.Table, *, version: str | None = None) -> di
             geometry_column=primary,
             version=version or version_to_describe(table.schema),
             describe=True,
+            encoding=encoding,
             covering=None,
             column_edges=table_nonplanar_edges(table, primary, None),
             geometry_info={

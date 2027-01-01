@@ -1004,13 +1004,14 @@ def test_reproject_table_never_fails_with_a_bare_type_error(col, case, block, tm
     """``Table.reproject`` end to end: a domain error is fine, a bare TypeError is not."""
     from geoparquet_io.core.reproject import reproject_table
 
-    table = _table_with_geo(block, col=col)
-    try:
-        result = reproject_table(table, target_crs="EPSG:3857")
-    except (ValueError, duckdb.Error):
-        pass  # a domain error naming the real cause is the contract
-    else:
-        assert result.num_rows == 1
+    listed = {**block, "columns": [col]} if isinstance(block, dict) else block
+    for table in (_table_with_geo(block, col=col), _table_with_geo_and_bbox(listed, col=col)):
+        try:
+            result = reproject_table(table, target_crs="EPSG:3857")
+        except (ValueError, duckdb.Error):
+            pass  # a domain error naming the real cause is the contract
+        else:
+            assert result.num_rows == 1
 
 
 def test_carried_column_name_says_nothing_about_an_absent_key(caplog):

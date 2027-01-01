@@ -1972,11 +1972,14 @@ def with_geo_block(table: pa.Table, geo: dict) -> pa.Table:
     return table.replace_schema_metadata(with_geo_key(table.schema.metadata, geo))
 
 
-def bbox_struct_array(table: pa.Table, geometry_column: str, struct_type: pa.DataType):
+def bbox_struct_array(
+    table: pa.Table, geometry_column: str, struct_type: pa.DataType, carried: pa.Array | None = None
+):
     """Each row's bbox of ``geometry_column`` as a bbox struct of ``struct_type``.
-    NULL, EMPTY or unreadable gives NULL; an infinite coordinate raises; float32 rounds outward.
+    NULL, EMPTY or unreadable gives NULL; infinite raises; float32 rounds outward; Z is ``carried``.
     """
     import pyarrow as pa
+    import pyarrow.compute as pc
 
     from geoparquet_io.core.optional_deps import load_module
 
@@ -1990,6 +1993,15 @@ def bbox_struct_array(table: pa.Table, geometry_column: str, struct_type: pa.Dat
     corners = dict(zip(_ENVELOPE_ORDER, envelope, strict=True))
     children = []
     for field in struct_type:
+        if field.name not in corners:
+            values = (
+                pa.nulls(len(mask), field.type)
+                if carried is None
+                else pc.struct_field(carried, field.name)
+            )
+            # Zero under a NULL box, as below: a required field may hold no null.
+            children.append(pc.if_else(pa.array(mask), values, pa.scalar(0, field.type)))
+            continue
         values = np.where(mask, corners[field.name].to_numpy(zero_copy_only=False), 0.0)
         if pa.types.is_float32(field.type):
             values = _outward_float32(np, values, field.name.endswith("min"))
@@ -2492,6 +2504,32 @@ def build_bbox_covering(column: str) -> dict:
     Use it only for a column known to bound the geometry, because readers prune on it.
     """
     return {axis: [column, axis] for axis in ("xmin", "ymin", "xmax", "ymax")}
+
+
+def _with_rebuilt_bbox_covering(
+    metadata: dict | None,
+    column: str,
+    bbox_column: str,
+    fields: Collection[str] = _ENVELOPE_ORDER,
+) -> dict | None:
+    """A copy of KV ``metadata`` for a ``bbox_column`` rebuilt with ``fields`` over ``column`` alone.
+    ``column``'s covering loses the axes the struct lacks; any other column's over it goes.
+    """
+
+    def _claim(geo_dict: dict) -> dict:
+        columns = geo_dict.get("columns")
+        for name, entry in columns.items() if isinstance(columns, dict) else ():
+            covering = entry.get("covering") if isinstance(entry, dict) else None
+            bbox = covering.get("bbox") if isinstance(covering, dict) else None
+            if _covering_column(bbox) != bbox_column:
+                continue
+            if name == column:
+                covering["bbox"] = {axis: ref for axis, ref in bbox.items() if axis in fields}
+            else:
+                del entry["covering"]
+        return geo_dict
+
+    return _rewrite_geo_metadata(metadata, _claim)
 
 
 #: The only column name a writer treats as the geometry's bounding box without provenance.

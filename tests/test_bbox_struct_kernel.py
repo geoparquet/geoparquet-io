@@ -31,9 +31,10 @@ def con():
     c.close()
 
 
-def _arrow(values):
+def _arrow(values, *extra):
     table = pa.table({"g": pa.array(values, pa.binary())})
-    return bbox_struct_array(table, "g", bbox_struct_type()).to_pylist()
+    struct_type = pa.struct([*bbox_struct_type(), *extra])
+    return bbox_struct_array(table, "g", struct_type).to_pylist()
 
 
 def _sql(con, values):
@@ -49,6 +50,9 @@ EXPECTED = [{"xmin": 1.0, "ymin": 2.0, "xmax": 1.0, "ymax": 2.0}, None, None, No
 
 def test_arrow_kernel_rule():
     assert _arrow(CASES) == EXPECTED
+    # The box is measured in XY, so a Z field with nothing to carry is NULL.
+    zmin = pa.field("zmin", pa.float64())
+    assert _arrow(CASES, zmin) == [box and {**box, "zmin": None} for box in EXPECTED]
 
 
 def test_sql_expression_says_the_same_rule(con):

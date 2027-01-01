@@ -10,6 +10,7 @@ from pathlib import Path
 import pyarrow as pa
 
 from geoparquet_io.core import bbox_parse
+from geoparquet_io.core.arrow_geo_metadata import _table_bbox_column
 from geoparquet_io.core.bbox_structure import (
     bbox_covering_column_for,
     check_bbox_structure,
@@ -33,6 +34,7 @@ from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
     get_duckdb_connection_for_s3,
+    query_schema,
     quote_identifier,
     register_arrow,
     sql_literal,
@@ -515,28 +517,6 @@ def _build_query_for_source(
     return query
 
 
-def _get_table_column_info(
-    table: pa.Table,
-) -> tuple[list[str], str | None, dict]:
-    """Get column information from an Arrow table."""
-    all_columns = table.column_names
-    geometry_col = primary_geometry_column(table)
-
-    # Check for bbox column
-    bbox_col = None
-    for name in ["bbox", "bounds", "bounding_box"]:
-        if name in all_columns:
-            bbox_col = name
-            break
-
-    bbox_info = {
-        "has_bbox_column": bbox_col is not None,
-        "bbox_column_name": bbox_col,
-    }
-
-    return all_columns, geometry_col, bbox_info
-
-
 def _build_query_with_wkb_conversion(
     source_ref: str,
     selected_columns: list[str],
@@ -582,10 +562,11 @@ def extract_table(
 
     Raises InvalidParameterError for an unknown or overlapping column, or ``bbox`` with no geometry.
     """
-    all_columns, _, bbox_info = _get_table_column_info(table)
+    all_columns = table.column_names
     # None for an attribute table; a named column the table lacks raises.
     geom_col = resolve_geometry_column(table, geometry_column, where="the table", required=False)
-    bbox_col = bbox_info.get("bbox_column_name")
+    bbox_col = _table_bbox_column(table, geom_col) if geom_col else None
+    bbox_info = {"has_bbox_column": bbox_col is not None, "bbox_column_name": bbox_col}
 
     # A table with no geometry column is a valid input: refuse only what needs geometry.
     if geom_col is None and bbox is not None:
@@ -738,13 +719,10 @@ def _extract_streaming(
         # Find geometry column
         geom_col = primary_geometry_column(described, geo=sanitized_carried_geo(metadata))
 
-        # Check for bbox column
-        bbox_col = None
-        for name in ["bbox", "bounds"]:
-            if name in all_columns:
-                bbox_col = name
-                break
-
+        # Another geometry's box would drop rows that match.
+        described_table = query_schema(con, f"SELECT * FROM {source}").empty_table()
+        described_table = described_table.replace_schema_metadata(metadata)
+        bbox_col = _table_bbox_column(described_table, geom_col) if geom_col else None
         bbox_info = {"has_bbox_column": bbox_col is not None, "bbox_column_name": bbox_col}
 
         # Build column selection

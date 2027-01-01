@@ -1,7 +1,9 @@
 """GeoParquet metadata for an Arrow table: work it out, attach it, write it."""
 
+import pyarrow as pa
+
 from geoparquet_io.core.arrow_types import _rebuild_array_with_type
-from geoparquet_io.core.bbox_structure import _bbox_column_from_covering
+from geoparquet_io.core.bbox_structure import _bbox_column_from_covering, bbox_covering_column_for
 from geoparquet_io.core.crs_utils import (
     UnresolvableCRSError,
     _crs_from_geoarrow_field,
@@ -22,6 +24,7 @@ from geoparquet_io.core.edges import (
 from geoparquet_io.core.geo_metadata import (
     DETECT_BBOX_COLUMN,
     GEOPARQUET_VERSIONS,
+    SELF_EVIDENT_BBOX_COLUMN,
     GeoBlockOptions,
     SchemaSource,
     _bbox_claimed_by_another_column,
@@ -38,6 +41,7 @@ from geoparquet_io.core.geoarrow_encoding import (
     is_geoarrow_extension_field,
     is_wkb_extension_field,
 )
+from geoparquet_io.core.geometry_detection import primary_geometry_column
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.parquet_writer import (
     _CARRIED_SCHEMA_METADATA_KEYS_BYTES,
@@ -79,6 +83,35 @@ def _detect_bbox_column_from_table(table, verbose: bool = False) -> str | None:
             debug(f"Not reading '{name}' as the primary's bbox: another column's covering names it")
         return None
     return name
+
+
+def _table_primary(table: pa.Table, geom_col: str) -> str:
+    """The table's primary geometry, which an undeclared ``bbox`` belongs to, else ``geom_col``.
+
+    Without a ``geo`` block, a column that only has a geometry's name does not count.
+    """
+    name = primary_geometry_column(table)
+    if name is None:
+        return geom_col
+    field = table.schema.field(name)
+    binary = pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)
+    declared = b"geo" in (table.schema.metadata or {})
+    return name if declared or binary or is_geoarrow_extension_field(field) else geom_col
+
+
+def _table_bbox_column(table: pa.Table, geom_col: str, primary: str | None = None) -> str | None:
+    """The bbox column ``geom_col`` declares, else the primary's self-evident ``bbox``.
+
+    The answer ``check_bbox_structure`` gives for a file.
+    """
+    geo_meta = sanitized_carried_geo(table.schema.metadata)
+    names = [bbox_covering_column_for(geo_meta, geom_col)]
+    primary = primary or _table_primary(table, geom_col)
+    if geom_col == primary and not _bbox_claimed_by_another_column(
+        geo_meta, SELF_EVIDENT_BBOX_COLUMN
+    ):
+        names.append(SELF_EVIDENT_BBOX_COLUMN)
+    return next((name for name in names if name and _table_bbox_struct_ok(table, name)), None)
 
 
 def _strip_geoarrow_to_plain_wkb(table, geometry_column: str, verbose: bool):

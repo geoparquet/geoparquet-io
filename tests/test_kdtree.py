@@ -4,6 +4,7 @@ Tests for KD-tree partitioning commands.
 
 import json
 import os
+import struct
 import sys
 from unittest import mock
 
@@ -13,6 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import add, partition
+from geoparquet_io.core.add.kdtree import add_kdtree_table
 from geoparquet_io.core.validate import validate_geoparquet
 
 
@@ -723,3 +725,20 @@ class TestKDTreeColumnNameQuoting:
         names = pq.read_table(temp_output_file).schema.names
         assert "pwn" not in names
         assert self._PAYLOAD in names
+
+
+def test_a_geoarrow_native_point_gets_the_cell_its_wkb_does(test_data_dir):
+    native = pq.read_table(test_data_dir / "data-point-encoding_native.parquet")
+    points = [(30, 10), (float("nan"),) * 2, None, (40, 40), (10, 20), (20, 45)]
+    wkb = pa.array([p and struct.pack("<BIdd", 1, 1, *p) for p in points], pa.binary())
+    coords = pa.array(
+        [p and dict(zip("xy", p, strict=True)) for p in points],
+        pa.struct([("x", pa.float64()), ("y", pa.float64())]),
+    )
+    cells = []
+    for geometry, metadata in ((coords, native.schema.metadata), (wkb, None)):
+        table = pa.table({"geometry": geometry}, metadata=metadata)
+        out = add_kdtree_table(table, iterations=2)
+        assert out["geometry"].to_pylist()[0] == geometry[0].as_py()
+        cells.append(out["kdtree_cell"].to_pylist())
+    assert cells[0] == cells[1]
