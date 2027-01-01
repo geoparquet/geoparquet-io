@@ -27,6 +27,7 @@ from geoparquet_io.core.date_line import reproject_sql
 from geoparquet_io.core.duckdb_utils import _prepared_query
 from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.parquet_writer import WriteOptions
+from geoparquet_io.core.process.simplify import simplify_file
 from geoparquet_io.core.reproject import _reproject_streaming, reproject
 
 XY = ("xmin", "ymin", "xmax", "ymax")
@@ -587,6 +588,80 @@ def test_geojson_from_a_projected_file_is_whole_at_the_date_line(tmp_path):
             result = shapely.geometry.shape(feature["geometry"])
             assert result.geom_type == kind
             assert shapely.hausdorff_distance(_east(result), shape) < 1e-6
+
+
+@pytest.mark.parametrize("crs", ["EPSG:2193", "auto-utm"])
+def test_simplify_in_a_projected_crs_keeps_lonlat_whole(tmp_path, crs):
+    pytest.importorskip("coarsen")
+    split = shapely.MultiPolygon(
+        [shapely.box(179, -17, 180, -16), shapely.box(-180, -17, -179, -16)]
+    )
+    west = translate(WEST_TOUCHING, -360)
+    table = _table([split, west], "OGC:CRS84")
+    source, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    pq.write_table(table, source)
+    simplify_file(str(source), str(out), 5.0, simplify_crs=crs)
+    for result in (ops.simplify(table, 5.0, simplify_crs=crs), pq.read_table(out)):
+        assert shapely.equals_exact(_shapes(result), [split, west], tolerance=1e-6).all()
+        assert result["bbox"][1].as_py()["xmax"] == pytest.approx(-179.5)
+    # A coverage starts the rings at other vertices.
+    options = {"simplify_crs": "EPSG:3571", "coverage": True}
+    [kept] = _shapes(ops.simplify(_table([split], "OGC:CRS84"), 5.0, **options))
+    assert kept.is_valid and kept.equals_exact(split, 1e-6, normalize=True)
+    # Without the topology GEOS merges the halves, and may start the ring at another vertex.
+    for turn in range(4):
+        halves = [
+            [*c[turn:-1], *c[: turn + 1]] for c in (g.exterior.coords[:] for g in split.geoms)
+        ]
+        turned = shapely.MultiPolygon([shapely.Polygon(c) for c in halves])
+        options = {"simplify_crs": "EPSG:32660", "preserve_topology": False}
+        assert ops.simplify(_table([turned], "OGC:CRS84"), 10.0, **options).num_rows == 1
+    # In a CRS whose own edge is at 30 degrees west, and that has one place for -180 and +180.
+    ring = [(x, -40) for x in (-180, -90, 0, 90, 180)]
+    world = shapely.Polygon([*ring, *((x, 40) for x, _ in reversed(ring))])
+    wide = [shapely.box(-180, -40, 100, 40), shapely.box(-100, -40, 180, 40), world]
+    wide += [split, shapely.LineString([(-180, -20), (-180, -10)]), shapely.Point(-180, -20)]
+    wide.append(shapely.MultiPolygon([shapely.box(-180, 50, 100, 60), *split.geoms]))
+    # A part whose vertices share their places with the split, a collection, and a near miss.
+    wide.append(shapely.MultiPolygon([shapely.box(-100, -17, 180, -16), split.geoms[1]]))
+    wide.append(shapely.GeometryCollection([split]))
+    wide.append(shapely.box(-179.99999999999997, -17, -179, -16))
+    wide.append(shapely.MultiLineString([[(175, 0), (180, 0)], [(-180, 0), (-120, 0), (10, 0)]]))
+    wide.append(shapely.Polygon([(179, -44), (-179, -44), (-179, -42), (179, -42)]))
+    for edges in ({}, {"edges": "spherical"}):
+        kept = ops.simplify(_table(wide, "OGC:CRS84", **edges), 5.0, simplify_crs="EPSG:3832")
+        assert shapely.equals_exact(_shapes(kept), wide, tolerance=1e-6).all()
+    # A ring around the pole whose first vertex is dropped starts at its last one, at -180.
+    for gap, top, step, tolerance in ((0.01, 60.5, 45, 300), (0.5, 60.1, 90, 30_000)):
+        xs = range(-180 + step, 180, step)
+        south, north = ([(x, y) for x in xs] for y in (60, top))
+        ring = [
+            (gap - 180, 60),
+            *south,
+            (180, 60),
+            (180, top),
+            *north[::-1],
+            (-180, top),
+            (-180, 60),
+        ]
+        rows = _table([shapely.Polygon(ring), split], "OGC:CRS84")
+        band, other = _shapes(ops.simplify(rows, tolerance, simplify_crs="EPSG:3413"))
+        # With 30 km the corner at +180 goes too. Then the band tears, and its neighbor does not.
+        assert band.is_valid or tolerance == 30_000
+        assert [g.bounds[::2] for g in other.geoms] == [(179, 180), (-180, -179)]
+    # Longitudes past +/-180 come back wrapped, and the vertices on it with them.
+    past = _table([shapely.box(x, -45, x + 10, -40) for x in (-190, 180)], "OGC:CRS84")
+    west, east = _shapes(ops.simplify(past, 5.0, simplify_crs="EPSG:3832"))
+    assert west.bounds == pytest.approx((170, -45, 180, -40))
+    assert east.bounds == pytest.approx((-180, -45, -170, -40))
+    # One that crosses 180 tears, as it always did, but it is no error beside another shape there.
+    across = shapely.Polygon([(170, -45), (180, -50), (190, -45), (180, -40)])
+    rows = _table([across, split], "OGC:CRS84")
+    assert _shapes(ops.simplify(rows, 5.0, simplify_crs="EPSG:3832"))[1].bounds[::2] == (-180, 180)
+    # In metres, 180 is a place like any other.
+    metres = [shapely.box(150, 0, 180, 30), shapely.box(500_000, 0, 500_030, 30)]
+    kept = ops.simplify(_table(metres, "EPSG:3857"), 1.0, simplify_crs="EPSG:32631")
+    assert shapely.equals_exact(_shapes(kept), metres, tolerance=1e-6).all()
 
 
 @st.composite

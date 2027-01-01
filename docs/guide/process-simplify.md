@@ -156,6 +156,11 @@ done
     geometries are projected to that CRS (or to the data's own UTM zone
     with `auto-utm`), simplified there, and projected back — one pass, only
     the geometry round-trips, attributes and the file's CRS stay untouched.
+    Vertices at longitude ±180 keep their sign. With `--no-preserve-topology`,
+    a shape cut there can still lose it and span the globe, and so can Antarctica with
+    `--coverage`, or a band around the world whose corner at ±180 the tolerance removes.
+    Pick a CRS whose area covers the data: one
+    that splits the globe through a shape, or has a pole inside it, can distort that shape.
 
 <!-- doctest: skip="requires the optional simplify extra (coarsen)" -->
 ```bash
