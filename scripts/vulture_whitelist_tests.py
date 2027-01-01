@@ -9,8 +9,6 @@ _.is_multi_file  # unused attribute (tests/test_check_cli_guards.py:183) -- dyna
 max_y  # unused variable (tests/test_crs_conversion.py:883) -- dynamic: field of a test record or stub
 min_y  # unused variable (tests/test_crs_conversion.py:883) -- dynamic: field of a test record or stub
 _.complete  # unused attribute (tests/test_duckdb_fetch_one.py:71) -- dynamic: method of a stub, called by the code under test
-table_source  # unused variable (tests/test_extract_bigquery.py:1047) -- dynamic: parameter of a stub that mirrors the real signature
-table_source  # unused variable (tests/test_extract_bigquery.py:2403) -- dynamic: parameter of a stub that mirrors the real signature
 extension_metadata  # unused variable (tests/test_geoarrow_crs_reader.py:126) -- dynamic: field of a test record or stub
 _.extension_metadata  # unused attribute (tests/test_geoarrow_crs_reader.py:235) -- dynamic: method of a stub, called by the code under test
 repair_geometry  # unused variable (tests/test_geojson_native_writer.py:341) -- dynamic: parameter of a stub that mirrors the real signature
