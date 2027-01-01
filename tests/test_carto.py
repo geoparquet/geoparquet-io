@@ -1797,7 +1797,10 @@ class TestCartoRetriesThroughTheSharedOwner:
 
         monkeypatch.setattr(carto_module, "run_with_retry", recording)
 
-        with mock.patch.object(carto_module, "_get_row_count", return_value=2):
+        with (
+            mock.patch.object(carto_module, "_probe_schema", return_value=None),
+            mock.patch.object(carto_module, "_get_row_count", return_value=2),
+        ):
             table = carto_to_table("https://example.carto.com/api/v2/sql", "tbl", geometry=False)
 
         assert table.num_rows == 2
