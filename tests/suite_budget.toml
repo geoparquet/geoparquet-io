@@ -5,7 +5,6 @@ max_timeout_marks = 1
 slow_mark_sites = [
   "docs_examples/collector.py::DocExampleItem._apply_marks",
   "e2e/test_journeys.py::<module>",
-  "e2e/test_journeys.py::test_journey_08_admin_divisions_then_partition",
   "e2e/test_journeys.py::test_journey_10_sorting_improves_spatial_pushdown",
   "test_add_overwrite.py::TestAddCommandsOverwrite.test_add_admin_divisions_with_overwrite",
   "test_add_overwrite.py::TestAddCommandsOverwrite.test_add_bbox_with_overwrite",
