@@ -436,8 +436,7 @@ def fresh_factory():
 def test_new_connection_signs_with_the_current_env_keys(
     load_httpfs, fresh_factory, fake_s3_endpoint, monkeypatch
 ):
-    """httpfs copies AWS_* once, at LOAD. A later connection must not reuse that copy (#1517).
-
+    """httpfs copies AWS_* once, at LOAD; a later connection must not reuse that copy.
     Without ``load_httpfs``, DuckDB autoloads httpfs at the first ``s3_*`` setting.
     """
     endpoint, seen = fake_s3_endpoint

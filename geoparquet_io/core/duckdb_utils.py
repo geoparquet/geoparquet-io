@@ -1161,12 +1161,7 @@ _HTTPFS_AWS_ENV = {
 
 
 def _httpfs_loaded(state) -> bool:
-    """Whether the shared database has httpfs, loaded by gpio or autoloaded by DuckDB.
-
-    An ``s3://`` read or a ``SET s3_*`` autoloads it without passing through
-    :func:`_ensure_shared_extension`. httpfs registers the ``s3`` secret type,
-    and unlike ``duckdb_extensions()`` this query reads no extension folder.
-    """
+    """Whether httpfs is loaded, by gpio or autoloaded; it registers the ``s3`` secret type."""
     return "httpfs" in state.loaded or bool(
         fetch_one(
             state.root.execute("SELECT count(*) FROM duckdb_secret_types() WHERE type = 's3'")
@@ -1175,19 +1170,8 @@ def _httpfs_loaded(state) -> bool:
 
 
 def _sync_aws_environment(root) -> None:
-    """Bring the AWS settings of the shared database up to date with ``os.environ``.
-
-    httpfs copies the variables into global settings once, at LOAD, and every
-    cursor inherits that copy. Without this, a process that rotates or removes
-    its keys keeps signing with the first ones (#1517). Call it only once httpfs
-    is loaded, because setting an ``s3_*`` option autoloads the extension.
-
-    The settings stay global so that a cursor opened from a gpio connection
-    sees them too. Connections that are already open therefore follow along.
-    gpio owns these four globals: a caller that wants its own keys on a shared
-    connection sets them for the session, with a plain ``SET``. Only settings
-    that differ are written, so nothing changes under a running query unless
-    the environment did.
+    """Copy ``os.environ`` AWS keys into the global settings; call only once httpfs is loaded.
+    A caller that wants its own keys on a shared connection uses a plain session ``SET``.
     """
     current = fetch_one(
         root.execute(
@@ -1205,10 +1189,8 @@ def _sync_aws_environment(root) -> None:
 
 
 def _sync_shared_aws_environment() -> None:
-    """Run :func:`_sync_aws_environment` on the shared database if httpfs is loaded.
-
-    On Windows the extension does not see ``os.environ`` changes made after the
-    process started, so the keys it copies at autoload can be stale or missing.
+    """Sync the shared database if httpfs is loaded.
+    On Windows the extension misses ``os.environ`` changes made after process start.
     """
     state = _shared_state()
     with state.lock:

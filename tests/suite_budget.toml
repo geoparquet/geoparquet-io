@@ -1,7 +1,7 @@
 # Limits for tests/test_suite_budget.py. They only go down; raising one needs a reason in the PR.
 [fast_suite]
-# +3 (#1517): a new connection signs with the AWS keys the environment holds now,
-# with httpfs loaded by gpio or autoloaded by DuckDB, and a local connection does not load httpfs to look at them.
+# +3: new connections sign with the current env AWS keys (httpfs loaded or autoloaded),
+# and a local connection does not load httpfs.
 max_collected = 15295
 max_timeout_marks = 1
 slow_mark_sites = [
