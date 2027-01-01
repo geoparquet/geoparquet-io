@@ -13,7 +13,8 @@ import pytest
 from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
-from geoparquet_io.core.duckdb_utils import quote_identifier
+from geoparquet_io.core.date_line import reproject_sql
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection, quote_identifier
 from geoparquet_io.core.geojson_stream import (
     RS,
     WGS84_CRS,
@@ -687,21 +688,17 @@ class TestRepairAfterReprojection:
         assert transform_pos > repair_pos, "repair must consume the reprojected column"
 
     def test_transform_is_evaluated_once_per_row(self):
-        """repair_geometry_sql repeats its argument; ST_Transform must not be."""
+        """repair_geometry_sql repeats its argument; the reprojection must not be."""
         query = _build_feature_query(
             "t", "geometry", ["name"], source_crs="EPSG:25830", write_bbox=True
         )
-        assert query.count("ST_Transform") == 1
+        assert query.count(reproject_sql('"geometry"', "EPSG:25830", "EPSG:4326")) == 1
 
     def test_reprojected_sliver_survives_precision_reduction(self):
         """The real-world regression: this raised before the reorder."""
-        import duckdb
-
-        con = duckdb.connect()
-        con.execute("INSTALL spatial; LOAD spatial;")
-        con.execute("SET geometry_always_xy = true")
+        con = get_duckdb_connection()
         con.execute(
-            f"CREATE TABLE t AS SELECT ST_GeomFromText('{self.SLIVER_25830}') "
+            f"CREATE TEMP TABLE t AS SELECT ST_GeomFromText('{self.SLIVER_25830}') "
             "AS geometry, 'sliver' AS name"
         )
         query = _build_feature_query(
@@ -713,13 +710,9 @@ class TestRepairAfterReprojection:
 
     def test_null_geometry_still_filtered_with_reprojection(self):
         """The NULL filter must survive the subquery rewrite."""
-        import duckdb
-
-        con = duckdb.connect()
-        con.execute("INSTALL spatial; LOAD spatial;")
-        con.execute("SET geometry_always_xy = true")
+        con = get_duckdb_connection()
         con.execute(
-            "CREATE TABLE t AS SELECT * FROM (VALUES "
+            "CREATE TEMP TABLE t AS SELECT * FROM (VALUES "
             f"(ST_GeomFromText('{self.SLIVER_25830}'), 'kept'), "
             "(NULL::GEOMETRY, 'dropped')) AS v(geometry, name)"
         )

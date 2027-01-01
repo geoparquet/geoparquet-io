@@ -90,6 +90,62 @@ def _coord_func(transformer):
     return apply
 
 
+def _by_place(at, parts, projected) -> dict:
+    """The vertices ``at``, in order, by their part and their projected place."""
+    found: dict = {}
+    for i, part, place in zip(at.tolist(), parts[at].tolist(), projected[at].tolist(), strict=True):
+        found.setdefault((part, *place), []).append(i)
+    return found
+
+
+def _with_own_seam(before, projected, simplified, lonlat, in_order):
+    """``lonlat`` with each vertex at +/-180 where it was ``before``: a CRS continuous there gives
+    both signs one place. Simplifying drops vertices, and if ``in_order`` keeps the rest in order."""
+    np = load_module("numpy")
+    shapely = load_module("shapely")
+
+    counts = (shapely.get_num_geometries(g) for g in (before, lonlat))
+    # Both halves of a shape cut there share its places, but each half has one sign.
+    split = shapely.get_parts if np.array_equal(*counts) else np.asarray
+
+    def near_seam(geoms, places):
+        coords, parts = shapely.get_coordinates(split(geoms), return_index=True)
+        if geoms is before:
+            # The way back wraps longitudes past +/-180, as in 0-360 data, and the seam with them.
+            for side in (1, -1):
+                coords[np.isin(parts, parts[side * coords[:, 0] > 180 + 1e-6]), 0] -= side * 360
+        beyond = np.abs(coords[:, 0]) - 180
+        at = np.flatnonzero((np.abs(beyond) < 1e-6) & ~np.isin(parts, parts[beyond >= 1e-6]))
+        return coords, _by_place(at, parts, shapely.get_coordinates(places)) if at.size else {}
+
+    old, own = near_seam(before, projected)
+    if not own:
+        return lonlat
+    new, kept = near_seam(lonlat, simplified)
+    for key, at in kept.items():
+        x = old[own.get(key, []), 0]
+        # Both signs at one place, and vertices dropped or moved: nothing tells which is which.
+        if len(np.unique(x)) == 1:
+            new[at, 0] = x[0]
+        elif in_order and len(x) == len(at):
+            new[at, 0] = x
+        elif in_order and 0 < len(x) == len(at) - 1:
+            # The first vertex of the ring is dropped, so it starts and ends at the last one now.
+            new[at, 0] = [x[-1], *x]
+    try:
+        return shapely.set_coordinates(lonlat, new)
+    except shapely.errors.GEOSException:  # such a ring, and one more vertex dropped there
+        if len(lonlat) == 1:
+            return lonlat
+        half = len(lonlat) // 2
+        return np.concatenate(
+            [
+                _with_own_seam(before[i], projected[i], simplified[i], lonlat[i], in_order)
+                for i in (slice(half), slice(half, None))
+            ]
+        )
+
+
 def _simplify_crs_transformers(
     simplify_crs: str,
     src_crs_json: dict | None,
@@ -114,8 +170,11 @@ def _simplify_crs_transformers(
             )
         if sample_wkb is None:
             return None, None  # nothing to transform
-        centroid = shapely.from_wkb(sample_wkb).centroid
-        target = load_crs(f"EPSG:{_utm_epsg(centroid.x, centroid.y)}")
+        sample = shapely.from_wkb(sample_wkb)
+        # The centroid of a shape cut at +/-180 is half a world away from it.
+        cut = sample.bounds[::2] == (-180, 180)
+        point = sample.representative_point() if cut else sample.centroid
+        target = load_crs(f"EPSG:{_utm_epsg(point.x, point.y)}")
     else:
         target = load_crs(simplify_crs)
         if target is None:
@@ -189,6 +248,7 @@ def _simplify_values(
     threads: int | None,
     forward=None,
     inverse=None,
+    geographic: bool = False,
 ) -> tuple[Any, int, Any, Any, Any]:
     """Simplify one Arrow WKB array: (values, collapsed count, empty mask, geometries, positions).
     Never concatenate the chunks: past 2 GiB of WKB the int32 offsets overflow.
@@ -217,7 +277,7 @@ def _simplify_values(
     except Exception as e:
         raise GeoParquetError(f"could not parse a WKB geometry in the input: {e}") from e
     if forward is not None:
-        geoms = shapely.transform(geoms, forward)
+        before, geoms = geoms, shapely.transform(geoms, forward)
     out_wkb = None
     if coverage:
         out, out_wkb = _coverage_out(
@@ -234,7 +294,10 @@ def _simplify_values(
     else:
         out = coarsen.simplify(geoms, tolerance, preserve_topology, threads=threads)
     if inverse is not None:
-        out = shapely.transform(out, inverse)
+        simplified, out = out, shapely.transform(out, inverse)
+        if geographic:
+            in_order = preserve_topology and not coverage
+            out = _with_own_seam(before, geoms, simplified, out, in_order)
     out_empty = shapely.is_empty(out)
     collapsed = int(np.sum(out_empty)) - int(np.sum(shapely.is_empty(geoms)))
     # Scatter by index instead of walking the rows: nulls keep their None and
@@ -395,6 +458,7 @@ def simplify_table(
             threads=threads,
             forward=forward,
             inverse=inverse,
+            geographic=is_geographic(src_crs),
         )
 
     np = load_module("numpy")
@@ -558,6 +622,7 @@ def _simplify_file_streaming(
                 threads=threads,
                 forward=forward,
                 inverse=inverse,
+                geographic=geographic,
             )
             collapsed += n
             table = table.set_column(

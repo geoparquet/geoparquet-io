@@ -560,7 +560,7 @@ gpio convert reproject data.parquet - --dst-crs EPSG:4326 | \
 
 ### How the source CRS is read
 
-GeoJSON output is lon/lat (RFC 7946), so gpio reprojects any other input CRS first. It reads the CRS from the `geo` metadata, or from the Parquet GEOMETRY type when there is no `geo` block, and the same rules apply to a file, a stream on stdin and a Python `Table`.
+GeoJSON output is lon/lat (RFC 7946), so gpio reprojects any other input CRS first. It reads the CRS from the `geo` metadata, or from the Parquet GEOMETRY type when there is no `geo` block, and the same rules apply to a file, a stream on stdin and a Python `Table`. A shape that crosses longitude ±180 is [cut there](convert.md#shapes-at-the-date-line), for PMTiles too, and a polygon at a pole gets an edge along it.
 
 | Input CRS | What gpio does |
 |-----------|----------------|

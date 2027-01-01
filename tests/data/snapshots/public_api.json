@@ -336,6 +336,7 @@
     "is_variant_export_error",
     "load_community_extension",
     "load_spatial_extension",
+    "map_wkb_sql",
     "orphaned_spill_dirs",
     "parse_duckdb_geo_type",
     "pin_duckdb_settings",
@@ -398,6 +399,7 @@
     "requests_planar",
     "require_planar_export",
     "set_edges",
+    "spans_seam_sql",
     "state_edges",
     "strip_edges",
     "without_edges"

@@ -215,8 +215,14 @@ def test_the_representative_point_of_a_polar_cap_is_the_pole():
         "ST_GeomFromText('POLYGON((0 80, 90 80, 180 80, -90 80, 0 80))')", "spherical"
     )
     assert abs(con.execute(f"SELECT ST_Y({expr})").fetchall()[0][0] - 90.0) < 1e-9
-    assert owner.representative_point_sql("geometry", "planar") == "ST_Centroid(geometry)"
-    assert owner.representative_point_sql("geometry", None) == "ST_Centroid(geometry)"
+    for planar in ("planar", None):
+        # Not the pole, and not empty for a polygon without an area, as ST_Centroid of DuckDB is.
+        for lonlat in (True, False):
+            for wkt, x in (("0 80, 90 80, 90 80, 0 80", 45), ("0 0, 4 0, 4 2, 0 2, 0 0", 2)):
+                expr = owner.representative_point_sql(
+                    f"ST_GeomFromText('POLYGON(({wkt}))')", planar, lonlat=lonlat
+                )
+                assert con.execute(f"SELECT ST_X({expr})").fetchall()[0][0] == x
 
 
 GEOGRAPHIC = {"id": {"authority": "EPSG", "code": 4326}}

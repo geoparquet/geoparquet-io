@@ -6,6 +6,7 @@ import atexit
 import datetime
 import errno
 import functools
+import hashlib
 import inspect
 import itertools
 import json
@@ -1162,6 +1163,7 @@ class _SharedDatabase:
         self.root = None
         self.loaded = set()
         self.spill = None
+        self.prepared = {}
 
 
 _shared_database = _SharedDatabase()
@@ -1195,6 +1197,7 @@ def _shared_state():
 def _reset_shared_database_for_tests():
     state = _shared_state()
     with state.lock:
+        state.prepared.clear()
         if state.root is not None:
             state.root.close()
             state.root = None
@@ -1210,6 +1213,8 @@ atexit.register(_reset_shared_database_for_tests)
 def _ensure_shared_extension(state, name):
     if name not in state.loaded:
         _install_and_load_extension(state.root, name)
+        if name == "spatial":
+            _register_map_wkb(state.root)
         state.loaded.add(name)
 
 
@@ -1228,13 +1233,78 @@ def _is_shared_connection(con) -> bool:
 
 def register_shared_function(con, name, function, *args, **kwargs):
     """Register once on the retained creator, so sibling cursors can use a UDF."""
+    import duckdb
+
     state = _shared_state()
     with state.lock:
         owner = _registration_owner(con)
-        if not fetch_one(
-            owner.execute("SELECT 1 FROM duckdb_functions() WHERE function_name = ?", [name])
-        ):
+        try:  # A look at duckdb_functions() first would take 20 ms.
             owner.create_function(name, function, *args, **kwargs)
+        except (duckdb.CatalogException, duckdb.NotImplementedException) as exc:
+            if "already" not in str(exc):
+                raise
+
+
+@contextmanager
+def _prepared_query(sql: str):
+    """``(connection, name)`` of ``sql``, prepared on a connection no one else has meanwhile.
+    Kept for the next caller, also one on another thread, because planning can take a second.
+    """
+    idle = _shared_state().prepared.setdefault(sql, [])
+    con = idle.pop() if idle else None
+    try:
+        if con is None:
+            con = get_duckdb_connection()
+            con.execute(f"PREPARE prepared_query AS {sql}")
+        yield con, "prepared_query"
+    except BaseException:
+        if con is not None:
+            con.close()  # DuckDB 1.5 hangs at exit if an interrupted connection is still open.
+        raise
+    idle.append(con)
+
+
+#: The queries that :func:`map_wkb_sql` was given, by the name they have in SQL.
+_wkb_queries: dict[str, str] = {}
+
+
+def map_wkb_sql(wkb: str, query: str) -> str:
+    """SQL for ``query`` run on the WKB ``wkb``, and planned only if a row gets there.
+    ``query`` takes hex WKB with spaces between as ``$1`` and returns one WKB for each, in order.
+    """
+    name = hashlib.sha256(query.encode()).hexdigest()
+    _wkb_queries[name] = query
+    return f"gpio_map_wkb({wkb}, '{name}')"
+
+
+def _map_wkb(shapes, names):
+    """Arrow UDF behind :func:`map_wkb_sql`. ``shapes`` holds no NULL."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    rows: list = []
+    sizes = itertools.accumulate(pc.binary_length(shapes).to_pylist())
+    megabytes = itertools.groupby(zip(shapes, sizes, strict=True), lambda row: row[1] // 1_000_000)
+    with _prepared_query(_wkb_queries[names[0].as_py()]) as (con, name):
+        for _, batch in megabytes:  # apart, because a query can take 250 times their size in memory
+            wkb = " ".join(shape.as_py().hex() for shape, _ in batch)
+            # EXECUTE takes no parameters, only literals.
+            rows += con.execute(f"EXECUTE {name}('{wkb}')").fetchall()
+    return pa.array([row[0] for row in rows], pa.binary())
+
+
+def _register_map_wkb(con) -> None:
+    register_shared_function(
+        con,
+        "gpio_map_wkb",
+        _map_wkb,
+        ["BLOB", "VARCHAR"],
+        "BLOB",
+        type="arrow",
+        null_handling="special",
+        # Else DuckDB runs it on every value of a dictionary, not only on the rows that need it.
+        side_effects=True,
+    )
 
 
 def load_spatial_extension(con) -> None:
@@ -1247,6 +1317,7 @@ def load_spatial_extension(con) -> None:
             _ensure_shared_extension(state, "spatial")
         else:
             _install_and_load_extension(con, "spatial")
+            _register_map_wkb(con)
     # DuckDB 1.5+: ensure lon/lat = x/y axis order globally.
     # Replaces per-call always_xy := true in ST_Transform.
     con.execute("SET geometry_always_xy = true;")

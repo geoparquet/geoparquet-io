@@ -175,7 +175,9 @@ def _probe_extent_resolution(
         edges, bbox_col, _advice = file_key_inputs(
             spec, input_parquet, geom_col, source_crs, use_centroid, verbose
         )
-        point = index_point(_geom_sql(con, url, geom_col), source_crs, bbox_col, edges)
+        # With a bbox the probe reads no geometry: a shape cut at +/-180 counts for one wrong cell.
+        geom_sql = None if bbox_col else _geom_sql(con, url, geom_col)
+        point = index_point(geom_sql, source_crs, bbox_col, edges)
 
         sample_size = min(
             total_rows,

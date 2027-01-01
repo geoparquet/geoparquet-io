@@ -335,7 +335,9 @@ from a name: a `boundary_bbox` bounds the secondary `boundary` column, not the
 geometry being keyed. Pass `--bbox-column NAME` for an undeclared column under
 any other name. Bbox center differs from the true
 centroid only for L-shaped/very elongated features — negligible at aggregation
-resolutions, where keying by centroid is already an approximation.
+resolutions, where keying by centroid is already an approximation. The exception is
+a shape cut at longitude ±180: its bbox is as wide as the world, with the center near
+longitude 0. Use `geometry` for data that has such shapes.
 
 === "CLI"
 

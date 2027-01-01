@@ -747,15 +747,14 @@ def geometry_value_sql(con, relation: str, column: str) -> str:
     return geom_from_wkb_sql(read.quoted) if read.kind == "wkb" else read.quoted
 
 
-def file_geometry_value_sql(parquet_file: str, column: str, source: str | None = None) -> str:
-    """:func:`geometry_value_sql` for RAW ``parquet_file``, read as SQL ``source`` if given."""
+def file_geometry_value_sql(parquet_file: str, column: str) -> str:
+    """:func:`geometry_value_sql` for RAW ``parquet_file``."""
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection_for_s3
 
     con = get_duckdb_connection_for_s3(parquet_file, load_spatial=True)
     try:
         url = resolve_file_url(parquet_file, verbose=False)
-        relation = source or f"read_parquet({sql_path(url)})"
-        return geometry_value_sql(con, relation, column)
+        return geometry_value_sql(con, f"read_parquet({sql_path(url)})", column)
     finally:
         con.close()
 

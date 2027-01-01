@@ -4,7 +4,7 @@ import gc
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from threading import Barrier, Event, RLock, Thread
 from unittest.mock import Mock
@@ -224,6 +224,40 @@ def test_owner_registered_udf_survives_cursor_close(production_factory, monkeypa
                 con.close()
             with production_factory() as sibling:
                 assert utils.fetch_one(sibling.execute("SELECT shared_increment(41)")) == (42,)
+
+
+def test_a_failed_prepared_query_is_closed_and_not_reused(production_factory):
+    sql = "SELECT error($1)"
+    with pytest.raises(duckdb.Error), utils._prepared_query(sql) as (failed, name):
+        failed.execute(f"EXECUTE {name}('no')").fetchall()
+    with pytest.raises(duckdb.ConnectionException):  # it is closed
+        failed.execute("SELECT 1")
+    with utils._prepared_query(sql) as (fresh, _):
+        assert fresh is not failed
+    with utils._prepared_query(sql) as (kept, _):
+        assert kept is fresh
+    with pytest.raises(duckdb.Error), utils._prepared_query("SELECT nothing FROM nowhere"):
+        pass
+
+
+def test_map_wkb_takes_a_megabyte_at_a_time(production_factory, monkeypatch):
+    """A repair needs 250 times its input in memory, and a batch of DuckDB has 2,048 shapes."""
+    sizes, real = [], utils._prepared_query
+
+    @contextmanager
+    def watched(sql):
+        with real(sql) as (con, name):
+            watch = Mock(execute=lambda q: sizes.append(len(q) // 2) or con.execute(q))
+            yield watch, name
+
+    monkeypatch.setattr(utils, "_prepared_query", watched)
+    shapes = [bytes([i]) * size for i, size in enumerate([3_000_000, *[400_000] * 7, *[9] * 50])]
+    mapped = utils.map_wkb_sql("shape", "SELECT from_hex(unnest(string_split($1::VARCHAR, ' ')))")
+    con = production_factory()
+    con.register("shapes", pa.table({"shape": pa.array(shapes, pa.binary())}))
+    assert con.execute(f"SELECT {mapped} FROM shapes").fetchall() == [(s,) for s in shapes]
+    # A megabyte more than the largest shape at most, and the small ones go together.
+    assert max(sizes) < 4_000_100 and len(sizes) == 3
 
 
 def test_spill_release_belongs_to_root(monkeypatch, production_factory):

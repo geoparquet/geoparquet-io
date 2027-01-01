@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 from geoparquet_io.core.arrow_geo_metadata import with_stated_type_crs
 from geoparquet_io.core.column_selection import unique_name
 from geoparquet_io.core.common import get_parquet_metadata
+from geoparquet_io.core.crs_utils import column_is_geographic
 from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
@@ -153,11 +154,12 @@ def _find_optimal_iterations(total_rows, target_rows, verbose=False):
 
 
 def _centroid_sql(con, input_path, geom_col) -> str:
-    """``ST_Centroid`` of ``geom_col`` in the RAW ``input_path``.
+    """The centroid of ``geom_col`` in the RAW ``input_path``.
     ``ST_Centroid`` binds neither a BLOB nor a GeoArrow struct, so both go through the read's expr.
     """
     read = resolve_geometry_read(con, sql_path(input_path), geom_col, relation=True)
-    return representative_point_sql(read.expr, PLANAR)
+    lonlat = column_is_geographic(input_path, geom_col)
+    return representative_point_sql(read.expr, PLANAR, lonlat=lonlat)
 
 
 def _build_sampling_query(

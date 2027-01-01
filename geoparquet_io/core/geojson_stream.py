@@ -33,6 +33,7 @@ from geoparquet_io.core.crs_utils import (
     transform_source_label,
     warn_null_crs_once,
 )
+from geoparquet_io.core.date_line import naming_the_refusal, reproject_sql
 from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
@@ -178,12 +179,9 @@ def _reprojected_source_ref(source_ref: str, quoted_geom: str, source_crs: str) 
     """Wrap ``source_ref`` so every reader below sees WGS84 geometry.
     Repair must come after the transform, which can make a valid polygon invalid.
     """
-    # source_crs comes straight out of a file's own geo metadata, so it can
-    # be any free-form string -- escape it like every other SQL literal.
-    source_crs_literal = sql_literal(source_crs)
     return (
         f"(SELECT * REPLACE ("
-        f"ST_Transform({quoted_geom}, {source_crs_literal}, {sql_literal(WGS84_CRS)}) AS {quoted_geom}"
+        f"{reproject_sql(quoted_geom, source_crs, WGS84_CRS)} AS {quoted_geom}"
         f") FROM {source_ref} WHERE {quoted_geom} IS NOT NULL)"
     )
 
@@ -332,7 +330,7 @@ def _native_feature_collection_to_file(
         f"GEOMETRY_COLUMN {sql_literal(geometry_column)})"
     )
     debug(f"Native GeoJSON COPY: {copy_query}")
-    with scoped_write_memory_limit(con, None, verbose):
+    with naming_the_refusal(), scoped_write_memory_limit(con, None, verbose):
         try:
             row = fetch_one(con.execute(copy_query))
         except (duckdb.CatalogException, duckdb.BinderException) as exc:
@@ -397,6 +395,7 @@ def _feature_rows(con, query):
     # Ordered parallel scans queue wide serialized geometries ahead of the
     # single Python consumer (6 GB RSS on a 406 MB stream); keep one producer.
     with (
+        naming_the_refusal(),
         scoped_write_memory_limit(con, None, False, pinned={"threads": 1}),
         con.sql(query).to_arrow_reader(batch_size=STREAM_BATCH_ROWS) as reader,
     ):

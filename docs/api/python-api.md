@@ -832,6 +832,9 @@ the last one, and it is 2D: `zmin` and `zmax` fields are dropped. A geometry wit
 infinite coordinate in the target CRS, usually because it lies outside the area that CRS
 covers, raises `GeometryError`. Where edges stay spherical, the `geo` metadata has no `bbox`
 until gpio writes the file.
+Going from a projected CRS to lon/lat, a shape that crosses longitude ±180 is
+[cut there](../guide/convert.md#shapes-at-the-date-line), and a polygon at a pole gets
+an edge along it.
 
 ```python
 # Reproject to WGS84 (auto-detects source CRS from metadata)

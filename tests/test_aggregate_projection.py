@@ -256,7 +256,7 @@ class TestWhatIsRead:
             args += [f"--{flag}", value]
         result = CliRunner().invoke(cli, args)
         assert result.exit_code == 0, result.output
-        assert f"SELECT {expected}ST_Centroid" in result.output
+        assert f"SELECT {expected}list_transform([" in result.output
         assert '"note"' not in result.output and '"id"' not in result.output
 
 
