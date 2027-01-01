@@ -11,7 +11,6 @@ from shapely import Point, to_wkb
 from geoparquet_io.api import ops
 from geoparquet_io.api.table import Table
 from geoparquet_io.core.crs_utils import crs_equal
-from geoparquet_io.core.exceptions import PartitionError
 from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -57,7 +56,7 @@ def test_quadkey_nonfinite(latitude):
 @pytest.mark.parametrize("latitude", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("path", ["sort", "partition"])
 def test_quadkey_nonfinite_sort_partition(tmp_path, latitude, path):
-    table = pa.table({"geometry": [to_wkb(Point(0, latitude))]})
+    table = pa.table({"n": range(2000), "geometry": [to_wkb(Point(0, latitude))] * 2000})
 
     def run():
         if path == "sort":
@@ -69,16 +68,10 @@ def test_quadkey_nonfinite_sort_partition(tmp_path, latitude, path):
             partition_resolution=3,
             keep_quadkey_column=True,
         )
-        files = list((tmp_path / "partitions").rglob("*.parquet"))
-        return pq.read_table(files) if files else None
+        return pq.read_table(list((tmp_path / "partitions").rglob("*.parquet")))
 
-    if latitude != latitude and path == "partition":
-        with pytest.raises(PartitionError, match="No non-NULL values"):
-            run()
-    elif latitude != latitude:
-        result = run()
-        if result is not None:
-            assert result["quadkey"].to_pylist() == [None]
+    if latitude != latitude:
+        assert run()["quadkey"].to_pylist() == [None] * 2000
     else:
         with pytest.raises(Exception, match="non-finite.*infinite"):
             run()

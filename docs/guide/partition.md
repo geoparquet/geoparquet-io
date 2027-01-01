@@ -795,6 +795,22 @@ output/
     └── data.parquet
 ```
 
+### Rows Without a Partition Value
+
+`string`, `h3`, `s2`, `a5`, `quadkey` and `kdtree` write every input row. A row has
+no partition value when its column is NULL, or when its geometry is NULL or empty
+and so has no cell. These rows go to one partition of their own, and a message
+says how many there are:
+
+```
+Standard:    output/HIVE_DEFAULT_PARTITION__.parquet
+Hive-style:  output/column=__HIVE_DEFAULT_PARTITION__/HIVE_DEFAULT_PARTITION__.parquet
+```
+
+`gpio.read_partition()`, DuckDB and Spark read the Hive-style directory name back as
+NULL. `--preview` and the analysis count this partition too. `kdtree` puts a row
+without a geometry in one of its ordinary cells.
+
 ### Custom Filename Prefix
 
 Add `--prefix NAME` to prepend a custom prefix to partition filenames:

@@ -51,6 +51,13 @@ _MISSING_GEOMETRY_TYPES_RE = re.compile(
 )
 
 
+#: The directory value Hive, Spark and DuckDB read as a NULL key.
+HIVE_NULL_VALUE = "__HIVE_DEFAULT_PARTITION__"
+#: The file name for rows with a NULL key. ``sanitize_filename`` never ends a real value in ``_``,
+#: and Spark and pyarrow skip a file whose name starts with one.
+NULL_PARTITION_STEM = "HIVE_DEFAULT_PARTITION__"
+
+
 @contextmanager
 def readable_geoparquet(input_parquet: str):
     """Translate DuckDB's refusal to open a GeoParquet file without ``geometry_types``.
@@ -249,7 +256,6 @@ def analyze_partition_strategy(
                 {column_expr} as partition_value,
                 COUNT(*) as row_count
             FROM {build_read_parquet_expr(input_url)}
-            WHERE {quote_identifier(column_name)} IS NOT NULL
             GROUP BY partition_value
         )
         SELECT
@@ -278,11 +284,6 @@ def analyze_partition_strategy(
 
     # Unpack results
     partition_count, total_rows, min_rows, max_rows, avg_rows, median_rows = result
-
-    # No groups: the column is entirely NULL, so every aggregate below is NULL. Report it
-    # instead of dividing by None.
-    if not partition_count:
-        raise PartitionError(f"No non-NULL values found in column '{column_name}'")
 
     # Estimate size based on file size and row distribution
     min_size_bytes, max_size_bytes, avg_size_bytes = _calculate_size_estimates(
@@ -514,7 +515,6 @@ def preview_partition(
             {column_expr} as partition_value,
             COUNT(*) as record_count
         FROM {build_read_parquet_expr(input_url)}
-        WHERE {quote_identifier(column_name)} IS NOT NULL
         GROUP BY partition_value
         ORDER BY record_count DESC
     """
@@ -524,9 +524,6 @@ def preview_partition(
     all_partitions = fetch_rows(con, query)
 
     con.close()
-
-    if len(all_partitions) == 0:
-        raise PartitionError(f"No non-NULL values found in column '{column_name}'")
 
     # Calculate total records
     total_records = sum(row[1] for row in all_partitions)
@@ -544,7 +541,8 @@ def preview_partition(
         if i >= limit:
             break
         percentage = (count / total_records) * 100
-        progress(f"{str(partition_value):<30} {count:>15,} {percentage:>11.2f}%")
+        label = "NULL" if partition_value is None else str(partition_value)
+        progress(f"{label:<30} {count:>15,} {percentage:>11.2f}%")
 
     # Show summary if there are more partitions
     if len(all_partitions) > limit:
@@ -556,6 +554,10 @@ def preview_partition(
             f"... and {remaining_count} more partition(s) with {remaining_records:,} records ({remaining_pct:.2f}%)"
         )
         progress("\nUse --preview-limit to show more partitions")
+
+    null_rows = sum(count for value, count in all_partitions if value is None)
+    if null_rows:
+        warn(f"{null_rows:,} row(s) have no value in '{column_name}'; they get their own partition")
 
     return {
         "total_partitions": len(all_partitions),
@@ -597,10 +599,10 @@ def _build_column_expression(column_name, column_prefix_length):
 
 
 def _build_staging_select(
-    input_url, column_name, column_prefix_length, keep_partition_column, alias
+    input_url, column_name, column_prefix_length, keep_partition_column, aliases
 ):
-    """Build the SELECT for the single partitioned COPY; NULL partition values are not written.
-    PARTITION_BY drops the aliased key from the files, so the original column is kept separately.
+    """Build the SELECT for the single partitioned COPY, keyed by (is NULL, value).
+    PARTITION_BY drops the aliased keys from the files, so the original column is kept separately.
     """
     qcol = quote_identifier(column_name)
     if column_prefix_length is not None:
@@ -610,17 +612,20 @@ def _build_staging_select(
 
     projection = "*" if keep_partition_column else f"* EXCLUDE ({qcol})"
 
-    return f"SELECT {projection}, {pexpr} AS {alias} FROM {build_read_parquet_expr(input_url)} WHERE {qcol} IS NOT NULL"
+    # A level of its own keeps a string that spells DuckDB's NULL directory out of that directory.
+    keys = f"{pexpr} IS NULL AS {aliases[0]}, {pexpr} AS {aliases[1]}"
+    return f"SELECT {projection}, {keys} FROM {build_read_parquet_expr(input_url)}"
 
 
 def _determine_output_path(
     actual_output, partition_value, column_name, column_prefix_length, hive, filename_prefix
 ):
     """Determine output path for partition."""
-    safe_value = sanitize_filename(str(partition_value))
-    filename = (
-        f"{filename_prefix}_{safe_value}.parquet" if filename_prefix else f"{safe_value}.parquet"
-    )
+    if partition_value is None:
+        safe_value, stem = HIVE_NULL_VALUE, NULL_PARTITION_STEM
+    else:
+        safe_value = stem = sanitize_filename(str(partition_value))
+    filename = f"{filename_prefix}_{stem}.parquet" if filename_prefix else f"{stem}.parquet"
 
     if hive:
         if column_prefix_length is not None:
@@ -653,7 +658,7 @@ def partition_by_column(
     write: WriteOptions | None = None,
 ) -> int:
     """Partition a GeoParquet file by column values (local or remote); returns partitions written.
-    Row order within a partition is not preserved. Values sanitizing to one filename raise.
+    Row order is not kept. NULLs get a partition; values sanitizing to one filename raise.
     """
     write = write or WriteOptions()
     # Stop before touching the output: --skip-analysis/--force must not get past this either.
@@ -683,13 +688,13 @@ def partition_by_column(
             if verbose:
                 debug(f"Partitioning by {partition_description} in a single pass...")
 
-            # An alias that cannot collide with an input column. With --skip-analysis this is the
+            # Aliases that cannot collide with an input column. With --skip-analysis this is the
             # first DuckDB read, and it runs before the output directory exists.
             with readable_geoparquet(input_parquet):
                 input_cols = query_schema(
                     con, f"SELECT * FROM {build_read_parquet_expr(input_url)}"
                 ).names
-            alias = make_partition_aliases(1, input_cols)[0]
+            aliases = make_partition_aliases(2, input_cols)
 
             # Create output directory
             os.makedirs(actual_output, exist_ok=True)
@@ -713,27 +718,23 @@ def partition_by_column(
             seen_outputs: dict[str, str] = {}
             try:
                 select_sql = _build_staging_select(
-                    input_url, column_name, column_prefix_length, keep_partition_column, alias
+                    input_url, column_name, column_prefix_length, keep_partition_column, aliases
                 )
                 run_partitioned_copy(
-                    con, select_sql, [alias], staging_dir, verbose, write.memory_limit
+                    con, select_sql, aliases, staging_dir, verbose, write.memory_limit
                 )
 
-                if not os.path.isdir(staging_dir) or not any(
-                    "=" in d for d in os.listdir(staging_dir)
-                ):
-                    raise PartitionError(f"No non-NULL values found in column '{column_name}'")
-
-                for values, partition_dir in iter_staging_partitions(staging_dir):
+                for (is_null, key), partition_dir in iter_staging_partitions(staging_dir):
+                    value = None if is_null == "true" else key
                     output_filename = _determine_output_path(
                         actual_output,
-                        values[0],
+                        value,
                         column_name,
                         column_prefix_length,
                         hive,
                         filename_prefix,
                     )
-                    check_output_collision(seen_outputs, output_filename, values[0])
+                    check_output_collision(seen_outputs, output_filename, value)
                     if finalize_partition_file(
                         con,
                         partition_dir,
@@ -744,6 +745,12 @@ def partition_by_column(
                         write_options,
                     ):
                         partition_count += 1
+                        if value is None:
+                            warn(
+                                f"{get_row_count(output_filename):,} row(s) have no value in "
+                                f"'{column_name}'; they are in "
+                                f"{os.path.relpath(output_filename, actual_output)}"
+                            )
                     # Incremental cleanup caps peak staging disk at ~one partition.
                     shutil.rmtree(partition_dir, ignore_errors=True)
             finally:

@@ -87,7 +87,7 @@ def plan_sub_partition(
 def _assert_no_rows_lost(source_file: str, output_dir: str) -> None:
     """Raise RuntimeError unless every row of an original reached the output.
 
-    Call before deleting it: rows with a NULL partition value, such as empty geometry, are dropped.
+    Call before deleting it: a partition file left by an earlier run is kept, not replaced.
     """
 
     output_files = get_all_parquet_files(str(output_dir))
@@ -102,8 +102,7 @@ def _assert_no_rows_lost(source_file: str, output_dir: str) -> None:
     if output_rows != source_rows:
         raise RuntimeError(
             f"Sub-partition wrote {output_rows} row(s) from a {source_rows}-row source, "
-            f"keeping original: {source_file}. Rows with a NULL or empty geometry get a "
-            f"NULL index cell and are dropped by partitioning; the sub-partitions are in "
+            f"keeping original: {source_file}. Files from an earlier run may be in "
             f"{output_dir}"
         )
 
