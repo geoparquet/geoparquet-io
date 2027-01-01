@@ -2537,15 +2537,16 @@ class TestAdaptiveBatchNetworkIntegration:
         yield str(output)
         safe_unlink(output)
 
-    @pytest.fixture
-    def expected_feature_count(self):
+    @pytest.fixture(scope="class")  # a server that is down costs its retries once
+    @classmethod
+    def expected_feature_count(cls):
         """The service's feature count, or a skip when its server is down after every retry."""
         from geoparquet_io.core.arcgis import get_feature_count
         from geoparquet_io.core.exceptions import RemoteAccessError
         from geoparquet_io.core.http_retry import classify_httpx_error
 
         try:
-            return get_feature_count(self.MOZ_ADMIN3_SERVICE, timeout=15)
+            return get_feature_count(cls.MOZ_ADMIN3_SERVICE, timeout=15)
         except RemoteAccessError as exc:
             if exc.__cause__ is None or not classify_httpx_error(exc.__cause__).retryable:
                 raise

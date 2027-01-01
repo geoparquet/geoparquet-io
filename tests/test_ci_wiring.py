@@ -188,7 +188,7 @@ class TestLanes:
         script = _run_script(tests_jobs, "network-tests")
         assert "--forked" not in script
         assert "-p no:xdist" not in script
-        for flag in ("-n 1", "--timeout-method=thread", "-rfE", "--signal=INT"):
+        for flag in ("-n 2", "--dist worksteal", "--timeout-method=thread", "-rfE", "--signal=INT"):
             assert flag in script, flag
         assert int(re.search(r"--max-worker-restart=(\d+)", script).group(1)) > 100
         # A manual run on a branch must not close or rewrite the issue about main.
@@ -199,13 +199,17 @@ class TestLanes:
 
     @pytest.mark.skipif(sys.platform == "win32", reason="the step runs on ubuntu")
     def test_the_network_lane_names_the_test_it_was_stopped_in(self, tests_jobs, tmp_path):
-        """The tracking issue lists FAILED and ERROR lines, and an interrupt prints none."""
+        """The tracking issue lists FAILED and ERROR lines, and an interrupt prints none.
+        The warnings summary comes last and names tests too, without the space after the name.
+        """
         steps = tests_jobs["network-tests"]["steps"]
         script = next(step["run"] for step in steps if step.get("id") == "nettests")
         stub = tmp_path / "timeout"
         stub.write_text(
-            "#!/bin/sh\nprintf '%s\\n' 'tests/a.py::one ' '[gw0] PASSED tests/a.py::one ' "
-            "'tests/a.py::two ' '! KeyboardInterrupt !'\nexit 124\n"
+            "#!/bin/sh\nprintf '%s\\n' 'tests/a.py::one ' 'docs/b.md::b:L1[bash] ' "
+            "'[gw0] [ 50%] PASSED tests/a.py::one ' 'tests/a.py::two ' "
+            "'[gw1] [ 75%] PASSED docs/b.md::b:L1[bash] ' 'tests/a.py::three ' "
+            "'[gw1] [ 75%] RERUN tests/a.py::three ' '! KeyboardInterrupt !' 'tests/a.py::one'\nexit 124\n"
         )
         stub.chmod(0o755)
         env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
@@ -216,7 +220,8 @@ class TestLanes:
             for line in (tmp_path / "network-test-output.txt").read_text().splitlines()
             if line.startswith("ERROR")
         ]
-        assert errors == ["ERROR stopped by the 35-minute limit in: tests/a.py::two "]
+        stopped = "ERROR stopped by the 35-minute limit in: tests/a.py::"
+        assert sorted(errors) == [f"{stopped}three ", f"{stopped}two "]
 
     def test_the_meta_lane_blocks_a_pull_request(self, tests_jobs: dict[str, Any]):
         """A job outside SKIPPABLE_JOBS runs it, so a change to scripts/ is tested before merge."""

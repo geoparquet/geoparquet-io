@@ -562,25 +562,30 @@ jobs:
       - name: Install tippecanoe
         run: sudo apt-get install -y tippecanoe
 
-      - name: Run network tests (one worker)
+      - name: Run network tests (two workers)
         id: nettests
         continue-on-error: true
         run: |
-          # A crash or hang costs one worker, and xdist stops after four unless told otherwise.
+          # loadfile would fail a test that hung once and passed on its rerun; worksteal does not.
           # The interrupt lets pytest name its failures before the job is cancelled.
           set -o pipefail
           timeout --foreground --signal=INT --kill-after=60 35m \
-            uv run pytest -n 1 --max-worker-restart=1000 -m network \
+            uv run pytest -n 2 --dist worksteal --max-worker-restart=1000 -m network \
             --ignore=tests/test_security.py \
             --timeout=180 --timeout-method=thread \
             --reruns 2 --reruns-delay 10 \
             -v --tb=short --no-cov -rfE \
             2>&1 | tee network-test-output.txt || {
               code=$?
-              # 124 and 137 mean the time limit; pytest does not list the test it stopped in.
+              # 124 and 137 mean the time limit; pytest does not list the test it was running.
               if [ "$code" = 124 ] || [ "$code" = 137 ]; then
-                running=$(grep -E '^(tests|docs)/.*::' network-test-output.txt | tail -n 1 || true)
-                echo "ERROR stopped by the 35-minute limit in: $running" >> network-test-output.txt
+                awk '/^(tests|docs)\/.*::.* $/ { running[$0] }
+                     sub(/^\[gw[0-9]+\] +(\[ *[0-9]+%\] +)?(PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR) +/, "") {
+                       delete running[$0]
+                     }
+                     END { for (test in running) print "ERROR stopped by the 35-minute limit in: " test }' \
+                  network-test-output.txt > stopped.txt
+                cat stopped.txt >> network-test-output.txt
               fi
               exit "$code"
             }

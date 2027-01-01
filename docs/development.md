@@ -101,7 +101,7 @@ CI runs five test tiers:
 - **Network tests** (`network`) — hit live third-party services (ArcGIS, WFS,
   Carto, ...). They are **non-blocking**: failures open/update a tracking issue
   instead of failing CI, because a remote server's behavior is not something a
-  PR author can fix. They run on one xdist worker with per-test timeouts and
+  PR author can fix. They run on two xdist workers with per-test timeouts and
   retries; a test that hangs or crashes costs that worker, not the run.
 
 Coverage gates (both enforced in CI):
