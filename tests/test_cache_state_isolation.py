@@ -110,6 +110,7 @@ KEPT_STATE = {
     "core.duckdb_utils._shared_database": "one per process by design; conftest restores its contents",
     "core.duckdb_utils._spill_locks": "markers of spill directories that this process still owns",
     "core.duckdb_utils._spill_locks_guard": "a lock, replaced only in a forked child",
+    "core.duckdb_utils._wkb_queries": "SQL texts by their hash, so an entry never changes",
     "core.crs_utils._instance": "a sentinel that is always the same object",
     "core.logging_config.logger": "restored by _isolate_package_logging in conftest",
     "core.write_strategies._initialized": "says that _strategy_classes is filled",
