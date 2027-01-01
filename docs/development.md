@@ -431,6 +431,8 @@ Some `geoarrow-types` releases misread a Parquet CRS of the form `srid:<n>`, and
 
 A probe runs first, and a patch applies only if the probe finds the bug. The last two share one probe.
 
+`install` also registers `wait_for_arrow_threads`, which is not about `srid:<n>` and must stay when the patches go. A read returns before pyarrow's worker thread has freed the GeoArrow type in the file's schema. If the interpreter finalizes first, the finished process aborts or hangs, so the exit waits for both pyarrow thread pools, for at most five seconds (without a limit on Python 3.12.0 to 3.12.2, which start no thread at exit).
+
 ### The CRS of a GeoArrow type
 
 pyarrow before 27 writes a GeoArrow type that names no CRS to Parquet as OGC:CRS84. pyarrow 27 writes it as `srid:0` (unknown), and also reads `srid:0` back as a type that names no CRS. gpio works the same on both because it never depends on that mapping:

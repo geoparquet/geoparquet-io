@@ -4,10 +4,12 @@ Reads run in a subprocess because PyArrow segfaults; it exits by ``os._exit`` to
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import textwrap
+import threading
 
 import duckdb
 import pyarrow as pa
@@ -147,7 +149,7 @@ def test_the_probe_tells_a_broken_crs_round_trip_from_a_fixed_one():
 
 def test_the_probe_matches_the_installed_geoarrow_types():
     """Pins the upstream bug in geoarrow-python's srid round trip that the shim exists for.
-    When an upstream release fixes the round trip, this fails and the shim can go.
+    When an upstream release fixes the round trip, this fails and the CRS patch can go.
     """
     from geoparquet_io.core import geoarrow_compat
 
@@ -285,3 +287,84 @@ def test_raw_extension_metadata_srid_is_read_as_srid_text(ext_metadata, expected
     from geoparquet_io.core.crs_utils import _crs_from_geoarrow_field
 
     assert _crs_from_geoarrow_field(_raw_ext_table(ext_metadata), "geometry") == expected
+
+
+#: A program that is finished while a pyarrow I/O thread still runs Python code. ``open_csv``
+#: returns on the first block and its third read, done ahead on that thread, is the slow one.
+_EXIT_WHILE_ARROW_WORKS = """
+import io, sys, time
+import geoarrow.pyarrow
+from pyarrow import csv
+import geoparquet_io
+
+class SlowFile(io.BytesIO):
+    reads = 0
+    def read(self, size=-1):
+        SlowFile.reads += 1
+        if SlowFile.reads == 3:
+            time.sleep(0.5)
+        return super().read(size)
+
+data = SlowFile(b"a\\n" + b"1\\n" * 8000)
+reader = csv.open_csv(data, read_options=csv.ReadOptions(block_size=4096))
+sys.exit(3)
+"""
+
+
+def test_exit_waits_for_arrow_threads_and_keeps_the_status():
+    """Without the wait the process aborts (Python 3.11, 3.12) or never ends (3.13, 3.14)."""
+    completed = subprocess.run(
+        [sys.executable, "-c", _EXIT_WHILE_ARROW_WORKS],
+        capture_output=True,
+        text=True,
+        timeout=40,
+        stdin=subprocess.DEVNULL,
+    )
+
+    assert completed.returncode == 3, completed.stderr
+
+
+def test_exit_wait_gives_up_on_arrow_work_that_does_not_end():
+    import geoarrow.pyarrow  # noqa: F401
+    from pyarrow import csv
+
+    from geoparquet_io.core.geoarrow_compat import wait_for_arrow_threads
+
+    reading, release = threading.Event(), threading.Event()
+
+    class StuckFile(io.BytesIO):
+        def read(self, size=-1):
+            reading.set()
+            release.wait(30)
+            return super().read(size)
+
+    capacities = pa.cpu_count(), pa.io_thread_count()
+    stuck = threading.Thread(target=csv.read_csv, args=(StuckFile(b"a\n1\n"),), daemon=True)
+    stuck.start()
+    try:
+        assert reading.wait(10)
+        wait_for_arrow_threads(timeout=0.1)
+        assert stuck.is_alive()
+        assert (pa.cpu_count(), pa.io_thread_count()) == capacities
+    finally:
+        release.set()
+        stuck.join(10)
+
+
+def test_exit_wait_runs_in_place_where_no_thread_can_start(monkeypatch):
+    """Python 3.12.0 to 3.12.2 refuse a new thread at exit. Without GeoArrow there is no wait."""
+    import geoarrow.pyarrow  # noqa: F401
+
+    from geoparquet_io.core import geoarrow_compat
+
+    def refuse(self):
+        raise RuntimeError("can't create new thread at interpreter shutdown")
+
+    waited = []
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    monkeypatch.setattr(geoarrow_compat, "_run_on_both_arrow_pools", lambda: waited.append(1))
+    geoarrow_compat.wait_for_arrow_threads(5)
+    monkeypatch.delitem(sys.modules, "geoarrow.pyarrow")
+    geoarrow_compat.wait_for_arrow_threads(5)
+
+    assert waited == [1]

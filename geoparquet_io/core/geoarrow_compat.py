@@ -5,10 +5,16 @@ Without it ``pq.read_table`` segfaults: https://github.com/geoarrow/geoarrow-pyt
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import json
 import sys
+import threading
 
 _INSTALLED_FLAG = "_gpio_srid_compat"
+
+#: Longest the exit waits. Only a program that leaves pyarrow work running gets near it.
+_EXIT_WAIT_SECONDS = 5.0
 
 
 def srid_crs_as_text(metadata: dict) -> dict:
@@ -91,8 +97,49 @@ def _patch_crs(gcrs) -> bool:
     return True
 
 
+def _run_on_both_arrow_pools() -> None:
+    """One tiny CSV read: its bytes come from the I/O pool and are parsed on the CPU pool."""
+    import pyarrow as pa
+    from pyarrow import csv
+
+    # Arrow-owned memory: freeing a Python buffer on a worker would need the GIL again.
+    sink = pa.BufferOutputStream()
+    sink.write(b"a\n1\n")
+    csv.read_csv(pa.BufferReader(sink.getvalue()))
+
+
+def wait_for_arrow_threads(timeout: float) -> None:
+    """Return once pyarrow's worker threads have finished their tasks, or after *timeout*.
+    A worker that frees a file's GeoArrow type during finalization aborts or hangs the process.
+    """
+    if "geoarrow.pyarrow" not in sys.modules:
+        return
+    import pyarrow as pa
+
+    # An error here must not add noise to a program that is done; it then exits as it did before.
+    with contextlib.suppress(Exception):
+        cpu, io = pa.cpu_count(), pa.io_thread_count()
+        try:
+            # A pool cut to one worker runs new work only after every other worker has finished
+            # its task and left, so the read below returning means all earlier tasks are over.
+            pa.set_cpu_count(1)
+            pa.set_io_thread_count(1)
+            # A thread, because the read itself cannot be given a timeout.
+            waiter = threading.Thread(target=_run_on_both_arrow_pools, daemon=True)
+            try:
+                waiter.start()
+            except RuntimeError:
+                # Python 3.12.0 to 3.12.2 start no thread at exit, so wait without a limit.
+                _run_on_both_arrow_pools()
+            else:
+                waiter.join(timeout)
+        finally:
+            pa.set_cpu_count(cpu)
+            pa.set_io_thread_count(io)
+
+
 def install() -> None:
-    """Patch geoarrow-types so a ``srid`` crs never crashes a PyArrow read.
+    """Patch geoarrow-types so a ``srid`` crs never crashes a PyArrow read, and guard the exit.
 
     Idempotent, and a no-op for each part a probe finds already fixed.
     """
@@ -104,4 +151,5 @@ def install() -> None:
         return
     _patch_crs(gcrs)
     _patch_type_spec()
+    atexit.register(wait_for_arrow_threads, _EXIT_WAIT_SECONDS)
     setattr(gcrs, _INSTALLED_FLAG, True)

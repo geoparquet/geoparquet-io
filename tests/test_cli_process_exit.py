@@ -11,6 +11,7 @@ import sys
 import pytest
 
 from geoparquet_io.cli.main import _leave_process, _process_status
+from geoparquet_io.core.geoarrow_compat import wait_for_arrow_threads
 
 #: The console script's own program, plus an atexit handler, which must still run, and a
 #: module-level ``__del__``, which only the skipped interpreter finalization would trigger.
@@ -111,6 +112,14 @@ def test_the_group_itself_stays_a_plain_click_group():
     assert cli(["--version"], standalone_mode=False) == 0
 
 
+@pytest.fixture(autouse=True)
+def unregistered(monkeypatch):
+    """Record what the exit unregisters, so the test process keeps its own exit hooks."""
+    hooks: list[object] = []
+    monkeypatch.setattr("atexit.unregister", hooks.append)
+    return hooks
+
+
 class _Left(BaseException):
     """Stands in for ``os._exit``, which does not return."""
 
@@ -123,7 +132,7 @@ def _fake_exit(status: int):
 
 
 @pytest.mark.parametrize(("argv", "status"), [(["--version"], 0), (["--no-such-flag"], 2)])
-def test_main_hands_clicks_status_to_the_exit(monkeypatch, capsys, argv, status):
+def test_main_hands_clicks_status_to_the_exit(monkeypatch, capsys, unregistered, argv, status):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(os, "_exit", _fake_exit)
     monkeypatch.setattr("atexit._run_exitfuncs", lambda: None)
@@ -134,6 +143,8 @@ def test_main_hands_clicks_status_to_the_exit(monkeypatch, capsys, argv, status)
         main()
 
     assert left.value.status == status
+    # The teardown is skipped, so the exit must not wait for a pyarrow read still in flight.
+    assert unregistered == [wait_for_arrow_threads]
     capsys.readouterr()
 
 

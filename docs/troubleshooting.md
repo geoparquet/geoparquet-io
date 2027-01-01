@@ -334,6 +334,8 @@ GPIO_INTERPRETER_EXIT=1 gpio add geometry-metrics in.parquet out.parquet
 
 `CliRunner`, `cli(standalone_mode=False)` and the Python API are unaffected; only the `gpio` console script exits this way, and only on Linux and macOS: on Windows the early exit itself crashed after some commands, so `gpio` there leaves through the interpreter as before.
 
+**In a Python program** that reads GeoParquet, the same message (Python 3.11 and 3.12.3) or a process that never ends (3.12.0, 3.12.2, 3.13 and 3.14) had another cause: a pyarrow thread was still freeing a GeoArrow type while the interpreter shut down. `import geoparquet_io` now makes the exit wait for pyarrow's threads, which takes a few milliseconds. The wait ends after five seconds if the program left pyarrow work running, for example in a daemon thread. Such a program can still abort or hang at exit, so join its reading threads before it ends. On Python 3.12.0 to 3.12.2 the wait has no limit. Ctrl-C during the wait only ends the wait. The `gpio` command does not wait.
+
 ## Getting Help
 
 ### Debug Information
