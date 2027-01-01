@@ -177,14 +177,13 @@ def not_geoparquet_result(file_path: str) -> dict | None:
     """The failure for a file with neither a ``geo`` key nor a native geo type, else None.
     An unreadable file is also None, so the check itself reports the reader's error.
     """
-    from geoparquet_io.core.duckdb_utils import is_interrupt
+    from geoparquet_io.core.duckdb_utils import reraise_interrupt
     from geoparquet_io.core.file_type import detect_geoparquet_file_type
 
     try:
         file_type = detect_geoparquet_file_type(file_path)["file_type"]
     except Exception as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         return None
     if file_type != "unknown":
         return None

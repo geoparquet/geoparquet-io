@@ -28,8 +28,8 @@ from geoparquet_io.core.duckdb_utils import (
     disable_geoparquet_conversion,
     fetch_one,
     get_duckdb_connection,
-    is_interrupt,
     quote_identifier,
+    reraise_interrupt,
 )
 from geoparquet_io.core.edges import PLANAR, declared_edges, edges_of, is_geodesic, state_edges
 from geoparquet_io.core.file_utils import resolve_file_url
@@ -591,8 +591,7 @@ def _check(
             verbose=verbose,
         )
     except duckdb.Error as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         return _could_not_compare(str(e), bbox_column, geometry_column)
     finally:
         con.close()

@@ -8,8 +8,8 @@ from geoparquet_io.core.column_selection import find_column
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     fetch_one,
-    is_interrupt,
     quote_identifier,
+    reraise_interrupt,
     uses_aws_profile,
 )
 from geoparquet_io.core.edges import is_geodesic, is_nonplanar, require_planar_export
@@ -86,6 +86,7 @@ def warn_planar_math_for_file(op: str, input_path: str, geometry_column: str | N
         column = resolve_geometry_column(input_path, geometry_column, required=False)
         edges = collect_nonplanar_edges(input_path).get(column) if column else None
     except Exception as e:  # noqa: BLE001 - detection must never break a pipeline
+        reraise_interrupt(e)
         debug(f"Could not read the edges of {input_path}: {e}")
         return
     if column:
@@ -195,7 +196,8 @@ def repair_query_geometry(
     col = quote_identifier(geometry_column)
     try:
         read = resolve_geometry_read(con, f"({query})", geometry_column, relation=True)
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         return query
 
     if read.native:
@@ -218,7 +220,8 @@ def repair_query_geometry(
 
     try:
         n = fetch_one(con.execute(_layered_invalid_count_sql(f"({query})", parsed)))[0]
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         # Defensive: never let geometry repair break extraction.
         return query
     if repair and n:
@@ -239,8 +242,7 @@ def _refuse_unmeasurable(con, query: str, geometry_column: str) -> None:
     except GeometryError:
         raise
     except Exception as e:  # noqa: BLE001 - measuring is advisory here; the repair decides
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         debug(f"Could not measure {geometry_column!r} before repair: {e}")
 
 
@@ -345,6 +347,7 @@ def repair_arrow_table_geometry(
             return table, n
         fixed = _repaired_rows(con, read)
     except duckdb.Error as exc:
+        reraise_interrupt(exc)
         warn(f"Could not check geometry column {geometry_column!r} for invalid geometry: {exc}")
         return table, 0
     finally:

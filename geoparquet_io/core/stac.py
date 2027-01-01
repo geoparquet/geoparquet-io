@@ -387,7 +387,7 @@ def _generate_stac_item_no_warning(
     # Get bounds and geometry
     bounds = dataset_bounds(parquet_file, verbose=False)
     if not bounds:
-        # ``dataset_bounds`` is None for a failed scan or a damaged geometry too.
+        # ``dataset_bounds`` is None for a damaged geometry too.
         bounds = _bounds_or_error(parquet_file)
     if not bounds:
         return None

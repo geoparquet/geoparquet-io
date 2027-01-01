@@ -18,10 +18,10 @@ from geoparquet_io.core.duckdb_utils import (
     duckdb_type_is_geometry,
     fetch_one,
     geom_from_wkb_sql,
-    is_interrupt,
     parse_duckdb_geo_type,
     quote_identifier,
     register_arrow,
+    reraise_interrupt,
     sql_path,
 )
 from geoparquet_io.core.exceptions import GeometryError, InvalidParameterError, redact_credentials
@@ -209,8 +209,7 @@ def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool | No
         described = describe_query(con, f"SELECT * FROM read_parquet({sql_path(raw_url)})")
         return [(name, _geometry_evidence(type_)) for name, type_ in described]
     except Exception as e:  # noqa: BLE001 - the footer, or the block, still answers
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         if verbose:
             debug(f"Failed to read schema: {e}")
     finally:
@@ -225,8 +224,7 @@ def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool | No
             for col in root_schema_columns(get_schema_info(raw_url, con=None if own else con))
         ]
     except Exception as e:  # noqa: BLE001 - nothing readable: the block's word stands
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         return None
 
 
@@ -376,8 +374,7 @@ def native_geometry_types_from_query(con, query: str, verbose: bool = False) -> 
     try:
         described = describe_query(con, query)
     except Exception as e:  # noqa: BLE001 - a probe, never the write's failure
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         if verbose:
             debug(f"Could not read geometry types off the output query: {e}")
         return {}
@@ -401,8 +398,7 @@ def _detect_geometry_from_query(
     try:
         described = describe_query(con, query)
     except Exception as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         if verbose:
             debug(f"Error detecting geometry from query: {e}")
         return None

@@ -307,14 +307,13 @@ def _check_structure(
 def _stage(check: Callable[..., CheckResult], path: str, stage: str, **kwargs: Any) -> dict:
     """One stage's results, or why it could not run, so one dying check does not stop the rest."""
     from geoparquet_io.core.check_verdict import could_not_run
-    from geoparquet_io.core.duckdb_utils import is_interrupt
+    from geoparquet_io.core.duckdb_utils import reraise_interrupt
     from geoparquet_io.core.exceptions import clean_error_text
 
     try:
         return check(path, **kwargs).to_dict()
     except Exception as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         return could_not_run(stage, clean_error_text(str(e)))
 
 

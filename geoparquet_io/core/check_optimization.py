@@ -8,6 +8,7 @@ from geoparquet_io.core.check_parquet_structure import (
 )
 from geoparquet_io.core.check_spatial_order import check_spatial_order
 from geoparquet_io.core.check_verdict import PASS_GLYPH, WARNING_GLYPH
+from geoparquet_io.core.duckdb_utils import reraise_interrupt
 from geoparquet_io.core.file_type import detect_geoparquet_file_type
 from geoparquet_io.core.logging_config import error, info, progress, success, warn
 from geoparquet_io.core.metadata_utils import has_parquet_geo_row_group_stats
@@ -74,7 +75,8 @@ def _check_spatial_sorting(parquet_file, verbose=False):
         if result["passed"]:
             return {"passed": True, "detail": f"Data appears spatially sorted{ratio_str}"}
         return {"passed": False, "detail": f"Data is not spatially sorted{ratio_str}"}
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         return {"passed": False, "detail": "Could not determine spatial ordering"}
 
 

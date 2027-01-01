@@ -163,6 +163,7 @@ def _create_s3_secret(con, settings: Mapping[str, Any], *, required: bool) -> No
     try:
         _install_and_load_extension(con, "aws")
     except Exception as e:
+        reraise_interrupt(e)
         if required:
             raise
         debug(f"Skipping the AWS profile secret, the aws extension is unavailable: {e}")
@@ -352,6 +353,12 @@ def is_interrupt(exc: BaseException) -> bool:
         seen.add(id(current))
         current = current.__cause__ or current.__context__
     return False
+
+
+def reraise_interrupt(exc: BaseException) -> None:
+    """Re-raise ``exc`` if it is Ctrl-C: the first line of a broad handler that carries on."""
+    if is_interrupt(exc):
+        raise exc
 
 
 _MAX_CHAIN = 32
@@ -781,6 +788,7 @@ def _install_and_load_extension(con, name: str) -> None:
     try:
         con.execute(f"INSTALL {name};")
     except Exception as e:
+        reraise_interrupt(e)
         install_error = e
     try:
         con.execute(f"LOAD {name};")
@@ -1898,7 +1906,8 @@ def _get_query_column_type(con, query: str, column_name: str) -> str | None:
     """The DuckDB type of one output column of ``query``, or None if absent or unbindable."""
     try:
         return next((t for name, t in describe_query(con, query) if name == column_name), None)
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         return None
 
 
@@ -2026,7 +2035,8 @@ def _wrap_query_with_blob_conversion(
     if con is not None:
         try:
             col_info = dict(describe_query(con, query))
-        except Exception:
+        except Exception as e:
+            reraise_interrupt(e)
             col_info = {}
 
     targets: list[str] = []

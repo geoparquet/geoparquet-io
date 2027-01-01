@@ -29,6 +29,7 @@ from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
     is_interrupt,
+    reraise_interrupt,
     sql_path,
 )
 from geoparquet_io.core.file_utils import resolve_file_url
@@ -395,7 +396,8 @@ def _row_group_weights(parquet_file: str, bboxes: list[dict]) -> dict:
     """
     try:
         groups = get_row_group_sizes(parquet_file)
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         groups = []
     if not groups:
         uniform = [1.0] * len(bboxes)
@@ -855,8 +857,7 @@ def with_pushdown(parquet_file: str, spatial: dict, verbose: bool = False) -> di
     try:
         pushdown = judged_pushdown(parquet_file, verbose=verbose)
     except Exception as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         debug(f"Pushdown readiness could not be measured: {e}")
         return {**spatial, "pushdown": None}
     verdict = result_verdict(pushdown)

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 import click
 
-from geoparquet_io.core.file_utils import handle_output_overwrite, is_same_file_path
+from geoparquet_io.core.file_utils import atomic_write, handle_output_overwrite, is_same_file_path
 from geoparquet_io.core.geo_metadata import BBOX_REWRITE_HINT
 from geoparquet_io.core.remote import is_remote_url
 
@@ -87,7 +87,8 @@ def create_backup_if_needed(
         backup_path = _free_backup_path(parquet_file)
         if verbose:
             click.echo(f"\nCreating backup: {backup_path}")
-        shutil.copy2(parquet_file, backup_path)
+        with atomic_write(backup_path, mode_from=parquet_file) as staged:
+            shutil.copy2(parquet_file, staged)
         if not quiet:
             click.echo(click.style(f"✓ Created backup: {backup_path}", fg="green"))
         return backup_path
