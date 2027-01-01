@@ -127,7 +127,6 @@ def add_computed_column(
 
     source = from_clause or f"read_parquet({sql_path(input_path)})"
 
-    # Dry-run mode header
     if dry_run:
         warn("\n=== DRY RUN MODE - SQL Commands that would be executed ===\n")
         display_input = display_path(input_path)
@@ -142,6 +141,7 @@ def add_computed_column(
 
     # Check if column already exists (skip in dry-run or when replacing)
     if not dry_run:
+        from geoparquet_io.core.geo_metadata import _with_rebuilt_bbox_covering
         from geoparquet_io.core.index_ops import ensure_index_column
 
         if not replace_column:
@@ -149,6 +149,9 @@ def add_computed_column(
 
         # Get metadata before processing
         metadata, _ = get_parquet_metadata(input_parquet, verbose)
+        if replace_column:
+            # Only a bbox column is ever replaced, and the new one bounds the primary alone.
+            metadata = _with_rebuilt_bbox_covering(metadata, geom_col, replace_column)
 
         if verbose:
             if replace_column:
@@ -164,7 +167,6 @@ def add_computed_column(
     if connection_setup is not None:
         connection_setup(con)
 
-    # Load additional extensions if specified
     if extensions:
         for ext in extensions:
             if verbose and not dry_run:
@@ -178,7 +180,6 @@ def add_computed_column(
 
     query = computed_column_query(source, column_name, sql_expression, replace_column)
 
-    # Handle dry-run display
     if dry_run:
         from geoparquet_io.core.compression import print_copy_dry_run
         from geoparquet_io.core.parquet_writer import resolve_row_group_rows_for_query
@@ -198,7 +199,6 @@ def add_computed_column(
     if progress_message:
         progress(progress_message)
 
-    # Execute the query using existing write helper
     if verbose:
         debug(f"Creating column '{column_name}'...")
 

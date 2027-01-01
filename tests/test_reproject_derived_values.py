@@ -3,6 +3,7 @@
 That is the bbox column, its ``covering`` and the ``geo`` block's ``bbox``, on every path.
 """
 
+import io
 import json
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from pyproj import Transformer
 
 import geoparquet_io as gpio
 from geoparquet_io.api import ops
+from geoparquet_io.core.add.bbox import add_bbox_column
 from geoparquet_io.core.crs_utils import crs_of, projjson_for_label
 from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 from geoparquet_io.core.exceptions import GeometryError
@@ -294,6 +296,39 @@ def test_a_named_geometry_keeps_its_rows_under_a_bbox_filter(tmp_path, chain):
     extract(str(out), str(found), bbox=",".join(map(str, window)))
     assert pq.read_metadata(found).num_rows == 5
     assert gpio.read(out).extract(bbox=window).num_rows == 5
+
+
+@pytest.mark.parametrize("target", ["geom2", "unlisted"])
+def test_add_bbox_takes_the_column_from_the_geometry_that_declared_it(tmp_path, target):
+    """The Table's own geometry gets the one ``bbox``, so ``geometry`` may not prune on it."""
+    points = [shapely.Point(i, 40) for i in range(5)]
+    other = pa.array([shapely.to_wkb(shapely.Point(10 + i, 52)) for i in range(5)])
+    table = _table(points).append_column("unlisted", other)
+    if target == "geom2":
+        geo = _geo(table)
+        geo["columns"]["geom2"] = {"encoding": "WKB", "geometry_types": []}
+        table = table.rename_columns(["bbox", "geometry", "geom2"])
+        table = table.replace_schema_metadata({"geo": json.dumps(geo)})
+    out = tmp_path / "out.parquet"
+    gpio.Table(table, geometry_column=target).add_bbox().write(out)
+    for name, window in {"geometry": (0, 40, 4, 40), target: (10, 52, 14, 52)}.items():
+        found = gpio.Table(pq.read_table(out), geometry_column=name).extract(bbox=window)
+        assert found.num_rows == 5, name
+
+
+@pytest.mark.parametrize("source", ["-", "in.parquet"])
+def test_add_bbox_declares_the_new_column_once(tmp_path, monkeypatch, source):
+    stream = io.BytesIO()
+    table = _table(SHAPES, also=["geom2"])
+    with pa.ipc.new_stream(stream, table.schema) as writer:
+        writer.write_table(table)
+    stream.seek(0)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stream))
+    pq.write_table(table, tmp_path / "in.parquet")
+    source = source if source == "-" else str(tmp_path / source)
+    add_bbox_column(source, str(tmp_path / "out.parquet"), force=True)
+    columns = _geo(pq.read_table(tmp_path / "out.parquet"))["columns"]
+    assert [name for name, entry in columns.items() if "covering" in entry] == ["geometry"]
 
 
 @pytest.fixture

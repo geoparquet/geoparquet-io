@@ -25,6 +25,7 @@ from geoparquet_io.core.geo_metadata import (
     ArrowTableSource,
     GeoBlockOptions,
     _bbox_claimed_by_another_column,
+    _with_rebuilt_bbox_covering,
     bbox_column_to_declare,
     bbox_struct_array,
     bbox_struct_sql,
@@ -135,6 +136,9 @@ def add_bbox_table(
     warn_planar_math("add_bbox", table, geom_col)
     bbox_column = bbox_struct_array(table, geom_col, bbox_struct_type())
     result = table.append_column(bbox_column_name, bbox_column)
+    # Another geometry may have declared the column this one replaced.
+    metadata = _with_rebuilt_bbox_covering(result.schema.metadata, geom_col, bbox_column_name)
+    result = result.replace_schema_metadata(metadata)
     return _declare_computed_bbox(result, geom_col, bbox_column_name)
 
 
@@ -269,6 +273,12 @@ def _add_bbox_streaming(
                 "passed it through unchanged - the existing bbox column was not recomputed."
             )
             progress("Use --force to recompute and replace the existing bbox column.")
+        else:
+            # As in add_bbox_table: only the primary may declare the column computed here.
+            primary = primary_geometry_column(
+                describe_query(con, f"SELECT * FROM {source}"), geo=sanitized_carried_geo(metadata)
+            )
+            metadata = _with_rebuilt_bbox_covering(metadata, primary, bbox_column_name)
 
         write_output(
             con,
