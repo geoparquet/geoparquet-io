@@ -2012,7 +2012,6 @@ def read_spatial_to_arrow(
         scoped_bounded_connection(
             load_spatial=True,
             load_httpfs=needs_httpfs(input_file),
-            preserve_insertion_order=True,
             per_thread=_EAGER_BYTES_PER_THREAD,
             verbose=verbose,
         )

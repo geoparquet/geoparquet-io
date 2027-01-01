@@ -6,6 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from pathlib import Path
 from threading import Barrier, Event, RLock, Thread
 from unittest.mock import Mock
 
@@ -148,6 +149,55 @@ def test_overlapping_thread_scopes_do_not_cross_restore(production_factory):
             assert _settings(first)[1] == 1
             assert _settings(observer) == _settings(first)
         assert _settings(first) == _settings(observer) == before
+
+
+def test_no_scope_reorders_rows_read_in_another_thread(production_factory, monkeypatch, tmp_path):
+    """``preserve_insertion_order`` belongs to the whole database, and a reader takes no lock."""
+    from geoparquet_io.core.geo_metadata import bounds_of
+    from geoparquet_io.core.partition.staging import run_partitioned_copy
+    from geoparquet_io.core.write_funnels import write_parquet_with_metadata
+
+    source, output = tmp_path / "ordered.parquet", str(tmp_path / "output.parquet")
+    with production_factory() as con:
+        con.execute(
+            f"COPY (SELECT range AS id FROM range(1000000)) TO {utils.sql_path(source)} "
+            "(ROW_GROUP_SIZE 20000)"
+        )
+
+        def rows_in_order():
+            with production_factory() as reader:
+                # As a query that began before the scope lowered the thread count.
+                reader.execute("SET threads = 4")
+                query = f"SELECT id FROM read_parquet({utils.sql_path(source)}) WHERE id % 7 <> 3"
+                ids = reader.sql(query).arrow().read_all().column("id").to_numpy()
+                return bool((ids[1:] > ids[:-1]).all())
+
+        seen = []
+        restore = utils.restore_duckdb_settings
+        with ThreadPoolExecutor(max_workers=1) as pool:
+
+            def read_then_restore(*args, **kwargs):
+                seen.append(pool.submit(rows_in_order).result(timeout=30))
+                return restore(*args, **kwargs)
+
+            monkeypatch.setattr(utils, "restore_duckdb_settings", read_then_restore)
+            points = "SELECT range AS id, ST_Point(range, 1) AS geometry FROM range(3)"
+            write_parquet_with_metadata(con, points, output, geoparquet_version="1.1")
+            writes = len(seen)
+            bounds_of(output, "geometry")
+            scans = len(seen)
+            run_partitioned_copy(con, points, ["id"], str(tmp_path / "staging"), False)
+    assert 0 < writes < scans < len(seen)
+    assert all(seen)
+
+    # Only a private database may give up row order.
+    package = Path(utils.__file__).parents[1]
+    named = {
+        path.name
+        for path in package.rglob("*.py")
+        if "preserve_insertion_order" in path.read_text(encoding="utf-8")
+    }
+    assert named == {"memory_limits.py", "admin_datasets.py"}
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is unavailable on Windows")
@@ -399,7 +449,7 @@ def test_connection_limits_restore_on_exit_and_allow_out_of_order_close(
                 assert _settings(con)[0] != before[0]
                 if opening not in ("scoped", "scoped_bounded"):
                     assert _settings(observer) == before[:2]
-                if opening in ("bounded", "scoped_bounded"):
+                if opening == "bounded":
                     assert utils._current_setting(con, "preserve_insertion_order") is False
                 if exit_mode == "close":
                     lifetime.close()
@@ -525,8 +575,6 @@ def _assert_cross_thread_cleanup(production_factory, monkeypatch, opening, clean
 
 
 def test_remote_crs_and_validator_reuse_database(production_factory, monkeypatch):
-    from pathlib import Path
-
     from geoparquet_io.core.crs_utils import crs_of
     from geoparquet_io.core.validate import validate_geoparquet
     from tests._fake_s3 import fake_s3

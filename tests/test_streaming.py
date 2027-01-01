@@ -529,7 +529,6 @@ class TestStreamIO:
             bounded.assert_called_once_with(
                 load_spatial=True,
                 load_httpfs=False,
-                preserve_insertion_order=True,
                 per_thread=_MATERIALIZED_BYTES_PER_THREAD,
             )
             assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchall() == [
@@ -570,7 +569,6 @@ class TestStreamIO:
             bounded.assert_called_once_with(
                 load_spatial=True,
                 load_httpfs=False,
-                preserve_insertion_order=True,
                 per_thread=_MATERIALIZED_BYTES_PER_THREAD,
             )
             assert is_stream is True

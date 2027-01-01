@@ -143,9 +143,8 @@ def run_partitioned_copy(con, select_sql, partition_cols, staging_dir, verbose, 
         # Not *.parquet: a killed run leaves these files where a recursive glob can find them.
         f"{staging_codec}, GEOPARQUET_VERSION 'NONE', OVERWRITE_OR_IGNORE, FILE_EXTENSION 'partial')"
     )
-    # threads=1: one file per partition (and bounded memory); insertion order
-    # is not needed for the split.
-    pinned = {"threads": 1, "preserve_insertion_order": False}
+    # threads=1: one file per partition (and bounded memory).
+    pinned = {"threads": 1}
     with scoped_write_memory_limit(con, memory_limit, verbose, pinned=pinned):
         if verbose:
             debug("Single-pass partition COPY (one scan of input):")

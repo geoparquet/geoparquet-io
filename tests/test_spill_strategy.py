@@ -182,21 +182,6 @@ class TestConnectionDefaults:
             configured.close()
             bare.close()
 
-    def test_threads_and_insertion_order_stay_at_duckdb_defaults(self):
-        """``threads=1`` and ``preserve_insertion_order=false`` are not global defaults.
-
-        They make a COPY spill reliably, but would serialise every read and reorder results.
-        """
-        con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
-        try:
-            assert int(fetch_one(con.execute("SELECT current_setting('threads')"))[0]) > 0
-            assert (
-                fetch_one(con.execute("SELECT current_setting('preserve_insertion_order')"))[0]
-                is True
-            )
-        finally:
-            con.close()
-
 
 @pytest.mark.fresh_duckdb
 class TestSpillsActuallyLandThere:

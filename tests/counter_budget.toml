@@ -6,7 +6,7 @@
 [sort-column]
 connections = 4
 spatial_loads = 1
-execute = 60
+execute = 46
 sql = 1
 footer_reads = 19
 parquet_writes = 1
@@ -15,7 +15,7 @@ arrow_read_all = 1
 [add-bbox]
 connections = 10
 spatial_loads = 1
-execute = 73
+execute = 59
 sql = 2
 footer_reads = 30
 parquet_writes = 1
@@ -24,7 +24,7 @@ arrow_read_all = 2
 [add-h3]
 connections = 8
 spatial_loads = 1
-execute = 71
+execute = 57
 sql = 2
 footer_reads = 25
 parquet_writes = 1
@@ -33,7 +33,7 @@ arrow_read_all = 2
 [add-kdtree]
 connections = 7
 spatial_loads = 1
-execute = 66
+execute = 52
 sql = 3
 footer_reads = 25
 parquet_writes = 1
@@ -42,7 +42,7 @@ arrow_read_all = 3
 [partition-string]
 connections = 67
 spatial_loads = 1
-execute = 1569
+execute = 1114
 sql = 33
 footer_reads = 455
 parquet_writes = 33
@@ -51,7 +51,7 @@ arrow_read_all = 33
 [partition-quadkey]
 connections = 27
 spatial_loads = 1
-execute = 478
+execute = 345
 sql = 11
 footer_reads = 148
 parquet_writes = 10
@@ -86,7 +86,7 @@ arrow_read_all = 5
 [sort-str]
 connections = 5
 spatial_loads = 1
-execute = 63
+execute = 49
 sql = 1
 footer_reads = 24
 parquet_writes = 1
@@ -95,7 +95,7 @@ arrow_read_all = 1
 [sort-hilbert]
 connections = 8
 spatial_loads = 1
-execute = 89
+execute = 68
 sql = 1
 footer_reads = 26
 parquet_writes = 1
@@ -104,7 +104,7 @@ arrow_read_all = 1
 [convert-geoparquet]
 connections = 5
 spatial_loads = 1
-execute = 65
+execute = 51
 sql = 2
 footer_reads = 33
 parquet_writes = 1
@@ -113,7 +113,7 @@ arrow_read_all = 2
 [convert-geojson]
 connections = 6
 spatial_loads = 1
-execute = 55
+execute = 48
 sql = 1
 footer_reads = 7
 
@@ -138,7 +138,7 @@ footer_reads = 7
 [reproject]
 connections = 6
 spatial_loads = 1
-execute = 64
+execute = 50
 sql = 1
 footer_reads = 27
 parquet_writes = 1
@@ -153,7 +153,7 @@ footer_reads = 15
 [check-fix]
 connections = 29
 spatial_loads = 1
-execute = 129
+execute = 115
 sql = 2
 footer_reads = 61
 parquet_writes = 1
@@ -162,7 +162,7 @@ arrow_read_all = 2
 [extract-bbox]
 connections = 7
 spatial_loads = 1
-execute = 67
+execute = 53
 sql = 1
 footer_reads = 29
 parquet_writes = 1
@@ -171,7 +171,7 @@ arrow_read_all = 1
 [extract-stdout]
 connections = 2
 spatial_loads = 1
-execute = 40
+execute = 33
 sql = 3
 footer_reads = 3
 arrow_read_all = 2
@@ -198,7 +198,7 @@ arrow_read_all = 1
 # Known waste: one spatial load is enough (CLAUDE.md, rule 7).
 connections = 5
 spatial_loads = 2
-execute = 76
+execute = 62
 sql = 1
 footer_reads = 26
 parquet_writes = 1
@@ -208,7 +208,7 @@ arrow_read_all = 1
 # Known waste: one spatial load is enough (CLAUDE.md, rule 7).
 connections = 7
 spatial_loads = 2
-execute = 153
+execute = 118
 sql = 3
 footer_reads = 39
 parquet_writes = 3
@@ -237,7 +237,7 @@ arrow_read_all = 1
 [api-convert]
 connections = 5
 spatial_loads = 1
-execute = 57
+execute = 43
 sql = 3
 footer_reads = 9
 parquet_writes = 1
@@ -246,7 +246,7 @@ arrow_read_all = 3
 [api-write]
 connections = 1
 spatial_loads = 1
-execute = 32
+execute = 25
 sql = 1
 footer_reads = 5
 parquet_writes = 1
@@ -255,7 +255,7 @@ arrow_read_all = 1
 [api-h3]
 connections = 2
 spatial_loads = 1
-execute = 38
+execute = 31
 sql = 2
 footer_reads = 5
 parquet_writes = 1
@@ -264,7 +264,7 @@ arrow_read_all = 2
 [api-kdtree]
 connections = 3
 spatial_loads = 1
-execute = 37
+execute = 30
 sql = 2
 footer_reads = 7
 parquet_writes = 2
@@ -273,7 +273,7 @@ arrow_read_all = 2
 [api-sort-column]
 connections = 2
 spatial_loads = 1
-execute = 33
+execute = 26
 sql = 2
 footer_reads = 5
 parquet_writes = 1
@@ -282,7 +282,7 @@ arrow_read_all = 2
 [api-reproject]
 connections = 2
 spatial_loads = 1
-execute = 36
+execute = 29
 sql = 2
 footer_reads = 5
 parquet_writes = 1
@@ -291,7 +291,7 @@ arrow_read_all = 2
 [api-extract]
 connections = 2
 spatial_loads = 1
-execute = 37
+execute = 30
 sql = 2
 footer_reads = 5
 parquet_writes = 1
@@ -300,7 +300,7 @@ arrow_read_all = 2
 [sort-str-skew]
 connections = 5
 spatial_loads = 1
-execute = 63
+execute = 49
 sql = 1
 footer_reads = 24
 parquet_writes = 1
@@ -310,7 +310,7 @@ arrow_read_all = 1
 # Known waste: four footer reads per input file, where one is enough.
 connections = 6
 spatial_loads = 1
-execute = 65
+execute = 51
 sql = 1
 footer_reads = [56, 88]
 parquet_writes = 1
@@ -319,7 +319,7 @@ arrow_read_all = 1
 [extract-remote]
 connections = 26
 spatial_loads = 1
-execute = 105
+execute = 91
 sql = 1
 footer_reads = 7
 parquet_writes = 1
@@ -333,7 +333,7 @@ execute = 19
 [convert-remote]
 connections = 25
 spatial_loads = 1
-execute = 104
+execute = 90
 sql = 2
 footer_reads = 13
 parquet_writes = 1
@@ -342,7 +342,7 @@ arrow_read_all = 2
 [extract-remote-bbox]
 connections = 28
 spatial_loads = 1
-execute = 109
+execute = 95
 sql = 1
 footer_reads = 7
 parquet_writes = 1
@@ -369,7 +369,7 @@ footer_reads = 4
 [extract-columns]
 connections = 7
 spatial_loads = 1
-execute = 67
+execute = 53
 sql = 1
 footer_reads = 28
 parquet_writes = 1

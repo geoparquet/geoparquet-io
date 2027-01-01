@@ -645,7 +645,6 @@ def test_eager_rewrite_peak_rss_and_bytes(tmp_path):
         memory_limits.memory_ceiling = lambda: 128 * 1024**3
         if sys.argv.pop() == 'reference':
             def unbounded_read(**kwargs):
-                kwargs.pop('preserve_insertion_order', None)
                 kwargs.pop('verbose', None)
                 kwargs.pop('per_thread', None)
                 return get_duckdb_connection(**kwargs)
