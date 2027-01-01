@@ -641,6 +641,9 @@ This command performs **two operations**:
 1. **Spatial Join**: Queries remote admin boundaries using spatial extent filtering, then spatially joins them with your data
 2. **Partition**: Splits the enriched data by administrative levels
 
+A feature that matches no boundary, or misses one of the requested levels, is in no
+partition. gpio says how many features that leaves out.
+
 ### Quick Start
 
 === "CLI"
