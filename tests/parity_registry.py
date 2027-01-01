@@ -1,22 +1,5 @@
-"""The one CLI/API parity registry (#1088): data plus the twin resolver.
-
-Every exception to "the CLI and the Python API are one surface" (ADR-0004)
-lives here, with its reason. `tests/test_parity_registry.py` is the census that
-reads it; `tests/test_cli_api_default_parity.py` (declared defaults) and
-`tests/test_cli_api_call_parity_scaffold.py` (values handed to core) read
-`KNOWN_DIVERGENCES` and `KNOWN_PARITY_GAPS` from here.
-
-To register a new twin, case or exemption:
-
-* a twin whose name the resolver cannot derive, or whose two API legs are
-  spelled differently -> `TWIN_NAMES`, with its reason
-* a leaf that lacks a twin, a functional twin or a call case -> `EXEMPT`
-* a parameter only one side has, outside `ONE_SIDED_CLASSES` -> `ONE_SIDED`
-* an old API name kept alive by `api._deprecation.deprecated_alias` ->
-  `DEPRECATED_ALIASES`
-
+"""The one CLI/API parity registry: every exception with its reason, plus the twin resolver.
 Every check is a set equality, so an entry made stale by a fix fails too.
-Not a test module: nothing here is collected.
 """
 
 from __future__ import annotations
@@ -36,10 +19,6 @@ from geoparquet_io.cli.main import cli
 from geoparquet_io.core.parquet_writer import DEFAULT_ROW_GROUP_ROWS
 from tests.conftest import walk_cli_commands
 
-# --------------------------------------------------------------------------
-# Twin resolution
-# --------------------------------------------------------------------------
-
 _SUB_PARTITION = (
     "`gpio partition <index>` is two operations behind one command: a single file, and a "
     "*directory* walked with --min-size, which has its own `ops` twin and no `Table` one, "
@@ -55,14 +34,8 @@ _FIX_IS_THE_REPAIR = (
     "`Table`-side only: the functional leg's repair is the CLI's own `--fix`."
 )
 
-#: The one CLI-path -> API-name bridge, and the only place a naming exception
-#: lives. A name is listed here when the resolver cannot derive it from the
-#: command path, or when the operation's two API legs (`ops`/root `gpio` and
-#: `Table`) spell it differently -- and every name carries the one line that
-#: says why, because #1436 decision 4 is "zero *unexplained* exceptions, not
-#: zero exceptions". `test_table_and_ops_twins_share_one_name` fails on an
-#: unpaired name with no entry here; `test_every_registry_entry_has_a_reason`
-#: fails on an entry with a blank one.
+#: CLI path -> API name, with a reason, where the resolver cannot derive the name or where the
+#: `ops` and `Table` legs spell it differently.
 TWIN_NAMES: dict[str, dict[str, str]] = {
     "extract wfs": {
         "from_wfs": "A service reader is `from_<service>` on both legs; the resolver derives "
@@ -173,12 +146,8 @@ TWIN_NAMES: dict[str, dict[str, str]] = {
     },
 }
 
-#: An old API name kept alive by `api._deprecation.deprecated_alias`: the
-#: canonical name it forwards to, and why the old one existed. `api_twins` skips
-#: an alias, so the census above compares canonical names only -- and this is
-#: what keeps the skipped names visible. `test_deprecated_aliases_are_recorded`
-#: asserts it is exactly the set of aliases the API marks, so an alias that is
-#: removed on schedule has to lose its entry too.
+#: An old API name kept by `api._deprecation.deprecated_alias`: the canonical name it forwards
+#: to, and why the old one existed. It must equal the set of aliases the API marks.
 DEPRECATED_ALIASES: dict[str, tuple[str, str]] = {
     "ops.read_bigquery": (
         "ops.from_bigquery",
@@ -242,11 +211,7 @@ _CONTAINERS: tuple[tuple[str, Callable[[str], object]], ...] = (
 
 def api_twins(leaf: str) -> list[tuple[str, Callable]]:
     """``[(label, callable)]`` for a leaf's `ops.*`, `Table.*` and root `gpio.*` twins.
-
-    A deprecated alias is skipped: it is the *old* spelling of a twin the census
-    already sees under its canonical name, and counting it would make every
-    collapsed name read as a live mismatch again. `DEPRECATED_ALIASES` records
-    the ones being skipped.
+    A deprecated alias is skipped, because its canonical name is already counted.
     """
     found: list[tuple[str, Callable]] = []
     seen: set[int] = set()
@@ -272,13 +237,8 @@ def _names(twins: list[tuple[str, Callable]], functional: bool) -> set[str]:
 
 
 def unpaired_twin_names(leaf: str) -> set[str]:
-    """The names a leaf's two API legs do *not* share.
-
-    #1436 decision 4, point 1: a `Table` method and its `ops` function carry one
-    name. Only a leaf with both legs is compared -- a leaf with one is the
-    `api_twin`/`ops_twin` axis's business, and `EXEMPT` records it -- so what
-    comes back is the symmetric difference of the functional leg's names and the
-    `Table` leg's. Each one needs a `TWIN_NAMES` entry saying why.
+    """The names a leaf's `ops` and `Table` legs do *not* share; each needs a `TWIN_NAMES` entry.
+    A leaf with only one leg returns nothing here: `EXEMPT` records it.
     """
     twins = api_twins(leaf)
     functional, table = _names(twins, True), _names(twins, False)
@@ -303,9 +263,7 @@ def live_deprecated_aliases() -> dict[str, str]:
     return found
 
 
-# --------------------------------------------------------------------------
-# EXEMPT[leaf][axis] -- a leaf without a twin, a functional twin, or a case
-# --------------------------------------------------------------------------
+# EXEMPT[leaf][axis]: a leaf without a twin, a functional twin, or a call case.
 
 AXES = ("api_twin", "ops_twin", "call_case")
 
@@ -357,29 +315,15 @@ EXEMPT: dict[str, dict[str, str]] = {
     **{leaf: {"call_case": _NETWORK} for leaf in ("extract arcgis", "extract wfs")},
 }
 
-#: A command group with no call-parity case at all, which is allowed only when
-#: every leaf in it is exempt from `call_case` (directly, or through `api_twin`).
-#: Recorded here as well, so losing a group's last case is a decision, not a drift.
+#: A command group with no call-parity case, allowed only when every leaf in it is exempt from
+#: `call_case` (directly, or through `api_twin`).
 GROUPS_WITHOUT_A_CALL_CASE: dict[str, str] = {
     "skills": "The group is one leaf with no API twin.",
 }
 
 
-# --------------------------------------------------------------------------
-# KNOWN_DIVERGENCES -- declared-default mismatches (test_cli_api_default_parity.py)
-# --------------------------------------------------------------------------
-#
-# What is left here is deliberate, not deferred work: two groups where the CLI
-# and the API legitimately spell the same runtime behaviour with different
-# defaults, because one front end is handed a path and the other a live Table.
-# Do not "fix" them by aligning the literals -- that would change behaviour.
-#
-# A divergence that is a *bug* does not belong here. The partition
-# auto-resolution entries used to live in this dict claiming the CLI
-# auto-calculated a resolution when left unset; it never did -- it refused, and
-# it was the API that silently guessed (H3 9, quadkey 13/6, S2 13, A5 15). That
-# was closed in #762 by giving the API the same `auto=True` the CLI has, not by
-# writing a better excuse.
+# KNOWN_DIVERGENCES: deliberate declared-default mismatches, where one front end gets a path and
+# the other a live Table. Aligning the literals would change behaviour. A bug does not belong here.
 
 _KEEP_TRISTATE = (
     "Intentional. CLI flag False and API None both mean 'follow hive' at runtime; the API spells "
@@ -533,16 +477,8 @@ KNOWN_DIVERGENCES: dict[tuple[str, str, str, str, str], str] = {
 }
 
 
-# --------------------------------------------------------------------------
-# KNOWN_PARITY_GAPS -- values handed to core (test_cli_api_call_parity_scaffold.py)
-# --------------------------------------------------------------------------
-
-# Keys are (case id, front end, canonical name, repr(CLI value), repr(API value)),
-# following `KNOWN_DIVERGENCES` above. The two
-# reprs are load-bearing: an allowlist that recorded only "these differ" would stay
-# green if `ops.sort_str` changed `tile_size` from 50000 to 40000 -- still a divergence,
-# but a *different* one that nobody reviewed. Pinning the pair means any change to
-# either side has to come back through this table.
+# Keys are (case id, front end, canonical name, repr(CLI value), repr(API value)). Pinning both
+# reprs means a change to either side has to come back through this table.
 KNOWN_PARITY_GAPS: dict[tuple[str, str, str, str, str], str] = {
     (
         "publish upload",
@@ -630,9 +566,7 @@ KNOWN_PARITY_GAPS: dict[tuple[str, str, str, str, str], str] = {
 }
 
 
-# --------------------------------------------------------------------------
-# One-sided parameters (#903) -- classes first, reasons for the remainder
-# --------------------------------------------------------------------------
+# One-sided parameters: classes first, then reasons for the remainder.
 
 #: CLI-only plumbing (I/O paths, output formatting) with no API analogue.
 CLI_PLUMBING = frozenset(
@@ -786,7 +720,7 @@ def _api_class(name: str, fn: Callable) -> str | None:
     if inspect.signature(fn).parameters[name].default is inspect.Parameter.empty:
         return "operand"
     # Before the `Table.write` check: `remote` is on `Table.write` too, but it is
-    # the remote-access concern wherever it appears, not a write setting (#1436).
+    # the remote-access concern wherever it appears, not a write setting.
     if name == "remote":
         return "remote_access"
     if name == "options" and fn.__name__ != "write":
@@ -822,10 +756,7 @@ def one_sided(side: str) -> set[tuple[str, str, str]]:
 
 def sub_partition_knobs() -> dict[str, set[str]]:
     """Per index, the `partition <idx>` options that `ops.sub_partition_by_<idx>` shares.
-
-    The CLI forwards them to core through ``**run``, which no signature shows, so
-    `TestSubPartitionFrontDoorParity` must set each one. `min_size` selects the mode
-    and `preview` takes another branch; neither reaches the patched core call.
+    Omits `min_size` and `preview`, which never reach the patched core call.
     """
     out: dict[str, set[str]] = {}
     for leaf, cmd in _commands().items():

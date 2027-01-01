@@ -1,9 +1,4 @@
-"""
-Partition reading utilities for GeoParquet files.
-
-Provides unified interface for reading partitioned datasets (directories,
-glob patterns, hive-style) across all gpio commands.
-"""
+"""Partition reading utilities for GeoParquet files."""
 
 import os
 
@@ -23,14 +18,7 @@ from geoparquet_io.core.remote import display_path, is_remote_url, needs_httpfs
 
 def require_parquet_files(path: str) -> None:
     """Name the empty dataset, rather than letting DuckDB blame its reader.
-
-    An empty directory reached DuckDB as the directory itself and came back as
-    ``Cannot read file: <dir> ... is a directory`` -- true, and no help at all
-    in finding out that the directory simply holds nothing to read (#867). A
-    glob that matches nothing is the same question with a different spelling.
-
-    Remote paths are left alone: :func:`get_all_parquet_files` cannot enumerate
-    them, and reports the URL itself as the single match.
+    Remote paths are left alone, because they cannot be enumerated.
     """
 
     if is_remote_url(path):
@@ -44,32 +32,8 @@ def resolve_read_path(
     hive_input: bool | None = None,
     verbose: bool = False,
 ) -> tuple[str, dict]:
-    """Return a RAW path DuckDB can actually read, plus the options it implies.
-
-    A bare directory is not something DuckDB's reader can open -- it has to
-    become the glob over the parquet files it holds, or the read dies with a
-    ``Catalog Error`` naming the directory (#817). Single files and globs pass
-    straight through.
-
-    The pass-through is guarded by :func:`is_partition_path` rather than applied
-    unconditionally, because ``resolve_partition_path`` also turns on hive
-    partitioning for any path with a ``key=value`` directory in it: a single
-    file at ``data/country=US/x.parquet`` must keep reading as itself, without
-    the partition keys appearing as extra columns.
-
-    The result is RAW, so the caller still owes it exactly one escape, and
-    ``sql_path`` is where that happens.
-
-    Args:
-        path: File path, directory, or glob pattern (local or remote)
-        hive_input: Explicitly enable/disable hive partitioning. None = auto-detect.
-        verbose: Print debug messages
-
-    Returns:
-        tuple: (raw path for DuckDB, read_parquet options dict)
-
-    Raises:
-        GeoParquetError: When a local directory or glob holds no parquet files.
+    """Return a RAW path DuckDB can read, plus the read_parquet options it implies.
+    A single file under ``key=value`` reads as itself. Raises GeoParquetError if nothing matches.
     """
     if not is_partition_path(path):
         return path, {}
@@ -89,25 +53,8 @@ def build_read_parquet_expr(
     hive_input: bool | None = None,
     verbose: bool = False,
 ) -> str:
-    """
-    Build a DuckDB read_parquet() expression for the given path.
-
-    Handles:
-    - Single files
-    - Glob patterns
-    - Directories (auto-converts to glob)
-    - Hive-style partitioning
-    - Union by name for schema differences
-
-    Args:
-        path: File path, directory, or glob pattern (local or remote)
-        allow_schema_diff: If True, add union_by_name=true for schema merging
-        hive_input: Explicitly enable/disable hive partitioning. None = auto-detect.
-        verbose: Print debug messages
-
-    Returns:
-        str: DuckDB read_parquet() expression like
-             "read_parquet('path/*.parquet', hive_partitioning=true)"
+    """Build a DuckDB read_parquet() expression for a file, directory or glob.
+    ``hive_input`` None auto-detects; ``allow_schema_diff`` adds union_by_name=true.
     """
     resolved_path, auto_options = resolve_read_path(path, hive_input, verbose=verbose)
     raw_path = resolve_file_url(resolved_path, verbose=False)
@@ -132,21 +79,8 @@ def build_read_parquet_expr(
 
 
 def get_partition_info(path: str, verbose: bool = False) -> dict:
-    """
-    Get information about a partitioned dataset.
-
-    Args:
-        path: File path, directory, or glob pattern
-        verbose: Print debug messages
-
-    Returns:
-        dict with:
-            - is_partition: bool - True if this is a partitioned dataset
-            - file_count: int - Number of parquet files (1 for an HTTP(S) glob)
-            - first_file: str|None - Path to first file for metadata
-            - all_files: list[str] - All parquet file paths
-            - partition_type: str - 'single', 'flat', 'hive', 'glob', or 'remote_glob'
-            - resolved_path: str - Resolved path/glob for DuckDB
+    """Get information about a partitioned dataset; ``file_count`` is 1 for an HTTP(S) glob.
+    ``partition_type`` is 'single', 'flat', 'hive', 'glob' or 'remote_glob'.
     """
     info_dict = {
         "is_partition": False,
@@ -197,19 +131,7 @@ def get_partition_info(path: str, verbose: bool = False) -> dict:
 
 
 def require_single_file(path: str, command_name: str) -> None:
-    """
-    Check if path is a partition and raise helpful error if so.
-
-    Used by commands that don't support partition input to provide
-    guidance to users.
-
-    Args:
-        path: Input file path to check
-        command_name: Name of the command for error message
-
-    Raises:
-        GeoParquetError: If path is a partition
-    """
+    """Raise GeoParquetError if path is a partition, for commands that need a single file."""
 
     if is_partition_path(path):
         raise GeoParquetError(
@@ -222,24 +144,8 @@ def require_single_file(path: str, command_name: str) -> None:
 
 
 def raise_for_schema_mismatch(exc: BaseException, path: str) -> None:
-    """Re-raise DuckDB's multi-file schema-mismatch as a user-facing error.
-
-    A directory whose parquet files disagree on their columns dies in DuckDB
-    with an ``InvalidInputException`` ("schema mismatch in glob ... try
-    setting union_by_name=True"). Reading with ``union_by_name`` implicitly
-    would NULL-fill the union -- for a renamed geometry column that fabricates
-    empty geometries -- so gpio points at the explicit reconciliation instead.
-
-    A no-op for single-file inputs and for unrelated errors, so callers can
-    invoke it first and fall through to their own handling.
-
-    Args:
-        exc: The DuckDB exception that interrupted the read
-        path: The RAW input path the user gave (directory or glob)
-
-    Raises:
-        GeoParquetError: When ``path`` is multi-file and ``exc`` is DuckDB's
-            schema-mismatch complaint.
+    """Re-raise DuckDB's multi-file schema mismatch as GeoParquetError; a no-op for other errors.
+    Do not imply ``union_by_name``: it would fabricate empty geometries for a renamed column.
     """
 
     if not is_partition_path(path):
@@ -264,10 +170,7 @@ def select_files_to_check(
     fix: bool = False,
 ) -> tuple[list[str], str, int]:
     """Select files to check, a selection description, and the total matched count.
-
-    The count is what lets a sampled run say its verdict covers only part of
-    the input. A remote glob, which cannot be enumerated, counts as the one
-    pattern it is checked as.
+    A remote glob cannot be enumerated, so it counts as one.
     """
     partition_info = get_partition_info(path, verbose)
 
@@ -282,8 +185,7 @@ def select_files_to_check(
     # glob cannot be listed and is checked as one pattern.
     if partition_info["partition_type"] == "remote_glob":
         if fix:
-            # A repair rewrites files one by one; handing it the pattern made
-            # it "fix" one file named `*.parquet` (#1075).
+            # A repair rewrites files one by one, so it cannot take the pattern itself.
             raise GeoParquetError(
                 f"cannot --fix a remote glob: {display_path(path)}\n\n"
                 "A fix is written back file by file, and gpio does not write "

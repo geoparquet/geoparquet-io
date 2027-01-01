@@ -1,18 +1,6 @@
 """Pytest glue: turn each fenced block in ``docs/guide/*.md`` into a test item.
 
-Test ids are ``guide/sort.md:L14[bash]`` and the reported location is the doc
-file and the fence's line, so a failure points straight at the example that
-broke rather than at harness code.
-
-**What this harness does and does not prove.** An example passes when it exits
-zero. Nothing here inspects what it wrote, so a command that succeeds while
-doing nothing useful still counts as green — ``gpio add bbox in.parquet
-out.parquet`` on a file that already has a bbox prints a notice, writes no
-output file, and exits 0. That is a real gap, not an oversight: catching it
-needs expected-output assertions (an ``expects="..."`` directive, or a
-post-condition per block), which is deliberately left for a follow-up. Read a
-green docs lane as "every documented command still parses, runs, and does not
-crash", not as "every documented command does what the prose claims".
+An example passes when it exits zero; nothing here inspects what it wrote.
 """
 
 from __future__ import annotations
@@ -34,25 +22,15 @@ from tests.docs_examples.seeder import seed_workdir
 #: prompting or hanging command from wedging CI, not to police runtimes.
 BLOCK_TIMEOUT_SECONDS = 120
 
-#: Ceiling for a ``network``-marked example, which has to finish a real download
-#: before it can run anything. The largest of these is the GAUL boundary
-#: dataset at ~724 MB: at a pessimistic-but-plausible 2 MB/s that is six
-#: minutes, so 120 s could never have been enough and the block could only ever
-#: time out (#894). 600 s clears that fetch with headroom while still capping a
-#: genuinely wedged command. It applies only to blocks that opted into the
-#: network lane; every other block keeps the 120 s default, so a hanging local
-#: example still fails fast.
+#: Seconds for a ``network``-marked example, which has to finish a real download first (up to
+#: ~724 MB for GAUL).
 NETWORK_BLOCK_TIMEOUT_SECONDS = 600
 
 
 def find_bash() -> str | None:
     """Locate a bash that can actually run scripts, or ``None``.
 
-    On Windows, ``bash`` on ``PATH`` usually resolves to the System32 WSL
-    stub, which is not a shell: without a WSL distribution installed it prints
-    an install hint and exits 1 (in UTF-16, for good measure). Git Bash is the
-    real thing and ships with the Git for Windows install every contributor
-    and CI runner already has, so prefer it by its well-known location.
+    Prefers Git Bash on Windows, where ``bash`` on ``PATH`` is usually the System32 WSL stub.
     """
     if sys.platform != "win32":
         return shutil.which("bash")
@@ -95,8 +73,8 @@ class DocExampleItem(pytest.Item):
             # The network job caps a test at 180 s; a network block's own
             # subprocess budget is longer, so pytest must outlast it.
             self.add_marker(pytest.mark.timeout(NETWORK_BLOCK_TIMEOUT_SECONDS + 60))
-        # Whole-pipeline examples are slow, including fast directives (#1402);
-        # the slow and docs-examples jobs pass --timeout=600 for the lane.
+        # Whole-pipeline examples are slow, including fast directives; their jobs pass
+        # --timeout=600.
         self.add_marker(pytest.mark.slow)
         if directives.skip:
             reason = directives.skip_reason or "marked skip by a doctest directive"
@@ -134,9 +112,8 @@ class DocExampleItem(pytest.Item):
 
     def _tmp_base(self) -> Path:
         slug = self.block.test_id.replace("/", "_").replace(":", "_").replace("[", "_")
-        # _tmp_path_factory is private pytest API; fall back to tempfile so a
-        # pytest bump that renames it degrades to unmanaged temp dirs instead of
-        # an AttributeError on every docs example.
+        # _tmp_path_factory is private pytest API; fall back to tempfile if a pytest bump renames
+        # it.
         factory = getattr(self.config, "_tmp_path_factory", None)
         if factory is not None:
             return factory.mktemp(slug.rstrip("]")[:30], numbered=True)
@@ -182,9 +159,7 @@ class DocExampleItem(pytest.Item):
 class DocExampleFailure(Exception):
     """A documentation example that exited non-zero.
 
-    Formats itself as the doc location, the source that ran, and the output,
-    because the useful debugging material is the example, not a Python traceback
-    through the harness.
+    Formats itself as the doc location, the source that ran, and the output.
     """
 
     def __init__(
@@ -209,12 +184,9 @@ class DocExampleFailure(Exception):
         return "\n".join(parts)
 
     def _advice(self) -> list[str]:
-        """Closing lines: what the reader should actually do about this failure.
+        """Closing lines: what the reader should do about this failure.
 
-        A network block failing is usually not a documentation error — it is a
-        real download that did not happen — so say that instead of pointing at
-        the doc, which has sent more than one reader hunting for a broken
-        example that was fine (#894).
+        A failed network block is usually a download that did not happen, not a documentation error.
         """
         if not self.block.directives.network:
             return [
@@ -238,13 +210,9 @@ _NOT_A_MENU = re.compile(r"^\s*(for|while|if|case|function)\b|<<|\$\(|`|^\s*\w+=
 
 
 def split_statements(source: str) -> list[str]:
-    """Split a menu block into its individual commands.
+    """Split a menu block into its individual commands, each with the comments that introduce it.
 
-    Deliberately simple: a statement starts at a non-indented, non-comment line
-    and continues while lines end in ``\\``, ``|``, ``&&`` or ``||``. Comments
-    are carried along with the command they introduce so a failure still reads
-    like the doc. Anything more shell-like than that is rejected by
-    :func:`check_menu_is_splittable` instead of being guessed at.
+    A statement starts at a non-indented line and continues past a trailing backslash, |, && or ||.
     """
     statements: list[str] = []
     pending: list[str] = []
@@ -265,19 +233,13 @@ def split_statements(source: str) -> list[str]:
 
 
 def menu_refusal_reason(lang: str, source: str, directives) -> str | None:
-    """Why this block may not be treated as a menu, or ``None`` if it may.
-
-    Split out of ``runtest`` so the refusals are testable without building a
-    pytest item around them.
-    """
+    """Why this block may not be treated as a menu, or ``None`` if it may."""
     if not directives.menu:
         return None
     if lang != "bash":
         return "the menu directive only applies to bash blocks"
     if directives.prelude:
-        # prelude exists for Python tabs continuing an earlier session; menu is
-        # bash-only. Combined, the prelude line would be split off as its own
-        # "alternative" and run alone, which is never what the author meant.
+        # Combined, the prelude line would be split off as its own alternative and run alone.
         return "menu and prelude cannot be combined (menu is bash, prelude is Python)"
     problem = check_menu_is_splittable(source)
     return f"menu directive refused: {problem}" if problem else None
@@ -295,11 +257,7 @@ def check_menu_is_splittable(source: str) -> str | None:
 
 
 def block_timeout(block: Block) -> int:
-    """Seconds this block gets before it is killed.
-
-    A module-level function rather than a method so the choice is testable
-    without building a pytest item around a fence.
-    """
+    """Seconds this block gets before it is killed."""
     if block.directives.network:
         return NETWORK_BLOCK_TIMEOUT_SECONDS
     return BLOCK_TIMEOUT_SECONDS

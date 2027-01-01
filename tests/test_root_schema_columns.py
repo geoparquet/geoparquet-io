@@ -1,17 +1,6 @@
-"""Root-level column listing must exclude struct children (issue #931).
+"""Root-level column listing excludes struct children.
 
-``get_schema_info()`` returns a flat, depth-first listing of the Parquet schema
-in which a struct's children follow their parent. Neither the DuckDB nor the
-pyarrow shape renders dotted paths, so filtering that listing with
-``"." not in name`` never excluded anything and every covering-bbox file
-(``geometry_bbox`` plus ``xmin``/``ymin``/``xmax``/``ymax``) was over-counted.
-
-Skipping subtrees only works while every entry's ``num_children`` agrees with
-the number of rows the listing actually goes on to emit for it. The pyarrow
-fast path broke that for ``list``/``map``/``fixed_size_list``: it wrote the
-type's field count but emitted child rows only for iterable (struct) types, so
-each root-level list column swallowed the *next* root column and columns
-vanished from ``get_column_names()``.
+An entry's ``num_children`` must equal the rows the listing emits for it, or siblings vanish.
 """
 
 import json
@@ -95,12 +84,7 @@ def test_nested_struct_children_are_not_root_columns(nested_struct_parquet):
 
 
 def test_duckdb_schema_shape_agrees_with_pyarrow_fast_path(nested_struct_parquet):
-    """Passing a connection takes the DuckDB path, which renders the full tree.
-
-    DuckDB's ``parquet_schema()`` lists grandchildren (``outer.inner.deep``) that
-    the pyarrow fast path omits, so this is the shape that exercises the
-    recursive subtree walk rather than a single level of children.
-    """
+    """The DuckDB listing, which includes grandchildren, gives pyarrow's root columns."""
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
     con = get_duckdb_connection(load_spatial=False)
@@ -150,17 +134,11 @@ def test_root_schema_columns_skips_empty_names():
     assert [c["name"] for c in root_schema_columns(schema_info)] == ["id"]
 
 
-# ---------------------------------------------------------------------------
-# non-struct nesting: list, large_list, fixed_size_list and map (issue #931)
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def nested_types_parquet(tmp_path):
     """Every root-level nesting kind, each followed by a plain column.
 
-    The follower is what makes the file a regression test: a parent that claims
-    children the listing never emits consumes its next *sibling* instead.
+    A parent that claims children the listing never emits consumes that follower.
     """
     table = pa.table(
         {
@@ -237,12 +215,7 @@ def test_both_schema_shapes_list_the_same_root_columns(nested_types_parquet):
 
 
 def test_pyarrow_num_children_counts_only_the_rows_it_emits(nested_types_parquet):
-    """The invariant the subtree walk depends on, asserted directly.
-
-    ``num_children`` is a count of *emitted rows*, not of the type's fields:
-    the fast path renders no rows for list/map internals, so those entries
-    declare none.
-    """
+    """``num_children`` counts emitted rows, not the type's fields, so list and map declare none."""
     schema_info = get_schema_info(nested_types_parquet)
     by_name = {c["name"]: c for c in schema_info}
 
@@ -263,11 +236,6 @@ def test_wrapper_and_column_names_agree_on_a_file_with_list_columns(nested_types
     wrapper = _DuckDBSchemaWrapper(get_schema_info(nested_types_parquet))
 
     assert [wrapper.field(i).name for i in range(len(wrapper))] == NESTED_TYPES_COLUMNS
-
-
-# ---------------------------------------------------------------------------
-# the shipped Overture fixture, which is what users actually hit
-# ---------------------------------------------------------------------------
 
 
 def test_overture_fixture_head_and_meta_agree(tmp_path):
@@ -332,17 +300,8 @@ def test_add_quadkey_still_refuses_an_existing_column_after_a_list(tmp_path):
     assert "already exists" in result.output
 
 
-# ---------------------------------------------------------------------------
-# a covering bbox that follows a list column is still at the schema root
-# ---------------------------------------------------------------------------
-
-
 def test_check_spec_finds_a_covering_bbox_that_follows_a_list_column(tmp_path):
-    """Pre-existing since #930: the walk lost the bbox struct behind a list.
-
-    A spec-compliant 1.1 file failed ``check spec`` three times over with
-    'bbox column "bbox" is not at the schema root'.
-    """
+    """A covering bbox that follows a list column is still at the schema root."""
     points = [shapely.Point(1.0, 2.0), shapely.Point(3.0, 4.0)]
     table = pa.table(
         {
@@ -387,11 +346,6 @@ def test_check_spec_finds_a_covering_bbox_that_follows_a_list_column(tmp_path):
 
     assert "is not at the schema root" not in result.output
     assert "0 failed" in result.output
-
-
-# ---------------------------------------------------------------------------
-# the walk's own defences
-# ---------------------------------------------------------------------------
 
 
 def test_a_leaf_entry_cannot_claim_children_pyarrow_shape():

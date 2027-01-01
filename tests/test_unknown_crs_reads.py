@@ -1,17 +1,5 @@
-"""Reading an unknown CRS is never reading lon/lat (#1277 review).
-
-#1276 made gpio write an unknown CRS as ``srid:0`` on the Parquet type. A file
-with no ``geo`` block and a ``srid:0`` type is therefore a shape gpio itself now
-writes, and reading it back must say "unknown", the same as ``crs: null``:
-
-* ``crs_of`` warns, it does not stay quiet.
-* ``convert reproject`` refuses it without ``--src-crs`` or ``--assume-crs84``,
-  and honors ``--src-crs`` for every unknown input (null, empty, ``srid:0``).
-* ``add h3``, ``add quadkey`` and ``convert geojson`` warn.
-
-DuckDB's own V2 writer spells an unknown CRS as a ``geo`` entry with no ``crs``
-key over a ``srid:0`` type. The explicit ``srid:0`` wins there, so that file is
-unknown too, not OGC:CRS84.
+"""Reading an unknown CRS is never reading lon/lat: commands warn, and ``reproject`` refuses.
+A ``srid:0`` type is unknown, even beside a ``geo`` entry with no ``crs`` key (DuckDB's V2 form).
 """
 
 from __future__ import annotations
@@ -107,11 +95,6 @@ def _first_xy(path):
     return row
 
 
-# --------------------------------------------------------------------------- #
-# The shared resolver
-# --------------------------------------------------------------------------- #
-
-
 def test_duckdb_v2_srid0_shape_is_what_this_test_thinks():
     """Pin the input: DuckDB's V2 writer omits the geo crs key over a srid:0 type."""
     import tempfile
@@ -154,11 +137,6 @@ def test_table_with_srid0_field_and_no_crs_key_is_unknown(tmp_path):
     """The in-memory rule matches the file rule for DuckDB's V2 shape."""
     table = gpio.read(_duckdb_v2_srid0(tmp_path)).to_arrow()
     assert table_crs_is_unknown(table, "geometry") is True
-
-
-# --------------------------------------------------------------------------- #
-# convert reproject
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize("source", list(UNKNOWN_INPUTS))
@@ -224,11 +202,6 @@ def test_table_reproject_with_source_crs_on_srid0_field(tmp_path):
     assert -180 <= x <= 180 and -90 <= y <= 90
 
 
-# --------------------------------------------------------------------------- #
-# lon/lat commands warn
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("source", ["pgo_srid0", "duckdb_v2_srid0"])
 @pytest.mark.parametrize(
     "command,suffix",
@@ -265,11 +238,6 @@ def test_table_add_h3_null_block_does_not_also_claim_srid0(tmp_path, caplog):
     assert not [m for m in _unknown_warnings(caplog.records) if PARQUET_UNKNOWN_CRS in m]
 
 
-# --------------------------------------------------------------------------- #
-# DuckDB V2 srid:0 stays unknown through a rewrite
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_duckdb_v2_srid0_rewrite_stays_unknown(version, tmp_path):
     src = _duckdb_v2_srid0(tmp_path)
@@ -281,11 +249,6 @@ def test_duckdb_v2_srid0_rewrite_stays_unknown(version, tmp_path):
     geo = json.loads(pq.ParquetFile(out).metadata.metadata[b"geo"])
     col = geo["columns"]["geometry"]
     assert "crs" in col and col["crs"] is None, col
-
-
-# --------------------------------------------------------------------------- #
-# A secondary column with crs: null is typed srid:0 at 2.0 on every write path
-# --------------------------------------------------------------------------- #
 
 
 def _write_two_geoms(path) -> str:

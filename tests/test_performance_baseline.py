@@ -1,17 +1,4 @@
-"""
-Performance baseline tests for conversion operations.
-
-Establishes performance baselines BEFORE consolidating the dual-write path.
-
-Key metrics:
-- Conversion time for v2.0 with CRS (currently does 2 writes)
-- Conversion time for v2.0 without CRS (does 1 write)
-- Conversion time for parquet-geo-only with CRS (does 1 write)
-- File I/O count tracking
-
-After consolidation, v2.0 with CRS should approach the performance
-of v2.0 without CRS or parquet-geo-only.
-"""
+"""Performance baselines for v2.0 and parquet-geo-only conversion, with and without a CRS."""
 
 import os
 import time
@@ -24,12 +11,7 @@ from geoparquet_io.core.convert import convert_to_geoparquet
 
 
 def measure_conversion_time(input_file, output_file, **kwargs):
-    """
-    Measure time to convert a file.
-
-    Returns:
-        float: Time in seconds
-    """
+    """Seconds taken to convert a file."""
     start = time.time()
     convert_to_geoparquet(input_file, output_file, **kwargs)
     end = time.time()
@@ -40,12 +22,7 @@ class TestV2PerformanceBaseline:
     """Baseline performance for v2.0 conversions."""
 
     def test_v2_with_crs_baseline(self, fields_5070_file, temp_output_file):
-        """
-        Baseline: v2.0 conversion with CRS.
-
-        DuckDB 1.5+ writes CRS natively via ST_SetCRS() during COPY TO.
-        Single-pass write — no post-processing file rewrite needed.
-        """
+        """Baseline: v2.0 conversion with CRS, a single-pass write through ST_SetCRS()."""
         elapsed = measure_conversion_time(
             fields_5070_file,
             temp_output_file,
@@ -61,15 +38,7 @@ class TestV2PerformanceBaseline:
         # This test establishes the baseline - future runs should be faster
 
     def test_v2_without_crs_baseline(self, fields_geom_type_only_file, temp_output_file):
-        """
-        Baseline: v2.0 conversion without CRS (no dual-write).
-
-        Current implementation:
-        1. DuckDB writes file
-        (No CRS rewriting needed)
-
-        This should be faster than v2.0 with CRS.
-        """
+        """Baseline: v2.0 conversion without CRS."""
         elapsed = measure_conversion_time(
             fields_geom_type_only_file,
             temp_output_file,
@@ -103,12 +72,7 @@ class TestComparativePerformance:
     """Compare performance across different conversion paths."""
 
     def test_v2_crs_vs_no_crs_performance(self, temp_output_dir):
-        """
-        Compare v2.0 with CRS vs without CRS.
-
-        Expected: v2.0 with CRS should be slower (dual-write).
-        After consolidation: Should be similar.
-        """
+        """Compare v2.0 with CRS and without CRS."""
         test_data_dir = os.path.join(os.path.dirname(__file__), "data")
         fields_5070 = os.path.join(test_data_dir, "fields_pgo_5070_snappy.parquet")
         fields_default = os.path.join(test_data_dir, "fields_pgo_crs84_bbox_snappy.parquet")
@@ -136,15 +100,7 @@ class TestComparativePerformance:
         # After consolidation, they should be closer
 
     def test_v2_vs_parquet_geo_only_crs_performance(self, fields_5070_file, temp_output_dir):
-        """
-        Compare v2.0 vs parquet-geo-only, both with CRS.
-
-        v2.0: 2 rewrites (schema + metadata)
-        parquet-geo-only: 1 rewrite (schema only)
-
-        Expected: parquet-geo-only should be faster.
-        After consolidation: v2.0 should match parquet-geo-only.
-        """
+        """Compare v2.0 and parquet-geo-only, both with CRS."""
         output_v2 = os.path.join(temp_output_dir, "v2.parquet")
         output_pgo = os.path.join(temp_output_dir, "parquet_geo_only.parquet")
 
@@ -239,16 +195,8 @@ class TestFileSize:
         for version, size in sizes.items():
             print(f"  {version:20s}: {size:,} bytes ({size / 1024:.1f} KB)")
 
-        # DuckDB 1.5+ native geometry shredding compresses v2.0/parquet-geo-only
-        # smaller than v1.x WKB blobs. Split assertions to distinguish expected
-        # cross-encoding variance from unexpected regressions.
-        #
-        # The lower bound was 10% while the duckdb-kv write path silently dropped
-        # `--compression-level`: v1.x files were written at DuckDB's ZSTD default
-        # of 3 against gpio's default of 15, so part of the measured "shredding
-        # benefit" was really v1.x being under-compressed. With the level
-        # honored on both paths the honest margin on this fixture is ~9%, so the
-        # bound is set below that rather than restored by re-inflating v1.x.
+        # DuckDB 1.5+ shreds native geometry, so v2.0/parquet-geo-only come out smaller than v1.x
+        # WKB blobs. The margin on this fixture is ~9%, so the bound sits below that.
 
         # 1. Expected: v2/parquet-geo-only should be smaller than v1.x (shredding benefit)
         v1_sizes = [s for v, s in sizes.items() if v in ("1.0", "1.1")]

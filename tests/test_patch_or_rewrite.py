@@ -1,31 +1,6 @@
-"""One patch-else-rewrite decision for every metadata-only footer write (#1367 concept 2).
+"""Every metadata-only footer write goes through ``parquet_footer.patch_or_rewrite``.
 
-``parquet_footer.patch_or_rewrite`` tries the footer patch; a footer it cannot
-patch falls back to the funnel's one metadata-only rewrite
-(``write_funnels.rewrite_footer_kv``), and a race -- the input changed while
-it was being copied -- is never answered with a rewrite. Four callers used to
-hand-write that decision, each its own way: ``add bbox-metadata`` answered a
-race with a rewrite and kept the input's codec, ``check``'s covering repair
-re-encoded at the facade's, and ``add stac-metadata`` refused. Two more
-(``add geometry-metrics``' Vecorel key, ``reproject --assume-crs84``'s
-sanitized copy) re-encoded every file without trying the patch.
-
-The table: every footer-writing command x {patchable, unpatchable, raced}, on
-one fixture carrying sidecar keys. Whatever the cell, the sidecar keys that
-survive are the same on every path, and only the key the command writes
-changes. A patched output keeps the input's pages (SNAPPY, 100-row groups) by
-construction; a rewrite takes the facade's codec and row-group count (the lead's
-policy for #1367), ``add stac-metadata`` included -- it used to refuse, and now
-re-encodes like every other footer write (approved change 3's consequence); a
-race propagates and writes nothing.
-
-The four ``covering_repair`` cells are pins, not red-first tests: they passed on
-the base, where ``check``'s covering repair already had this policy. They hold
-it in place while the other paths are routed through the same owner.
-
-The refusal is planted in ``parquet_footer._patch_footer_file``, the mechanism every
-path reaches, rather than crafted into a file: what is under test is the
-hand-off, not the refusal.
+An unpatchable footer falls back to one rewrite; a race propagates and writes nothing.
 """
 
 from __future__ import annotations
@@ -110,9 +85,8 @@ def _run(name: str, tmp_path: Path):
         collection = tmp_path / "collection.json"
         collection.write_text(json.dumps(COLLECTION))
         return src, out, _invoke("add", "stac-metadata", src, out, "--collection", collection)
-    # `check all --fix` reaches this repair through _apply_covering_fix, after
-    # fixes that would re-encode the fixture for reasons of their own; the
-    # repair is called directly so the cell shows only the footer write.
+    # `check all --fix` runs this repair after fixes that would re-encode the fixture, so call it
+    # directly to show only the footer write.
     try:
         return src, out, fix_bboxless_cover(str(src), str(out))
     except Exception as exc:  # noqa: BLE001 - the raced cell asserts on it
@@ -148,11 +122,6 @@ def _plant(monkeypatch, refusal: type[FooterPatchUnsupported]) -> None:
 def _assert_wrote(name: str, src: Path, out: Path) -> None:
     key = WRITES[name]
     assert footer_kv(out).get(key) != footer_kv(src).get(key), f"{name} did not write {key!r}"
-
-
-# ---------------------------------------------------------------------------
-# The table
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", PATHS)
@@ -234,11 +203,7 @@ def test_the_surviving_keys_are_the_funnels_own(tmp_path):
     os.name == "nt", reason="Windows chmod does not implement POSIX permission bits"
 )
 def test_a_rewrite_into_an_existing_destination_keeps_its_mode(tmp_path, monkeypatch):
-    """The rewrite replaces the destination in place; a 0640 file stays 0640.
-
-    ``check``'s covering repair kept the mode (``shutil.copymode``) and
-    ``add bbox-metadata``'s fallback published the funnel's 0600 staging file.
-    """
+    """The rewrite replaces the destination in place; a 0640 file stays 0640."""
     _plant(monkeypatch, FooterPatchUnsupported)
     src = _source(tmp_path / "source.parquet")
     out = tmp_path / "out.parquet"
@@ -249,11 +214,6 @@ def test_a_rewrite_into_an_existing_destination_keeps_its_mode(tmp_path, monkeyp
 
     assert result.exit_code == 0, result.output
     assert (out.stat().st_mode & 0o777) == 0o640
-
-
-# ---------------------------------------------------------------------------
-# The owner's own answers
-# ---------------------------------------------------------------------------
 
 
 def _recording_rewrite(calls: list):
@@ -294,11 +254,6 @@ def test_a_remote_path_is_rewritten_without_trying_the_patch(tmp_path, monkeypat
     assert "Falling back" not in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# The two callers that re-encoded every file without trying the patch
-# ---------------------------------------------------------------------------
-
-
 def _pages(path: Path) -> bytes:
     """Every byte below the footer: what a footer patch copies verbatim."""
     raw = path.read_bytes()
@@ -323,7 +278,7 @@ def test_the_vecorel_key_is_patched_onto_the_metrics_output(tmp_path, monkeypatc
 
 
 def test_the_vecorel_fallback_keeps_the_commands_codec(tmp_path, monkeypatch):
-    """#1335 through the owner: a GZIP output is not re-encoded as ZSTD."""
+    """A GZIP output is not re-encoded as ZSTD."""
     from geoparquet_io.core.add import geometry_metrics
     from geoparquet_io.core.parquet_writer import WriteOptions
 
@@ -386,11 +341,7 @@ def test_the_assume_crs84_copy_is_a_footer_patch(tmp_path):
 
 
 def test_an_mb_target_is_measured_on_the_facades_sample_not_the_first_row_group(tmp_path):
-    """The rewrite asks ``resolve_row_group_rows_for_sample`` over its leading
-    rows, as every streamed write does: the answer is the same whatever row
-    groups the input happened to have. It used to measure the whole first row
-    group, so a file whose first group was 500 small rows got a very different
-    count from the same rows in one big group."""
+    """The rewrite measures an MB target over the leading rows, whatever the input groups."""
     import pyarrow as pa
 
     from geoparquet_io.core.parquet_writer import WriteOptions
@@ -415,9 +366,10 @@ def test_an_mb_target_is_measured_on_the_facades_sample_not_the_first_row_group(
 
 
 def test_both_streamed_writers_size_a_byte_target_through_one_helper(tmp_path):
-    """The footer rewrite and the streaming simplify writer ask the facade's one
-    buffering helper (``parquet_writer.sized_stream``), so the same rows and
-    target get the same row-group answer on both."""
+    """The footer rewrite and the streaming simplify writer give the same row-group answer.
+
+    Both size a byte target through ``parquet_writer.sized_stream``.
+    """
     import pyarrow as pa
 
     from geoparquet_io.core import parquet_writer, write_funnels
@@ -451,9 +403,10 @@ def test_both_streamed_writers_size_a_byte_target_through_one_helper(tmp_path):
 
 
 def test_only_the_facade_buffers_a_stream_for_a_row_group_answer():
-    """``resolve_row_group_rows_for_sample(..., final=False)`` is the buffering
-    loop's question; outside ``parquet_writer`` it means a second copy of the
-    loop (#1367 T2d: one lived in the footer rewrite, one in simplify)."""
+    """The buffering loop has one copy, in ``parquet_writer``.
+
+    ``resolve_row_group_rows_for_sample(..., final=False)`` elsewhere means a second one.
+    """
     import ast
 
     root = Path(__file__).resolve().parents[1] / "geoparquet_io"

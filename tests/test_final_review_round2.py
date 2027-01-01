@@ -1,4 +1,4 @@
-"""Public-path regressions from the second final review of #1367."""
+"""Regressions driven through the public paths."""
 
 import struct
 import threading

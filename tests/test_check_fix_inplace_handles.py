@@ -1,31 +1,5 @@
-"""``gpio check --fix`` must not rename a file anything still has open.
-
-An in-place ``--fix`` used to hand DuckDB its own input as the ``COPY`` target.
-DuckDB writes ``tmp_<name>`` beside an existing destination and then *moves* that
-onto it -- so the file being moved over was the file the same statement was
-reading, and the two events are ordered by nothing but the scheduler. POSIX does
-not care: a rename over an open file succeeds and the reader keeps its inode.
-Windows refuses, and the whole command dies with::
-
-    Error: IO Error: Could not move file: Access is denied.
-
-which is why ``test_geo_native_file_loses_its_bbox_column`` failed on
-``windows-latest, 3.11`` in some runs and passed in others, on the same commit.
-#1009 widened the window rather than opening it: it added an unconditional
-``get_parquet_metadata()`` read and an ``input_file=`` witness to those rewrites,
-both of which open the destination with PyArrow immediately before the ``COPY``.
-
-The tests below are the invariant, not the error -- there is no Windows runner
-here, and a test that waits for "Access is denied" would never fail on this
-machine. Both are checked on every platform:
-
-1. no ``COPY`` a fix issues writes to the file it is reading, and
-2. the swap that puts a rewrite over the user's file is gpio's own
-   ``os.replace()``, called when nothing in this process holds that path open --
-   no live ``pyarrow.parquet.ParquetFile``, no unclosed DuckDB connection that
-   has named it.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1032
+"""``gpio check --fix`` must not rename onto a file anything still has open; Windows refuses that.
+No ``COPY`` writes to the file it reads, and the swap is gpio's own ``os.replace()``.
 """
 
 from __future__ import annotations
@@ -44,10 +18,7 @@ from geoparquet_io.core import write_funnels
 from geoparquet_io.core.exceptions import RemoteAccessError
 from tests.fix_output_oracle import CRS84, NO_GEO_BLOCK, assert_fix_output_is_sound
 
-# ---------------------------------------------------------------------------
-# Inputs: one per fix, each with exactly the defect its `--fix` repairs, so the
-# rewrite actually runs. A fix that no-ops proves nothing about its rename.
-# ---------------------------------------------------------------------------
+# Inputs: one per fix, each with exactly the defect its `--fix` repairs, so the rewrite runs.
 
 
 @pytest.fixture
@@ -95,12 +66,8 @@ IN_PLACE_FIXES = [
     pytest.param("compression", "snappy_file", id="compression"),
 ]
 
-#: What each of those inputs must look like once its fix has run (keyed by the
-#: fixture, since one subcommand can have several), for the
-#: shared WP-1 oracle (#1018). "The bytes changed" is all the repair assertion
-#: below could see on its own, and an in-place fix has no backup to fall back on
-#: under ``--no-backup``: if the staged rewrite it renames into place is not a
-#: valid GeoParquet file, the user's file is simply gone.
+#: What each of those inputs must look like once its fix has run, keyed by fixture. Under
+#: ``--no-backup`` an invalid rewrite would lose the user's file.
 IN_PLACE_FIX_OUTPUTS = {
     # A native-geo-only input loses its bbox column and stays native-geo-only:
     # no `geo` key invented, the CRS still only in the Parquet logical type.
@@ -140,11 +107,7 @@ def test_an_in_place_fix_never_copies_over_the_file_it_is_reading(
     subcommand, fixture_name, request, fix_probe
 ):
     """DuckDB's ``COPY`` must never be pointed at its own source.
-
-    This is the defect itself: ``COPY (SELECT ... FROM 'f.parquet') TO
-    'f.parquet'`` makes DuckDB move ``tmp_f.parquet`` onto the file its own scan
-    has open. gpio stages the rewrite beside the output instead and does the
-    swap itself, once everything is closed.
+    gpio stages the rewrite beside the output and swaps it in once everything is closed.
     """
     target = request.getfixturevalue(fixture_name)
 
@@ -192,23 +155,13 @@ def test_an_in_place_fix_still_repairs_the_file_and_leaves_a_backup(
     backup = target.with_name(target.name + ".bak")
     assert backup.exists() and backup.read_bytes() == before
     assert list(target.parent.glob(".gpio-stage-*")) == [], "a staging file was left behind"
-    # ...and what was renamed into place is a file gpio itself accepts (#1018).
+    # ...and what was renamed into place is a file gpio itself accepts.
     assert_fix_output_is_sound(target, expected_crs=CRS84, **IN_PLACE_FIX_OUTPUTS[fixture_name])
 
 
-# ---------------------------------------------------------------------------
-# What a failed rewrite leaves behind. Staging only helps if the file the user
-# already has survives the staging step going wrong.
-# ---------------------------------------------------------------------------
-
-
 def test_a_failed_rewrite_keeps_the_original_and_removes_the_staging_file(tmp_path, monkeypatch):
-    """The #959 rule, one function on: never discard a rewrite that landed, and
-    never leave one that did not.
-
-    The original is still the only copy of the data at this point -- under
-    ``--fix --no-backup`` there is no ``.bak`` -- so a staged write that raises
-    must leave it untouched and take its own scratch file with it.
+    """A staged write that raises leaves the original untouched and removes its own scratch file.
+    Under ``--fix --no-backup`` the original is the only copy of the data.
     """
     target = tmp_path / "unchanged.parquet"
     target.write_bytes(b"the original bytes")
@@ -230,12 +183,7 @@ def test_a_failed_rewrite_keeps_the_original_and_removes_the_staging_file(tmp_pa
 
 
 def test_a_failed_move_keeps_the_original_and_discards_the_rewrite(tmp_path, monkeypatch):
-    """The other half of #959: the swap itself fails (ENOSPC, EXDEV, a quota).
-
-    The original was never unlinked, so it is intact and is the good copy. The
-    completed rewrite is discarded rather than left as a dot-prefixed orphan --
-    the user re-runs the fix; they do not go looking for a hidden file.
-    """
+    """A failed swap (ENOSPC, EXDEV, a quota) keeps the original and discards the rewrite."""
     target = tmp_path / "precious.parquet"
     target.write_bytes(b"the original bytes")
 
@@ -339,7 +287,7 @@ def test_shared_probe_tracks_context_manager_close(fix_probe, tmp_path):
 
 
 def test_other_in_place_commands_release_handles(places_test_file, tmp_path, fix_probe):
-    """Use the same probe for all three staging clients requested by #1040."""
+    """The other in-place commands also release every handle before the swap."""
     for command in ("bbox-metadata", "geometry-metrics", "reproject"):
         target = tmp_path / f"{command}.parquet"
         import json

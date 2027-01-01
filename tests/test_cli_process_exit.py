@@ -1,21 +1,5 @@
-"""The ``gpio`` process's exit status is gpio's answer, not its teardown's.
-
-``geoparquet_io.cli.main.main`` (the console script) ends the process with
-``os._exit`` after running the atexit handlers and flushing the streams, so
-CPython never unloads DuckDB, Arrow, GEOS and PROJ: that teardown aborted about
-one run in twenty on Linux under CPU contention, after the command had already
-succeeded (#1053). These tests pin what that must and must not change: the
-status Click chose, everything the command printed, the atexit handlers, and
-that ``cli`` itself stays a plain Click group for embedders.
-
-``gpio add geometry-metrics`` was not special: the same teardown killed
-``gpio convert geoparquet <native-geo file> -`` -- stdout streaming, a whole
-Arrow IPC stream already on the pipe -- with SIGABRT or SIGSEGV in 5 of 832
-runs of the same Linux loop, which is #1028. It is the command whose *output*
-skipping finalization can damage, so it has a test of its own below.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1053
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1028
+"""The ``gpio`` process's exit status is gpio's answer, not its native teardown's.
+``main`` ends in ``os._exit`` after atexit handlers and flushes; ``cli`` stays a plain group.
 """
 
 from __future__ import annotations
@@ -28,9 +12,8 @@ import pytest
 
 from geoparquet_io.cli.main import _leave_process, _process_status
 
-#: The console script's own program, plus two probes: an atexit handler, which
-#: must still run, and a module-level ``__del__``, which only interpreter
-#: finalization (the part being skipped) would trigger.
+#: The console script's own program, plus an atexit handler, which must still run, and a
+#: module-level ``__del__``, which only the skipped interpreter finalization would trigger.
 _PROGRAM = (
     "import atexit, sys\n"
     "atexit.register(lambda: sys.stderr.write('ATEXIT-RAN\\n'))\n"
@@ -98,32 +81,14 @@ def test_a_successful_command_delivers_its_output_and_skips_finalization():
 
 
 def test_a_binary_stream_written_past_click_is_terminated(projected_conus):
-    """The flush also has to carry bytes gpio never handed to Click.
-
-    ``gpio convert geoparquet in.parquet -`` is the other command #1028 caught
-    aborting at teardown, and it is the one whose output ``os._exit`` can
-    silently damage. Its payload is an Arrow IPC stream that pyarrow's
-    ``RecordBatchStreamWriter`` writes straight into ``sys.stdout.buffer`` --
-    past Click, past the text layer -- and it ends in an eight-byte
-    end-of-stream marker (``ff ff ff ff 00 00 00 00``) small enough to sit in
-    the buffer indefinitely. The test above cannot see a missing flush, because
-    ``click.echo`` flushes the stream itself; this one can, and the damage it
-    sees is not a lost log line but an unterminated stream.
-
-    Sabotaged (``_leave_process`` flushing nothing) this command emits 27,944
-    bytes instead of 27,952: pyarrow's reader tolerates the truncation and
-    still yields 200 rows, so the assertion has to be on the marker rather than
-    on whether the stream parses.
-
-    Refs: https://github.com/geoparquet/geoparquet-io/issues/1028
+    """The exit flush also carries bytes pyarrow writes straight into ``sys.stdout.buffer``.
+    Assert on the end-of-stream marker, because pyarrow's reader tolerates a truncated stream.
     """
     completed = _run_entry_point("convert", "geoparquet", str(projected_conus), "-", text=False)
     stderr = completed.stderr.decode("utf-8", "replace")
 
     assert completed.returncode == 0, stderr
-    # What #1028 is: the work done, the stream written, and then a native
-    # teardown killing the process with SIGABRT or SIGSEGV. Measured on Linux
-    # under CPU contention, 5 of 832 runs on `main` died this way.
+    # The failure would be a native teardown killing the process after the stream was written.
     assert "terminate called" not in stderr, stderr
     assert "ATEXIT-RAN" in stderr, stderr
     assert ("FINALIZATION-RAN" in stderr) is _WINDOWS, stderr

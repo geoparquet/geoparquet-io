@@ -1,4 +1,4 @@
-"""Unit tests for detection gaps surfaced by bad_data corpus files (gpio #586)."""
+"""Unit tests for checks that the bad_data corpus files need."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq

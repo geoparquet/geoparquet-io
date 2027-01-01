@@ -1,8 +1,5 @@
-"""
-STAC standalone functions for generating and validating STAC metadata.
-
-These functions work with files on disk rather than in-memory tables,
-as STAC generation requires file-level metadata and asset references.
+"""Standalone functions for generating and validating STAC metadata.
+They work on files on disk, because STAC needs file-level metadata and asset references.
 """
 
 from __future__ import annotations
@@ -36,11 +33,7 @@ def generate_stac(
     overwrite: bool = False,
     verbose: bool = False,
 ) -> Path:
-    """
-    Generate STAC Item or Collection from GeoParquet file(s).
-
-    For a single file, generates a STAC Item. For a directory of partitioned
-    files, generates a STAC Collection with Items for each partition.
+    """Generate a STAC Item from a GeoParquet file, or a Collection from a partitioned directory.
 
     Args:
         input_path: Path to GeoParquet file or directory
@@ -54,15 +47,6 @@ def generate_stac(
 
     Returns:
         Path to generated STAC JSON file
-
-    Example:
-        >>> from geoparquet_io import generate_stac
-        >>> stac_path = generate_stac(
-        ...     'data.parquet',
-        ...     bucket='s3://my-bucket/data/',
-        ...     item_id='my-dataset'
-        ... )
-        >>> print(f"Generated STAC: {stac_path}")
     """
     import json
 
@@ -126,14 +110,8 @@ def generate_stac(
 
 
 def validate_stac(stac_path: str | Path, verbose: bool = False) -> CheckResult:
-    """
-    Validate a STAC Item or Collection.
-
-    Checks:
-    - Valid JSON structure
-    - Required STAC fields present
-    - Asset references valid
-    - Geometry/bbox consistency
+    """Validate a STAC Item or Collection.
+    Checks the JSON, the required fields, the asset references and geometry/bbox consistency.
 
     Args:
         stac_path: Path to STAC JSON file
@@ -141,15 +119,6 @@ def validate_stac(stac_path: str | Path, verbose: bool = False) -> CheckResult:
 
     Returns:
         CheckResult with validation results
-
-    Example:
-        >>> from geoparquet_io import validate_stac
-        >>> result = validate_stac('collection.json')
-        >>> if result.passed():
-        ...     print("Valid STAC!")
-        >>> else:
-        ...     for failure in result.failures():
-        ...         print(failure)
     """
     from geoparquet_io.api.check import CheckResult
     from geoparquet_io.core.check_verdict import SEVERITY_KEY

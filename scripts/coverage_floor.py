@@ -1,28 +1,6 @@
 #!/usr/bin/env python3
-"""Measure fast-suite coverage and move the trailing-ratchet floor.
-
-The coverage floor is ``[tool.coverage.report] fail_under`` in ``pyproject.toml``:
-the measured full-fast-suite figure minus two, rounded down. Because
-``[tool.coverage.run] branch = true``, "measured" means coverage.py's COMBINED
-line+branch figure, which sits several points under the line-only figure, so
-the floor is re-measured, never converted from a line percentage.
-
-Before this script the ratchet was a hand procedure -- run the suite, read
-``TOTAL``, subtract, edit the TOML, update the dated comment -- and the dated
-comment went stale at the previous ratchet (#827, fixed by #1038). Here the
-whole move is one command, and ``--check`` (also run by the test suite) fails
-when the number's echoes in prose drift from the home value.
-
-Usage::
-
-    uv run python scripts/coverage_floor.py                     # run the fast suite, propose
-    uv run python scripts/coverage_floor.py --from-json cov.json  # reuse a coverage.json
-    uv run python scripts/coverage_floor.py --apply             # move the floor and its echoes
-    uv run python scripts/coverage_floor.py --check             # the echoes agree with fail_under
-    uv run python scripts/coverage_floor.py --from-json cov.json --top 25  # per-module misses
-
-The floor only ratchets upward: ``--apply`` refuses to lower it, because a
-lower measurement means a regression to fix, not a floor to admit it.
+"""Measure fast-suite coverage and propose the floor; --apply raises it, --check verifies echoes.
+The floor is the combined line+branch figure minus two, rounded down, and never goes lower.
 """
 
 from __future__ import annotations
@@ -47,15 +25,14 @@ FAST_SUITE_MARKERS = "not slow and not network and not meta"
 # Where the floor lives: the one value pytest-cov reads.
 HOME = re.compile(r"^fail_under = (?P<value>\d+)$", re.MULTILINE)
 
-# The dated measurement in the comment above it, e.g. "(87.069% on 2026-09-12,".
+# The dated measurement in the comment above it, e.g. "(87.069% on YYYY-MM-DD,".
 DATED = re.compile(r"\((?P<measured>\d+\.\d+)% on (?P<date>\d{4}-\d{2}-\d{2}),")
 
-# Prose that repeats the number for readers. Each pattern has one ``value``
-# group; ``--apply`` rewrites it and ``--check`` asserts it equals the home.
-# Keep this list short: prose that can say "the floor" without a number should.
+# Prose that repeats the number. Each pattern has one ``value`` group: ``--apply`` rewrites it
+# and ``--check`` asserts it equals the home. Keep this list short.
 ECHOES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("docs/contributing.md", re.compile(r"sets `fail_under = (?P<value>\d+)`")),
-    ("docs/contributing.md", re.compile(r"\((?P<value>\d+) at the time of writing\)")),
+    ("docs/development.md", re.compile(r"sets `fail_under = (?P<value>\d+)`")),
+    ("docs/development.md", re.compile(r"\((?P<value>\d+) at the time of writing\)")),
 )
 
 

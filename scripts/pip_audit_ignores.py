@@ -1,19 +1,6 @@
 #!/usr/bin/env python3
-"""Emit pip-audit --ignore-vuln args from the .pip-audit-ignores file.
-
-Single source of truth for pip-audit ignores, consumed by both the tests.yml
-security job and the security-audit.yml workflow:
-
-    uv run pip-audit $(uv run python scripts/pip_audit_ignores.py)
-
-File format (whitespace-separated, ``#`` starts a comment line):
-
-    VULN-ID  EXPIRES(YYYY-MM-DD)  REASON...
-
-Entries past their expiry date are dropped, so a still-present vulnerability
-starts failing CI again automatically instead of being ignored forever.
-Malformed lines fail loudly — a broken ignore file must never silently
-disable auditing.
+"""Emit pip-audit --ignore-vuln args from .pip-audit-ignores (``VULN-ID YYYY-MM-DD REASON`` lines).
+Expired entries are dropped, so CI fails again; malformed lines raise.
 """
 
 import datetime

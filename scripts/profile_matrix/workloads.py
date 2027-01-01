@@ -63,9 +63,7 @@ def _batch(start, count, name, rng, geometry_columns=1):
 
 def generate_workload(name, directory, size="small", seed=1368):
     """Write a deterministic seeded fixture; W3 returns a directory of tiny files.
-
-    W4's Parquet and W6's GeoJSON are served by :func:`serve_workload`.
-    Generation belongs outside the measured command's process.
+    Call it outside the measured process. :func:`serve_workload` serves W4 and W6.
     """
     import json
     import random

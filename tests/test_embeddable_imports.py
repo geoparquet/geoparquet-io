@@ -1,15 +1,5 @@
-"""The embeddable core surface imports without pulling in click or duckdb (#1307).
-
-QGIS plugins vendor these modules as source files. QGIS ships neither click nor
-DuckDB, so the vendored set has to *import* cleanly with both absent — the
-plugin needs to get far enough to tell the user to install DuckDB. The strong
-form (importing with the packages genuinely uninstalled) runs in CI's bare-venv
-job (``.github/workflows/tests.yml``); these tests prove the equivalent local
-fact in a fresh interpreter where both packages *are* installed: importing the
-embeddable surface never puts ``click`` or ``duckdb`` into ``sys.modules``.
-
-Every check runs in a subprocess because the pytest process imported everything
-long ago; ``sys.executable -c`` is the only honest fresh interpreter.
+"""The embeddable core surface imports without click or duckdb, which QGIS does not ship.
+Every check runs in a subprocess, because the pytest process has already imported both.
 """
 
 from __future__ import annotations
@@ -20,9 +10,8 @@ import sys
 
 import pytest
 
-#: The declared, semver-tracked embeddable surface (#1307). Order matters only
-#: for readability. docs/guide/embedding.md names exactly this set; the
-#: doc-sync test below keeps the two lists from drifting apart.
+#: The declared, semver-tracked embeddable surface; docs/guide/embedding.md must name exactly
+#: this set.
 EMBEDDABLE_MODULES = (
     "geoparquet_io.core.bbox_structure",
     "geoparquet_io.core.duckdb_metadata",
@@ -142,13 +131,7 @@ def test_unknown_attribute_still_raises_attribute_error():
 
 
 def test_docs_page_names_every_embeddable_module():
-    """docs/guide/embedding.md and this test declare the same surface.
-
-    Set equality against the table's ``geoparquet_io/core/<name>.py`` cells,
-    both directions: a module guarded here but missing from the docs fails,
-    and so does a module the docs promise but nothing guards (prose mentions
-    like "extraction" cannot satisfy either side).
-    """
+    """The table in docs/guide/embedding.md and this test declare the same surface, both ways."""
     import re
     from pathlib import Path
 
@@ -166,10 +149,7 @@ def test_docs_page_names_every_embeddable_module():
 
 def test_docs_page_states_the_python_floor():
     """docs/guide/embedding.md names the interpreter floor pyproject declares.
-
-    The surface writes ``X | None`` in signatures without ``from __future__
-    import annotations``, so a vendoring host's embedded Python must meet
-    ``requires-python`` just to import it.
+    A host's embedded Python must meet it just to import the ``X | None`` signatures.
     """
     import re
     from pathlib import Path
@@ -195,10 +175,7 @@ def test_bare_venv_ci_job_covers_every_embeddable_module():
 
 class TestDuckdbLessDegradation:
     """Helpers importable from the embeddable surface degrade without duckdb.
-
-    ``monkeypatch.setitem(sys.modules, "duckdb", None)`` makes ``import
-    duckdb`` raise ImportError, the same signal a vendoring host without the
-    package produces.
+    Setting ``sys.modules["duckdb"]`` to None makes ``import duckdb`` raise ImportError.
     """
 
     def test_is_interrupt_still_sees_a_keyboard_interrupt(self, monkeypatch):

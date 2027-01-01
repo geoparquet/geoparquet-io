@@ -26,9 +26,8 @@ A5_SCHEME = GridScheme(
     spec=SPEC,
     default_column=SPEC.column_name,
     key_template=SPEC.expression("ST_X({pt})", "ST_Y({pt})", "{res}"),
-    # a5_cell_to_boundary returns an open DOUBLE[2][] ring that stays contiguous
-    # but lets longitudes run outside [-180, 180] (267.0 is a real value), so the
-    # shared builder still has to bring the polygon back into range.
+    # a5_cell_to_boundary returns an open, contiguous DOUBLE[2][] ring whose longitudes can run
+    # outside [-180, 180], so the shared builder must bring it back into range.
     boundary_template=(
         "ST_MakePolygon(ST_MakeLine(list_transform("
         "list_append(a5_cell_to_boundary({cell}), a5_cell_to_boundary({cell})[1]), "
@@ -37,9 +36,8 @@ A5_SCHEME = GridScheme(
     latlng_template="a5_cell_to_lonlat({cell})",
     # a5_cell_to_lonlat returns [lon, lat].
     centroid_wkb_template=as_wkb_sql("ST_Point({ll}[1], {ll}[2])"),
-    # A5 is equal-area by construction: every cell at a resolution covers the
-    # same number of square metres, so the denominator of `pct_cell` is one
-    # constant and does not need the cell id (#1181).
+    # A5 is equal-area: every cell at a resolution covers the same number of square metres, so
+    # the denominator of `pct_cell` does not need the cell id.
     cell_area_template="a5_cell_area({res})",
 )
 

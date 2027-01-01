@@ -1,30 +1,6 @@
-"""
-Conformance tests against the official geoparquet-testing corpus.
+"""Conformance tests against the geoparquet-testing corpus, a pinned git submodule.
 
-The corpus (https://github.com/geoparquet/geoparquet-testing) is vendored as a
-git submodule at tests/data/geoparquet-testing, pinned to a specific commit.
 Run ``git submodule update --init`` if these tests report SKIPPED.
-
-Three tiers:
-- data/ + samples/ (51 files): valid GeoParquet 2.0.0 — gpio must detect,
-  read, and validate them cleanly.
-- bad_data/ (22 files): deliberate spec violations with a manifest of expected
-  failure codes — gpio must reject each one for the right reason, and must
-  never crash on any of them.
-- Write tier: representative corpus files rewritten through gpio must keep
-  their GeoParquet 2.0 nature (native logical types, CRS, geo metadata).
-
-Adjudication policy: this suite was built from the corpus's first complete run
-against gpio (July 2026). Discrepancies were judged against the spec text, not
-assumed to be gpio bugs. Confirmed gpio bugs are tracked in GitHub issues and
-appear here as KNOWN_VALIDATION_BUGS entries or xfail marks referencing the
-issue; they turn into hard failures/XPASS as fixes land.
-
-Corpus bugs go in CORPUS_BUG_FILES while they reproduce; once a fixed corpus
-pin lands, test_validates_clean fails loudly on each stale entry so the map
-gets cleaned up instead of masking future regressions. (The data/zm/
-geometry_types suffix bug found in July 2026 was fixed upstream in
-geoparquet-testing 87891e7 and its entries removed with the pin bump.)
 """
 
 import json
@@ -47,7 +23,7 @@ from geoparquet_io.core.file_type import detect_geoparquet_file_type
 from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 from tests.conftest import get_geo_metadata, get_geoparquet_version, has_native_geo_types
 
-# Whole-pipeline corpus checks belong in the slow lane (#1402).
+# Whole-pipeline corpus checks belong in the slow lane.
 pytestmark = [
     pytest.mark.corpus,
     pytest.mark.integration,
@@ -56,22 +32,17 @@ pytestmark = [
 
 CORPUS = Path(__file__).parent / "data" / "geoparquet-testing"
 
-# Validation checks that misfire on valid corpus files, with the gpio issue
-# tracking each fix. test_validates_clean xfails while a file's failures are
-# all covered here and fails hard on anything new. Remove entries as fixes land.
+# Validation checks that misfire on valid corpus files, with the gpio issue for each fix. Remove
+# entries as fixes land.
 KNOWN_VALIDATION_BUGS: dict[str, str] = {
-    # Row-group geospatial statistics are misread on some platforms (all-zero
-    # bbox on Windows CI, so every geometry falls "outside"); also false
-    # positives on multi-row-group files whose per-group stats are correct.
+    # Row-group geospatial statistics are misread on some platforms (all-zero bbox on Windows CI),
+    # and give false positives on multi-row-group files.
     "native_geo_stats_contains_data": "gpio #603",
 }
 
 
-# Floors just below the current per-tier corpus counts (data=42, samples=9,
-# bad_data=22 at the pinned commit). An empty or restructured submodule makes
-# rglob return [] and pytest's empty-parameter-set default silently SKIPs every
-# parametrized test; test_corpus_tier_minimum_files turns that into a loud
-# failure. Raise these floors when the corpus grows.
+# Floors just below the per-tier file counts: an empty submodule would otherwise skip every
+# parametrized test silently. Raise them when the corpus grows.
 CORPUS_TIER_MINIMUMS = {"data": 40, "samples": 8, "bad_data": 15}
 
 
@@ -88,9 +59,8 @@ def test_corpus_tier_minimum_files(tier, minimum):
     )
 
 
-# Fixtures that themselves violate the spec (upstream geoparquet-testing bugs).
-# test_validates_clean xfails while an entry still reproduces and fails hard
-# once it stops reproducing, forcing removal of stale entries after a pin bump.
+# Fixtures that themselves violate the spec (upstream bugs). test_validates_clean fails hard once
+# an entry stops reproducing, so stale entries are removed.
 CORPUS_BUG_FILES: dict[str, str] = {}
 
 
@@ -159,10 +129,8 @@ class TestValidFilesRead:
         result = validate_geoparquet(str(path), validate_data=True)
         failed = _failed_checks(result)
         if rel in CORPUS_BUG_FILES:
-            # Spec-violating fixture: failing validation is the CORRECT outcome
-            # (today it fails for the wrong reason, gpio #583). If validation is
-            # clean the fixture was fixed upstream — force removal of the stale
-            # entry so it cannot mask a future regression on this file.
+            # A spec-violating fixture should fail validation. If it is clean, it was fixed
+            # upstream, so force removal of the stale entry.
             if failed:
                 pytest.xfail(CORPUS_BUG_FILES[rel])
             pytest.fail(
@@ -223,16 +191,12 @@ class TestValidFilesSpotChecks:
         assert col.get("edges", None) in (expected, edges), col.get("edges")
 
 
-# filename -> (validate mode, regex patterns over failed check names, xfail reason).
-# A file is "detected" when validation reports invalid AND at least one FAILED
-# check matches a pattern. Mode "2.0" forces target_version="2.0" — used where
-# auto-detect legitimately classifies the file as something valid (adjudicated
-# in each entry's comment).
+# filename -> (validate mode, regex patterns over failed check names, xfail reason). Mode "2.0"
+# is for files that auto-detect legitimately classifies as something valid.
 BAD_DATA_EXPECTATIONS = {
     "bbox-does-not-contain-geometry.parquet": ("auto", [r"bbox_contains_data_"], None),
     "crs-invalid-projjson.parquet": ("auto", [r"crs_valid_", r"native_crs_format_"], None),
-    # Detected today by the coordinate heuristic; after #581/#586 the
-    # deterministic metadata-vs-native comparison (v2_crs_consistency) carries it.
+    # The coordinate heuristic detects this, as does the metadata-vs-native v2_crs_consistency.
     "crs-mismatch-schema-vs-geo-metadata.parquet": (
         "auto",
         [r"v2_crs_consistency_", r"coordinates_valid_for_crs_"],
@@ -257,9 +221,8 @@ BAD_DATA_EXPECTATIONS = {
         None,
     ),
     "missing-columns.parquet": ("auto", [r"columns_present"], None),
-    # Adjudicated: with no geo metadata and native types, auto-detect correctly
-    # classifies this as valid parquet-geo-only; the corpus expectation holds
-    # only when GeoParquet 2.0 is explicitly demanded.
+    # With no geo metadata and native types this is valid parquet-geo-only, so the corpus
+    # expectation holds only when GeoParquet 2.0 is demanded.
     "missing-geo-metadata.parquet": ("2.0", [r"version_match"], None),
     "missing-primary-column.parquet": ("auto", [r"primary_column_present"], None),
     "missing-version.parquet": ("auto", [r"version_present"], None),
@@ -267,9 +230,8 @@ BAD_DATA_EXPECTATIONS = {
     "primary-column-not-in-columns.parquet": ("auto", [r"primary_column_in_columns"], None),
     "version-1-0-with-2-0-features.parquet": ("auto", [r"version_features"], None),
     "version-unknown.parquet": ("auto", [r"version_known"], None),
-    # The wkb-* fixtures carry no native logical type (writers refuse invalid
-    # WKB), so 2.0-level detection fires on the missing native type rather
-    # than on parsing the payload. A deterministic EWKB byte-probe is #586.
+    # The wkb-* fixtures carry no native logical type (writers refuse invalid WKB), so detection
+    # fires on the missing type, not on the payload.
     "wkb-truncated.parquet": (
         "auto",
         [r"native_geo_type_present_", r"geometry_types_match_data_"],
@@ -277,9 +239,8 @@ BAD_DATA_EXPECTATIONS = {
     ),
     "wkb-with-srid-prefix.parquet": ("auto", [r"native_geo_type_present_"], None),
     "wkb-wrong-type-byte.parquet": ("auto", [r"native_geo_type_present_"], None),
-    # Native stats are computed from the data itself, so native_geo_types_match_
-    # can never fire here — they always agree with the data. Detection comes
-    # solely from the geo-metadata declaration disagreeing with the scan.
+    # Native stats always agree with the data, so detection comes only from the geo-metadata
+    # declaration disagreeing with the scan.
     "zm-declared-xy-actual-xyz.parquet": (
         "auto",
         [r"geometry_types_match_data_"],
@@ -288,8 +249,8 @@ BAD_DATA_EXPECTATIONS = {
     "zm-declared-xyz-actual-xy.parquet": ("auto", [r"geometry_types_match_data_"], None),
 }
 
-# Files where validate_geoparquet raises instead of reporting. Empty since the
-# #585 fixes; kept so a regression re-adds an entry instead of reshaping tests.
+# Files where validate_geoparquet raises instead of reporting. Empty; add an entry on a
+# regression.
 CRASHES_ON_VALIDATE: dict[str, str] = {}
 
 
@@ -370,9 +331,8 @@ class TestWritePath:
         "rel",
         WRITE_SUBSET
         + [
-            # Geography input: DuckDB demotes it to GEOMETRY, and the write
-            # must restore both the edges declaration (#588) and the GEOGRAPHY
-            # logical type (#999).
+            # DuckDB demotes geography to GEOMETRY, so the write must restore both the edges
+            # declaration and the GEOGRAPHY logical type.
             "data/encodings/point-native-geography.parquet",
             "data/zm/linestring-xyzm-native-geometry.parquet",
         ],
@@ -452,10 +412,8 @@ class TestCliWiring:
             pytest.skip("run: git submodule update --init")
         runner = CliRunner()
         good_result = runner.invoke(cli, ["check", "spec", str(good), "--json"])
-        # Exit 0 (pass) or 2 (warnings only); 1 means spec failures, which a
-        # valid corpus file must never trip unless a check is currently
-        # adjudicated as buggy in KNOWN_VALIDATION_BUGS (then exit 1 is the
-        # expected symptom of that bug on affected platforms).
+        # Exit 0 is a pass and 2 is warnings only. Exit 1 means spec failures, allowed only while
+        # KNOWN_VALIDATION_BUGS has entries.
         allowed = (0, 1, 2) if KNOWN_VALIDATION_BUGS else (0, 2)
         assert good_result.exit_code in allowed, good_result.output
         json.loads(good_result.output)

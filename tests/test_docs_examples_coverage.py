@@ -1,18 +1,6 @@
 """Prove no skipped fence is hiding commands that would pass.
 
-The cheap meta-tests check that every block is *reachable*. This one checks
-something they cannot: that opting a fence out is not quietly throwing away
-coverage. A fence that mixes four working commands with one that needs a column
-the sample data lacks reads like a single justified skip, and costs four
-commands' worth of testing — the reviewer's measurement found 18 such fences
-holding 39 working commands.
-
-So: run each statement of every skipped, locally-runnable bash fence in its own
-seeded directory. If one exits 0, the fence should have been split (or marked
-``menu``), not skipped wholesale.
-
-This executes real commands, so it lives in the slow lane. The cheap structural
-guards stay in ``test_docs_examples_meta.py`` where they gate every PR.
+Runs each statement of every skipped local bash fence; one that exits 0 must not be skipped.
 """
 
 from __future__ import annotations
@@ -34,13 +22,8 @@ GUIDE_DIR = Path(__file__).resolve().parent.parent / "docs" / "guide"
 DOCS_ROOT = GUIDE_DIR.parent
 GUIDE_PAGES = sorted(GUIDE_DIR.glob("*.md"))
 
-#: Fences this check cannot judge locally: they need the network, credentials, a
-#: plugin, or a tool that may not be installed. Their commands cannot be run
-#: here, so "would it pass?" is unanswerable and the skip stands on its own.
-#: Clipboard tools (pbcopy) and installer commands (uv tool, pipx, pip, sudo,
-#: brew, apt) are unjudgeable too — and the installers MUST stay here: this
-#: audit executes candidate statements for real, so judging a skipped
-#: ``uv tool uninstall`` fence would uninstall the developer's global gpio.
+#: Fences this check cannot judge: they need the network, credentials, a plugin or a tool. The
+#: installers must stay here, because the audit runs candidates for real.
 UNJUDGEABLE = re.compile(
     r"s3://|gs://|az://|r2://|https?://|bigquery|carto|arcgis|wfs|source\.coop"
     r"|docker|xclip|tippecanoe|fiboa|myplugin|pyproject|Set-Clipboard|uv (pip|add|init)"
@@ -52,13 +35,9 @@ PER_COMMAND_TIMEOUT = 120
 
 
 def statement_groups(source: str) -> list[list[str]]:
-    """Split a fence into statements, the way the ``menu`` directive would.
+    """Split a fence into statements with the collector's :func:`split_statements`.
 
-    Delegates to the collector's :func:`split_statements` so this audit and the
-    ``menu`` directive cannot disagree about what "one command" is. Comment-only
-    groups are already dropped there: a trailing ``# Error: ...`` is prose about
-    the command above it, and bash would exit 0 on it, which would look exactly
-    like a passing command.
+    It drops comment-only groups, on which bash would exit 0 like a passing command.
     """
     return [statement.split("\n") for statement in split_statements(source)]
 
@@ -114,10 +93,8 @@ def _candidate_fences(page: Path):
         if directives.demonstrates_error or UNJUDGEABLE.search(block.source):
             continue
         groups = statement_groups(block.source)
-        # Single-command fences count too. They are empirically clean today, but
-        # excluding them would leave an unguarded path for exactly the regression
-        # this test exists to catch: a lone command that quietly starts passing
-        # while the fence still claims it cannot run.
+        # Single-command fences count too: one may quietly start to pass while the fence claims it
+        # cannot.
         if groups:
             yield block, groups
 

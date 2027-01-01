@@ -120,10 +120,8 @@ class TestFieldTypes:
 
 
 def _write_with_decoy(path, children=None, bbox_column="bbox"):
-    """A file whose first column is a struct carrying a child field named ``bbox``.
+    """A file whose first column is a struct with a child ``bbox``, before the real column.
 
-    The real root ``bbox`` column comes after it, so a flat schema scan that stops
-    at the first name match lands on the nested field instead of the column.
     ``bbox_column=None`` drops the real column, leaving only the nested field.
     """
     children = children or XY

@@ -1,9 +1,4 @@
-"""
-Tests for ArcGIS Feature Service conversion.
-
-Tests use mocked HTTP responses to avoid network dependencies.
-Network tests are marked separately for optional integration testing.
-"""
+"""ArcGIS Feature Service conversion over mocked HTTP; tests of live services are marked network."""
 
 import datetime
 import json
@@ -85,11 +80,8 @@ MOCK_ESRI_FEATURES_PAGE = {
 
 
 def windowed_pages(total):
-    """A page server that answers the window each request asks for.
-
-    ``resultOffset``/``resultRecordCount`` are honoured, out of ``total`` point
-    features, so the paginator sees pages of exactly the size it requested and
-    the request series stays a faithful record of the page size in effect.
+    """A page server that honours each request's ``resultOffset`` and ``resultRecordCount``.
+    It serves ``total`` point features, so a page has exactly the size that was requested.
     """
 
     def _serve(request):
@@ -109,13 +101,8 @@ def windowed_pages(total):
 
 
 def stub_arcgis_service(http, *, layer=None, count=None, page=None, total=None):
-    """Route a whole FeatureServer layer at the fake transport.
-
-    Metadata (`f=json` on the layer URL), the `returnCountOnly` probe and the
-    feature pages, so a CLI or API call runs end to end with no network and the
-    request it issued stays assertable. ``page`` is one fixed reply for every
-    feature request; ``total`` instead serves whatever window each request asks
-    for, out of that many features (see :func:`windowed_pages`).
+    """Route a FeatureServer layer's metadata, count probe and pages at the fake transport.
+    ``page`` is one fixed reply; ``total`` serves whatever window each request asks for.
     """
     if total is not None:
         count = total
@@ -354,12 +341,7 @@ class TestGetLayerInfo:
 
 
 class TestTimeout:
-    """The configurable HTTP timeout (issue #518), read off the request itself.
-
-    ``httpx`` records a per-request timeout in ``request.extensions``, so the
-    harness asserts the value that actually reached the transport rather than
-    the value handed to an intermediate mock.
-    """
+    """The configurable HTTP timeout, read off the request that reached the transport."""
 
     URL = "https://example.com/FeatureServer/0"
 
@@ -375,13 +357,7 @@ class TestTimeout:
         assert http.last.timeout == DEFAULT_TIMEOUT
 
     def test_make_request_with_retry_applies_timeout_per_request(self, monkeypatch):
-        """The retry helper applies the timeout to the actual httpx call.
-
-        Regression test: the shared client caches its first timeout, so the
-        timeout must also be passed per-request to actually take effect. The
-        harness hands out one client for every call, so a timeout applied only
-        at construction would not show up on the second request.
-        """
+        """The retry helper passes a timeout per request, as the shared client caches its first."""
         from geoparquet_io.core.http_retry import make_request_with_retry
 
         http = FakeTransport.install(monkeypatch)
@@ -393,12 +369,7 @@ class TestTimeout:
         assert [request.timeout for request in http.requests] == [30.0, 300.0]
 
     def test_non_json_without_batch_size_is_remote_access_error(self, monkeypatch):
-        """A non-paged request that gets HTML must not report a batch problem.
-
-        Regression test for #485: the count and layer-info queries carry no
-        batch size, so a WAF/proxy block page was reported as
-        "Batch size 0 too large", hiding the real cause.
-        """
+        """A request with no batch size that gets HTML must not report a batch problem."""
         from geoparquet_io.core.exceptions import BatchTooLargeError, RemoteAccessError
         from geoparquet_io.core.http_retry import make_request_with_retry
 
@@ -555,7 +526,7 @@ class TestCrsExtraction:
         [{"wkid": 999999}, {"wkid": 999999, "wkt": "not wkt"}, {"wkid": "\u00b2", "wkt2": 12}],
     )
     def test_a_spatial_reference_nothing_resolves_returns_none(self, spatial_ref):
-        """No carrier resolves -> None, which the caller turns into a refusal (#1039)."""
+        """No carrier resolves -> None, which the caller turns into a refusal."""
         from geoparquet_io.core.arcgis import _extract_crs_from_spatial_reference
 
         assert _extract_crs_from_spatial_reference(spatial_ref) is None
@@ -612,10 +583,8 @@ class TestCrsExtraction:
     def test_output_crs_is_wgs84_regardless_of_native_sr(
         self, mock_get_layer, mock_stream, tmp_path
     ):
-        """Test that output CRS is always WGS84 even when layer's native SR is 3857 (issue #427).
-
-        ArcGIS f=geojson always returns WGS84 per RFC 7946, so the output metadata
-        must reflect that, not the layer's native spatial reference.
+        """Output CRS is WGS84 even when the layer's native SR is 3857.
+        ArcGIS f=geojson always returns WGS84 per RFC 7946.
         """
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, arcgis_to_table
 
@@ -896,7 +865,7 @@ class TestArcgisToTableOutputCrs:
 
 
 class TestSchemaBuilding:
-    """Tests for schema building from layer metadata (issue #290)."""
+    """Tests for schema building from layer metadata."""
 
     def test_basic_types(self):
         """Test mapping of common ArcGIS types to PyArrow types."""
@@ -1356,14 +1325,7 @@ def _api_doors():
 
 
 class TestApiBatchSize:
-    """The page size must be reachable from the Python API, not just the CLI.
-
-    ``gpio extract arcgis --batch-size`` has existed since #382, but the API
-    front doors omitted the parameter, so every API caller was pinned to the
-    server's advertised ``maxRecordCount`` -- fatal for layers the server
-    cannot serialize a full page of (see #1134). These tests watch the wire,
-    not a mock: what matters is the ``resultRecordCount`` each request carries.
-    """
+    """Every Python API door puts ``batch_size`` in each request's ``resultRecordCount``."""
 
     URL = "https://example.com/FeatureServer/0"
 
@@ -1391,10 +1353,7 @@ class TestApiBatchSize:
     @pytest.mark.parametrize("door", _api_doors())
     @pytest.mark.parametrize("bad", [0, -50, "50", 2.5, True], ids=repr)
     def test_invalid_batch_size_is_refused_before_any_request(self, door, bad, monkeypatch):
-        """The CLI's IntRange(1, 5000) never runs for the API, and core used to
-        swap a non-positive value for the default page size -- the exact page the
-        caller was trying to escape -- or raise TypeError on a string after the
-        metadata and count probes had already gone out."""
+        """The API refuses a bad batch size before any request, without the CLI's IntRange."""
         from geoparquet_io.core.exceptions import InvalidParameterError
 
         http = stub_arcgis_service(FakeTransport.install(monkeypatch), total=120)
@@ -1434,7 +1393,7 @@ class TestStreamingConversion:
         assert result is None
 
     def test_gdal_size_limit_lifted_inside_scope_and_unset_after(self, monkeypatch):
-        """The limit is lifted inside the scope and removed again on exit (#517)."""
+        """The limit is lifted inside the scope and removed again on exit."""
         import os
 
         from geoparquet_io.core.arcgis import _gdal_geojson_size_limit_lifted
@@ -1445,7 +1404,7 @@ class TestStreamingConversion:
         assert "OGR_GEOJSON_MAX_OBJ_SIZE" not in os.environ
 
     def test_gdal_size_limit_restores_existing_value(self, monkeypatch):
-        """A prior nonzero limit is lifted inside, then put back (issue #517)."""
+        """A prior nonzero limit is lifted inside, then put back."""
         import os
 
         from geoparquet_io.core.arcgis import _gdal_geojson_size_limit_lifted
@@ -1456,7 +1415,7 @@ class TestStreamingConversion:
         assert os.environ["OGR_GEOJSON_MAX_OBJ_SIZE"] == "200"
 
     def test_geojson_page_to_table_does_not_leak_size_limit(self, monkeypatch):
-        """Converting a page lifts the limit for ST_Read without leaking it (#517)."""
+        """Converting a page lifts the limit for ST_Read without leaking it."""
         import os
 
         from geoparquet_io.core.arcgis import _geojson_page_to_table
@@ -1598,11 +1557,8 @@ class TestStreamingConversion:
     def test_arcgis_to_table_cleans_temp_file(
         self, mock_validate, mock_layer_info, mock_stream, monkeypatch, tmp_path
     ):
-        """Test that temp file is cleaned up after conversion.
-
-        ``arcgis_to_table`` stages under ``tempfile.gettempdir()``; pointed at
-        ``tmp_path`` here, or the before/after glob sees the staging files of
-        every other xdist worker running the extractor at the same moment.
+        """The temp file is cleaned up after conversion.
+        The temp dir points at ``tmp_path``, or the glob sees other xdist workers' staging files.
         """
         import glob
         import os
@@ -1718,7 +1674,7 @@ class TestNetworkIntegration:
         assert info.total_count >= 0
 
     def test_a_real_max_record_count_survives_the_boundary_check(self):
-        """The #1053 check keeps a real server's positive page size as it is."""
+        """The boundary check keeps a real server's positive page size as it is."""
         from geoparquet_io.core.arcgis import get_layer_info
         from geoparquet_io.core.http_retry import make_request_with_retry
 
@@ -1793,13 +1749,7 @@ class TestNetworkIntegration:
 
 
 class TestCastTableToSchema:
-    """Schema-reconciliation tests for the shared _cast_table_to_schema helper.
-
-    ArcGIS converged onto core/common._cast_table_to_schema (the same helper WFS
-    uses) instead of a bespoke _align_table_to_schema + raw cast. These tests
-    preserve the reorder/drop/add coverage of the deleted helper and add the new
-    page-context-error and geometry-binary guarantees the convergence provides.
-    """
+    """Schema reconciliation by the _cast_table_to_schema helper that ArcGIS shares with WFS."""
 
     def test_reorders_columns_to_match_schema(self):
         """Columns are reordered to match the target schema."""
@@ -1905,9 +1855,7 @@ class TestCastTableToSchema:
 
     def test_casts_time_strings_to_time32(self):
         """HH:MM:SS strings (GDAL's TimeOnly shape) cast to a declared time32.
-
-        PyArrow has no built-in string → time cast, so the helper parses these
-        explicitly; without that, any layer with a TimeOnly field crashes.
+        PyArrow has no built-in string → time cast, so the helper parses them explicitly.
         """
         import datetime
 
@@ -1943,11 +1891,7 @@ class TestCastTableToSchema:
         ]
 
     def test_casts_all_null_string_column_to_time32(self):
-        """An all-null page inferred as string still casts to a declared time32.
-
-        DuckDB's GeoJSON driver infers an all-null TimeOnly column as string, so
-        this shape shows up on any sparse page even without --output-crs.
-        """
+        """An all-null page inferred as string still casts to a declared time32."""
         from geoparquet_io.core.arrow_types import _cast_table_to_schema
 
         source = pa.table({"t": pa.array([None, None], type=pa.string())})
@@ -1971,11 +1915,7 @@ class TestCastTableToSchema:
             _cast_table_to_schema(source, target_schema, page_info="batch 2")
 
     def test_geometry_binary_is_preserved(self):
-        """A WKB geometry column stays binary even when attributes are strings.
-
-        Guards against any regression that coerces the geometry column toward
-        string when reconciling an ArcGIS page table to the metadata schema.
-        """
+        """A WKB geometry column stays binary even when attributes are strings."""
         from geoparquet_io.core.arrow_types import _cast_table_to_schema
 
         source = pa.table(
@@ -1998,12 +1938,8 @@ class TestCastTableToSchema:
         assert result.column("geometry").to_pylist() == [b"\x01\x02", b"\x03\x04"]
 
     def test_int32_column_upcast_to_timestamp(self):
-        """int32 → timestamp is upcast via int64 instead of crashing (issue #516).
-
-        DuckDB can infer an epoch-zero/null date column as int32 while the layer
-        metadata declares timestamp. PyArrow cannot cast int32 → timestamp
-        directly (it raises ArrowNotImplementedError), so the helper upcasts to
-        int64 first.
+        """int32 → timestamp is upcast via int64, because PyArrow cannot cast it directly.
+        DuckDB can infer an epoch-zero or null date column as int32.
         """
         from geoparquet_io.core.arrow_types import _cast_table_to_schema
 
@@ -2035,12 +1971,7 @@ class TestCastTableToSchema:
         ]
 
     def test_cast_failure_reports_page_context(self):
-        """An impossible cast raises ValueError carrying the page/column context.
-
-        This is the new diagnostic the convergence buys: ArcGIS wraps this
-        ValueError into a GeoParquetError that names the batch and column,
-        replacing the previous generic message.
-        """
+        """An impossible cast raises ValueError carrying the page/column context."""
         from geoparquet_io.core.arrow_types import _cast_table_to_schema
 
         # A non-numeric string cannot be safely cast to int64
@@ -2054,12 +1985,7 @@ class TestCastTableToSchema:
 
 
 class TestSchemaMismatchBetweenBatches:
-    """Tests for issue #334: Schema mismatch with mixed-type chunks.
-
-    When extracting from ArcGIS, different pages may have different inferred
-    types for the same field (e.g., int64 vs double) due to the actual data
-    values in each batch.
-    """
+    """Pages whose inferred types differ for one field (e.g. int64 vs double) are reconciled."""
 
     @pytest.fixture
     def output_file(self, tmp_path):
@@ -2070,12 +1996,7 @@ class TestSchemaMismatchBetweenBatches:
 
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_handles_int_to_double_type_variance(self, mock_fetch, output_file):
-        """Test that double fields with integer values in some batches are handled.
-
-        Reproduces issue #334: When a double field (like TownGlValu) has only
-        whole numbers in some batches, DuckDB infers int64, causing schema
-        mismatch when cast to the correct float64 from ArcGIS metadata.
-        """
+        """A double field that holds only whole numbers in some batches is cast to float64."""
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
 
         # Page 1: value field has decimal values (inferred as double)
@@ -2143,11 +2064,7 @@ class TestSchemaMismatchBetweenBatches:
 
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_handles_null_column_becoming_string(self, mock_fetch, output_file):
-        """Test that columns with nulls in early batches are handled.
-
-        When a column has all nulls in batch 1, DuckDB may infer it as null type.
-        Later batches with actual values should still work.
-        """
+        """A column that is all null in batch 1 and has values in later batches is handled."""
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
 
         # Page 1: description is null
@@ -2271,11 +2188,7 @@ class TestSchemaMismatchBetweenBatches:
 
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_handles_column_order_mismatch(self, mock_fetch, output_file):
-        """Test that column order differences between batches are handled.
-
-        DuckDB may return columns in different order than the ArcGIS metadata.
-        This should not cause a schema mismatch error.
-        """
+        """Pages whose column order differs from the ArcGIS metadata cause no schema mismatch."""
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
 
         # Properties order differs from layer_info field order
@@ -2323,11 +2236,7 @@ class TestSchemaMismatchBetweenBatches:
 
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_handles_extra_columns_from_service(self, mock_fetch, output_file):
-        """Test that extra columns from service not in metadata are dropped.
-
-        Some ArcGIS services return more fields than listed in metadata.
-        We should only keep fields defined in layer metadata.
-        """
+        """Columns the service returns but the layer metadata does not list are dropped."""
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
 
         page1 = {
@@ -2375,11 +2284,7 @@ class TestSchemaMismatchBetweenBatches:
 
     @patch("geoparquet_io.core.arcgis.fetch_all_features")
     def test_handles_missing_columns_from_service(self, mock_fetch, output_file):
-        """Test that missing columns from service are filled with nulls.
-
-        Some ArcGIS services may not return all fields in every response.
-        Missing fields should be filled with nulls of the correct type.
-        """
+        """Columns missing from a response are filled with nulls of the correct type."""
         from geoparquet_io.core.arcgis import ArcGISLayerInfo, _stream_features_to_parquet
 
         page1 = {
@@ -2427,40 +2332,21 @@ class TestSchemaMismatchBetweenBatches:
 
 @pytest.mark.network
 class TestRealWorldSchemaMismatch:
-    """Integration tests for schema mismatch with real-world ArcGIS services.
+    """Schema reconciliation against live ArcGIS services; requires network access."""
 
-    These tests require network access and validate the fix for issue #334
-    against actual ArcGIS REST endpoints that exhibited the problem.
-    """
-
-    # Vermont property transfer dataset from issue #334
+    # Vermont property transfer dataset
     VT_PROPERTY_SERVICE = (
         "https://services1.arcgis.com/BkFxaEFNwHqX3tAw/arcgis/rest/services/"
         "FS_VCGI_OPENDATA_Cadastral_PTTR_point_WM_v1_view/FeatureServer/0"
     )
 
     def test_vermont_property_transfers_issue_334(self):
-        """Test extraction from VT property transfer dataset that triggered #334.
-
-        This dataset has the TownGlValu field (esriFieldTypeDouble) which caused
-        schema mismatches when some batches only had integer values.
-
-        The #334 regression lives in the per-page schema reconciliation inside
-        ``_stream_features_to_parquet``; what actually exercises it is crossing
-        *multiple batches* over that Double field, not the total row count. We
-        drive the core extractor with a small ``batch_size`` (3 pages of 50 =
-        150 rows) rather than pulling 5000 rows through the server's 2000-row
-        pages. That hits the identical code path with ~30x less live data,
-        keeping this live third-party fetch fast and far less prone to the
-        transient worker crashes that a large multi-page fetch under parallel
-        CI can trigger. (``batch_size`` isn't exposed on the public
-        ``extract_arcgis`` API, so we call the core ``arcgis_to_table``, which
-        the public API wraps and which owns the #334 fix.)
+        """The TownGlValu Double field reconciles across pages where some hold only integers.
+        Small batches cross that field with little live data, which keeps the fetch fast.
         """
         from geoparquet_io.core.arcgis import arcgis_to_table
 
-        # 3 small pages (50 each) still span the TownGlValu Double field across
-        # batches, which is exactly what triggered the schema mismatch in #334.
+        # 3 small pages (50 each) still span the TownGlValu Double field across batches.
         table = arcgis_to_table(
             self.VT_PROPERTY_SERVICE,
             limit=150,
@@ -2470,8 +2356,7 @@ class TestRealWorldSchemaMismatch:
         assert table.num_rows > 0
         assert "geometry" in table.column_names
 
-        # TownGlValu is the esriFieldTypeDouble field from #334; its presence
-        # confirms we actually crossed the batches that used to mismatch.
+        # TownGlValu is the esriFieldTypeDouble field whose inferred type varies by batch.
         assert "TownGlValu" in table.column_names
 
         # Verify the schema is consistent (no schema mismatch error occurred).
@@ -2637,7 +2522,7 @@ class TestAdaptiveBatchWithMock:
 @pytest.mark.slow
 @pytest.mark.integration
 class TestAdaptiveBatchNetworkIntegration:
-    """Network integration tests for adaptive batch size (issue #382)."""
+    """Network integration tests for adaptive batch size."""
 
     # Mozambique Admin 3 layer that triggers batch-too-large errors
     MOZ_ADMIN3_SERVICE = (
@@ -2660,13 +2545,8 @@ class TestAdaptiveBatchNetworkIntegration:
         return get_feature_count(self.MOZ_ADMIN3_SERVICE)
 
     def test_mozambique_admin3_adaptive_batch_issue_382(self, output_file, expected_feature_count):
-        """Test extraction from Mozambique Admin 3 that triggers issue #382.
-
-        This layer has complex polygons. The server's maxRecordCount is 2000,
-        but it returns HTML errors for batches larger than ~100 features due
-        to payload size limits.
-
-        The adaptive batch size should automatically reduce and succeed.
+        """The batch size shrinks by itself when a layer of complex polygons returns HTML errors.
+        The server advertises maxRecordCount 2000 but fails above ~100 features.
         """
         from geoparquet_io.core.arcgis import convert_arcgis_to_geoparquet
 
@@ -2752,9 +2632,7 @@ class TestConvertOutputCrs:
 @pytest.mark.network
 @pytest.mark.slow
 class TestArcgisOutputCrsLive:
-    """Live smoke test against a real ArcGIS server to confirm that
-    --output-crs preserves geometries in their native CRS (EPSG:25830)
-    rather than reprojecting them to WGS84."""
+    """Live smoke test: --output-crs keeps geometries in their native CRS (EPSG:25830)."""
 
     def test_madrid_native_25830(self, tmp_path):
         import duckdb

@@ -20,20 +20,10 @@ from geoparquet_io.core.write_funnels import read_stdin_to_temp_file
 
 
 def validate_column_exists(parquet_file: str, column_name: str, verbose: bool = False):
-    """
-    Validate that the specified column exists in the parquet file.
+    """Validate that the column exists in the parquet file, else raise InvalidParameterError."""
 
-    Args:
-        parquet_file: Path to the parquet file
-        column_name: Name of the column to check
-        verbose: Whether to print verbose output
-
-    Raises:
-        InvalidParameterError: If the column doesn't exist
-    """
-
-    # The reader's own view of the file, so a non-conformant one is refused the
-    # way every other partition read refuses it (#722).
+    # The reader's own view of the file, so a non-conformant one is refused the way every
+    # other partition read refuses it.
     with readable_geoparquet(parquet_file):
         column_names = get_usable_column_names(parquet_file)
 
@@ -74,32 +64,8 @@ def partition_by_string(
     row_group_rows: int | None = None,
     memory_limit: str | None = None,
 ):
-    """
-    Partition a GeoParquet file by string column values or prefixes.
-
-    Supports Arrow IPC streaming for input:
-    - Input "-" reads from stdin (output is always a directory)
-
-    Args:
-        input_parquet: Input GeoParquet file (local, remote URL, or "-" for stdin)
-        output_folder: Output directory (always writes to directory, no stdout support)
-        column: Column name to partition by (required)
-        chars: Optional number of characters to use (prefix length)
-        hive: Use Hive-style partitioning
-        overwrite: Overwrite existing files
-        preview: Show preview of partitions without creating files
-        preview_limit: Maximum number of partitions to show in preview (default: 15)
-        verbose: Verbose output
-        force: Force partitioning even if analysis detects issues
-        skip_analysis: Skip partition strategy analysis (for performance)
-        filename_prefix: Optional prefix for partition filenames
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write
-        compression: Compression codec (default: the compression owner's)
-        compression_level: Compression level (default: 15)
-        row_group_size_mb: Row group size in MB (mutually exclusive with row_group_rows)
-        row_group_rows: Row group size in number of rows (mutually exclusive with row_group_size_mb)
-        memory_limit: DuckDB memory limit for write operations (e.g., "2GB")
+    """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by string column values or prefixes.
+    ``chars`` is the prefix length; None uses the whole value.
     """
 
     # Configure logging verbosity
@@ -118,7 +84,7 @@ def partition_by_string(
             debug(f"Validating column '{column}'...")
         validate_column_exists(input_parquet, column, verbose)
 
-        # Nothing to partition: stop before analysis or any write (#823).
+        # Nothing to partition: stop before analysis or any write.
         raise_if_no_rows(input_parquet)
 
         # Validate chars parameter if provided

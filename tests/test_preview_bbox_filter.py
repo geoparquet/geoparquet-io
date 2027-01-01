@@ -1,14 +1,6 @@
-"""The bbox query-plan preview: which row groups would a bbox read touch (#1310).
+"""The bbox query-plan preview predicts every row group a real filtered read returns rows from.
 
-The contract under test, in order of importance:
-
-1. Fidelity: on a file with bbox-covering row-group statistics, every row an
-   actual DuckDB filtered read returns comes from a row group the preview
-   predicted, and a group the preview left out contributes no rows.
-2. Honesty: a file with no usable per-row-group spatial statistics gets an
-   explicit "no estimate", never numbers.
-3. Embeddability: the module imports without pulling duckdb into the process
-   (tracker #1311's embeddable set).
+A file with no usable per-group spatial statistics gets an explicit "no estimate".
 """
 
 from __future__ import annotations
@@ -121,12 +113,7 @@ class TestFidelityAgainstDuckDB:
         assert preview.stats_source == "bbox_struct"
 
     def test_prediction_equals_the_footer_stats_intersection(self, sorted_places):
-        """Against an independent oracle: pyarrow's own chunk statistics.
-
-        Every group whose bbox-column statistics intersect the query bbox is
-        predicted, and no other -- so a break in any one of the four comparison
-        edges fails this, not just a wholesale one.
-        """
+        """The prediction equals pyarrow's own chunk statistics intersected with the bbox."""
         query_bbox = _query_bbox_of_rows(sorted_places, 300, 50)
         preview = preview_bbox_filter(sorted_places, query_bbox)
 
@@ -321,12 +308,7 @@ class TestApiFrontDoor:
 
 
 def test_preview_module_imports_without_duckdb():
-    """The embeddable contract (#1311): importing the module must not pull duckdb.
-
-    Since the lazy root (#1307) a plain subprocess import proves it; the
-    module is also in tests/test_embeddable_imports.py's EMBEDDABLE_MODULES,
-    which the bare-venv CI job (no duckdb installed at all) enforces.
-    """
+    """Importing the preview module must not pull in duckdb."""
     code = (
         "import sys\n"
         "import geoparquet_io.core.preview\n"

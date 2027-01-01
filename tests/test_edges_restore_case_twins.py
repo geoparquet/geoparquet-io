@@ -1,8 +1,6 @@
-"""Strip and restore of non-planar edges agree about case-twin geometry columns (audit of #1395).
+"""Strip and restore of non-planar edges agree about case-twin geometry columns.
 
-``edges.strip_edges`` drops a declaration by the exact ``geo``-block key, so
-``_edges_to_restore`` must hold back exactly those keys and no others. Matching
-folded would stop ``GEOM``'s edges coming back when ``geom`` was reprojected.
+Both match the exact ``geo``-block key; folding would mix up ``GEOM`` and ``geom``.
 """
 
 from geoparquet_io.core.edges import strip_edges

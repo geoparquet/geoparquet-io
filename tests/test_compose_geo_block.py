@@ -1,9 +1,6 @@
-"""``compose_geo_block``: the only ``geo`` block composer (#1367 concept 4).
+"""``compose_geo_block``, the only ``geo`` block composer.
 
-Unit table for the owner: every source form gives the same block, each option
-does one thing, and every gate runs in the one order whatever the options say
-(there is no flag that skips one). The cross-path half -- every write path
-declaring the same block for one input -- is ``tests/test_geo_block_composition.py``.
+Every source form gives the same block, and every gate runs in one order that no option skips.
 """
 
 from __future__ import annotations
@@ -121,7 +118,7 @@ def test_v1_0_declares_no_covering_whatever_is_asked():
 
 
 def test_an_index_entry_without_a_bbox_member_is_dropped():
-    """#954: the bboxless gate runs last, after the absent gate."""
+    """The bboxless gate runs last, after the absent gate."""
     custom = {"covering": {"h3": {"column": "h3", "resolution": 9}}}
     extra = {"h3": pa.array(["8a"], pa.string())}
     block = _compose(
@@ -270,7 +267,7 @@ def test_1_1_geoarrow_keeps_the_declared_native_encoding():
 
 
 def test_covering_provenance_names_the_column_when_nothing_is_carried():
-    """A table DuckDB built carries no block; the input's says which struct is the bbox (#953)."""
+    """A table DuckDB built carries no block; the input's block says which struct is the bbox."""
     provenance = copy.deepcopy(CARRIED)
     provenance["columns"]["geometry"]["covering"] = {"bbox": build_bbox_covering("bounds")}
     extra = {"bounds": pa.array([{"xmin": 0.0, "ymin": 0.0, "xmax": 1.0, "ymax": 1.0}], BBOX_TYPE)}

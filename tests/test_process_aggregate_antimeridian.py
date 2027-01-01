@@ -1,16 +1,5 @@
-"""Grid-cell output must be antimeridian-safe.
-
-A cell ring is a closed curve on the sphere, and the two grid libraries disagree
-about how to flatten it: `h3_cell_to_boundary_wkb` wraps every vertex into
-[-180, 180] (so a cell straddling the antimeridian tears into a band across the
-whole map), while `a5_cell_to_boundary` keeps the ring contiguous but lets
-longitudes run past the valid range. Both are repaired in one shared builder,
-which cuts a crossing cell into a MultiPolygon at +/-180 (RFC 7946 3.1.9) and
-closes a pole-enclosing ring through an explicit seam.
-
-The invariant these tests hold every scheme to: **every cell polygon is valid,
-contiguous, and inside [-180, 180]**, and the centroid the same row carries
-falls inside it.
+"""Every grid-cell polygon is valid, contiguous, inside [-180, 180], and holds its centroid.
+h3 tears a crossing ring and a5 overruns the range; both are cut at +/-180 (RFC 7946 3.1.9).
 """
 
 import json
@@ -68,9 +57,7 @@ def pole_parquet(tmp_path):
     return _write_points(tmp_path / "poles.parquet", POLE_POINTS)
 
 
-# ---------------------------------------------------------------------------
-# Fast lane: no community extension, so these run where diff-cover reads.
-# ---------------------------------------------------------------------------
+# No community extension from here on, so these run in the fast lane.
 
 # Real rings, taken from the grid libraries, keyed by what is wrong with them.
 # "plain" needs nothing done; the rest are what the repair exists for.
@@ -85,12 +72,8 @@ _RING_CASES = {
     ),
     # a5-style: contiguous, but running past +180.
     "beyond_180": "POLYGON ((175 10, 185 10, 185 20, 175 20, 175 10))",
-    # The other side of the same defect, and the one the FTW global runs hit
-    # (#1180): a5 cell 10914438512560308224 over Fiji, reported by
-    # `a5_cell_to_boundary` as a contiguous ring whose westmost vertex is at
-    # -180.2016. Nothing about it is torn and nothing runs past +180, so it
-    # reaches the repair only through the `ST_XMin < -180` guard, and it is
-    # brought back into range by sliding the whole ring one turn east.
+    # a5 cell 10914438512560308224 over Fiji: a contiguous ring whose westmost vertex is at
+    # -180.2016. Only the `ST_XMin < -180` guard sees it; the repair slides it one turn east.
     "west_of_180": (
         "POLYGON ((-179.78650501 -16.28244061, -179.65400278 -15.95044733, "
         "-179.97609235 -15.93789957, -180.20158736 -16.20802930, "
@@ -113,9 +96,8 @@ _RING_CASES = {
 }
 
 
-# The cell centres the grid libraries report for those rings -- h3_cell_to_latlng
-# for the two real cells, the obvious centre for the synthetic ones. They stand
-# in for the scheme's own centre function, which reports lon/lat in range.
+# The cell centres for those rings, in range as a scheme's own centre function reports them:
+# h3_cell_to_latlng for the two real cells, the obvious centre for the synthetic ones.
 _RING_CENTRES = {
     "plain": (10.5, 10.5),
     "torn": (179.80304066, -18.38547805),
@@ -129,9 +111,7 @@ _RING_CENTRES = {
 
 def _ring_case_scheme():
     """A scheme whose boundary is a literal WKT ring picked by the cell id.
-
-    Keeps the whole repair testable on a plain DuckDB + spatial connection, with
-    no h3/a5 community extension and no network.
+    It needs no h3/a5 community extension and no network.
     """
     cases = " ".join(f"WHEN '{name}' THEN '{wkt}'" for name, wkt in _RING_CASES.items())
     centres = " ".join(
@@ -210,10 +190,8 @@ def test_cut_preserves_the_ring_area(repaired_rings):
     assert repaired_rings["beyond_180"]["area"] == pytest.approx(100.0)
 
 
-# The cut shape for the Fiji cell at 1e-6 degrees, so a change to the repair has
-# to state what it did to a real dateline cell. The same pin is taken from the
-# live extension in `test_process_aggregate_a5_dateline.py`; here it guards every
-# pull request rather than only the nightly lane.
+# The cut shape for the Fiji cell at 1e-6 degrees, so a change to the repair has to state what
+# it did to a real dateline cell.
 _WEST_OF_180_CUT = (
     "MULTIPOLYGON ((("
     "179.798413 -16.208029, 180 -15.96654, 180 -16.465104, "
@@ -224,12 +202,7 @@ _WEST_OF_180_CUT = (
 
 
 def test_ring_west_of_180_keeps_its_area_and_pinned_shape():
-    """The a5 Fiji cell: slid east, cut at the seam, and neither half lost.
-
-    `test_repaired_ring_is_valid_and_in_range` already says the result is in
-    range; this says it is still the *same cell* -- the cut keeps the ring's
-    area, and the two halves land where they did before.
-    """
+    """The a5 Fiji cell is slid east and cut at the seam, and keeps its area and pinned shape."""
     scheme = _ring_case_scheme()
     sql = wrap_grid_geometry(
         "SELECT * FROM (VALUES ('west_of_180')) AS t(cell)", scheme, "cell", "polygon"
@@ -298,11 +271,6 @@ def test_both_sql_repairs_the_polygon_and_keeps_the_centroid():
     sql = wrap_grid_geometry("SELECT * FROM t", A5_SCHEME, "a5_cell", "both")
     assert "AS geometry, " in sql and " AS centroid " in sql
     assert "ST_CollectionExtract(" in sql
-
-
-# ---------------------------------------------------------------------------
-# geo bbox: RFC 7946 5.2 wrap form
-# ---------------------------------------------------------------------------
 
 
 def _bbox_of(wkts):
@@ -378,17 +346,12 @@ def test_bbox_is_none_without_geometry():
         con.close()
 
 
-# ---------------------------------------------------------------------------
-# The real grids. These need the h3 / a5 community extensions.
-# ---------------------------------------------------------------------------
+# The real grids, which need the h3 / a5 community extensions.
 
 
 def _cell_report(parquet_file):
     """Validity, longitude range and widest part over every cell in an output.
-
-    The widest *part*, not the widest geometry: a cell cut at the seam has parts
-    at both -180 and 180, so its own envelope spans the globe by construction. A
-    torn ring is the case where one part does.
+    The widest *part*, because a cell cut at the seam has an envelope that spans the globe.
     """
     con = _spatial_connection()
     relation = f"read_parquet('{parquet_file}')"
@@ -447,12 +410,8 @@ def _pole_cells(parquet_file):
 
 
 def _assert_pole_cells_reach_the_pole(out, full_width):
-    """Cells at a pole must reach it -- the seam runs the boundary up to +/-90.
-
-    ``full_width`` says whether the grid's polar cell *encloses* the pole, as
-    H3's does: such a ring spans every longitude, so its seamed polygon runs the
-    whole [-180, 180]. A5's polar cells only touch the pole at a vertex and keep
-    their own longitude wedge.
+    """Cells at a pole must reach it: the seam runs the boundary up to +/-90.
+    ``full_width``: the polar cell *encloses* the pole (H3), rather than touching it (A5).
     """
     cells = _pole_cells(out)
     assert cells, "no cell reached a pole"
@@ -488,9 +447,7 @@ def test_a5_cells_are_antimeridian_safe(antimeridian_parquet, tmp_path, resoluti
 @pytest.mark.network
 @pytest.mark.parametrize("resolution", [0, 1, 2])
 def test_a5_polar_cells_stay_valid_and_in_range(pole_parquet, tmp_path, resolution):
-    """The two pole-touching A5 cells are the ones a naive unwrap ruins: their
-    rings span far more than 180 degrees for real, so shifting vertices relative
-    to the first tears them."""
+    """A5's pole-touching cells really span more than 180 degrees, so a naive unwrap tears them."""
     out = tmp_path / f"a5_pole_{resolution}.parquet"
     aggregate_by_a5(pole_parquet, str(out), resolution=resolution)
     _assert_cells_are_antimeridian_safe(out, expect_multipolygon=False)

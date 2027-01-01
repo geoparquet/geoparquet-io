@@ -1,15 +1,6 @@
 """Build the working directory a documentation example runs in.
 
-The docs never name a real bundled file — they say ``input.parquet``,
-``data.parquet``, ``buildings.parquet``. That convention is what makes running
-them feasible: instead of editing 400 blocks to point at fixtures, the harness
-copies the canonical dataset into a scratch directory *under the placeholder
-names the docs already use*, and the example runs verbatim.
-
-Every entry below is justified by a census of the guides. Only *inputs* are
-seeded: a name that examples predominantly write to (``output.parquet``,
-``cells.parquet``) is deliberately absent, because pre-creating it would mask a
-command that never actually produced anything.
+Seeds only the placeholder names the guides read; a seeded output would mask a command's failure.
 """
 
 from __future__ import annotations
@@ -48,22 +39,17 @@ SEED_FILES: dict[str, str] = {
     "places.csv": "places.csv",
 }
 
-#: Names the guides use only as *outputs* are deliberately absent above, even
-#: when they read like inputs. ``sample.parquet`` is the cautionary case: it was
-#: seeded at first, which made ``gpio extract data.parquet sample.parquet`` fail
-#: with "Output file already exists" — the harness inventing a precondition the
-#: doc never claimed. If you add a name here, check the guides actually read it.
+#: Directories examples write into and expect to exist. Names the guides use only as outputs
+#: (``sample.parquet``) are absent above: seeding one makes gpio refuse to overwrite it.
 
 #: Directories examples write into and expect to exist.
 SEED_DIRS = ("output_dir",)
 
 
 def seed_workdir(workdir: Path) -> Path:
-    """Populate ``workdir`` with the placeholder files the guides assume.
+    """Populate ``workdir`` with the placeholder files the guides assume, and return it.
 
-    Returns ``workdir`` so callers can chain. Copies are made with
-    :func:`shutil.copyfile`, one per block, which keeps blocks hermetic: a
-    example that mangles ``input.parquet`` cannot poison the next one.
+    Each block gets its own copies, so one example cannot poison the next.
     """
     workdir.mkdir(parents=True, exist_ok=True)
     for placeholder, canonical in SEED_FILES.items():

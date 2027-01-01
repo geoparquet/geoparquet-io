@@ -19,7 +19,7 @@ Examples: "Add `gpio publish stac` command for STAC generation" or "Fix H3 index
 - #
 
 ## Checklist
-See ["What a finished PR looks like"](https://geoparquet.io/contributing/#what-a-finished-pr-looks-like) for details on each item.
+See ["What a finished PR looks like"](https://geoparquet.io/development/#what-a-finished-pr-looks-like) for details on each item.
 - [ ] Tests added/updated, run against real data where feasible
 - [ ] Integration tests for changes that cross module/format/service boundaries
 - [ ] All tests pass (`uv run pytest`)

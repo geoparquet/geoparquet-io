@@ -74,10 +74,7 @@ def _mean_candidate_tiles(
 ) -> float:
     """Mean tiles a square query window of side ``window`` has to open.
 
-    This is what spatial filter pushdown actually pays for: candidate row
-    groups. Total tile *area* is close to invariant under any ordering that
-    partitions the data (a plain ``ORDER BY x, y`` reaches the same area as
-    STR), so area alone cannot tell a good spatial order from a bad one.
+    Total tile area ties for any partitioning order, so it cannot tell a good spatial order.
     """
     total = 0
     windows = 0
@@ -97,9 +94,8 @@ def _mean_candidate_tiles(
     return total / windows
 
 
-# 400 points spread over a 20x20 extent by two irrational strides: deterministic,
-# no grid structure, and every x is distinct so a lexicographic order cannot win
-# by producing zero-width tiles.
+# 400 points spread by two irrational strides: deterministic, no grid, and every x distinct, so a
+# lexicographic order cannot win with zero-width tiles.
 _SPREAD_EXTENT = 20.0
 _SPREAD_POINTS = [
     (
@@ -141,10 +137,7 @@ def test_str_order_packs_square_grid_into_snaking_tiles():
 def test_str_order_beats_lexicographic_order_on_candidate_tiles():
     """STR opens measurably fewer tiles per query window than ``ORDER BY x, y``.
 
-    The lexicographic baseline is the one that matters: it is what you get for
-    free, it produces tall thin x-slabs, and on total tile *area* it ties with
-    (or narrowly beats) STR - so a test that only measures area passes without
-    proving STR does anything spatial.
+    On total tile area the two tie, so an area measurement would prove nothing spatial.
     """
     tile_size = 20
     scattered = _point_table(_SPREAD_POINTS)
@@ -233,11 +226,9 @@ def test_str_order_all_empty_returns_input_unchanged():
 
 
 def test_str_order_preserves_columns_that_resemble_internal_names():
-    """A user column sharing the real internal prefix survives the EXCLUDE list.
+    """A user column sharing the internal ``__gpio_str_<role>_`` prefix survives the EXCLUDE list.
 
-    The internal columns are ``__gpio_str_<role>_<uuid4 hex>``; the uuid suffix
-    is what keeps them from colliding, so the collision has to be tested with a
-    name carrying the real prefix.
+    Only the uuid suffix of the internal names prevents a collision.
     """
     collider = "__gpio_str_input_order_deadbeef"
     table = _point_table([(1, 1, 1), (2, 0, 0)]).append_column(
@@ -455,17 +446,9 @@ def test_str_order_streaming_uses_the_streams_own_primary_column(tmp_path, monke
 
 
 def test_str_order_file_write_preserves_the_in_memory_ordering(tmp_path, monkeypatch):
-    """The written row order is str_order_table's order - the write does not reshuffle.
+    """The written row order is str_order_table's order: the write does not reshuffle.
 
-    The tile size the file path uses is ``--row-group-size`` as the write facade
-    resolves it (#961), because STR's tile size is meant to be "the rows you
-    intend to put in a row group" and that is the number a row group will
-    actually hold. So the in-memory comparison has to be made at the resolved
-    size rather than at the raw request, which would assert that the file path
-    ignores the resolution. ``resolve_row_group_rows`` is asked rather than
-    ``align_to_writer_vector`` because a request of one writer vector or less --
-    20 is one -- is passed through rather than rounded: pyarrow honours it
-    exactly, so rounding could only change the output on the writer that obeyed.
+    The tile size is the resolved row-group size, so the in-memory comparison uses that too.
     """
     from geoparquet_io.core import sort_common
 

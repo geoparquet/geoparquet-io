@@ -2,13 +2,13 @@
 
 import importlib.util
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
 
-# Repo tooling checks: this script runs once per release, by hand, and its only
-# network call is shelled out to `gh`. It belongs in the meta lane, beside the
-# other script tests, not in the fast suite.
+# Repo tooling checks: the script runs once per release, by hand, so these belong in the meta
+# lane. Its only network call is shelled out to `gh`.
 pytestmark = pytest.mark.meta
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -98,6 +98,9 @@ class TestClassify:
         # ci: bumps from dependabot are action version updates, not repo chores.
         assert rn.classify("ci: bump actions/checkout", "dependabot[bot]") == "Dependencies"
         assert rn.classify("ci: harden the gates", "nlebovits") == "Internal"
+        # Renovate opens its pull requests as the owner of its token.
+        title = "ci(deps): update astral-sh/setup-uv action to v10.4.2"
+        assert rn.classify(title, "nlebovits") == "Dependencies"
 
 
 class TestRender:
@@ -196,14 +199,8 @@ class TestOverrides:
         assert len(notes.entries) == 9
 
     def test_an_override_for_an_absent_pull_request_is_reported_and_skipped(self, capsys):
-        """Out-of-range overrides are a note, not a failure.
-
-        The file is keyed by pull-request number across the whole project, so
-        after the first generated release most of its entries belong to
-        releases that already shipped. Raising on them made release one work
-        and every release after it fail. The number still has to reach stderr:
-        an override that matches nothing rewrites nothing, and a mistyped
-        number is otherwise silent.
+        """Out-of-range overrides are a note on stderr, not a failure.
+        The file spans all releases, but a mistyped number would otherwise be silent.
         """
         notes = rn.apply_overrides(rn.parse(SAMPLE), {"9999": "fix: nothing"})
 
@@ -320,3 +317,22 @@ class TestReleaseBody:
         monkeypatch.setattr(rn, "generate", _no_network)
         assert rn.main(["1.4.0", "--release-body"]) == 0
         assert "by @oakhill87 in" in capsys.readouterr().out
+
+
+class TestChangelogSingleSource:
+    """docs/CHANGELOG.md includes the root file instead of holding a copy."""
+
+    def test_docs_changelog_is_include_stub(self):
+        """The docs page is only a snippets include of the root CHANGELOG.md."""
+        stub = (PROJECT_ROOT / "docs" / "CHANGELOG.md").read_text(encoding="utf-8")
+        lines = [line for line in stub.splitlines() if line.strip()]
+        assert lines == ['--8<-- "CHANGELOG.md"'], stub
+        assert "## v" not in stub
+
+    def test_snippets_resolve_repo_root_before_docs(self):
+        """Root must come first in base_path, or the stub would include itself."""
+        config = tomllib.loads((PROJECT_ROOT / "zensical.toml").read_text(encoding="utf-8"))
+        snippets = config["project"]["markdown_extensions"]["pymdownx.snippets"]
+        base_path = snippets["base_path"]
+        assert isinstance(base_path, list)
+        assert base_path.index(".") < base_path.index("docs")

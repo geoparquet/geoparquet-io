@@ -1,10 +1,6 @@
 """A loopback S3 endpoint for tests that must read through DuckDB's httpfs.
 
-Serves ``ListObjectsV2`` (what DuckDB's ``glob()`` asks), ``HEAD`` and ranged
-``GET`` for a dict of ``{"bucket/key": bytes}``, path-style, over plain HTTP,
-and stores a single-request ``PUT`` (what obstore sends for a small upload).
-It stands in for the network and nothing else: gpio talks to it through its
-real ``--s3-endpoint``/``--s3-no-ssl`` configuration.
+Serves ``ListObjectsV2``, ``HEAD``, ranged ``GET`` and single ``PUT``, path-style, over plain HTTP.
 """
 
 from __future__ import annotations

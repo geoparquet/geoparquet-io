@@ -390,10 +390,7 @@ class TestFiboaImprove:
 
     def test_improve_admin_adds_bbox_before_join(self, buildings_file, temp_output, monkeypatch):
         """With -a, a bbox column is added before the admin spatial join.
-
-        The admin join's bbox pre-filter needs an input bbox column; without it
-        the join falls back to slow full-geometry intersection. The real Overture
-        join needs network, so we stub it and assert its input already has a bbox.
+        The real join needs network, so a stub asserts that its input already has a bbox.
         """
         import shutil
 
@@ -463,7 +460,7 @@ class TestFiboaImprove:
 
     def test_overwrite_protection_blocks_existing_output(self, buildings_file, temp_output):
         """Without --overwrite, an existing output file must not be clobbered."""
-        # Hilbert runs last by default, so this exercises the previously-bypassed path.
+        # Hilbert runs last by default, so this exercises the Hilbert path.
         Path(temp_output).write_bytes(b"sentinel")
         runner = CliRunner()
         result = runner.invoke(fiboa, ["improve", buildings_file, temp_output, "-sz"])

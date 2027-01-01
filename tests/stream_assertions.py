@@ -190,7 +190,7 @@ def assert_stdout_arrow_memory_is_bounded(tmp_path, monkeypatch):
 
 
 def assert_stream_geo_matches_head_for_changed_selections(monkeypatch):
-    """Raw geo bytes captured from a6d86cb8, before batching (#1126)."""
+    """Changed selections keep the raw geo bytes of the captured reference stream."""
     from pathlib import Path
 
     import geoparquet_io.core.stream_io as stream_io

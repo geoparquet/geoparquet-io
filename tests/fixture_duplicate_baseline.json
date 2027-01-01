@@ -122,13 +122,6 @@
     "test_crs_normalize.py::TestGridKeyingTableApiIsCrsAware::reprojected_4326"
   ],
   [
-    "test_doc_sync.py::TestCliCommandGeneration::_import_module",
-    "test_doc_sync.py::TestMarkerGeneration::_import_module",
-    "test_doc_sync.py::TestSectionUpdate::_import_module",
-    "test_doc_sync.py::TestSkillGeneration::_import_module",
-    "test_doc_sync.py::TestUpdateMode::_import_module"
-  ],
-  [
     "test_extract.py::TestExtractIntegration::output_file",
     "test_extract_bigquery.py::TestBackwardsCompatibility::output_file"
   ],

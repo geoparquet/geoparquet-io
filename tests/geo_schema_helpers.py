@@ -1,11 +1,6 @@
 """Test-support parser for Parquet native geo type annotations.
 
-Lives under tests/ deliberately: production code reads native geo types
-through DuckDB (core/duckdb_metadata.py), while the test suite and the
-fixture generator verify written files by parsing the Parquet schema
-string directly. Rehomed from core/metadata_utils.py when its last
-production caller was deleted (#829, #833) so coverage and vulture
-account for it as the test infrastructure it is.
+Production code reads native geo types through DuckDB instead (core/duckdb_metadata.py).
 """
 
 import json
@@ -16,20 +11,9 @@ from typing import Any
 def parse_geometry_type_from_schema(
     field_name: str, parquet_schema_str: str
 ) -> dict[str, Any] | None:
-    """
-    Parse geometry type details from Parquet schema string.
+    """The field's 'geometry_type', 'coordinate_dimension' and 'crs' from a Parquet schema, or None.
 
-    According to the Parquet geospatial spec, the format is:
-    field_name (Geometry(geom_type, coord_dimension, crs=..., ...))
-    or
-    field_name (Geography(geom_type, coord_dimension, crs=..., algorithm=...))
-
-    Args:
-        field_name: Name of the field to parse
-        parquet_schema_str: Parquet schema string
-
-    Returns:
-        dict with 'geometry_type', 'coordinate_dimension', and 'crs', or None if not present
+    Parses ``name (Geometry(type, dim, crs=...))`` and the ``Geography`` form of the Parquet spec.
     """
 
     # Escape special regex characters in field name
@@ -88,9 +72,7 @@ def parse_geometry_type_from_schema(
     if algorithm_match:
         result["algorithm"] = algorithm_match.group(1)
 
-    # Split by comma, but be careful about commas inside JSON objects
-    # For simplicity, we'll look for positional parameters at the start
-    # before any = signs
+    # Split by comma, but not inside JSON objects: positional parameters come before any = sign.
     parts = []
     depth = 0
     current_part = []

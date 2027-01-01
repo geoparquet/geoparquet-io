@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 
-"""Tests for auto-resolution calculation for spatial partitioning.
+"""Auto-resolution for spatial partitioning: the dispatcher, the extent probe and its warning.
 
-The per-index calculator classes (``Test{H3,Quadkey,A5,S2}ResolutionCalculation``)
-that used to sit at the top of this file were four copies of the same seven
-tests differing only in the callable and the tolerance band; they now live in
-``tests/test_spatial_index_family.py`` as ``test_calc_*`` parametrized over the
-``IndexSpec`` table (issue #666). What stays here is what is *not* per-index:
-the ``calculate_auto_resolution`` dispatcher, the extent-aware probe (#524),
-the probe's fallback warning (#778) and the verbose index-name output.
+The per-index calculators are tested in ``tests/test_spatial_index_family.py``.
 """
 
 import logging
@@ -31,11 +25,9 @@ class TestAutoResolutionIntegration:
 
     @pytest.mark.network
     def test_calculate_auto_resolution_h3_with_real_file(self, fields_5070_file):
-        """Test auto-resolution calculation with a real GeoParquet file (H3).
+        """Auto-resolution with a real GeoParquet file (H3).
 
-        Network-marked: the extent-aware probe runs ``INSTALL h3 FROM community``
-        + ``LOAD``, which a cold-cache runner must download. The quadkey
-        integration test below covers the probe's success path offline.
+        Network-marked: the probe runs ``INSTALL h3 FROM community``.
         """
         resolution = calculate_auto_resolution(
             input_parquet=fields_5070_file,
@@ -48,11 +40,9 @@ class TestAutoResolutionIntegration:
         assert 0 <= resolution <= 15
 
     def test_calculate_auto_resolution_quadkey_with_real_file(self, fields_5070_file):
-        """Test auto-resolution calculation with a real GeoParquet file (quadkey).
+        """Auto-resolution with a real GeoParquet file (quadkey).
 
-        Intentionally *not* network-marked: quadkey's probe needs only mercantile
-        (no ``INSTALL ... FROM community``), so this exercises the extent-aware
-        probe's success path in the offline fast suite.
+        Not network-marked: quadkey's probe needs only mercantile.
         """
         resolution = calculate_auto_resolution(
             input_parquet=fields_5070_file,
@@ -82,10 +72,9 @@ class TestAutoResolutionIntegration:
 
     @pytest.mark.network
     def test_calculate_auto_resolution_s2_with_real_file(self, fields_5070_file):
-        """Test auto-resolution calculation with a real GeoParquet file (S2).
+        """Auto-resolution with a real GeoParquet file (S2).
 
-        Network-marked: the extent-aware probe runs
-        ``INSTALL geography FROM community``.
+        Network-marked: the probe runs ``INSTALL geography FROM community``.
         """
         resolution = calculate_auto_resolution(
             input_parquet=fields_5070_file,
@@ -188,9 +177,8 @@ class TestAutoResolutionMath:
 
     def test_h3_resolution_math(self):
         """Verify H3 resolution calculation math is correct."""
-        # H3 has ~122 cells at res 0, ~7x more per level
-        # For 1000 target partitions: 122 * 7^res = 1000
-        # res = log(1000/122) / log(7) ≈ 1.1 → round to 1
+        # H3 has ~122 cells at res 0 and ~7x more per level. For 1000 partitions:
+        # res = log(1000/122) / log(7) ≈ 1.1, which rounds to 1.
 
         total_rows = 100000
         target_rows = 100
@@ -210,9 +198,7 @@ class TestAutoResolutionMath:
 
     def test_quadkey_resolution_math(self):
         """Verify quadkey resolution calculation math is correct."""
-        # Quadkey has 4^zoom tiles
-        # For 1024 target partitions: 4^zoom = 1024
-        # zoom = log2(1024) / 2 = 10 / 2 = 5
+        # Quadkey has 4^zoom tiles. For 1024 partitions: zoom = log2(1024) / 2 = 5.
 
         total_rows = 102400
         target_rows = 100
@@ -231,13 +217,7 @@ class TestAutoResolutionMath:
 
 
 class TestProbeFallbackIsAnnounced:
-    """A silent fallback to the global formula is a wrong answer nobody sees (#778).
-
-    `gpio partition s2 --auto` on a DuckDB without 'geography' swallowed the 404,
-    returned the global-formula resolution and said nothing unless --verbose was
-    passed. The resolution is wrong, not merely suboptimal, so the warning is
-    unconditional.
-    """
+    """A fallback to the global formula is always announced, because its resolution is wrong."""
 
     @pytest.fixture(autouse=True)
     def setup_logging(self):
@@ -365,17 +345,10 @@ class TestVerboseOutput:
         assert "Quadkey auto-resolution" in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# Extent-aware resolution (issue #524)
-# ---------------------------------------------------------------------------
-
-
 def _make_clustered_geoparquet(path, n=8000, seed=42):
     """Write a regionally-clustered point GeoParquet (lon/lat, EPSG:4326).
 
-    Points are confined to a small bbox (roughly the Netherlands) so the data
-    occupies a tiny fraction of the globe. A globally-uniform resolution formula
-    badly under-resolves data like this; this is the core of issue #524.
+    A globally uniform resolution formula badly under-resolves data this small in extent.
     """
     import geopandas as gpd
     import numpy as np
@@ -393,11 +366,7 @@ def _make_clustered_geoparquet(path, n=8000, seed=42):
 
 
 def _count_distinct_cells(parquet_file, index_type, resolution):
-    """Count distinct non-empty cells over the data at a given resolution.
-
-    Independent of the implementation under test: builds the cell expression
-    directly via DuckDB spatial/h3/quadkey functions.
-    """
+    """Count distinct non-empty cells at a resolution without the code under test."""
     import mercantile
 
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
@@ -442,20 +411,14 @@ def clustered_file(tmp_path):
 
 @pytest.mark.network
 class TestExtentAwareResolution:
-    """Auto-resolution should be sized to the data's actual extent (issue #524).
-
-    A globally-uniform formula picks a far-too-coarse resolution for
-    regional/national data, collapsing it into a handful of giant partitions.
-    These tests pin the extent-aware behavior.
-    """
+    """Auto-resolution is sized to the data's actual extent, not to the globe."""
 
     @pytest.mark.parametrize("index_type", ["a5", "s2", "h3", "quadkey"])
     def test_finer_than_global_formula(self, clustered_file, index_type):
         """Extent-aware resolution must exceed the old global-formula choice."""
         if index_type == "s2":
-            # The probe swallows an unavailable 'geography' and falls back to the
-            # global formula, so without this the test fails on a wrong answer
-            # rather than reporting the missing extension.
+            # The probe swallows an unavailable 'geography' and falls back to the global formula, so
+            # without this the test fails on a wrong answer.
             skip_if_geography_unavailable()
         total_rows = 8000
         target_rows = 80  # ~100 target partitions
@@ -488,9 +451,8 @@ class TestExtentAwareResolution:
     def test_chosen_resolution_near_target_partitions(self, clustered_file, index_type):
         """The chosen resolution's non-empty cell count is near the target."""
         if index_type == "s2":
-            # `_count_distinct_cells` INSTALLs 'geography' raw, so an unpublished
-            # extension surfaces as a bare duckdb.HTTPException that conftest's
-            # ExtensionUnavailableError hook does not convert to a skip.
+            # `_count_distinct_cells` INSTALLs 'geography' raw, so an unpublished extension is a
+            # bare duckdb.HTTPException that conftest does not turn into a skip.
             skip_if_geography_unavailable()
         total_rows = 8000
         target_rows = 80
@@ -596,10 +558,9 @@ class TestExtentAwareResolution:
 
 
 def _bbox_far_from_geometry(path):
-    """Two points on one spot whose (planar) bbox columns sit an ocean apart.
+    """Two points on one spot whose planar bbox columns sit an ocean apart.
 
-    The driver keys a quadkey from a planar bbox column's midpoint, so the cells
-    ``add quadkey`` writes here are the bbox's, not the points'.
+    ``add quadkey`` keys from the bbox midpoint, so the cells it writes are the bbox's.
     """
     import json
 

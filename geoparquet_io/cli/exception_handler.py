@@ -1,9 +1,5 @@
 """The one place an exception becomes what the terminal shows.
-
-Framework-agnostic core exceptions are translated here into Click exceptions:
-``handle_core_exception`` is the GeoParquetError table, ``cli_error_for`` /
-``click_error_for`` the full taxonomy, ``error_boundary`` the single boundary
-(translate, debug-log the traceback, re-raise) every command class uses.
+Core exceptions become Click exceptions here, and ``error_boundary`` wraps every command.
 """
 
 from __future__ import annotations
@@ -25,10 +21,7 @@ from geoparquet_io.core.exceptions import (
 
 def handle_core_exception(exc: GeoParquetError) -> click.ClickException:
     """The one GeoParquetError -> Click translation.
-
-    ``InvalidParameterError`` names the option that was wrong, so it becomes a
-    ``BadParameter`` (exit 2, a usage-style line); every other gpio error is a
-    plain ``ClickException`` (exit 1) carrying its already-sanitized message.
+    ``InvalidParameterError`` becomes a ``BadParameter`` (exit 2); every other one exits 1.
     """
     if isinstance(exc, InvalidParameterError):
         return click.BadParameter(exc.reason, param_hint=exc.param_name)
@@ -36,11 +29,8 @@ def handle_core_exception(exc: GeoParquetError) -> click.ClickException:
 
 
 def error_text(exc: BaseException) -> str:
-    """The text of ``exc`` for the terminal, cleaned by the one policy.
-
-    Same ``clean_error_text`` the log path uses, minus DuckDB's echo of the
-    generated SQL. A DuckDB binder/parser error appends ``LINE n: <the SQL gpio built>`` and a
-    caret; that excerpt buries the cause and is never the user's to act on.
+    """The text of ``exc`` for the terminal, cleaned by ``clean_error_text``.
+    It also drops DuckDB's ``LINE n:`` echo of the SQL gpio generated.
     """
     import duckdb
 
@@ -51,27 +41,8 @@ def error_text(exc: BaseException) -> str:
 
 
 def cli_error_for(exc: BaseException, *, path: str | None = None) -> click.ClickException | None:
-    """The CLI's answer to an exception, or ``None`` when it is not one gpio claims.
-
-    The one translation from an exception to what the terminal shows. It decides
-    nothing itself: the taxonomy lives in ``core/`` (``classify_failure``, the
-    spill-space and unpublished-extension hints, and
-    :data:`~geoparquet_io.core.duckdb_utils.INPUT_FILE_DUCKDB_ERRORS`, which
-    carries the reasoning for where the "input file" line falls) so ``api/`` can
-    reach the same verdict -- it may not import ``cli/``.
-
-    In order: the two hints that name a fix (a wrapped error keeps them, so they
-    are asked first), then a file that is not Parquet, then gpio's own errors,
-    then a DuckDB failure the input file caused. Every message is sanitized: DuckDB
-    names the URL it failed on with its query string intact and quotes offending
-    values back verbatim.
-
-    Args:
-        exc: What was caught.
-        path: The input the command was reading, to name it in a not-Parquet answer.
-
-    ``None`` means "not mine": the caller re-raises, traceback intact, which is
-    what a genuine gpio bug deserves.
+    """The CLI's answer to an exception, sanitized, or ``None`` when it is not one gpio claims.
+    On ``None`` the caller must re-raise. *path* names the input in a not-Parquet answer.
     """
     from geoparquet_io.core.duckdb_utils import is_input_file_duckdb_error, spill_space_hint
     from geoparquet_io.core.exceptions import unpublished_extension_hint
@@ -83,9 +54,8 @@ def cli_error_for(exc: BaseException, *, path: str | None = None) -> click.Click
 
     message = error_text(exc)
 
-    # Running out of room to spill needs the line naming TMPDIR that DuckDB's own
-    # message never mentions (#752); a community extension the registry has no
-    # build of would otherwise read as "your input file is unreachable" (#778).
+    # These two hints name a fix DuckDB's own message lacks: TMPDIR when spill space runs out, and
+    # an extension the community registry does not publish.
     extra = spill_space_hint(exc) or unpublished_extension_hint(exc)
     if extra is not None:
         return click.ClickException(f"{message}\n\n{extra}")
@@ -113,14 +83,8 @@ def cli_error_for(exc: BaseException, *, path: str | None = None) -> click.Click
 def _answer(
     exc: BaseException, error: click.ClickException, hint: str | None
 ) -> click.ClickException:
-    """The one answering step: finish ``error`` (the answer to ``exc``) and log the traceback once.
-
-    ``hint`` is guidance appended to a DuckDB failure whose input
-    could not be read as a file -- not to a disk shortage, an unpublished
-    extension or a non-Parquet file, which the taxonomy already explained. The
-    traceback is hidden, not discarded: ``--verbose`` prints it, because
-    ``verbose_option`` raises the package logger to DEBUG as the flag is parsed,
-    before the command body runs.
+    """Finish ``error`` (the answer to ``exc``) and log the traceback once, for ``--verbose``.
+    ``hint`` is added only to a DuckDB failure whose input could not be read as a file.
     """
     import duckdb
 
@@ -148,10 +112,7 @@ def click_error_for(
     exc: BaseException, *, path: str | None = None, hint: str | None = None
 ) -> click.ClickException:
     """:func:`cli_error_for`, but always an answer: any other exception is its cleaned text.
-
-    The replacement for ``click.ClickException(str(e))`` at the sites that already
-    decided the failure is the user's to read; it logs the traceback like the
-    boundary does.
+    Use it instead of ``click.ClickException(str(e))``.
     """
     error = cli_error_for(exc, path=path)
     if error is None:
@@ -164,12 +125,7 @@ def click_error_for(
 @contextmanager
 def error_boundary(*, path: str | None = None, hint: str | None = None) -> Iterator[None]:
     """The one boundary: translate a failure no gpio frame owned, or let it through.
-
-    An exception ``cli_error_for`` does not claim (a genuine gpio bug) is
-    re-raised untouched, traceback intact. Both the root group and every command
-    class wrap their ``invoke`` in this, so a command run on its own answers
-    exactly as it does under the root; a command whose input file should be named in a non-Parquet answer sets
-    ``GlobAwareCommand.input_params`` (see ``ParquetInputCommand``).
+    An exception ``cli_error_for`` does not claim is re-raised with its traceback.
     """
     try:
         yield

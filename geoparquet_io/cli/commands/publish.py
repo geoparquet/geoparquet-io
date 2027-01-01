@@ -1,9 +1,4 @@
-"""``gpio publish`` - commands for publishing GeoParquet data.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(publish)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio publish`` - commands for publishing GeoParquet data."""
 
 from pathlib import Path
 
@@ -74,9 +69,8 @@ def _handle_stac_collection(
     if verbose:
         click.echo(f"Generating STAC Collection for {input_path}")
 
-    # For collections, output can be:
-    # 1. A directory path (write collection.json there, items alongside parquet files)
-    # 2. None/same as input (write in-place alongside data)
+    # For collections, output is a directory for collection.json (items go beside the
+    # parquet files), or None to write in place.
     input_path_obj = Path(input_path)
 
     # Determine where to write collection.json

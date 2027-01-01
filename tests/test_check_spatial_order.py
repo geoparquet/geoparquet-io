@@ -78,12 +78,7 @@ class TestCheckSpatialOrder:
         assert result is None or isinstance(result, float)
 
     def test_unsorted_fixture_has_row_groups_to_compare(self, unsorted_test_file):
-        """The fixture needs several row groups or the check cannot see anything.
-
-        With one row group there are no pairs to compare, so the check
-        short-circuits to "well ordered" no matter how the rows are arranged --
-        which is how a fixture named "unsorted" came to report ratio 0.0 (#940).
-        """
+        """The fixture has several row groups; with one, the check has no pairs to compare."""
         import pyarrow.parquet as pq
 
         assert pq.ParquetFile(unsorted_test_file).metadata.num_row_groups >= 3
@@ -327,7 +322,7 @@ class TestAutoDetectionAndFallback:
 
 
 class TestNativeGeoBboxDetection:
-    """Tests for native geo_bbox stats detection (fixes #410)."""
+    """Tests for native geo_bbox stats detection."""
 
     def test_check_spatial_order_with_native_geo_bbox(self, tmp_path):
         """Test that check_spatial_order detects native geo_bbox stats from GeoParquet 2.0."""
@@ -417,10 +412,7 @@ class TestNativeGeoBboxDetection:
 
 
 class TestSpatialLocalitySecondaryCheck:
-    """Tests for secondary locality metrics (area ratio + skip rate).
-
-    When consecutive overlap ratio is high but data has good spatial locality
-    (tight row group bboxes, high skip rate), the check should still pass.
+    """Good locality (tight row group bboxes, high skip rate) passes despite a high overlap ratio.
     This is the common pattern with Hilbert-sorted global data.
     """
 
@@ -430,9 +422,8 @@ class TestSpatialLocalitySecondaryCheck:
             _check_spatial_order_from_row_group_bboxes,
         )
 
-        # Simulate Hilbert-sorted global data: consecutive RGs overlap
-        # but each covers only a small fraction of the total extent.
-        # Modeled after real Hilbert-sorted data with 9 row groups.
+        # Simulate Hilbert-sorted global data: consecutive groups overlap, but each covers only a
+        # small fraction of the total extent.
         row_group_bboxes = [
             {"row_group_id": 0, "xmin": 0.0, "ymin": 0.0, "xmax": 20.0, "ymax": 15.0},
             {"row_group_id": 1, "xmin": 5.0, "ymin": 10.0, "xmax": 20.0, "ymax": 15.0},
@@ -495,15 +486,7 @@ class TestSpatialLocalitySecondaryCheck:
         )
 
     def test_two_row_groups_are_measured_not_skipped(self):
-        """Two row groups get the locality metrics like any other count (#755).
-
-        This used to assert the opposite: the check was gated on >= 3 row groups,
-        so a two-group file whose boxes overlap at all was reported "Poor spatial
-        ordering (overlap ratio: 1.00)" with no metrics computed. These two boxes
-        prune nearly as well as two row groups allow, but two row groups are
-        below the verdict floor, so the verdict is withheld rather than the
-        pass the first version of this fix printed.
-        """
+        """Two row groups get locality metrics, but the verdict is withheld below the floor."""
         from geoparquet_io.core.check_spatial_order import (
             _check_spatial_order_from_row_group_bboxes,
         )
@@ -529,20 +512,14 @@ class TestSpatialLocalitySecondaryCheck:
 
     def test_hilbert_few_large_row_groups_are_not_failed(self):
         """Hilbert-sorted data with few large row groups must not be failed.
-
-        With only ~5 row groups each Hilbert segment legitimately covers a
-        larger share of the extent (roughly 1/N plus bbox slop): a tiling of
-        five cells is a poor model of a curve sort, so below eight row groups
-        the verdict is withheld rather than measured against it. Regression
-        test for the removed 80k-120k rows/group heuristic.
+        Below eight row groups each covers a large share of the extent, so no verdict is given.
         """
         from geoparquet_io.core.check_spatial_order import (
             _check_spatial_order_from_row_group_bboxes,
         )
 
-        # 5 overlapping quadrant-traversal segments over a 100x100 extent,
-        # avg bbox area ratio ~0.29 (above the fixed 0.25 cutoff) but high
-        # skip rate (~0.64)
+        # 5 overlapping quadrant-traversal segments over a 100x100 extent: avg bbox area ratio ~0.29
+        # (above the fixed 0.25 cutoff) but a high skip rate (~0.64).
         row_group_bboxes = [
             {"row_group_id": 0, "xmin": 0.0, "ymin": 0.0, "xmax": 55.0, "ymax": 55.0},
             {"row_group_id": 1, "xmin": 0.0, "ymin": 45.0, "xmax": 55.0, "ymax": 100.0},

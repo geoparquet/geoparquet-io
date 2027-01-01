@@ -1,18 +1,6 @@
-"""`--metric pct_cell:<column>`: percent of the cell's area covered (#1181).
+"""`--metric pct_cell:<column>`: percent of the cell's area covered.
 
-"How much of each cell is covered" is the choropleth polygon layers aggregated
-to a grid are usually made for, and every catalog used to compute it
-downstream, re-measuring the cell area itself because `ST_Area_Spheroid`
-returns nonsense on a5 cell polygons. The grid extensions know their own cell
-areas, so gpio computes the metric in the aggregate:
-
-- a5 is equal-area by construction: `a5_cell_area(resolution)` is one constant
-  per resolution;
-- h3 is not, so its denominator is the exact per-cell `h3_cell_area(cell)`.
-
-`pct_cell:x` implies `sum:x`, which is what lets `process overview` recompute a
-parent's percentage from the rolled-up total instead of averaging its
-children's percentages.
+It implies `sum:<column>`, so an overview recomputes the percentage from the total.
 """
 
 from __future__ import annotations
@@ -51,11 +39,6 @@ from geoparquet_io.core.process.overview.rollup import build_rollup_agg_parts
 # The measured a5 cell areas the issue cross-checks against, in km^2. a5 is an
 # equal-area grid, so these are exact per resolution rather than averages.
 A5_AREA_KM2 = {5: 33208.0, 7: 2075.5, 8: 518.9}
-
-
-# ---------------------------------------------------------------------------
-# Parsing
-# ---------------------------------------------------------------------------
 
 
 def test_pct_cell_is_an_accepted_metric_spec():
@@ -100,11 +83,6 @@ def test_pct_cell_is_refused_as_a_breakdown_metric():
     would have to carry each category's own sum, which the pivot replaces."""
     with pytest.raises(InvalidParameterError, match="pct_cell"):
         parse_breakdown_metric("pct_cell:area")
-
-
-# ---------------------------------------------------------------------------
-# The SELECT expression
-# ---------------------------------------------------------------------------
 
 
 def test_build_metric_select_divides_by_the_cell_area():
@@ -163,11 +141,6 @@ def test_a_scheme_with_no_area_function_has_no_cell_area():
         centroid_wkb_template="{ll}",
     )
     assert cell_area_expr(bare, 7, "__key") is None
-
-
-# ---------------------------------------------------------------------------
-# The rollup
-# ---------------------------------------------------------------------------
 
 
 def test_a_pct_column_rolls_up_from_its_sum():
@@ -229,10 +202,6 @@ def test_a_pct_column_is_dropped_when_no_cell_area_is_available():
     assert parts == ["CAST(SUM(count) AS BIGINT) AS count"]
 
 
-# ---------------------------------------------------------------------------
-# End to end, against the real grid extensions
-# ---------------------------------------------------------------------------
-
 SCHEMES = {"a5": A5_SCHEME, "h3": H3_SCHEME}
 CELL_COLUMN = {"a5": "a5_cell", "h3": "h3_cell"}
 
@@ -247,9 +216,8 @@ def con():
     connection.close()
 
 
-# Three features inside one small patch of ocean, so they land in one a5 r7
-# cell, with per-feature areas in m^2 that add to a round 20,754,623.404 -- one
-# percent of the r7 cell area, so the expected answer is legible.
+# Three features in one a5 r7 cell whose areas in m^2 add to 20,754,623.404, one percent of the
+# cell area.
 PATCH_LON, PATCH_LAT = -30.0, 12.0
 PATCH_AREAS = [10_000_000.0, 7_000_000.0, 3_754_623.404]
 
@@ -320,9 +288,7 @@ def test_pct_cell_is_the_percentage_of_the_a5_cell_covered(con, patch_parquet):
 
 
 def test_pct_cell_reproduces_the_downstream_derivation(con, patch_parquet):
-    """The cross-check the catalogs did by hand: `100 * sum / cell_area`, taken
-    from the emitted sum column and the extension's area, must be what the
-    metric wrote."""
+    """The metric equals `100 * sum / cell_area`, with the extension's cell area."""
     table = _aggregate(
         con, "a5", patch_parquet, resolution=7, metric="sum:area_m2,pct_cell:area_m2"
     )
@@ -400,7 +366,7 @@ def test_an_unknown_pct_cell_column_is_reported_as_missing(con, patch_parquet):
 
 
 def test_the_scan_reads_only_the_pct_cell_column(con, patch_parquet):
-    """The narrowed projection (#1179) must know about the new metric's column."""
+    """The narrowed projection includes the pct_cell metric's column."""
     metrics, _ = validate_metric_nodata("pct_cell:area_m2", None)
     assert needed_source_columns(metrics, None, None) == ("area_m2",)
 

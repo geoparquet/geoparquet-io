@@ -1,17 +1,6 @@
 #!/usr/bin/env python3
-"""Validate CLAUDE.md against the actual codebase.
-
-This script catches drift between documentation and code by validating:
-1. CLI command references exist
-2. File path references exist
-3. Test markers match pyproject.toml
-4. Import examples are valid
-5. Required sections exist
-
-Exit codes:
-    0: All validations passed
-    1: Validation errors found
-    2: Script error (file not found, etc.)
+"""Validate CLAUDE.md commands, paths, test markers, imports and sections against the codebase.
+Exit codes: 0 when valid, 1 on validation errors, 2 on a script error.
 """
 
 from __future__ import annotations
@@ -22,19 +11,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Extraction helpers (pure functions operating on text)
-# ---------------------------------------------------------------------------
-
 
 def extract_gpio_commands(content: str) -> set[str]:
-    """Extract top-level gpio sub-command names mentioned in *content*.
-
-    We look for patterns like:
-      - ``gpio <command>`` inside backticks
-      - ``gpio <command>`` at the start of a line inside fenced code blocks
-
-    Returns a set of first-level sub-command names (e.g. ``{"add", "convert"}``).
+    """Extract first-level gpio sub-command names mentioned in *content*.
+    Matches ``gpio <command>`` inside backticks or at the start of a line.
     """
     commands: set[str] = set()
 
@@ -55,13 +35,8 @@ def extract_gpio_commands(content: str) -> set[str]:
 
 
 def extract_file_paths(content: str) -> set[str]:
-    """Extract file-path references from backticks in *content*.
-
-    We match paths that:
-      - Start with a known project directory prefix (``geoparquet_io/``,
-        ``core/``, ``cli/``, ``api/``, ``tests/``, ``docs/``, ``scripts/``)
-      - End with ``.py`` or ``.md``
-      - Do NOT contain wildcard (``*``) or template (``<``, ``>``) characters
+    """Extract backticked ``.py`` and ``.md`` paths under a known project directory from *content*.
+    Paths with a wildcard (``*``) or template (``<``, ``>``) character are skipped.
     """
     pattern = (
         r"`("
@@ -94,15 +69,8 @@ _BUILTIN_PYTEST_MARKERS = frozenset(
 
 
 def extract_test_markers(content: str) -> set[str]:
-    """Extract pytest marker names referenced in *content*.
-
-    We look for:
-      - ``@pytest.mark.<name>``
-      - ``-m "not <name> and not <name2>"``  (words after ``not``)
-      - ``-m '<name> or <name2>'``
-
-    Built-in pytest markers (``parametrize``, ``skip``, ``xfail``, etc.)
-    are excluded since they do not need to be declared in ``pyproject.toml``.
+    """Extract pytest marker names from ``@pytest.mark.<name>`` and ``-m`` expressions in *content*.
+    Built-in markers (``parametrize``, ``skip``, ...) are excluded.
     """
     markers: set[str] = set()
 
@@ -125,21 +93,12 @@ def extract_test_markers(content: str) -> set[str]:
 
 
 def extract_imports(content: str) -> list[tuple[str, list[str]]]:
-    """Extract ``from X import Y, Z`` statements from *content*.
-
-    Only matches imports from ``geoparquet_io.*`` modules.  Handles both
-    single-line imports and multi-line parenthesized imports, as well as
-    ``as`` aliases.
-
-    Returns a list of ``(module_path, [name1, name2, ...])`` tuples.
+    """Extract ``(module_path, [names])`` from ``from geoparquet_io.* import ...`` in *content*.
+    Handles single-line and parenthesized imports, and ``as`` aliases.
     """
     imports: list[tuple[str, list[str]]] = []
 
     # Pattern 1: multi-line parenthesized imports
-    #   from geoparquet_io.foo import (
-    #       bar,
-    #       baz,
-    #   )
     paren_pattern = r"from\s+(geoparquet_io\.\S+)\s+import\s+\(([^)]+)\)"
     for m in re.finditer(paren_pattern, content, re.DOTALL):
         module = m.group(1)
@@ -160,10 +119,8 @@ def extract_imports(content: str) -> list[tuple[str, list[str]]]:
 
 
 def _parse_import_names(names_str: str) -> list[str]:
-    """Parse import names from a comma-separated string.
-
-    Handles ``as`` aliases by extracting only the original name, and
-    filters out empty strings, comments, and parentheses.
+    """Parse a comma-separated import list, keeping the original name of an ``as`` alias.
+    Empty strings, comments, and parentheses are dropped.
     """
     names: list[str] = []
     for part in names_str.split(","):
@@ -176,11 +133,6 @@ def _parse_import_names(names_str: str) -> list[str]:
         if part:
             names.append(part)
     return names
-
-
-# ---------------------------------------------------------------------------
-# CLI introspection
-# ---------------------------------------------------------------------------
 
 
 def get_actual_commands() -> set[str]:
@@ -197,11 +149,6 @@ def get_actual_commands() -> set[str]:
         for name in cli.commands:
             commands.add(name)
     return commands
-
-
-# ---------------------------------------------------------------------------
-# Validators
-# ---------------------------------------------------------------------------
 
 
 def validate_cli_commands(content: str) -> list[str]:
@@ -318,10 +265,8 @@ def validate_imports(content: str, project_root: Path) -> list[str]:
 
 
 def _get_module_exports(tree: ast.Module) -> set[str]:
-    """Return the set of names defined at module level in an AST.
-
-    Walks into ``if``/``try``/``with`` blocks at module level to catch
-    names defined conditionally (e.g. ``try: import X except: ...``).
+    """Return the names defined at module level in an AST.
+    Includes names defined inside module-level ``if``/``try``/``with`` blocks.
     """
     exports: set[str] = set()
     _collect_names(tree, exports)
@@ -329,11 +274,7 @@ def _get_module_exports(tree: ast.Module) -> set[str]:
 
 
 def _collect_names(node: ast.AST, exports: set[str]) -> None:
-    """Recursively collect names from an AST node.
-
-    Descends into compound statements (``if``, ``try``, ``with``) to find
-    names that are defined conditionally at module level.
-    """
+    """Recursively collect names from an AST node, descending into ``if``/``try``/``with``."""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
             exports.add(child.name)
@@ -362,11 +303,7 @@ def _collect_names(node: ast.AST, exports: set[str]) -> None:
 
 
 def validate_required_sections(content: str) -> list[str]:
-    """Validate required sections exist.
-
-    Checks that the CLAUDE.md contains headings (``##`` or ``###``) whose
-    text includes each of the required keywords.
-    """
+    """Check that a ``##`` or ``###`` heading contains each required keyword."""
     errors: list[str] = []
 
     required_keywords = [
@@ -385,11 +322,6 @@ def validate_required_sections(content: str) -> list[str]:
             errors.append(f"Required section '{keyword}' not found in CLAUDE.md headings")
 
     return errors
-
-
-# ---------------------------------------------------------------------------
-# Main entry point
-# ---------------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> int:

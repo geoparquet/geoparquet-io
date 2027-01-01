@@ -1,28 +1,6 @@
-"""Native Parquet geospatial statistics must describe the data they ship with.
+"""Native Parquet geospatial statistics describe the data they ship with.
 
-Issue #721 asked which side zeroed the geospatial statistics of a native
-GEOMETRY column on Windows: pyarrow writing them, or DuckDB's
-``parquet_metadata()`` reading them. These tests answered it — the reader, and
-only on DuckDB <= 1.5.1, which reported [0, 0, 0, 0] on Windows for a
-pyarrow-written file whose statistics pyarrow read back correctly from those
-same bytes. gpio's floor is now ``duckdb>=1.5.6`` (#737 and #1102, taken for
-unrelated segfaults), and on that floor Windows reads them correctly.
-
-The watch is what caught it. These assertions carried a *strict* xfail on
-win32, so when the floor moved they turned CI red with XPASS rather than
-quietly staying green — the only signal that would have reported the bug fixed.
-The marker is retired; they now hold on every platform, and a platform that
-breaks them again fails outright.
-
-Note that the bug never reproduced off Windows: on macOS, DuckDB 1.5.1 and
-1.5.5 both read these statistics correctly, so a local run cannot tell the two
-apart. Windows CI is the only thing that can, which is why the xfail was worth
-carrying rather than a skip.
-
-``test_duckdb_reads_a_file_it_did_not_write`` closes the one branch the pair
-above leaves open: a writer and reader that are wrong *symmetrically* would also
-agree. It reads a committed corpus fixture, written by neither gpio nor the
-runner, so a failure there is the reader's alone.
+DuckDB <= 1.5.1 on Windows read them as zeros, which only Windows CI can show.
 """
 
 from __future__ import annotations
@@ -42,11 +20,8 @@ from geoparquet_io.core.duckdb_metadata import (
 from geoparquet_io.core.duckdb_utils import fetch_one, get_duckdb_connection
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
-# Far from the origin in every direction, so all-zero statistics cannot contain
-# the data by accident, and a zeroed *single* bound is still caught. The
-# assertions below assume plain min/max bounds; the Parquet geospatial spec also
-# permits xmin > xmax for antimeridian-wrapping bounds, which these points would
-# qualify for if a writer ever chose to emit them.
+# Far from the origin in every direction, so a zeroed bound cannot contain the data by accident.
+# The assertions assume plain min/max bounds, not antimeridian-wrapping ones.
 POINTS = [(-122.4, 37.8), (151.2, -33.9), (2.35, 48.85)]
 EXPECTED = {"xmin": -122.4, "ymin": -33.9, "xmax": 151.2, "ymax": 48.85}
 
@@ -68,7 +43,7 @@ def _points_table():
 
 
 def _write_via_table_writer(tmp_path):
-    """`write_geoparquet_table` -> pyarrow `write_table` (the #702 path)."""
+    """`write_geoparquet_table` -> pyarrow `write_table`."""
     out = tmp_path / "table_writer.parquet"
     write_geoparquet_table(
         _points_table(), str(out), geometry_column="geometry", geoparquet_version="2.0"
@@ -77,7 +52,7 @@ def _write_via_table_writer(tmp_path):
 
 
 def _write_via_streaming_strategy(tmp_path):
-    """The arrow-streaming write strategy -> pyarrow `ParquetWriter` (the #707 path)."""
+    """The arrow-streaming write strategy -> pyarrow `ParquetWriter`."""
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli
@@ -194,9 +169,8 @@ def test_both_readers_agree_on_the_statistics(native_geo_file):
 
     for rg, (bbox,) in enumerate(rows):
         stats = pf.metadata.row_group(rg).column(index).geo_statistics
-        # Exact equality is the property under test, not an approximation of it:
-        # both readers decode the same IEEE-754 doubles out of the same thrift
-        # footer, with no arithmetic in between. Do not relax this to approx().
+        # Exact equality is the property under test: both readers decode the same doubles from the
+        # same footer. Do not relax this to approx().
         assert (stats.xmin, stats.ymin, stats.xmax, stats.ymax) == (
             bbox["xmin"],
             bbox["ymin"],
@@ -207,14 +181,9 @@ def test_both_readers_agree_on_the_statistics(native_geo_file):
 
 @pytest.mark.corpus
 def test_duckdb_reads_a_file_it_did_not_write():
-    """Isolate the reader from the writer, on a file neither gpio nor CI wrote.
+    """DuckDB reads the statistics of a committed fixture that neither gpio nor CI wrote.
 
-    The tests above compare pyarrow against DuckDB on files pyarrow just wrote
-    on the same machine. A writer and reader wrong *symmetrically* would agree,
-    which is the one reading under which the zeros would still be a write-side
-    bug. This fixture is committed to the geoparquet-testing submodule and was
-    produced elsewhere, so whatever DuckDB reports about it is the reader's
-    doing alone.
+    A writer and reader that are wrong symmetrically would agree on their own files.
     """
     fixture = CORPUS_NATIVE_GEO / "point-native-geometry.parquet"
     if not fixture.exists():
@@ -242,9 +211,7 @@ def test_duckdb_reads_a_file_it_did_not_write():
     ), f"DuckDB reports {bbox} for a fixture whose bounds are {CORPUS_EXPECTED}"
 
 
-# ---------------------------------------------------------------------------
-# The whole file's statistics, not whichever row group came first (#770).
-# ---------------------------------------------------------------------------
+# The whole file's statistics, not the first row group's.
 
 MULTI_RG_EXPECTED = {"xmin": -122.4, "ymin": -33.9, "xmax": 151.2, "ymax": 48.85}
 
@@ -289,8 +256,7 @@ def _native_geo_checks(path, **kwargs):
 
 
 def test_validator_judges_data_against_the_whole_files_statistics(multi_row_group_file):
-    """Every geometry is inside the file's statistics; only the first chunk's
-    bbox made them look outside (#770)."""
+    """Every geometry is inside the file's statistics, though not the first chunk's bbox."""
     from geoparquet_io.core.validate import CheckStatus
 
     checks = _native_geo_checks(multi_row_group_file)
@@ -322,19 +288,12 @@ def test_validator_reads_its_bbox_from_the_shared_reader(native_geo_file, monkey
     )
 
 
-# --- A read failure is not a missing column (#770) ---------------------------
-
-
 def _explode(*args, **kwargs):
     raise OSError("403 Forbidden: s3://example-bucket/native-geo.parquet")
 
 
 def test_an_unreadable_file_raises_instead_of_reporting_no_column(native_geo_file, monkeypatch):
-    """``None`` must mean "no such column" and nothing else.
-
-    Folding a read failure into ``None`` made every unreachable, truncated or
-    permission-denied file look like a file whose geometry column was missing.
-    """
+    """``None`` means "no such column" and nothing else; a read failure raises."""
     monkeypatch.setattr(duckdb_metadata, "_get_connection_for_file", _explode)
 
     with pytest.raises(OSError, match="403 Forbidden"):
@@ -359,6 +318,3 @@ def test_validator_reports_the_read_failure_not_a_missing_column(native_geo_file
         f"an unreadable file was diagnosed as a missing column: {check.message}"
     )
     assert check.status == CheckStatus.SKIPPED
-
-
-# --- One dict describes one row group (#770) ---------------------------------

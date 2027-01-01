@@ -1,9 +1,4 @@
-"""``Table.stats()`` and ``gpio inspect stats`` share one stats function (#1087).
-
-Both outputs are pinned on a file with mixed types, a secondary geometry
-column and, optionally, a column whose stats query fails, so moving them onto
-the shared core function changes no value, key or key order.
-"""
+"""``Table.stats()`` and ``gpio inspect stats`` share one stats function, pinned by snapshot."""
 
 from __future__ import annotations
 

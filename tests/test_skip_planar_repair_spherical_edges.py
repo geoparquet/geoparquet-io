@@ -1,17 +1,5 @@
-"""Planar repair must not run on columns that declare non-planar edges (#1287).
-
-The default geometry repair is planar (``ST_MakeValid`` on the plane). A
-geometry that is valid under spherical edges but degenerate or
-self-intersecting on the plane -- canonically a pole-enclosing ring -- was
-silently collapsed into line fragments before every write, while the output
-still carried ``edges: spherical`` metadata describing the wrong shapes.
-
-When the geometry column's declared edges are non-planar, the repair (and its
-invalid count, which is just as planar a statement) is skipped with a warning.
-The declaration can arrive three ways: the input's ``geo`` block, a GeoArrow
-spherical edge type on an Arrow schema, or a native GEOGRAPHY logical type.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1287
+"""Planar repair must not run on columns that declare non-planar edges; it warns and skips.
+A ring that is valid on the sphere can be degenerate on the plane, and repair would collapse it.
 """
 
 import json
@@ -105,11 +93,6 @@ def _run_cli(caplog, *args) -> str:
         result = CliRunner().invoke(cli, [str(a) for a in args])
     assert result.exit_code == 0, result.output
     return caplog.text + result.output
-
-
-# ---------------------------------------------------------------------------
-# Unit: the two gated entry points
-# ---------------------------------------------------------------------------
 
 
 def _wkb_query_table(con, *wkts: str):
@@ -288,11 +271,6 @@ def test_declared_edges_prefer_the_file(tmp_path):
     assert declared_nonplanar_edges(str(src), metadata) == {"geometry": "vincenty"}
 
 
-# ---------------------------------------------------------------------------
-# End to end: the issue's repro through convert, extract, and the Python API
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("ring", [POLE_RING_WKT, WINDING_RING_WKT])
 def test_convert_preserves_spherical_rings(ring, tmp_path, caplog):
     src = _write_input(tmp_path / "in.parquet", ring)
@@ -329,11 +307,8 @@ def test_api_convert_preserves_spherical_pole_ring(tmp_path, caplog):
 
 @pytest.mark.parametrize("column", ["geometry", "geom"])
 def test_api_convert_table_describes_spherical_edges(column, tmp_path, caplog):
-    """The skipped repair is not enough: the Table must still say spherical.
-
-    ``gpio.convert()`` reads into a bare-WKB table and describes it with a fresh
-    geo block; without ``edges`` there every later step reads it as planar. The
-    ``geom`` variant catches a lookup under the renamed column only.
+    """``gpio.convert()`` returns a Table whose geo block still says spherical.
+    The ``geom`` variant catches a lookup under the renamed column only.
     """
     import geoparquet_io as gpio
 
@@ -426,7 +401,7 @@ def test_planar_bowtie_is_still_repaired_through_extract(tmp_path, caplog):
 
 
 def test_extract_skip_keeps_orientation_declaration(tmp_path, caplog):
-    """The orientation drop is tied to an actual repair; a skip keeps it (#1287)."""
+    """The orientation drop is tied to an actual repair; a skip keeps it."""
     src = _write_input(
         tmp_path / "in.parquet",
         POLE_RING_WKT,
@@ -437,11 +412,6 @@ def test_extract_skip_keeps_orientation_declaration(tmp_path, caplog):
     geo = json.loads(pq.read_table(str(out)).schema.metadata[b"geo"])
     assert geo["columns"]["geometry"].get("orientation") == "counterclockwise"
     assert geo["columns"]["geometry"].get("edges") == "spherical"
-
-
-# ---------------------------------------------------------------------------
-# The gate trusts only a known non-planar algorithm
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("bogus", ["Planar", "bogus", 7, {"a": 1}, "\x1b[31mspherical\x1b[0m"])
@@ -516,11 +486,6 @@ def test_geoarrow_planar_edge_type_is_planar():
     assert nonplanar_edges_of_arrow_table(table, "geometry") is None
 
 
-# ---------------------------------------------------------------------------
-# A failed edges read is said out loud, not silently planar
-# ---------------------------------------------------------------------------
-
-
 def test_unreadable_edges_metadata_warns(tmp_path, monkeypatch, caplog):
     from geoparquet_io.core import write_funnels
 
@@ -532,11 +497,6 @@ def test_unreadable_edges_metadata_warns(tmp_path, monkeypatch, caplog):
         assert write_funnels.collect_nonplanar_edges(str(tmp_path / "x.parquet")) == {}
     assert "edges" in caplog.text
     assert "footer unreadable" in caplog.text
-
-
-# ---------------------------------------------------------------------------
-# Each call site hands its declaration to the gate
-# ---------------------------------------------------------------------------
 
 
 def test_streaming_extract_to_stdout_preserves_spherical_ring(tmp_path, monkeypatch, caplog):

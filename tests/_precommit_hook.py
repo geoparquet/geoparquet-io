@@ -1,18 +1,5 @@
-"""Shared plumbing for the pre-commit hook self-tests.
-
-Three test modules now run a hook's own script out of ``.pre-commit-config.yaml``
-against a synthetic ``geoparquet_io/core/`` tree, and each had grown its own copy
-of the same four pieces: find the hook entry, pull its script out, decide whether
-``bash`` can run it, and build the throwaway tree. #970 asked for the extraction
-while adding the third copy.
-
-The pattern these modules share, and why it is worth the plumbing: a guard that
-silently exempts more than it names reads as protection while providing none
-(#946, #970). The only way to know a guard still bites is to run its real script
--- not a re-implementation of it -- over source that should fail.
-
-Not a ``conftest.py``: these are plain helpers, and importing them by name says
-where they come from. The leading underscore keeps pytest from collecting it.
+"""Run a pre-commit hook's own script against a synthetic ``geoparquet_io/core/`` tree.
+The hook's real script runs, not a copy of it, so a test sees whether the guard still bites.
 """
 
 from __future__ import annotations
@@ -43,12 +30,7 @@ def hook_script(hook_id: str) -> str:
 
 def bash_can_run_scripts() -> bool:
     """Whether ``bash`` on this platform can actually execute a script.
-
-    ``shutil.which("bash")`` is not enough on Windows runners: there ``bash``
-    resolves to WSL's ``bash.exe``, which exits non-zero with an "install a
-    distribution" notice when no WSL distro is present -- which would fail the
-    tests that expect a clean tree and pass every rejection test for entirely
-    the wrong reason.
+    On Windows runners ``bash`` may be WSL's, which exits non-zero when no distro is installed.
     """
     try:
         probe = subprocess.run(["bash", "-c", "exit 0"], capture_output=True, timeout=30)
@@ -77,14 +59,7 @@ def run_hook_script(script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def core_tree(tmp_path: Path, files: dict[str, str]) -> Path:
     """Build an isolated ``geoparquet_io/core/`` tree and return its repo root.
-
-    Keys are paths relative to ``geoparquet_io/core/``, so a key may name a
-    subdirectory (``"partition/common.py"``) to test that an exemption is
-    scoped to one path rather than to any file with that basename.
-
-    The tree is synthetic rather than the repo's own because the suite runs
-    under pytest-xdist: a test that planted hostile source in the real tree
-    would fail every other worker.
+    ``files`` keys are paths relative to ``geoparquet_io/core/`` and may name a subdirectory.
     """
     core_dir = tmp_path / "geoparquet_io" / "core"
     core_dir.mkdir(parents=True)

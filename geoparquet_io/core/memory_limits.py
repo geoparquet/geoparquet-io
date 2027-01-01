@@ -1,21 +1,4 @@
-"""DuckDB memory limits: the process's memory ceiling and the default drawn from it.
-
-Every gpio write that runs through DuckDB -- the plain-COPY fast path, the
-duckdb-kv strategy, partition staging -- takes its default ``memory_limit``
-from here, so there is one rule: a fixed share of the *ceiling*, the most
-memory this process may ever hold (its cgroup cap, or physical RAM when that
-is lower). Not a share of what is free at the moment: a cgroup's usage counts
-its page cache, so after a job has read a large input "free" sits near zero
-and the limit collapsed to the 128MB floor (#1153).
-
-The same rule bounds work that is not a write. :func:`scoped_write_memory_limit`
-wraps one statement on a connection the caller owns, which suits a COPY; the
-aggregate and overview queries instead end in ``.arrow().read_all()``, with no
-statement to wrap, so :func:`open_bounded_connection` bounds their independent
-connection lifetime (#1179). Sequential eager reads and statistics scans use
-:func:`scoped_bounded_connection` to reuse the process database. All draw the
-number from the same place.
-"""
+"""DuckDB memory limits: the process's memory ceiling and the default drawn from it."""
 
 from __future__ import annotations
 
@@ -48,25 +31,8 @@ _settings_lock = threading.RLock()
 
 
 def validate_memory_limit(value: str) -> str:
-    """Validate/normalize a DuckDB memory limit before interpolating it into SQL.
-
-    ``memory_limit`` originates from ``--write-memory`` (or from a library
-    caller's config) and ends up inside ``SET memory_limit = '…'``. DuckDB's
-    ``execute`` runs multi-statement strings, so an unvalidated value can close
-    the string literal and append arbitrary SQL. Only a size
-    :func:`~geoparquet_io.core.sizing.parse_size_string` reads is accepted, so
-    the grammar is the one every other size option uses: KB/MB/GB/TB powers of
-    1000, KiB/MiB/GiB/TiB powers of 1024, a bare number MB.
-
-    Args:
-        value: Candidate memory limit, e.g. "512MB", "2GB", "4.5 GB", "1GiB", "512"
-
-    Returns:
-        The canonical spelling (``sizing.normalize_size_string``): whitespace
-        removed, unit in canonical case, a bare number given its MB unit.
-
-    Raises:
-        ValueError: If the value is not a plain size.
+    """Normalize a DuckDB memory limit such as "512MB" or "4.5 GB"; a bare number is MB.
+    It is interpolated into SQL, so anything that is not a plain size raises ValueError.
     """
     try:
         normalized = normalize_size_string(str(value))
@@ -100,14 +66,8 @@ def _read_cgroup_int(path: str) -> int | None:
 
 
 def _cgroup_limit_files(proc_self_cgroup: str, cgroup_root: str) -> list[str]:
-    """Every cgroup limit file that can cap this process.
-
-    A batch scheduler does not give the job a cgroup namespace: Slurm puts it at
-    ``/slurm/uid_N/job_N/step_batch`` (v1) or ``.../job_N/step_batch/...`` (v2)
-    and caps the *job* directory, so the root of the hierarchy -- the only place
-    gpio used to look -- says "no limit" (#1153). Walk from the process's own
-    cgroup up to the root; a container that does have a namespace shows ``/``
-    and reduces to the root check that was here before.
+    """Every cgroup limit file that can cap this process, from its own cgroup up to the root.
+    Slurm caps the *job* directory, so the root alone would say "no limit".
     """
     v2_path, v1_path = "/", "/"
     try:
@@ -146,11 +106,7 @@ def _cgroup_limit(proc_self_cgroup: str, cgroup_root: str) -> int | None:
 
 
 def _physical_ram() -> int | None:
-    """Physical RAM in bytes, or None where psutil is not installed.
-
-    A host that vendors the embeddable surface (a QGIS plugin) may not ship
-    psutil, and the first connection must not fail for it.
-    """
+    """Physical RAM in bytes, or None where psutil is not installed."""
     try:
         import psutil
     except ImportError:
@@ -161,39 +117,27 @@ def _physical_ram() -> int | None:
 
 def memory_ceiling() -> int | None:
     """Bytes this process may use in total: its cgroup cap or physical RAM, the lower.
-
-    Without psutil only the cgroup cap is known; with neither, None, and
-    DuckDB keeps its own default.
+    None when neither is known, and DuckDB keeps its own default.
     """
     candidates = [_cgroup_limit(_PROC_SELF_CGROUP, _CGROUP_ROOT), _physical_ram()]
     return min((v for v in candidates if v), default=None)
 
 
-#: Share of the memory ceiling a write gives DuckDB by default.
-#:
-#: DuckDB's own default is 80%, but its limit covers only its buffer manager:
-#: the Parquet writer, compression and spatial functions allocate beside it.
-#: Measured on Hilbert-sorted 2.0 converts (duckdb 1.5.5, 12 threads), peak
-#: RSS ran 30-70% past the limit -- so 80% reaches a cgroup cap before DuckDB
-#: spills or raises, and the kernel kills the process instead (#1153).
+#: Share of the memory ceiling a write gives DuckDB by default. DuckDB's limit covers only its
+#: buffer manager, so peak RSS runs well past it and its own 80% would get the process killed.
 DEFAULT_MEMORY_FRACTION = 0.5
 
 
 def default_memory_limit() -> str | None:
-    """DuckDB memory limit for a write that names none; None if the ceiling is unknown.
-
-    Binary units preserve the policy's 50% share; the former GB suffix on a
-    1024-based value understated that share by about 7%.
-    """
+    """DuckDB memory limit for a write that names none; None if the ceiling is unknown."""
     ceiling = memory_ceiling()
     if ceiling is None:
         return None
     return format_memory_limit(int(ceiling * DEFAULT_MEMORY_FRACTION))
 
 
-#: Memory each DuckDB thread needs for a large sort to spill rather than fail.
-#: Measured on a 4M-polygon Hilbert COPY: ~250MB per thread spilled reliably,
-#: under ~170MB raised OutOfMemoryException with a temp_directory set.
+#: Memory each DuckDB thread needs for a large sort to spill rather than fail. With much
+#: less, DuckDB raises OutOfMemoryException even with a temp_directory set.
 _BYTES_PER_THREAD = 512 * BYTES_PER_MIB
 # Ordered snapshots and replay retain buffers; use DuckDB’s upper tuning budget.
 # https://duckdb.org/docs/stable/guides/performance/how_to_tune_workloads.html
@@ -212,18 +156,7 @@ def _connection_limit(
     memory_limit: str | None, per_thread: int = _BYTES_PER_THREAD
 ) -> tuple[str | None, int | None]:
     """The ``memory_limit`` and thread cap a freshly opened connection should carry.
-
-    ``_resolve_limit``'s rule, minus the part that reads the session: a new
-    connection has no caller-chosen limit to leave alone, only DuckDB's own
-    default of ~80% of host RAM, which is the very thing being replaced. An
-    explicit value is used as given; otherwise the ceiling-based default
-    applies, and ``(None, None)`` leaves DuckDB alone when no ceiling is known.
-
-    Threads are capped so each keeps ``_BYTES_PER_THREAD`` -- a small limit
-    spread over many threads makes DuckDB raise instead of spill -- and only
-    when that is fewer threads than the host CPU count. A generous limit
-    leaves DuckDB's thread choice alone; a tight limit supplies a cap that
-    existing sessions apply only downward.
+    ``(None, None)`` leaves DuckDB alone when no ceiling is known.
     """
     limit = validate_memory_limit(memory_limit) if memory_limit else default_memory_limit()
     if limit is None:
@@ -246,31 +179,7 @@ def open_bounded_connection(
     temp_directory: str | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """A DuckDB connection for one analysis query, opened inside a memory limit.
-
-    For work the funnel cannot wrap: `gpio process aggregate` and `gpio process
-    overview` materialize their result client-side with ``.arrow().read_all()``,
-    so there is no COPY for :func:`scoped_write_memory_limit` to scope and the
-    cap has to be part of the connection (#1179). Left uncapped, DuckDB sized
-    itself for the host and a 42 GB aggregate peaked at 115 GiB RSS.
-
-    The bound is what creates the spill pressure, not a stopgap for an engine
-    that cannot spill: under it, a grouped aggregate whose state outgrows the
-    limit spills to ``temp_directory`` and completes, on DuckDB 1.5 and 2.0
-    alike (measured at a 1GB limit against ~5GB of aggregate state, and on the
-    real ``gpio process aggregate``/``overview`` paths -- #1354 has the table).
-    So the bound stays on 2.0. What it never covered is the result's own
-    ``.arrow().read_all()`` materialization, which DuckDB does not account;
-    that is why peak RSS still runs past the limit, and one more reason the
-    share of the ceiling is half rather than DuckDB's 80% (the share's own
-    rationale is on :data:`DEFAULT_MEMORY_FRACTION`).
-
-    ``per_thread`` opts measured buffered reads into a larger concurrency budget;
-    ordinary analysis queries retain the spilling budget. This is not an RSS
-    bound: the result itself and native allocations can exceed it.
-
-    ``preserve_insertion_order`` defaults off for aggregate/overview queries,
-    whose order comes from GROUP BY. Eager file reads pass True to retain the
-    input order and byte-identical rewrites; disabling it can reorder rows.
+    Bounds DuckDB's buffers, not RSS. File reads need ``preserve_insertion_order=True``.
     """
     limit, threads = _connection_limit(memory_limit, per_thread)
     con: duckdb.DuckDBPyConnection = get_duckdb_connection(
@@ -304,11 +213,7 @@ def scoped_bounded_connection(
     per_thread: int = _BYTES_PER_THREAD,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
     """Bound a sequential read on the process database, restoring settings on exit.
-
-    Like scoped writes, these reads serialize resource changes, not arbitrary
-    statements on sibling cursors. Other readers can observe the active limit.
-    Use open_bounded_connection for an independent, unstructured lifetime or
-    a private spill volume. The bound covers DuckDB buffers, not result RSS.
+    Other readers can observe the active limit; it covers DuckDB buffers, not result RSS.
     """
     with get_duckdb_connection(load_spatial=load_spatial, load_httpfs=load_httpfs) as con:
         with scoped_write_memory_limit(
@@ -322,19 +227,8 @@ def scoped_bounded_connection(
 
 
 def _resolve_limit(con: duckdb.DuckDBPyConnection, memory_limit: str | None) -> str | None:
-    """The limit to SET for one write, or None to leave the session's in place.
-
-    An explicit ``memory_limit`` always wins. Otherwise the default applies,
-    unless the caller already set a stricter limit on their own connection.
-
-    The session is read through ``displayed_size_max`` because
-    ``current_setting`` truncates a size to one decimal: the default this very
-    module SET when the connection was opened ("5.0GB") reads back as "4.6 GiB",
-    4.94e9 bytes against the 5e9 asked for, and comparing that directly made
-    every gpio-opened connection look like a caller who had chosen something
-    stricter -- so the default was never re-SET and the ``--verbose`` limit line
-    never appeared. A limit stricter by more than the display rounds away is
-    still left alone.
+    """The limit to SET for one write, or None to keep a stricter one the caller set.
+    ``current_setting`` truncates to one decimal, so compare against ``displayed_size_max``.
     """
     if memory_limit:
         return validate_memory_limit(memory_limit)
@@ -359,17 +253,7 @@ def scoped_write_memory_limit(
     per_thread: int = _BYTES_PER_THREAD,
 ) -> Iterator[None]:
     """Bound one DuckDB write by a memory limit, then restore the session's settings.
-
-    ``memory_limit`` is the user's ``--write-memory``; without one the default
-    leaves headroom under the ceiling (``default_memory_limit``). Threads are
-    capped so each keeps ``_BYTES_PER_THREAD``: a small limit spread over many
-    threads makes DuckDB raise instead of spill. Row order is left alone, so a
-    write keeps every thread and its ordering until the limit actually binds.
-
-    ``pinned`` holds settings a particular write needs for its duration (the
-    single-pass partition COPY pins ``threads=1`` for one file per partition);
-    they are set after the limit, replace the thread cap when they pin
-    ``threads``, and are restored with everything else.
+    ``pinned`` settings are applied after the limit and replace the thread cap for ``threads``.
     """
     with _settings_lock:
         pinned = dict(pinned or {})

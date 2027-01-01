@@ -1,10 +1,5 @@
-"""A nested field named like the geometry column must not stand in for it (audit of #1395).
-
-``get_schema_info`` lists the schema depth first, so a struct's child called
-``geometry`` can precede the real root column. The checks that read the geometry
-column's physical type, repetition or logical type used to take the first entry
-of that name; they now read the root one, as ``parquet_schema.root_schema_index``
-does.
+"""A nested field named like the geometry column must not stand in for it.
+``get_schema_info`` lists depth first, so a struct's child can precede the root column.
 """
 
 from geoparquet_io.core.validate import (
@@ -46,10 +41,8 @@ def test_logical_type_is_the_root_columns():
     assert _check_native_geo_type_present(LISTING, "geometry").status == CheckStatus.PASSED
 
 
-# ---------------------------------------------------------------------------
-# The `!=`-continue walks, on a real file: meta.geometry (an int) ahead of the
-# root geometry column, written with a native GEOMETRY logical type (v2.0).
-# ---------------------------------------------------------------------------
+# A real v2.0 file: meta.geometry (an int) ahead of the root geometry column, which has a
+# native GEOMETRY logical type.
 
 import duckdb  # noqa: E402
 import pytest  # noqa: E402
@@ -121,10 +114,7 @@ def test_geo_columns_info_is_the_root_columns(decoy_file):
     assert info["geometry"]["crs"] is not None
 
 
-# ---------------------------------------------------------------------------
-# The set/dict-form walks over the whole listing (audit pass 5): a nested
-# field is no column, whatever its logical type.
-# ---------------------------------------------------------------------------
+# A nested field is no column, whatever its logical type.
 
 #: meta (struct) holding a GEOMETRY child "inner", then the root geometry column.
 NESTED_GEOMETRY = [

@@ -1,43 +1,6 @@
 #!/usr/bin/env python3
 """Run one command matrix in two worktrees and compare the outputs byte for byte.
-
-The per-track proof harness of #1367 (Method 3): output stays byte-identical to
-the base except for the approved changes, and a track shows it by running the
-same fixture set through every write path on the base and on its branch.
-
-Each worktree runs with its own virtualenv, so the base's package and the
-branch's never mix::
-
-    UV_PROJECT_ENVIRONMENT=<wt>/.venv uv run --no-sync --project <wt> gpio ...
-    UV_PROJECT_ENVIRONMENT=<wt>/.venv uv run --no-sync --project <wt> python -c ...
-
-(``--no-sync`` so a comparison never edits either environment.) Both sides read
-the same copies of the inputs and write into their own output directory; then
-every output is compared. A Parquet output that differs gets a footer-level
-diff -- per-column codec, row groups and their row counts, the KV key set, the
-``geo`` block as a JSON diff, the schema, the geometry column's compressed size
-and whether the data tables are equal -- so an approved change can be shown to
-be the only difference.
-
-Run it with a Python that has pyarrow (the footer diff reads both files), for
-example the branch's own environment::
-
-    uv run python scripts/byte_identity.py --base ../base --branch . --out report.md
-    uv run python scripts/byte_identity.py --base ../base --branch . --out r.md --only convert_places_default,sort_hilbert
-    uv run python scripts/byte_identity.py --base ../base --branch ../base --out self.md   # determinism check
-
-Exit status: 0 when no case differs, 1 when at least one does, 2 on bad usage.
-
-Determinism: gpio exposes no thread option on most commands, so nothing is
-pinned. A base-against-itself run is the check: a case that differs there is
-non-deterministic on one tree and is listed in ``NONDETERMINISTIC`` below with
-the reason, which excludes it from the verdict (it is still run and reported).
-
-Test hook: with ``GPIO_BYTE_IDENTITY_FAULT=compression_level:<n>`` set *and*
-running under pytest (``PYTEST_CURRENT_TEST`` present), the branch side gets
-``--compression-level <n>`` (``compression_level=<n>`` for API cases) on every
-case that takes a level. It exists only so ``tests/test_byte_identity_script.py``
-can show an injected change being reported; outside pytest it is ignored.
+Usage: ``uv run python scripts/byte_identity.py --base ../base --branch . --out report.md``
 """
 
 from __future__ import annotations
@@ -123,17 +86,12 @@ PREPARED: dict[str, tuple[str, ...]] = {
 #: option (read from the environment) pins it, so a GeoPackage is reproducible.
 DETERMINISTIC_ENV = {"OGR_CURRENT_DATE": "2000-01-01T00:00:00.000Z"}
 
-#: Cases that differ base-against-base, with the reason. Excluded from the
-#: verdict; still run and shown. Measured on 3185269f with a ``--base X
-#: --branch X`` run: none, once the cases below run single-threaded.
+#: Cases that differ base-against-base, with the reason. They still run and are shown, but
+#: are excluded from the verdict.
 NONDETERMINISTIC: dict[str, str] = {}
 
-#: Cases whose output row order depends on DuckDB's thread schedule: the
-#: H3 rollups are hash aggregates with no ``ORDER BY`` (see #1121), so with
-#: several threads two runs of the same tree write the same rows in a different
-#: order (measured: tables equal only after sorting, every column chunk a few
-#: bytes apart). They run with every DuckDB connection pinned to one thread
-#: (``SINGLE_THREAD_SITECUSTOMIZE`` on ``PYTHONPATH``), on both sides alike.
+#: H3 rollups are hash aggregates with no ``ORDER BY``, so row order depends on the thread
+#: schedule. These cases pin every DuckDB connection to one thread on both sides.
 SINGLE_THREAD_CASES = frozenset({"aggregate_h3_none", "aggregate_h3_polygon", "process_overview"})
 
 SINGLE_THREAD_SITECUSTOMIZE = """\
@@ -151,10 +109,8 @@ def _single_thread(*args, **kwargs):
 duckdb.connect = _single_thread
 """
 
-#: ``Table.write`` from argv: ``in out [strategy | key=value ...] [level]``. A bare
-#: word is the strategy, a bare number the test hook's level. ``options=1`` writes
-#: the rest as one ``WriteOptions`` where ``Table.write`` takes one (#761), and as
-#: keywords on a tree that predates it, so the two forms are compared byte for byte.
+#: ``Table.write`` from argv: ``in out [strategy | key=value ...] [level]``. ``options=1`` packs
+#: the rest into one ``WriteOptions``, or passes keywords on a tree without it.
 TABLE_WRITE_CODE = (
     "import inspect, sys, geoparquet_io as gpio\n"
     "kwargs = {}\n"
@@ -174,15 +130,8 @@ TABLE_WRITE_CODE = (
 
 @dataclass(frozen=True)
 class Case:
-    """One command run on both sides.
-
-    ``argv`` is the command after ``gpio`` (or, for ``kind == "api"``, the
-    arguments after ``python -c CODE``); ``{in}`` is the first input,
-    ``{in2}`` the second, ``{out}`` the output path. ``inplace`` copies the
-    first input to ``{out}`` and passes ``{out}`` as ``{in}``, for commands
-    that rewrite their input. ``command`` names the CLI path whose presence is
-    checked in each worktree; ``takes_level`` says whether the case accepts
-    ``--compression-level`` (used only by the test hook).
+    """One command run on both sides; ``argv`` expands ``{in}``, ``{in2}`` and ``{out}``.
+    ``inplace`` copies the first input to ``{out}`` and passes ``{out}`` as ``{in}``.
     """
 
     name: str
@@ -414,7 +363,7 @@ def _matrix() -> list[Case]:
                     kind="api",
                 )
             )
-    # #761: Table.write's defaults, its options= form, and the copy-through and
+    # Table.write's defaults, its options= form, and the copy-through and
     # memory-limit paths WriteOptions must not disturb.
     gzip_rg = ("compression=GZIP", "row_group_rows=2048", "geoparquet_version=1.0")
     cases += [
@@ -458,7 +407,7 @@ def _matrix() -> list[Case]:
             "out.parquet",
         ),
     ]
-    # #761: every write flag at a non-default value, through each leaf's packed
+    # Every write flag at a non-default value, through each leaf's packed
     # WriteOptions. GZIP so the level stays in GZIP's range (1-9).
     flags = (
         "--compression",
@@ -528,11 +477,6 @@ def _matrix() -> list[Case]:
         )
     )
     return cases
-
-
-# ---------------------------------------------------------------------------
-# Running one side
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -632,11 +576,6 @@ class Side:
         if not out.exists():
             return Run("error", "command succeeded but wrote no output")
         return Run("ok", output=out)
-
-
-# ---------------------------------------------------------------------------
-# Comparing
-# ---------------------------------------------------------------------------
 
 
 def _files(path: Path) -> dict[str, Path]:
@@ -777,11 +716,6 @@ def footer_diff(base: Path, branch: Path) -> list[str]:
     except Exception as exc:
         lines.append(f"data tables equal: could not compare ({exc})")
     return lines
-
-
-# ---------------------------------------------------------------------------
-# The run
-# ---------------------------------------------------------------------------
 
 
 #: Verdicts that mean "the two sides behaved the same": the same bytes, the

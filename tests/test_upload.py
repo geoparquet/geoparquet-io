@@ -336,12 +336,9 @@ class TestCredentialChecking:
 
 
 class TestS3EndpointConfiguration:
-    """Test suite for S3 endpoint configuration.
+    """S3 endpoint configuration.
 
-    resolve_aws_credentials is patched out: these tests are about store
-    construction, and the real resolver walks botocore's full chain, which
-    would execute ambient config (an assume-role or credential_process
-    profile) from a unit test.
+    resolve_aws_credentials is patched out, because the real resolver would run ambient AWS config.
     """
 
     @pytest.fixture(autouse=True)
@@ -412,15 +409,9 @@ class TestS3EndpointConfiguration:
 
 
 class TestAzureStoreConstruction:
-    """Azure stores are built explicitly, not through ``obs.store.from_url`` (#864).
+    """Azure stores are built explicitly, not through ``obs.store.from_url``.
 
-    obstore's ``az://`` convention is ``az://<container>/<path>`` with the account
-    taken from the environment, so handing it gpio's ``az://<account>/<container>``
-    URL either refuses to build ("Account must be specified"), panics in Rust once
-    ``AZURE_STORAGE_ACCOUNT_NAME`` is set, or silently reads the account segment as
-    the container. These tests construct real ``AzureStore`` objects -- construction
-    needs no network and no credentials -- so the obstore contract is exercised, not
-    a mock of it.
+    obstore reads ``az://<container>/<path>``, but gpio's URL is ``az://<account>/<container>``.
     """
 
     AZURE_ENV_VARS = (
@@ -476,11 +467,7 @@ class TestAzureStoreConstruction:
         assert store.config["account_name"] == "urlaccount"
 
     def test_azure_url_without_a_container_is_rejected(self, monkeypatch):
-        """``az://account`` alone names no container; say so instead of guessing.
-
-        The refusal is an ``InvalidParameterError`` so the CLI boundary renders
-        it as a clean error rather than a raw traceback.
-        """
+        """``az://account`` alone names no container, and is refused with a clean error."""
         from geoparquet_io.core.exceptions import InvalidParameterError
         from geoparquet_io.core.upload import _build_azure_store
 
@@ -503,10 +490,7 @@ class TestAzureStoreConstruction:
     def test_parse_object_store_url_refuses_azure_alias_schemes_by_name(self, url):
         """``abfs[s]://`` and ``azure://`` are refused with the supported spelling.
 
-        These spellings order the account and container differently (or bury them
-        in a host name), so parsing them account-first would target the wrong
-        place. They used to fall into the generic ``Unsupported URL scheme``
-        ValueError -- a raw traceback at the CLI.
+        They order account and container differently, so account-first parsing would misroute.
         """
         from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -635,14 +619,10 @@ class TestUploadCLIS3Options:
 
 
 class TestUploadEventLoopCompatibility:
-    """Test suite for event loop compatibility (issue #157)."""
+    """Test suite for event loop compatibility."""
 
     def test_upload_from_running_event_loop(self, places_test_file):
-        """Test that upload works when called from within a running event loop.
-
-        This verifies the fix for issue #157: asyncio.run() cannot be called
-        from a running event loop.
-        """
+        """Upload works from within a running event loop, where asyncio.run() cannot be called."""
         import asyncio
 
         async def call_upload_from_async():
@@ -805,13 +785,7 @@ class TestCredentialValidationFunctions:
         ],
     )
     def test_check_azure_credentials_accepts_every_env_var_obstore_honours(self, env_var):
-        """Each credential variable obstore's AzureStore reads passes the gate alone.
-
-        The gate used to hard-fail unless one of exactly three variables was set,
-        blocking uploads that obstore itself would have authenticated -- e.g. with
-        only ``AZURE_STORAGE_ACCESS_KEY`` (the documented alias) in the
-        environment.
-        """
+        """Each credential variable obstore's AzureStore reads passes the gate alone."""
         with patch.dict(os.environ, {env_var: "credential-value"}, clear=True):
             found, hint = _check_azure_credentials()
             assert found is True
@@ -843,11 +817,9 @@ class TestCredentialValidationFunctions:
 
 
 class TestDirectoryUploadReportsWhatReachedTheStore:
-    """A directory upload must report the files that actually arrived (#1019).
+    """A directory upload reports the files that reached the store.
 
-    Every test here drives the real ``gpio publish upload`` command with
-    ``obs.put`` replaced by a recording stub, then checks the printed summary
-    against the keys the stub actually received -- not against itself.
+    The printed summary is checked against the keys the ``obs.put`` stub received.
     """
 
     @staticmethod
@@ -885,11 +857,9 @@ class TestDirectoryUploadReportsWhatReachedTheStore:
         )
 
     def test_fail_fast_does_not_count_stopped_files_as_uploaded(self, tmp_path):
-        """The success count is what arrived, not ``total - errors`` (#1019).
+        """The success count is what arrived, not ``total - errors``.
 
-        The very first file to reach the store fails, on a single worker, so
-        nothing else is ever tried. Before the fix this printed
-        ``9/10 file(s) uploaded successfully`` over an empty bucket.
+        The first file fails on a single worker, so nothing else is tried.
         """
         source = self._make_files(tmp_path)
         arrived = []
@@ -911,20 +881,9 @@ class TestDirectoryUploadReportsWhatReachedTheStore:
         assert result.exit_code == 1
 
     def test_fail_fast_lets_in_flight_uploads_finish_and_counts_them(self, tmp_path):
-        """Cancellation reaches files that never started, never files in flight.
+        """--fail-fast stops files that never started; in-flight files finish and are counted.
 
-        The gate makes every non-failing upload finish *after* the failure has
-        been signalled, so a file counted as uploaded here can only be one that
-        was in flight when ``--fail-fast`` tripped -- and #1019 is that those
-        survivors have to appear in the summary, not be written off as stopped.
-
-        How many survivors there are is a scheduling outcome, not a promise: a
-        worker that finishes its own file is free to claim the next one in the
-        instant before the failing worker publishes the stop, so between one
-        and nine files can get past the guard. Asserting a count of two pinned
-        that race, and it came apart on a loaded runner (Linux and Windows
-        both). What the summary claims must match what the stub actually
-        received, whichever way the scheduler goes -- which is #1019 itself.
+        How many survive depends on scheduling, so the summary is compared with the stub's keys.
         """
         source = self._make_files(tmp_path)
         started, arrived = [], []
@@ -957,12 +916,7 @@ class TestDirectoryUploadReportsWhatReachedTheStore:
         assert result.exit_code == 1
 
     def test_fail_fast_publishes_the_stop_before_it_logs_the_error(self, tmp_path):
-        """The stop is set first, so a freed worker cannot slip past the guard.
-
-        With ``error()`` first, the window between the failure and the stop is
-        a logging call wide, and a worker that has just finished its own file
-        spends it claiming the files the run was meant to skip.
-        """
+        """The stop is set before the error is logged, so no freed worker claims a file."""
         stop = threading.Event()
         order = []
 
@@ -1047,13 +1001,9 @@ class TestDirectoryUploadReportsWhatReachedTheStore:
         assert result.exit_code == 0
 
     def test_the_error_names_the_destination_and_the_counts(self, tmp_path):
-        """A script's operator needs to know where the gap is, and how big.
+        """The error names the whole destination prefix and the counts.
 
-        A realistic prefix, several segments deep: the first version of this
-        error routed the destination through the presigned-URL sanitizer, which
-        keeps a *filename* and elides the path before it -- so a directory URL,
-        ending in ``/``, came out as ``s3://bucket/datasets/.../``. The fixture
-        it was tested with sat exactly at the threshold where nothing is elided.
+        The prefix is several segments deep, because the presigned-URL sanitizer elides such paths.
         """
         source = self._make_files(tmp_path, count=4)
         destination = "s3://example-bucket/datasets/overture/2025-01/buildings/"
@@ -1092,12 +1042,9 @@ class TestDirectoryUploadReportsWhatReachedTheStore:
         assert sanitize_url_for_logging(url) == expected
 
     def test_a_partition_to_a_remote_folder_exits_non_zero_when_a_file_is_missing(self, tmp_path):
-        """The raise reaches every directory writer, not only ``publish upload``.
+        """A partial upload fails every directory writer, not only ``publish upload``.
 
-        ``gpio partition <scheme> in.parquet s3://…/`` writes locally and then
-        uploads the directory through the same ``_upload_directory_sync``. On
-        ``main`` a partial upload there printed ``Created N partition(s) in
-        s3://…`` and exited 0.
+        ``gpio partition`` to a remote folder uploads through the same ``_upload_directory_sync``.
         """
         arrived = []
 

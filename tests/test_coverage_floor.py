@@ -1,12 +1,4 @@
-"""Tests for scripts/coverage_floor.py, the one-command coverage ratchet.
-
-The floor rule (measured combined figure minus two, rounded down; never
-lowered) lived only in a comment, and the move was a hand edit that left a
-stale dated comment behind once already (#827 -> #1038). These tests pin the
-arithmetic, the rewrite of every site the number appears in, the refusals,
-and the drift check that ``tests/test_coverage_job.py`` runs against the real
-tree on every PR.
-"""
+"""scripts/coverage_floor.py: the floor arithmetic, the rewrite of every echo, and the refusals."""
 
 from __future__ import annotations
 
@@ -137,7 +129,7 @@ class TestDrift:
         assert "says 42" in problems[0]
 
     def test_stale_dated_comment_is_reported(self, repo_copy: Path):
-        """The bug #1038 had to clean up: a floor moved without its measurement."""
+        """A floor moved without its dated measurement is reported."""
         pyproject = repo_copy / "pyproject.toml"
         text = pyproject.read_text(encoding="utf-8")
         floor = coverage_floor.current_floor(text)

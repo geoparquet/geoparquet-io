@@ -1,9 +1,4 @@
-"""``gpio add`` - enhance GeoParquet files with extra columns and metadata.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(add)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio add`` - enhance GeoParquet files with extra columns and metadata."""
 
 import click
 
@@ -47,12 +42,7 @@ ONE_MB = BYTES_PER_MB
 
 def _clear_admin_cache_interactively(cache_dir, clear_admin_cache):
     """Price the admin cache, confirm, then delete: datasets *and* spill leftovers.
-
-    The leftovers are listed on their own line because they are not cached data.
-    ``gpio add admin-divisions`` spills onto the cache volume, so a run killed
-    mid-spill orphans a directory that can hold gigabytes -- in ``$HOME``, where
-    no OS tmp reaper will ever collect it. Reporting only ``*.parquet`` told the
-    user there was nothing there and then deleted nothing (#977).
+    A killed run can leave gigabytes of spill in ``$HOME``, where nothing else collects it.
     """
     from geoparquet_io.core.admin_datasets import _cache_inventory, spill_dir_bytes
     from geoparquet_io.core.logging_config import info, success
@@ -475,10 +465,8 @@ def add_bbox(
                 bbox_column_name=bbox_name,
                 dry_run=dry_run,
                 verbose=verbose,
-                # An input that already has a bbox column is answered with a
-                # verbatim copy, which cannot honour a flag the user typed;
-                # --compression is None unless typed, so the copy branch can
-                # tell the two apart (WriteOptions.sets_output_layout).
+                # A verbatim copy cannot honour a write flag the user typed. --compression is None
+                # unless typed, so the copy branch can tell (WriteOptions.sets_output_layout).
                 **write.funnel_kwargs(),
                 profile=None,
                 force=force,

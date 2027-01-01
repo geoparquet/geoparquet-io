@@ -1,13 +1,6 @@
-"""One wrong-typed ``geo`` column value, one FAILED verdict, no exception (#1089).
+"""One wrong-typed ``geo`` column value gives one FAILED verdict and no exception.
 
-``check spec`` parses each column entry once (``geo_metadata.parse_column_meta``)
-and the checks read the model. Before that every check re-derived the value's
-shape, so a wrong-typed value either crashed the run or was judged again by the
-checks downstream of the one that owns it: one defect, two or three FAILEDs.
-
-Each case is a file that is valid except for one value, checked at 1.1 (plain
-WKB) and at 2.0 (native GEOMETRY, which adds the v2 consistency checks), and
-the run must end with exactly one FAILED: the check that owns the key.
+Each case is checked at 1.1 (plain WKB) and at 2.0 (native GEOMETRY).
 """
 
 from __future__ import annotations
@@ -84,9 +77,10 @@ def _failed(path) -> dict[str, str]:
 
 @pytest.mark.parametrize("version", sorted(WRITERS))
 def test_a_wrong_typed_value_fails_exactly_once(tmp_path, version):
-    """Every case differs from a clean baseline by one value; each must FAIL once,
-    in the check that owns the key. One test per version keeps the fast suite's
-    collected count down; the message names every case that misbehaved."""
+    """Each case changes one value of a clean baseline and FAILs once, in that key's check.
+
+    One test per version keeps the collected count down; the message names every failing case.
+    """
     write = WRITERS[version]
     assert _failed(write(tmp_path / "baseline.parquet", {})) == {}
     wrong = {}

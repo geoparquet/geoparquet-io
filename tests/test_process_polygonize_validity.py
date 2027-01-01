@@ -1,22 +1,6 @@
-"""Polygonize's self-touching rings go through gpio's repair owner (#1301).
+"""Polygonize's self-touching rings go through gpio's geometry-repair owner by default.
 
-Where a class region pinches to a single shared pixel corner, contourrs closes
-it as one ring that revisits that vertex. rasterio and GDAL emit the enclosed
-part as an interior ring of the outer polygon instead, so from the same raster
-they produce 100% OGC-valid output and gpio produced 1.7-2.9% invalid --
-measured as 29 / 1,354 / 5,776 invalid polygons at 1024² / 4096² / 8192², every
-one of them ``Ring Self-intersection``. Nothing else differed: polygon count
-and per-class count and area matched both references exactly.
-
-Polygonize was the one geometry-producing command that never consulted
-``core/geometry_repair.py``, which convert, extract and pmtiles all use and
-which repairs by default. These tests pin that it now does, that the default
-matches the rest of gpio, and that ``--no-repair-geometry`` still reports the
-count -- the cheap half of the work.
-
-The fixture is a hand-built self-touching ring, not a real raster, so these run
-on every CI leg (contourrs has no wheels below Python 3.12) and keep passing
-when contourrs fixes its ring assembly: the fixture stays invalid either way.
+contourrs closes a region pinched to one pixel corner as one ring that revisits the vertex.
 """
 
 import json
@@ -32,13 +16,8 @@ import shapely
 
 from geoparquet_io.core.process.raster.polygonize import polygonize_array, polygonize_file
 
-#: One of the 5,776 invalid polygons contourrs produced from the 8192²
-#: WorldCover crop, copied verbatim as WKB rather than hand-built: a synthetic
-#: self-touching ring repairs into a MultiPolygon or a GeometryCollection,
-#: while the real pixel-corner pinch stays a Polygon and gains one interior
-#: ring. Keeping the real bytes is what makes the repair assertions mean
-#: something, and it outlives the scratch file the benchmark wrote.
-#: 19 coordinates, ``Ring Self-intersection[6.99216666666667 46.9055]``.
+#: A real invalid contourrs polygon, as WKB. A synthetic self-touching ring repairs into a
+#: MultiPolygon or a GeometryCollection; this one stays a Polygon with one interior ring.
 _SELF_TOUCHING_WKB = bytes.fromhex(
     "01030000000100000013000000184b7eb1e4f71b409134a5e2ec734740184b7eb1e4f71b40"
     "133c9827ea734740184b7eb1e4f71b4096438b6ce7734740050fe689faf71b4096438b6ce7"
@@ -106,9 +85,7 @@ class TestTheFixtureItself:
 def fake_contourrs(monkeypatch):
     """A contourrs stand-in whose output holds one self-touching ring.
 
-    ``require_contourrs`` imports the module on every call, so a ``sys.modules``
-    entry decides what the raster code sees, installed or not (the pattern in
-    tests/test_process_raster_without_contourrs.py).
+    ``require_contourrs`` imports on every call, so a ``sys.modules`` entry decides what it sees.
     """
     module = types.ModuleType("contourrs")
     module.rows = [_self_touching(), _valid_square()]
@@ -184,14 +161,9 @@ class TestPolygonizeArray:
         assert table.column("geometry")[1].as_py() == shapely.to_wkb(_valid_square())
 
     def test_repaired_rows_come_back_with_a_clockwise_exterior(self, fake_contourrs):
-        """Pins GEOS's winding so the docs stay honest, not because it is wanted.
+        """Pins GEOS's winding, so the caveat in docs/guide/process-raster.md stays true.
 
-        The tracer emits counterclockwise exteriors; ``ST_MakeValid`` rebuilds
-        a pinched ring with a clockwise one (both GEOS methods), so a repaired
-        file mixes windings. gpio declares no ``orientation``, which is what
-        keeps that spec-legal -- if this test ever fails because GEOS starts
-        preserving winding, delete it and drop the caveat in
-        docs/guide/process-raster.md.
+        If GEOS starts to preserve winding, delete this test and the caveat.
         """
         table = polygonize_array(_array())
         repaired = shapely.from_wkb(table.column("geometry")[0].as_py())
@@ -314,11 +286,9 @@ class TestCliAndApi:
         )
 
     def test_ops_polygonize_appended_the_flag_after_verbose(self):
-        """ops signatures are positional-or-keyword, so a released function's
-        new parameter is appended last (the convention at ops.py's polygonize
-        section). Inserted mid-signature, ``ops.polygonize(p, 1, None, "value",
-        None, True, False)`` would silently flip the repair off where it used
-        to mean ``verbose=False``.
+        """A new parameter of a released ops function is appended last.
+
+        The signatures are positional-or-keyword, so inserting one would change what callers pass.
         """
         import inspect
 
@@ -330,13 +300,7 @@ class TestCliAndApi:
 
 
 class TestRealTracerValidity:
-    """The headline claim against the real tracer, not the stand-in.
-
-    Every other test here fakes contourrs through ``sys.modules``, which
-    exercises the repair but never checks that the real ring assembly still
-    produces the pinch this PR exists to fix -- or that the repair handles
-    whatever it produces.
-    """
+    """The real tracer still produces the pinch, and the repair handles what it produces."""
 
     requires_contourrs = pytest.mark.skipif(
         find_spec("contourrs") is None,
@@ -347,9 +311,8 @@ class TestRealTracerValidity:
     def test_a_pinched_horseshoe_repairs_to_valid_output(self):
         import numpy as np
 
-        # A class-1 horseshoe whose enclosed pocket touches the exterior at
-        # exactly one pixel corner -- the shape that makes the tracer close a
-        # self-touching ring.
+        # A class-1 horseshoe whose enclosed pocket touches the exterior at exactly one pixel
+        # corner, so the tracer closes a self-touching ring.
         array = np.array(
             [
                 [0, 0, 0, 0, 0],

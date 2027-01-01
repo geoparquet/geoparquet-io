@@ -1,10 +1,4 @@
-"""Lat/lon (and WKT) geometry from tabular sources: CSV and plain Parquet.
-
-A Parquet file with coordinate columns but no geometry column used to ignore
-``--lat-column``/``--lon-column`` entirely and fail with "No geometry column
-detected". It now goes through the same tabular path CSV does, and both
-formats auto-detect a wider range of coordinate column names.
-"""
+"""Lat/lon and WKT geometry from tabular sources: CSV and plain Parquet share one path."""
 
 import json
 
@@ -95,12 +89,7 @@ class TestLatLonNameDetection:
 
     @pytest.mark.parametrize("reverse", [False, True], ids=["declared", "reversed"])
     def test_a_descriptor_pair_never_beats_the_real_coordinates(self, reverse):
-        """``latitude_error`` is not a latitude, whichever order the file lists it in.
-
-        Picking by column order put the point at (0.002, 0.001) -- off West
-        Africa rather than in Portland -- purely because the uncertainty
-        columns were declared first.
-        """
+        """``latitude_error`` is not a latitude, whichever order the file lists it in."""
         cols = _columns("latitude_error", "longitude_error", "decimalLatitude", "decimalLongitude")
         if reverse:
             cols = list(reversed(cols))
@@ -117,7 +106,7 @@ class TestLatLonNameDetection:
 
     @pytest.mark.parametrize("col_type", ["BOOLEAN", "TIMESTAMP", "DOUBLE[]"])
     def test_an_exact_name_of_an_impossible_type_is_not_a_coordinate(self, col_type):
-        """These used to "detect" and then fail as a raw DuckDB cast error."""
+        """An exact name of an impossible type is not detected as a coordinate."""
         cols = _columns(("lat", col_type), ("lon", col_type))
         assert _try_detect_latlon_columns(cols) == (None, None)
 
@@ -191,10 +180,9 @@ class TestParquetLatLonConvert:
         assert len(_points(out)) == 4
 
     def test_a_plain_table_with_x_y_columns_is_still_not_spatial(self, tmp_path):
-        """``x``/``y`` on Parquet is a grid index or a model feature far more
-        often than a position, and inventing a geometry from it would also
-        consume both columns. Auto-detection must leave this file alone, as it
-        did before the tabular path existed.
+        """Auto-detection leaves a Parquet file with ``x``/``y`` columns alone.
+
+        There they are more often a grid index or a model feature than a position.
         """
         src = str(tmp_path / "xy.parquet")
         pq.write_table(
@@ -212,10 +200,7 @@ class TestParquetLatLonConvert:
             convert_to_geoparquet(src, str(tmp_path / "out.parquet"))
 
     def test_a_geo_block_without_a_primary_column_still_counts_as_geometry(self, tmp_path):
-        """Guarding on ``primary`` alone demoted a real WKB column to a blob
-        and made a synthesised lat/lon geometry primary, while accepting the
-        flags the contract says to refuse.
-        """
+        """A geo block with no ``primary`` counts as geometry, so lat/lon flags are refused."""
         src = str(tmp_path / "noprimary.parquet")
         table = pa.table(
             {
@@ -358,7 +343,7 @@ class TestParquetLatLonMeetsTheRestOfConvert:
     """The tabular Parquet path and the conversion rules it inherits."""
 
     def test_bbox_name_collision_resolves(self, tmp_path):
-        """A source column named 'bbox' is not overwritten by the computed one (#1079)."""
+        """A source column named 'bbox' is not overwritten by the computed one."""
         table = pa.table({"bbox": ["tile-a", "tile-b"], "lat": [1.0, 2.0], "lon": [3.0, 4.0]})
         path = tmp_path / "collide.parquet"
         pq.write_table(table, path)
@@ -386,7 +371,7 @@ class TestParquetLatLonMeetsTheRestOfConvert:
         assert sorted(order) == list(range(5)), "rows were lost or duplicated"
 
     def test_rows_without_a_coordinate_sort_last(self, tmp_path):
-        """A row with no coordinate keeps its attributes and sorts last (#649)."""
+        """A row with no coordinate keeps its attributes and sorts last."""
         path = tmp_path / "gaps.parquet"
         pq.write_table(
             pa.table({"id": [1, 2, 3], "lat": [10.0, None, 12.0], "lon": [20.0, 30.0, 22.0]}),

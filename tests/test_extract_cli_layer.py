@@ -1,12 +1,5 @@
-"""Offline tests for the ``gpio extract`` CLI layer.
-
-These cover the marshalling that happens *above* the core converters - option
-parsing, bbox strings, the multi-layer/single-layer split, and the translation
-of core errors into Click errors. Everything below that line (the actual
-network converters) is patched out, so nothing here touches the network.
-
-Patching follows the repo convention: ``importlib.import_module`` plus
-``patch.object`` on the module object, never a dotted string target.
+"""Offline tests for the ``gpio extract`` CLI layer; the network converters are patched out.
+Patch module objects, never dotted string targets.
 """
 
 import importlib

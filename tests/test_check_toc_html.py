@@ -1,9 +1,5 @@
-"""Tests for scripts/check_toc_html.py, the built-site TOC guard (#1329).
-
-Zensical strips any ``id=`` text it finds in a heading's table-of-contents
-entry, from ``id=`` up to the next ``>``. A heading such as
-``add_quadkey(..., use_centroid=False)`` lost its closing ``</code>``, and the
-browser carried that open ``<code>`` into every later element of the page.
+"""Tests for scripts/check_toc_html.py, the built-site TOC guard.
+Zensical strips ``id=`` text from a TOC entry up to the next ``>``, which can eat a ``</code>``.
 """
 
 from __future__ import annotations

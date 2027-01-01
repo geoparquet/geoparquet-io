@@ -1,10 +1,6 @@
-"""`--breakdown-metric`: a breakdown pivot carrying an aggregate other than COUNT (#1100).
+"""`--breakdown-metric` writes a pivot carrying an aggregate other than COUNT.
 
-The column name is the contract with `gpio process overview`: `detect.py`
-recognises roll-up behaviour by the `sum_`/`min_`/`max_`/`count_` prefix and
-drops what it does not recognise, so every pivot is named
-``<func>_<col>_<value>``. The round-trip at the bottom runs a real aggregate
-through a real rollup to pin that.
+`gpio process overview` recognises roll-ups by the ``<func>_<col>_<value>`` name.
 """
 
 from __future__ import annotations
@@ -240,7 +236,7 @@ def test_grid_engine_applies_nodata_sentinels_to_the_pivot():
 
 @pytest.mark.parametrize("spelling", ["sum:peak", "sum:PEAK"])
 def test_nodata_casts_a_real_breakdown_metric_column(spelling):
-    """A REAL column's sentinel needs the REAL cast (#613), whichever case the spec uses (#1104)."""
+    """A REAL column's sentinel needs the REAL cast, whichever case the spec uses."""
     con = duckdb.connect()
     source = (
         "SELECT * FROM (VALUES ('a', CAST(2.0 AS REAL)), ('a', CAST(-3.4028235e+38 AS REAL)), "
@@ -478,7 +474,7 @@ def test_cli_rejects_a_breakdown_metric_without_a_breakdown(tmp_path):
 
 
 def test_a_breakdown_limit_below_one_is_refused():
-    """A negative limit used to keep all-but-one values through slice semantics."""
+    """A breakdown limit below one is refused."""
     con = duckdb.connect()
     with pytest.raises(InvalidParameterError, match="at least 1"):
         _grid_query(con, breakdown_limit=0)

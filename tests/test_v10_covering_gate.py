@@ -1,12 +1,6 @@
-"""GeoParquet 1.0 output must not carry the 1.1-only ``covering`` key (gpio #686).
+"""GeoParquet 1.0 output does not carry the 1.1-only ``covering`` key.
 
-``covering`` is a column-metadata field introduced in GeoParquet 1.1 — it does not
-appear anywhere in the v1.0.0 specification. The bbox *column* itself is an ordinary
-Parquet column and stays legal at 1.0; only the metadata key is version-gated.
-
-Before the fix, ``convert geoparquet --geoparquet-version 1.0`` wrote a file declaring
-version 1.0.0 with a ``covering`` entry, which gpio's own validator rejects, while the
-command still exited 0.
+The bbox column itself is an ordinary Parquet column and stays legal at 1.0.
 """
 
 import json
@@ -59,15 +53,9 @@ def v10_with_bbox_column(points_input, tmp_path):
 
 @pytest.fixture
 def v11_with_bbox_column(tmp_path):
-    """A 1.1 file with a bbox column but no covering — what `add bbox-metadata` is for.
+    """A 1.1 file with a bbox column but no covering, the input `add bbox-metadata` is for.
 
-    Written straight through DuckDB rather than by rewriting a converted file with
-    pyarrow, so the geo block under test is spelled out here instead of depending
-    on what pyarrow happens to attach. (The original reason was a defect — pyarrow
-    adds an ``ARROW:schema`` KV key and `add bbox-metadata` emitted unquoted key
-    names, so a key containing ':' broke the rewrite. That is fixed: the command
-    now shares ``build_kv_metadata_clause()``, and
-    ``test_preserves_kv_key_containing_colon`` in ``tests/test_add.py`` covers it.)
+    Written through DuckDB, so the geo block is spelled out here and pyarrow attaches nothing.
     """
     path = tmp_path / "v11_bbox.parquet"
     geo = json.dumps(
@@ -260,9 +248,7 @@ def test_compose_gates_a_detected_covering_by_version():
 def test_compose_drops_custom_covering_for_v10():
     """Spatial-index coverings (h3/s2/...) are also 1.1-only.
 
-    The 1.1 branch supplies a bbox column: since #954 an index entry is only
-    recorded beside a bbox member, so a bare custom covering never reaches any
-    version and would make this gate test vacuous.
+    An index entry is recorded only beside a bbox member, so the 1.1 branch supplies a bbox column.
     """
     custom = {"covering": {"h3": {"column": "h3", "resolution": 8}}}
 
@@ -273,15 +259,8 @@ def test_compose_drops_custom_covering_for_v10():
     assert "h3" in v11["columns"]["geometry"]["covering"]
 
 
-# ---------------------------------------------------------------------------
-# Review round 1: the explicit "add the covering" entry points.
-#
-# These differ from the write paths above. There, covering is an *implicit*
-# side effect of writing a bbox column, so silently omitting it at 1.0 is the
-# right call. Here the user has explicitly asked for the covering key, and at
-# 1.0 that request cannot be honored — so these raise rather than quietly
-# doing nothing while reporting success.
-# ---------------------------------------------------------------------------
+# An explicit request to add the covering cannot be honored at 1.0, so these entry points raise;
+# the write paths, where covering is implicit, omit it silently.
 
 
 def test_add_bbox_metadata_rejects_v10_file(v10_with_bbox_column):
@@ -309,12 +288,7 @@ def test_add_bbox_metadata_cli_rejects_v10_file(v10_with_bbox_column):
 
 
 def test_add_bbox_metadata_still_works_on_v11_file(v11_with_bbox_column):
-    """The 1.1 path is untouched: the covering key is written as before.
-
-    Overall validity is asserted too, now that #712 is fixed -- the rewrite used
-    to re-materialize a v1.x WKB column as a native Parquet GEOMETRY type while
-    leaving the version at 1.1.0, which the validator rejects.
-    """
+    """On a 1.1 file the covering key is written and the file stays valid."""
     from geoparquet_io.core.add.bbox_metadata import add_bbox_metadata
 
     add_bbox_metadata(str(v11_with_bbox_column))
@@ -346,12 +320,9 @@ def test_api_add_bbox_metadata_still_works_on_v11_table(v11_with_bbox_column):
 
 
 def test_compose_does_not_mutate_caller_metadata():
-    """The 1.0 gate must not strip covering out of the caller's own dict.
+    """The 1.0 gate does not strip covering out of the caller's own dict.
 
-    Partition loops reuse one ``original_metadata`` dict across many writes
-    (see the aliasing note at common.py:2362); popping through the shallow copy
-    of the carried block would strip the shared dict permanently and
-    silently cost later 1.1 writes their covering.
+    Partition loops reuse one ``original_metadata`` dict, so later 1.1 writes would lose it.
     """
     covering = {
         "bbox": {
@@ -381,7 +352,7 @@ def test_check_bbox_flags_v10_file_that_carries_covering(v10_with_bbox_column):
     """A pre-existing 1.0+covering file is reported as a problem, not affirmed."""
     from geoparquet_io.core.check_parquet_structure import check_metadata_and_bbox
 
-    # Hand-build the invalid combination this branch no longer produces.
+    # Hand-build the invalid combination, which gpio does not write.
     table = pq.read_table(str(v10_with_bbox_column))
     meta = dict(table.schema.metadata)
     geo = json.loads(meta[b"geo"].decode())
@@ -408,11 +379,7 @@ def test_check_bbox_flags_v10_file_that_carries_covering(v10_with_bbox_column):
 
 
 def test_add_bbox_on_v10_file_does_not_suggest_a_command_that_refuses(v10_with_bbox_column):
-    """`add bbox` must not send a 1.0 user to `add bbox-metadata`, which now refuses.
-
-    The file already has a bbox column but no covering, so `add bbox` bails with
-    advice. Pointing at `add bbox-metadata` would be a dead end for a 1.0 file.
-    """
+    """`add bbox` must not send a 1.0 user to `add bbox-metadata`, which refuses 1.0 files."""
     runner = CliRunner()
     out = v10_with_bbox_column.parent / "add_bbox_out.parquet"
     result = runner.invoke(cli, ["add", "bbox", str(v10_with_bbox_column), str(out)])

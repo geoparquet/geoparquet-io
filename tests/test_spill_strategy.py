@@ -1,30 +1,6 @@
-"""Where DuckDB spills intermediate results (Deep Review 2.1).
+"""Every connection spills to its own private directory under the OS temp directory.
 
-DuckDB's out-of-the-box ``temp_directory`` is the relative path ``.tmp``, so
-every spill lands under whatever directory the process happens to be running
-in. Two things follow, and both are pinned here:
-
-* a read-only (or full) working directory turns a large sort into a hard
-  failure even when the input and output volumes are perfectly writable;
-* a *shared* spill directory is not safe. DuckDB names its spill files after
-  the block size alone (``duckdb_temp_storage_S192K-0.tmp``), with nothing
-  identifying the connection or the process, so two connections pointed at one
-  directory overwrite each other's blocks and fail with ``IO Error: Could not
-  read enough bytes`` or corrupt statistics.
-
-The fix is central: :func:`get_duckdb_connection` gives every connection its
-own private spill directory under the OS temp directory unless the caller names
-one.
-
-A private *unique* directory has a cost the fixed ``.tmp`` did not, and it is
-pinned here too. DuckDB removes its temp directory when the **query** finishes,
-so a run killed mid-spill (SIGINT, SIGTERM, SIGKILL) leaves the leaf behind
-however carefully the caller closes the connection. With a fixed name that leak
-is self-limiting -- the next run reuses the same path and the same
-``duckdb_temp_storage_*.tmp`` filenames -- while unique names would let three
-killed runs leave three multi-GB directories. So ``spill_directory()`` sweeps
-the base it is about to write into, removing leaves whose owning process is
-gone, and ``--clear-cache`` does the same for the admin cache directory.
+DuckDB's spill file names identify no process, so connections sharing one corrupt each other.
 """
 
 from __future__ import annotations
@@ -74,10 +50,8 @@ def _temp_directory(con) -> str:
     return fetch_one(con.execute("SELECT current_setting('temp_directory')"))[0]
 
 
-#: Rows in the fixture below: ~300MB of payload, so a sort of it cannot fit in
-#: WRITE_MEMORY_LIMIT, yet it builds and writes in about a second. The limit has
-#: headroom over the payload because duckdb-kv's COPY needs working space of its
-#: own beyond the sort it is draining.
+#: ~300MB of payload, so a sort cannot fit in WRITE_MEMORY_LIMIT. The limit keeps headroom because
+#: duckdb-kv's COPY needs working space beyond the sort it drains.
 WIDE_ROWS = 200_000
 WRITE_MEMORY_LIMIT = "320MB"
 
@@ -192,10 +166,9 @@ class TestConnectionDefaults:
             con.close()
 
     def test_memory_limit_stays_opt_in(self):
-        """No default cap: DuckDB's own 80%-of-RAM limit is the right one.
+        """A connection keeps DuckDB's own 80%-of-RAM limit unless the caller sets one.
 
-        A limit only helps when spilling works, and forcing a lower one would
-        push queries to disk that fit in RAM today.
+        A lower forced limit would push queries to disk that fit in RAM.
         """
         configured = get_duckdb_connection(load_spatial=False, load_httpfs=False)
         bare = get_duckdb_connection(load_spatial=False, load_httpfs=False, memory_limit=None)
@@ -210,12 +183,9 @@ class TestConnectionDefaults:
             bare.close()
 
     def test_threads_and_insertion_order_stay_at_duckdb_defaults(self):
-        """``threads=1`` + ``preserve_insertion_order=false`` are write-time knobs.
+        """``threads=1`` and ``preserve_insertion_order=false`` are not global defaults.
 
-        They are what makes a *COPY* spill reliably (duckdb-kv clamps both for
-        the duration of a write), but as a global default they would serialise
-        every read gpio does and change result ordering for callers that never
-        write a file.
+        They make a COPY spill reliably, but would serialise every read and reorder results.
         """
         con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
         try:
@@ -242,12 +212,8 @@ class TestSpillsActuallyLandThere:
             assert list(spill_dir.glob("duckdb_temp_*storage*"))
         finally:
             con.close()
-        # DuckDB removes a temp directory it created itself -- when the query
-        # finished, which it did here. On Windows a still-open handle can defeat
-        # that removal (this repo has a long history of WinError 32 on
-        # unlink/replace), and a leftover is not the thing this test is about:
-        # what bounds leftovers is the sweep in ``spill_directory()``, pinned in
-        # TestOrphanedSpillDirectoriesAreReaped below.
+        # DuckDB removes its temp directory when the query finishes, but an open handle on Windows
+        # can defeat that; the sweep in ``spill_directory()`` bounds leftovers.
         if os.name != "nt" and spill_dir.exists():
             assert list(spill_dir.iterdir()) == [spill_dir / ".gpio-owner.lock"]
 
@@ -273,9 +239,8 @@ class TestSpillsActuallyLandThere:
         assert not errors
 
 
-#: Body of the subprocess below. Run from a read-only working directory, it
-#: proves the failure Deep Review 2.1 names and then proves gpio's default
-#: clears it, on one interpreter start.
+#: Subprocess body, run from a read-only working directory: DuckDB's default spill path fails
+#: there and gpio's works.
 _READ_ONLY_CWD_SCRIPT = f"""
 import os, pathlib, sys
 import duckdb
@@ -339,10 +304,9 @@ print("OK")
 
 @requires_unprivileged_posix
 def test_spilling_write_survives_a_read_only_working_directory(tmp_path):
-    """The failure Deep Review 2.1 names, reproduced and then fixed.
+    """A spilling write succeeds when the working directory is read-only.
 
-    Runs in a subprocess because the working directory is the whole point and
-    this suite may not move its own (see the ``no-cwd-change-in-tests`` hook).
+    Runs in a subprocess, because this suite may not change its own working directory.
     """
     cwd = tmp_path / "read-only-cwd"
     cwd.mkdir()
@@ -381,12 +345,9 @@ def _bytes_under(base: Path) -> int:
 
 
 class TestOrphanedSpillDirectoriesAreReaped:
-    """A killed run leaves its leaf behind; the next run takes it away.
+    """A killed run leaves its spill directory behind, and the next run removes it.
 
-    DuckDB removes a temp directory when the *query* completes, not when the
-    process dies, so an interrupted spill orphans it no matter what the caller
-    does in a ``finally``. Unique names remove the accidental self-healing the
-    fixed ``.tmp`` had, which is why the sweep exists.
+    DuckDB cleans up when the query completes, so an interrupted spill orphans the directory.
     """
 
     def test_a_leaf_whose_owner_is_gone_is_removed(self, tmp_path, dead_pid):
@@ -442,12 +403,9 @@ class TestOrphanedSpillDirectoriesAreReaped:
         assert not orphan.exists()
 
     def test_repeated_interrupted_runs_do_not_accumulate(self, tmp_path, dead_pid):
-        """The accumulation the reviewer measured: 28MB -> 133MB -> 202MB.
+        """Repeated killed runs leave one spill directory, not one per run.
 
-        Each iteration is one gpio run that picks a spill path, spills, and is
-        killed before DuckDB can clean up. Without a sweep the base grows by a
-        leaf per run; with one it plateaus at the single leaf the *last* run
-        left, because every run reaps its dead predecessors first.
+        Each run reaps its dead predecessors before it spills.
         """
         sizes = []
         for _ in range(3):
@@ -511,9 +469,8 @@ class TestOrphanedSpillDirectoriesAreReaped:
         assert alive.is_dir()
 
 
-#: The real DuckDB error, provoked with a tiny ``max_temp_directory_size``
-#: rather than a tiny volume: the message is byte-for-byte what a user on a
-#: 64MB or RAM-backed ``/tmp`` sees.
+#: The real DuckDB error, provoked with a tiny ``max_temp_directory_size``: the same message a
+#: user with a full ``/tmp`` sees.
 def _out_of_spill_space_error(tmp_path) -> duckdb.Error:
     con = duckdb.connect()
     try:
@@ -594,9 +551,7 @@ class TestTheCliNamesTmpdir:
         assert "failed to offload data block" in result.output
 
     def test_another_duckdb_error_keeps_its_own_message(self):
-        """The spill hint is added to the one failure it explains and to nothing
-        else. Another DuckDB error still becomes an error line (#983) -- it just
-        does not grow a ``TMPDIR`` paragraph that has nothing to do with it."""
+        """Another DuckDB error becomes an error line without the ``TMPDIR`` spill hint."""
         from geoparquet_io.cli.decorators import ErrorBoundaryGroup
 
         @click.group(cls=ErrorBoundaryGroup)
@@ -652,17 +607,9 @@ def test_spill_sweep_without_fcntl_uses_the_pid_check(tmp_path, dead_pid, monkey
 @pytest.mark.skipif(sys.platform == "win32", reason="no fcntl, so no spill marker and no finalizer")
 @pytest.mark.fresh_duckdb
 def test_a_connection_collected_while_the_spill_guard_is_held_does_not_deadlock(monkeypatch):
-    """The cyclic GC can run a connection's finalizer inside ``spill_directory``.
+    """A finalizer run by the cyclic GC inside ``spill_directory`` does not deadlock.
 
-    ``get_duckdb_connection`` registers ``weakref.finalize(con, _release_spill_lock)``.
-    A connection caught in a reference cycle (a traceback holding a frame that holds
-    the connection is enough) is freed only by the cyclic collector, which runs on
-    whichever thread allocates next -- including one that is inside
-    ``spill_directory`` with ``_spill_locks_guard`` held. A finalizer that takes
-    that non-reentrant lock then waits on its own thread forever, while the base
-    ``flock`` it also holds stalls every sibling process on the same temp directory.
-    That was the matrix hang: one test frozen at the 600 s cap, and before the cap,
-    every xdist worker silent.
+    It runs on the allocating thread, which may already hold the non-reentrant guard lock.
     """
     import gc
 

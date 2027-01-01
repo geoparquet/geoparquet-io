@@ -1,9 +1,4 @@
-"""
-CRS (Coordinate Reference System) utilities for GeoParquet files.
-
-This module provides functions for extracting, parsing, and validating
-CRS information from GeoParquet files and other spatial formats.
-"""
+"""CRS (Coordinate Reference System) utilities for GeoParquet files."""
 
 import hashlib
 import json
@@ -54,40 +49,25 @@ class _CrsAbsent:
         return "CRS_ABSENT"
 
 
-#: Marker for a geometry column that has **no** ``crs`` key at all.
-#:
-#: The GeoParquet spec gives the two shapes different meanings: an omitted
-#: ``crs`` defaults to OGC:CRS84, while an explicit ``"crs": null`` means the
-#: CRS is *unknown*. Both collapse to ``None`` under ``col_meta.get("crs")``,
-#: so any helper that must tell them apart takes this sentinel for the first
-#: case and ``None`` for the second. Extract with :func:`crs_from_column_meta`.
+#: Marker for a geometry column with **no** ``crs`` key, which defaults to OGC:CRS84. An
+#: explicit ``"crs": null`` means *unknown* and is ``None``; ``.get("crs")`` conflates the two.
 CRS_ABSENT = _CrsAbsent()
 
-#: The Parquet GEOMETRY/GEOGRAPHY type CRS for an unknown CRS. The type's
-#: unset CRS means OGC:CRS84, so an unknown CRS (``geo`` ``crs: null``) is
-#: spelled ``srid:0`` there, as the GeoParquet 2.0 spec says (#1276).
+#: The Parquet GEOMETRY/GEOGRAPHY type's spelling of an unknown CRS, per the GeoParquet 2.0
+#: spec. An unset type CRS means OGC:CRS84.
 PARQUET_UNKNOWN_CRS = "srid:0"
 
 
 def is_unknown_type_crs(crs) -> bool:
     """True for the Parquet type's spelling of an unknown CRS, ``srid:0``.
-
-    Also the marker a write path passes as its ``input_crs`` when the source's
-    CRS is unknown (:func:`parquet_writer.resolve_input_crs`), so the output
-    says "unknown" in the ``geo`` block (``crs: null``) and in the type
-    (``srid:0``) instead of saying nothing, which means OGC:CRS84 (#1276).
+    Write paths pass it as ``input_crs`` so the output says "unknown" instead of defaulting.
     """
     return isinstance(crs, str) and crs.strip().lower() == PARQUET_UNKNOWN_CRS
 
 
 def crs_from_column_meta(col_meta: dict | None) -> Any:
-    """Read a geometry column's ``crs``, preserving absent-vs-explicit-null.
-
-    Returns :data:`CRS_ABSENT` when the key is missing (the OGC:CRS84 default),
-    ``None`` when it is present and null (CRS unknown), else the value itself.
-
-    Use this instead of ``col_meta.get("crs")`` at every call site that feeds a
-    CRS comparison helper — ``.get`` erases the distinction the helpers need.
+    """Read a column's ``crs``: :data:`CRS_ABSENT` if the key is missing, ``None`` if it is null.
+    Use this, never ``col_meta.get("crs")``, before any CRS comparison helper.
     """
     if not isinstance(col_meta, dict) or "crs" not in col_meta:
         return CRS_ABSENT
@@ -95,18 +75,8 @@ def crs_from_column_meta(col_meta: dict | None) -> Any:
 
 
 def is_empty_crs_value(crs) -> bool:
-    """True for a ``crs`` that is present but names nothing (#1267).
-
-    ``""`` (or only whitespace), ``{}``, ``[]`` and ``0``. The GeoParquet spec
-    allows a PROJJSON object or ``null`` only, and an omitted key means
-    OGC:CRS84. An empty value is neither omitted nor a CRS, so gpio reads it the
-    way it reads ``null``: the CRS is unknown. ``None``, :data:`CRS_ABSENT` and
-    ``False`` are not empty values. They have their own meanings, or are just
-    wrong-typed.
-
-    This is for a ``geo`` block or GeoArrow ``crs``. On the Parquet GEOMETRY
-    logical type an unset CRS is the OGC:CRS84 default, so readers of that type
-    do not call this.
+    """True for a ``crs`` that names nothing (``""``, ``{}``, ``[]``, ``0``), so unknown.
+    Do not call it on a Parquet logical type, whose unset CRS means OGC:CRS84.
     """
     if isinstance(crs, str):
         return not crs.strip()
@@ -123,8 +93,7 @@ def _shown_empty_crs(crs) -> str:
 
 
 #: What to do about any unknown CRS (null, empty or ``srid:0``). ``convert
-#: reproject`` accepts both flags for every one of them, so the hint and the
-#: command agree (#1277 review).
+#: reproject`` must accept both flags for every one of them.
 UNKNOWN_CRS_HINT = (
     "If you know the CRS of the coordinates, name it with "
     "`gpio convert reproject <input> <output> --src-crs <CRS> --dst-crs EPSG:4326`. "
@@ -149,22 +118,13 @@ def warn_empty_crs_once(crs) -> None:
     _emit_empty_crs_warning(_shown_empty_crs(crs))
 
 
-#: Authority ids that name the GeoParquet default CRS.
-#:
-#: OGC:CRS84 and EPSG:4326 differ only in axis order, and GeoParquet fixes the
-#: stored coordinate order to (x, y) regardless of what the CRS itself declares.
-#: The two therefore describe the same coordinates in every GeoParquet file, so
-#: comparison helpers must not report them as different CRSs. Normalized to
-#: upper-case strings because a PROJJSON ``code`` may be an int or a str.
+#: Authority ids that name the GeoParquet default CRS. They differ only in axis order, and
+#: GeoParquet stores (x, y) regardless. Strings, as a PROJJSON ``code`` may be an int or a str.
 _CRS84_EQUIVALENT_IDS = frozenset({("OGC", "CRS84"), ("EPSG", "4326")})
 
 
 def is_crs84_identifier(identifier: tuple[Any, Any] | None) -> bool:
-    """True when an ``(authority, code)`` pair names the OGC:CRS84 default.
-
-    Accepts the output of :func:`_extract_crs_identifier` (code may be int or
-    str) as well as ``None``.
-    """
+    """True when an ``(authority, code)`` pair names the OGC:CRS84 default; None is False."""
     if not isinstance(identifier, tuple) or len(identifier) != 2:
         return False
     authority, code = identifier
@@ -185,10 +145,7 @@ def _parse_crs_value(crs):
 
 def _is_ogc_crs84(crs) -> bool:
     """Check if CRS is OGC:CRS84.
-
-    The two "no CRS value" shapes get opposite answers, per the spec: an
-    absent ``crs`` key (:data:`CRS_ABSENT`) *is* the OGC:CRS84 default, while an
-    explicit ``"crs": null`` (``None``) means the CRS is unknown.
+    An absent key (:data:`CRS_ABSENT`) is the default, so True; a null ``crs`` is unknown.
     """
     if crs is CRS_ABSENT:
         return True  # Omitted crs key -> the OGC:CRS84 default
@@ -208,16 +165,8 @@ def _is_ogc_crs84(crs) -> bool:
 
 
 def _is_crs84_equivalent(crs) -> bool:
-    """True when a declared CRS is the spec default (OGC:CRS84) or its lon/lat twin.
-
-    GeoParquet fixes coordinate order to (x, y) regardless of the CRS's own
-    axis definition, so EPSG:4326 metadata describes the same coordinates as
-    the OGC:CRS84 default.
-
-    Pass :data:`CRS_ABSENT` for a column with no ``crs`` key (the default, so
-    True) and ``None`` for an explicit ``"crs": null`` (unknown CRS, so False).
-
-    This predicate supplies ``crs_equal`` with its default-CRS answer.
+    """True when a declared CRS is OGC:CRS84 or EPSG:4326; GeoParquet stores (x, y) for both.
+    :data:`CRS_ABSENT` is the default, so True; ``None`` is an explicit null, so False.
     """
     crs = _parse_crs_value(crs)
     if _is_ogc_crs84(crs):
@@ -226,9 +175,8 @@ def _is_crs84_equivalent(crs) -> bool:
         crs_id = crs.get("id", {})
         if isinstance(crs_id, dict) and crs_id:
             return is_crs84_identifier((crs_id.get("authority", ""), crs_id.get("code", "")))
-        # No id member (allowed in PROJJSON): fall back to a semantic
-        # comparison. Axis order is ignored because GeoParquet fixes
-        # coordinate order to (x, y) regardless of the CRS definition.
+        # No id member (allowed in PROJJSON), so compare semantically. Axis order is ignored
+        # because GeoParquet fixes coordinate order to (x, y).
         if not _is_projjson_crs(crs):
             return False
         try:
@@ -252,11 +200,7 @@ def _is_crs84_equivalent(crs) -> bool:
 
 
 def _extract_crs_identifier(crs_info):
-    """
-    Extract normalized CRS identifier (authority, code) from various formats.
-
-    Handles PROJJSON dicts, "EPSG:CODE" strings, and URN formats.
-    Returns tuple of (authority, code) like ("EPSG", 31287) or ("OGC", "CRS84"), or None.
+    """Extract (authority, code) from a PROJJSON dict, "EPSG:CODE" string or URN, or None.
     Code is int for numeric codes, str for non-numeric (e.g., CRS84).
     """
     if isinstance(crs_info, dict):
@@ -270,12 +214,8 @@ def _extract_crs_identifier(crs_info):
                         return (authority, int(code))
                     except (ValueError, TypeError):
                         return (authority, str(code).upper())
-        # A CompoundCRS has no id of its own and is deliberately *not* resolved
-        # to its horizontal component here: ``is_default_crs``, the inspect
-        # display and the metadata comparison all sit on this helper, and a
-        # "WGS 84 + EGM2008 height" file is neither the default CRS nor plain
-        # EPSG:4326. The transform helpers that only need the XY part fall
-        # back themselves (``_transform_identifier``).
+        # A CompoundCRS is deliberately *not* resolved to its horizontal component here: with a
+        # height part it is not the default CRS. ``_transform_identifier`` falls back for XY work.
         return None
 
     if isinstance(crs_info, str):
@@ -315,11 +255,8 @@ _HORIZONTAL_CRS_TYPES = frozenset(
 
 
 def horizontal_component(crs: dict) -> dict | None:
-    """Return the single horizontal component of a PROJJSON CompoundCRS, else None.
-
-    A compound CRS (e.g. "EST97 + EVRF2007 height") has no authority id of its
-    own; only its components do. Returns None for anything that is not a
-    CompoundCRS with exactly one horizontal component, so callers never guess.
+    """Return the horizontal component of a PROJJSON CompoundCRS, else None.
+    None also when it has more than one, so callers never guess.
     """
     if not isinstance(crs, dict) or crs.get("type") != "CompoundCRS":
         return None
@@ -338,13 +275,7 @@ def horizontal_component(crs: dict) -> dict | None:
 
 def _transform_identifier(crs):
     """``(authority, code)`` for the XY part of ``crs``, for the transform helpers only.
-
-    A CompoundCRS has no id of its own, but the XY part of any transform is
-    fully described by its horizontal component, so ``ST_Transform`` can be
-    fed that. This fallback lives here and not in ``_extract_crs_identifier``
-    so that the predicates built on the plain helper (``is_default_crs``, the
-    inspect display, the metadata comparison, the GDAL export SRS) keep
-    telling a compound CRS apart from its horizontal component.
+    Falls back to a CompoundCRS's horizontal component, which predicates must not do.
     """
     identifier = _extract_crs_identifier(crs)
     if identifier is not None:
@@ -365,19 +296,7 @@ def _axis_count(crs) -> int:
 
 def horizontal_crs(crs):
     """The 2D CRS that describes ``crs``'s coordinates once Z is dropped.
-
-    Used when Z is dropped from the geometry (``--force-2d``), so the written
-    CRS does not describe a dimension the file no longer has:
-
-    - A PROJJSON CompoundCRS with one horizontal component becomes that
-      component (its ``$schema`` is kept). The vertical component described
-      nothing any more, and a compound CRS has no id of its own, so
-      ``crs_authority_code`` would have returned None for the 2D file.
-    - A single three-axis CRS (a 3D geographic one such as EPSG:4979) is
-      demoted with pyproj to its 2D counterpart (EPSG:4326).
-
-    Anything else -- None, a string, an already 2D CRS -- is passed through
-    unchanged, by identity.
+    Anything not compound or three-axis is returned unchanged, by identity.
     """
     component = horizontal_component(crs)
     if component is not None:
@@ -396,12 +315,8 @@ def horizontal_crs(crs):
 
 
 def is_default_crs(crs):
-    """
-    Check if CRS is the default (OGC:CRS84 or EPSG:4326).
-
-    Returns True if CRS is None, absent, or represents WGS84. Used to skip CRS
-    rewriting when output would be default anyway. An empty value (``""``,
-    ``{}``, ``[]``, ``0``) is unknown, not the default (#1267), so it is False.
+    """Check if CRS is the default (None, absent, OGC:CRS84 or EPSG:4326), so writers can omit it.
+    An empty value (``""``, ``{}``, ``[]``, ``0``) is unknown, not the default, so False.
     """
     if is_empty_crs_value(crs):
         return False
@@ -421,23 +336,7 @@ def is_default_crs(crs):
 
 def note_default_crs_normalized(declared) -> None:
     """Note at ``--verbose`` that a declared default ``crs`` is dropped on write.
-
-    GeoParquet signals the default CRS (OGC:CRS84 / EPSG:4326) by *omitting* the
-    ``crs`` key, so an input that spelled it out loses that key on write. The
-    output is correct GeoParquet, but the drop is invisible — a caller diffing
-    ``geo`` blocks sees a key they wrote go missing (#815).
-
-    ``declared`` is the input's raw ``crs`` value. Only a value that really names
-    the default is noted: an empty value names nothing, and an explicit
-    ``crs: null`` means *unknown*, which has its own warning
-    (:data:`NULL_CRS_HINT`). :func:`is_default_crs` is the sole predicate here so
-    the note and the drop can never disagree about what the default is (#796).
-
-    This is the single wording of the note. :func:`apply_output_crs` calls it for
-    every write path that carries the input's ``geo`` block through; paths that
-    rebuild the block from the converted data (``gpio convert geoparquet``, whose
-    2.0 fast path lets DuckDB regenerate it) call it themselves, because their
-    input's ``crs`` never reaches ``apply_output_crs`` (#844).
+    Paths that rebuild the ``geo`` block without ``apply_output_crs`` must call it themselves.
     """
     if not declared or not is_default_crs(declared):
         return
@@ -449,27 +348,8 @@ def note_default_crs_normalized(declared) -> None:
 
 
 def apply_output_crs(col_meta: dict, input_crs) -> None:
-    """Set or clear a geometry column's ``crs`` for the requested output CRS.
-
-    Single source of truth for the GeoParquet null-vs-default CRS rule across all
-    write paths. The default CRS (OGC:CRS84 / EPSG:4326) is signalled by
-    *omitting* the ``crs`` key — never an explicit ``crs: null`` or ``crs: 4326``.
-
-    - ``input_crs`` non-default -> write it explicitly.
-    - ``input_crs`` default -> drop ``crs`` (output is the spec default), so a
-      stale value carried from the source (e.g. EPSG:3857 after reprojecting to
-      4326, or an explicit ``crs: null``) is not written through.
-    - ``input_crs`` is ``None`` (CRS unchanged) -> preserve a real ``crs`` and
-      an explicit ``crs: null`` (unknown, #1276), write an empty value as null
-      (#1267), and strip a stray default one.
-    - ``input_crs`` is :data:`PARQUET_UNKNOWN_CRS` (the source's CRS is
-      unknown) -> write ``crs: null``.
-
-    Dropping a ``crs`` the input *spelled out* as the default is invisible in the
-    output, so :func:`note_default_crs_normalized` reports it once at
-    ``--verbose`` (#815).
-
-    Mutates ``col_meta`` in place.
+    """Set or clear a column's ``crs`` in place; the default CRS is written by omitting the key.
+    None keeps a real or null ``crs``; :data:`PARQUET_UNKNOWN_CRS` writes ``crs: null``.
     """
     # Captured before the pop: the note describes what the input declared.
     declared = col_meta.get("crs")
@@ -482,11 +362,11 @@ def apply_output_crs(col_meta: dict, input_crs) -> None:
         col_meta["crs"] = input_crs
         return
     if not input_crs and crs_is_explicitly_null(col_meta):
-        # Unknown stays unknown (#1276).
+        # Unknown stays unknown.
         return
     current = col_meta.get("crs")
     if not input_crs and is_empty_crs_value(current):
-        # An empty value is unknown too (#1267), and null is how to write it.
+        # An empty value is unknown too, and null is how to write it.
         col_meta["crs"] = None
         return
     if input_crs or is_default_crs(current):
@@ -508,9 +388,7 @@ UNKNOWN_BY_SRID0 = f"{PARQUET_UNKNOWN_CRS} on its Parquet geometry type"
 
 def unknown_crs_error(reason: str) -> str:
     """The refusal ``convert reproject`` raises for an unknown input CRS.
-
-    ``reason`` is one of the ``UNKNOWN_BY_*`` phrases. Reprojecting needs a
-    source CRS, and an unknown one is not lon/lat, so the user names it.
+    ``reason`` is one of the ``UNKNOWN_BY_*`` phrases.
     """
     return (
         f"Input has {reason} (CRS unknown), so there is no source CRS to reproject "
@@ -520,22 +398,17 @@ def unknown_crs_error(reason: str) -> str:
 
 
 def crs_is_explicitly_null(col_meta: dict) -> bool:
-    """Return True only when a geometry column's metadata sets ``crs`` to null.
-
-    An explicit ``"crs": null`` means the CRS is unknown, which is different
-    from omitting the key entirely (the omitted case defaults to OGC:CRS84).
+    """Return True only when a geometry column's metadata sets ``crs`` to null, meaning unknown.
+    An omitted key is False: it defaults to OGC:CRS84.
     """
     return isinstance(col_meta, dict) and "crs" in col_meta and col_meta["crs"] is None
 
 
 def geoparquet_crs_is_null(parquet_file) -> bool:
     """Return True if the primary geometry column has an explicit ``crs: null``.
-
-    ``parquet_file`` must be a *raw* path/URL — the footer read SQL-escapes it
-    internally, so passing an already-escaped URL double-escapes it.
+    ``parquet_file`` must be a *raw* path/URL: the footer read escapes it.
     """
-    # The reproject paths that ask this question act on the answer, so the
-    # block is read through the sanitized carried decoder (#887).
+    # The reproject paths act on this answer, so read the block through the sanitized decoder.
     geo_meta = sanitized_carried_geo_of_file(parquet_file)
     if not geo_meta:
         return False
@@ -553,11 +426,7 @@ def _emit_null_crs_warning(key: str) -> None:
 
 
 def warn_null_crs_once(key: str) -> None:
-    """Emit the null-CRS warning at most once per ``key`` for this process.
-
-    Dedup is bounded by an LRU cache so long-running processes (the Python API)
-    don't accumulate keys without limit.
-    """
+    """Emit the null-CRS warning once per ``key`` for this process (within a bounded LRU cache)."""
     if key:
         _emit_null_crs_warning(key)
 
@@ -572,12 +441,7 @@ def _emit_srid0_crs_warning(key: str) -> None:
 
 
 def warn_srid0_crs_once(key: str) -> None:
-    """Warn once per ``key`` that a Parquet type's ``srid:0`` makes the CRS unknown.
-
-    The type is the only place a parquet-geo-only file records its CRS, and
-    gpio writes an unknown CRS there as ``srid:0`` (#1276). Reading it back in
-    silence would key its coordinates as lon/lat (#1277 review).
-    """
+    """Warn once per ``key`` that a Parquet type's ``srid:0`` makes the CRS unknown."""
     if key:
         _emit_srid0_crs_warning(key)
 
@@ -589,9 +453,8 @@ def reset_null_crs_warnings() -> None:
     _emit_srid0_crs_warning.cache_clear()
 
 
-# CRS type values allowed by the PROJJSON v0.7 schema's "crs" definition.
-# validate.py's crs check reads the same set, so a CRS gpio writes and a CRS
-# gpio validates can never disagree about what counts as PROJJSON.
+# CRS type values allowed by the PROJJSON v0.7 schema's "crs" definition. validate.py reads
+# the same set, so a CRS gpio writes also validates.
 PROJJSON_CRS_TYPES = frozenset(
     {
         "GeodeticCRS",
@@ -615,20 +478,16 @@ PROJJSON_CRS_TYPES = frozenset(
 
 
 def _is_projjson_crs(value: object) -> bool:
-    """Whether ``value`` is a PROJJSON CRS object, the only dict pyproj is handed.
-
-    pyproj reads a dict with a ``proj`` or ``init`` member (or JSON text that
-    decodes to one) as PROJ parameters, and PROJ opens the file an ``init``
-    names; a CRS value comes from a file's metadata or a server.
+    """Whether ``value`` is a PROJJSON CRS object, the only dict pyproj may be handed.
+    From a dict with ``proj`` or ``init``, PROJ would open the file an untrusted ``init`` names.
     """
     if not isinstance(value, dict) or not isinstance(value.get("type"), str):
         return False
     return value["type"] in PROJJSON_CRS_TYPES and not {"proj", "init"} & value.keys()
 
 
-# PROJJSON members that define a CRS rather than merely identify or annotate it.
-# A type-less dict carrying any of these is not repaired from its id (see
-# normalize_projjson_crs): the body may contradict the id.
+# PROJJSON members that define a CRS rather than identify or annotate it. A type-less dict
+# carrying any of these is not repaired from its id, which the body may contradict.
 _CRS_DEFINING_MEMBERS = frozenset(
     {"datum", "datum_ensemble", "coordinate_system", "base_crs", "conversion", "components"}
 )
@@ -659,21 +518,7 @@ def _projjson_from_authority(authority: str, code: str) -> str | None:
 
 def normalize_projjson_crs(crs, source_description: str):
     """Return a CRS that is valid PROJJSON, repairing or rejecting one that is not.
-
-    gpio copies an input's CRS straight into the file it writes. A CRS that is
-    not valid PROJJSON therefore becomes an invalid *output* — a file gpio's own
-    ``check spec`` rejects (#705). Rather than pass the defect on:
-
-    * valid PROJJSON (and anything that is not a CRS object, e.g. a
-      ``"EPSG:3857"`` string resolved elsewhere) is returned untouched;
-    * PROJJSON missing only the required ``"type"`` member, carrying an ``id``
-      that resolves to a real CRS and no CRS definition of its own, is repaired
-      from that authority code — the id names the CRS unambiguously, so nothing
-      is guessed;
-    * anything else raises, naming the input and the CRS it could not make sense
-      of, so the user gets an error instead of a silently invalid file.
-
-    ``source_description`` is the input path, quoted back to the user in errors.
+    Repairs only a missing ``type`` when the ``id`` resolves; ``source_description`` is for errors.
     """
 
     if not isinstance(crs, dict):
@@ -689,10 +534,8 @@ def normalize_projjson_crs(crs, source_description: str):
     if name:
         described = f"{described}, name {name!r}"
 
-    # Rebuilding from the id is only safe when the id is all the dict carries:
-    # a body with its own CRS definition (datum, conversion, ...) may contradict
-    # the id, and replacing it with the authority's definition would silently
-    # relabel the data. Those are rejected below instead.
+    # Rebuilding from the id is only safe when the id is all the dict carries: a body with its
+    # own definition may contradict it, and replacing it would silently relabel the data.
     defining_members = _CRS_DEFINING_MEMBERS.intersection(crs)
     if crs_type is None and authority_code is not None and not defining_members:
         repaired = _projjson_from_authority(*authority_code)
@@ -737,11 +580,7 @@ def _wrap_query_with_crs(
     geoparquet_version: str | None = None,
 ) -> str:
     """Wrap query with ST_SetCRS() so DuckDB writes CRS into the Parquet schema natively.
-
-    An unknown CRS (:data:`PARQUET_UNKNOWN_CRS`) is set as ``srid:0`` only for
-    a 2.0 or parquet-geo-only output, the versions whose Parquet type carries
-    the CRS. DuckDB's 1.x writer rejects it, and there the ``geo`` block's
-    ``crs: null`` says it alone (#1276).
+    ``srid:0`` is set only for 2.0 and parquet-geo-only output: DuckDB's 1.x writer rejects it.
     """
     if is_unknown_type_crs(input_crs):
         if not geometry_column or geoparquet_version not in ("2.0", "parquet-geo-only"):
@@ -772,14 +611,8 @@ def _wrap_query_with_crs(
 
 
 def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = False):
-    """Return the CRS of ``geometry_column`` in a pyarrow table or schema.
-
-    Implements :func:`crs_of` for Arrow tables and schemas, returning a stated default
-    unchanged. The geometry column is selected by ``primary_geometry_column``.
-
-    A write-path reader: the CRS it returns decides how the output is keyed, so
-    a malformed carried block goes through :func:`sanitize_geo_metadata` and is
-    treated the way an absent one is (#887).
+    """Return the CRS of ``geometry_column`` in a pyarrow table or schema, as stated.
+    The block is sanitized first, because the answer decides how an output is keyed.
     """
 
     schema = getattr(table, "schema", table)
@@ -800,33 +633,13 @@ def _crs_of_table(table, geometry_column: str | None = None, *, quiet: bool = Fa
     if is_empty_crs_value(crs):
         warn_empty_crs_once(crs)
         return None
-    # What the table states, a stated default included; None for unstated and
-    # for an explicit null. ``Table.crs`` shows it as it is; a writer reads the
-    # default through ``is_default_crs``.
+    # What the table states, a stated default included; None for unstated and for an explicit null.
     return crs or None
 
 
 def crs_of(source, verbose=False, geometry_column=None, *, quiet=False):
-    """The CRS of ``source``'s primary geometry column. The one reader.
-
-    ``source`` is a Parquet path or URL (a **RAW** one: every helper under it
-    escapes its own argument, #718) or a pyarrow table or schema. ``geometry_column``
-    names the column when the caller knows it; otherwise
-    :func:`primary_geometry_column` does (the ``geo`` block's ``primary_column``,
-    else the standard names, else the first native geometry column), never
-    whichever column happens to name a CRS first (#1232, #1248).
-
-    For a file: the ``geo`` block first, then the Parquet geometry logical type,
-    both read so that two different answers are warned about once
-    (``quiet=True`` suppresses the warnings, for a caller that only asks how to
-    read coordinates). For a table: the ``geo`` block, then the geometry field's
-    GeoArrow CRS, the only carrier a table read from a native-geo-only file has
-    (#1262). The answer is the PROJJSON dict or string the source names, ``None``
-    for an explicit null and for a source that names none. A file's default CRS
-    is ``None`` (a writer omits the key); a table's stated default comes back as
-    stated, which is what ``Table.crs`` shows. One reading order, block first,
-    for both. A present block key wins, including null; only an absent key
-    falls through to extension metadata, then None.
+    """The CRS of a RAW Parquet path or an Arrow table's primary geometry column. The one reader.
+    The ``geo`` key wins, null included, then the type. ``None``: null, unnamed or file default.
     """
     if isinstance(source, os.PathLike):
         source = os.fspath(source)
@@ -842,25 +655,8 @@ def crs_of(source, verbose=False, geometry_column=None, *, quiet=False):
 def _crs_from_geo_block(
     parquet_file, geometry_column: str | None = None, *, quiet: bool = False
 ) -> tuple[dict | str | None, str | None, bool, Any]:
-    """``(crs, column, stated, raw)`` as the file's ``geo`` block states them.
-
-    The column is ``geometry_column`` when the block describes it, else the
-    block's primary. The CRS is ``None`` for a missing block, an undescribed
-    column, the default CRS and an explicit ``crs: null`` alike -- all of them
-    mean "this source does not name a CRS to write". The null case warns on its
-    way through, because an unknown CRS is not an absent one. The column comes
-    back alongside so the caller can hold the logical type of *that* column
-    against it, not whichever geometry column happens to come first in the
-    schema. ``stated`` is True when the block's entry has a ``crs`` key at all,
-    so the caller knows whether a ``srid:0`` type is the only word on it.
-    ``raw`` is that key's value as written, so a caller can tell an explicit
-    default (EPSG:4326, which ``crs`` flattens to ``None``) from a block that
-    says nothing or says null (#1014).
-
-    A write-path reader, so a malformed carried block goes through the
-    sanitized carried decoder rather than being indexed as-is (#887).
-    The raw reader (``raw_geo_of_file``) stays unsanitized -- ``gpio check``
-    reads through it and has to see the file as it really is.
+    """``(crs, column, stated, raw)`` as the file's sanitized ``geo`` block states them.
+    ``crs`` is None for a missing block, the default and null alike; ``raw`` tells them apart.
     """
     geo_meta = sanitized_carried_geo_of_file(parquet_file)
     if not geo_meta:
@@ -883,9 +679,7 @@ def _block_omits_requested_column(
     parquet_file, block_col: str | None, requested: str | None
 ) -> bool:
     """True when a ``geo`` block exists, skips ``requested``, and the schema has it.
-
-    Only then does the block's answer belong to another column. A requested name
-    the file does not have still falls back to the primary.
+    Only then does the block's answer belong to another column.
     """
     if requested is None or block_col is None or block_col == requested:
         return False
@@ -909,8 +703,7 @@ def _native_type_crs_value(parquet_file, column: str | None = None):
 
     schema_info = get_schema_info(parquet_file)
     root_columns = root_schema_columns(schema_info)
-    # ``column`` (a block's primary, or the caller's) wins when the file has it;
-    # otherwise the one primary rule over the root columns' own types (#1248).
+    # ``column`` (a block's primary, or the caller's) wins when the file has it.
     target = primary_geometry_column(
         [(col["name"], col.get("logical_type")) for col in root_columns],
         geo={"primary_column": column} if column is not None else None,
@@ -927,14 +720,7 @@ def _crs_from_native_geo_type(
     parquet_file, column: str | None = None
 ) -> tuple[dict | str | None, bool]:
     """``(crs, unknown)`` from the primary's Parquet GEOMETRY/GEOGRAPHY logical type.
-
-    ``column`` names the column to read -- the one a ``geo`` block named, as
-    the second opinion on it, or the caller's. Without one (or when the file has
-    no such column) :func:`primary_geometry_column` picks the primary. This is
-    the only place a *native-geo-only* file records its CRS. ``crs`` is ``None``
-    when the column has no native type, a default CRS, or ``srid:0``. ``unknown``
-    is True for ``srid:0`` only. It is the type's spelling of an unknown CRS
-    (#1276), never a CRS to carry and never lon/lat (#1277 review).
+    ``unknown`` is True for ``srid:0`` only, which is never a CRS to carry and never lon/lat.
     """
     from geoparquet_io.core.duckdb_metadata import resolve_crs_reference
 
@@ -947,12 +733,7 @@ def _crs_from_native_geo_type(
 
 def entry_crs_is_unknown(col_meta: dict | None, type_crs=None) -> bool:
     """True when a geometry column's CRS is unknown. The one rule for it.
-
-    A ``crs`` key in the ``geo`` column entry decides when present. ``null``
-    and an empty value (``{}``, ``""``, #1267) are unknown, anything else is
-    not. With no ``crs`` key the Parquet type's CRS (``type_crs``) decides,
-    and ``srid:0`` there is unknown. A missing key over no type CRS is the
-    OGC:CRS84 default, so it is not unknown.
+    A present ``crs`` key decides (null or empty is unknown); else a type CRS of ``srid:0`` does.
     """
     if isinstance(col_meta, dict) and "crs" in col_meta:
         crs = col_meta["crs"]
@@ -962,10 +743,7 @@ def entry_crs_is_unknown(col_meta: dict | None, type_crs=None) -> bool:
 
 def _unknown_reason_of_entry(col_meta: dict, raw_entry: dict | None = None) -> str | None:
     """Why a ``geo`` column entry's ``crs`` is unknown, or ``None`` when it is not.
-
-    ``raw_entry`` is the same entry before sanitizing. Sanitizing turns an
-    empty ``{}`` into ``null``, so the raw form is what tells the two apart
-    and lets the message name an empty value as empty (#1277 review).
+    Sanitizing turns ``{}`` into ``null``; ``raw_entry`` lets the message name an empty value.
     """
     if not entry_crs_is_unknown(col_meta):
         return None
@@ -983,16 +761,8 @@ def _raw_column_entry(raw_geo, col: str) -> dict | None:
 
 
 def unknown_crs_reason(parquet_file, geometry_column: str | None = None) -> str | None:
-    """Why a Parquet file's primary geometry CRS is unknown, or ``None`` when it is known.
-
-    The one resolver for "is this CRS unknown". The ``geo`` block says so with
-    ``crs: null`` or an empty value (#1267), and that answer stands. A block
-    that names a CRS is not unknown, whatever the type says. Otherwise the
-    Parquet type decides, and ``srid:0`` there is unknown. That covers a
-    parquet-geo-only file and DuckDB's V2 writer, which omits the ``geo`` key
-    over a ``srid:0`` type. The explicit ``srid:0`` wins over the omitted key
-    (#1277 review). Returns one of the ``UNKNOWN_BY_*`` phrases.
-    ``parquet_file`` is a RAW path (#718).
+    """Why a RAW path's primary geometry CRS is unknown (an ``UNKNOWN_BY_*`` phrase), else ``None``.
+    The ``geo`` block's ``crs`` key decides; without one, a Parquet type of ``srid:0`` does.
     """
     from geoparquet_io.core.duckdb_metadata import get_kv_metadata
 
@@ -1026,10 +796,7 @@ def source_crs_is_unknown(parquet_file, geometry_column: str | None = None) -> b
 
 def table_crs_is_unknown(table, geometry_column: str | None) -> bool:
     """:func:`source_crs_is_unknown` for an in-memory Arrow table.
-
-    The schema's ``geo`` block decides when it describes the column. Otherwise
-    the field's GeoArrow crs does, ``srid:0`` meaning unknown. An entry with
-    no ``crs`` key leaves the word to the field, as the file rule does.
+    With no ``crs`` key in the ``geo`` entry, the field's GeoArrow crs decides (``srid:0``).
     """
     if not geometry_column or geometry_column not in table.schema.names:
         return False
@@ -1057,29 +824,13 @@ def field_type_crs_is_unknown(field) -> bool:
 
 
 def _block_names_the_default(raw) -> bool:
-    """True when a ``geo`` entry's ``crs`` explicitly names OGC:CRS84 / EPSG:4326.
-
-    Not a null, not an empty value, not a key that is absent: those say
-    "unknown" or nothing, and the Parquet type may speak for them.
-    """
+    """True when a ``geo`` entry's ``crs`` explicitly names OGC:CRS84 / EPSG:4326."""
     return raw is not None and not is_empty_crs_value(raw) and is_default_crs(raw)
 
 
 def _crs_sources_disagree(geo_block_crs, native_crs) -> bool:
     """True only when both sources name a CRS and the two are demonstrably different.
-
-    When both sides resolve to an authority identifier, the identifiers decide.
-    When exactly one does, pyproj decides (axis order ignored), so a full
-    PROJJSON of a different CRS with its ``id`` stripped is not mistaken for
-    another rendering of the same one (#1014); it warns only when both sides
-    load and differ, because a warning fails open where :func:`crs_equal`
-    (built for consistency checks) fails closed.
-
-    When neither has an identifier it stays silent: two PROJJSON objects with no
-    ``id`` can be textually different renderings of the same CRS (different
-    pyproj versions spell the same datum out differently), which is not
-    something to tell a user their file is broken over. A warning on the write
-    path that cries wolf is worse than one that is occasionally quiet.
+    Silent when neither has an id: two PROJJSON texts can render the same CRS.
     """
     left = crs_authority_code(geo_block_crs)
     right = crs_authority_code(native_crs)
@@ -1096,10 +847,8 @@ def _crs_sources_disagree(geo_block_crs, native_crs) -> bool:
 @lru_cache(maxsize=256)
 def _emit_crs_disagreement_warning(key: str, winner: str, loser: str) -> None:
     """Emit the two-sources-disagree warning exactly once per ``key`` (LRU-bounded)."""
-    # Says what was read and which half won, not what the caller will write with
-    # it: `convert reproject` transforms the coordinates and states its target
-    # CRS, the GDAL writers do not write a `geo` block at all, so a sentence
-    # about "the output" would be false for them.
+    # Say what was read and which half won, not what the output will hold: some callers
+    # reproject, and the GDAL writers write no `geo` block at all.
     warn(
         f"{key}: the geo metadata says the CRS is {winner} but the Parquet geometry "
         f"logical type says {loser}. Using {winner}, per the documented preference "
@@ -1114,29 +863,8 @@ def reset_crs_disagreement_warnings() -> None:
 
 
 def _crs_of_file(parquet_file, verbose=False, geometry_column=None, *, quiet=False):
-    """
-    The CRS (as PROJJSON dict) of a Parquet file's primary geometry column.
-
-    This is gpio's one answer to "what CRS is the geometry I am about to work on
-    in". ``geometry_column`` names that column when the caller knows it;
-    otherwise the ``geo`` block's ``primary_column``, else gpio's primary
-    detection over the schema (a standard geometry name, else the first native
-    geometry column). It never answers with whichever column happens to name a
-    CRS first in schema order: that is a secondary's in a file where one comes
-    first, and every command used to read it (#1232, #1248).
-
-    ``parquet_file`` must be a **RAW** path/URL: every helper it reaches
-    (``sanitized_carried_geo_of_file``, ``get_schema_info``, ``resolve_crs_reference``)
-    SQL-escapes its own argument, so a pre-escaped path is escaped twice and
-    the existence check then fails on a file that is plainly there (#718).
-
-    Implements :func:`crs_of` for Parquet files. Both carriers are read so a
-    disagreement can warn once; the default is represented by ``None`` on the
-    write path. The warning compares the requested column in both carriers.
-
-    ``quiet=True`` resolves the same answer without the null, srid:0 and
-    disagreement warnings, for a caller that only asks how to read coordinates
-    (:func:`column_is_geographic`) and must not add lines to a command's output.
+    """The CRS (as PROJJSON dict) of a RAW Parquet path's primary geometry column.
+    ``None`` stands for the default. ``quiet`` drops the null, srid:0 and disagreement warnings.
     """
     geo_block_crs, block_col, block_stated, block_raw = _crs_from_geo_block(
         parquet_file, geometry_column, quiet=quiet
@@ -1145,14 +873,8 @@ def _crs_of_file(parquet_file, verbose=False, geometry_column=None, *, quiet=Fal
         # The block answered for its primary, not for the column asked about.
         # It says nothing about that column, so its native type is the answer.
         geo_block_crs, block_col, block_stated, block_raw = None, geometry_column, False, None
-    # Compare like with like: the block's answer is about one column, so the
-    # logical type it is held against has to be that column's. A valid file
-    # with a second geometry column in another CRS ahead of the primary in
-    # schema order is otherwise accused of contradicting itself, and a primary
-    # that really does disagree is masked by a non-primary that happens to agree.
-    # With no block, the caller's column or gpio's own primary detection names
-    # the column: the first non-default CRS in schema order can belong to a
-    # secondary (#1232, #1248).
+    # Compare like with like: hold the block's answer against that same column's logical type,
+    # or a second geometry column in another CRS makes a valid file look contradictory.
     native_crs, type_unknown = _crs_from_native_geo_type(
         parquet_file, column=block_col or geometry_column
     )
@@ -1169,10 +891,8 @@ def _crs_of_file(parquet_file, verbose=False, geometry_column=None, *, quiet=Fal
         return geo_block_crs
 
     if native_crs is not None and _block_names_the_default(block_raw):
-        # The block says OGC:CRS84 / EPSG:4326 on purpose and the type says
-        # something else. The block wins, per the documented preference; the
-        # type's answer must not slip through as "the block had nothing to say"
-        # just because the default is written as an absent key (#1014).
+        # The block names the default on purpose and the type says something else. The block wins,
+        # so the type's answer must not be read as "the block had nothing to say".
         if not quiet:
             _emit_crs_disagreement_warning(
                 str(parquet_file), _format_crs_display(block_raw), _format_crs_display(native_crs)
@@ -1188,8 +908,8 @@ def _crs_of_file(parquet_file, verbose=False, geometry_column=None, *, quiet=Fal
         return native_crs
 
     if type_unknown and not block_stated and not quiet:
-        # `srid:0` is the only word on this column, and it says "unknown". The
-        # caller gets None like any other no-CRS answer, so say it here (#1277).
+        # `srid:0` is the only word on this column, and it says "unknown". The caller gets
+        # None like any other no-CRS answer, so say it here.
         warn_srid0_crs_once(str(parquet_file))
     return None
 
@@ -1257,11 +977,7 @@ def _detect_crs_from_filegdb(gdb_path, con, verbose=False):
 
 def _crs_from_read_type(input_file, con):
     """The CRS in the type of ``ST_Read``'s geometry column, or None.
-
-    ``ST_Read_Meta`` returns the field names with the layer and refuses the
-    whole layer when one is not UTF-8, as in a Shift_JIS shapefile (#1242).
-    ``ST_Read`` read as ISO-8859-1 binds any bytes, and its geometry column
-    type carries the CRS as an authority code or as PROJJSON.
+    ``ST_Read_Meta`` refuses a layer with a non-UTF-8 field name; ISO-8859-1 binds any bytes.
     """
     try:
         described = describe_query(
@@ -1279,9 +995,8 @@ def _crs_from_read_type(input_file, con):
             try:
                 return projjson_for_label(value)
             except UnresolvableCRSError:
-                # Runs inside the caller's handler: a raise would skip the
-                # FileGDB fallback. A label nothing defines is no CRS found, and
-                # the caller refuses a spatial file that has none.
+                # Runs inside the caller's handler: a raise would skip the FileGDB fallback.
+                # The caller refuses a spatial file with no CRS.
                 return None
         try:
             return json.loads(value)
@@ -1351,10 +1066,8 @@ def get_crs_display_name(crs_info: dict | str | None) -> str:
     if crs_info is CRS_ABSENT:
         return "OGC:CRS84 (default)"
 
-    # An explicit ``"crs": null`` means the CRS is *unknown*, not the default —
-    # the opposite of CRS_ABSENT above. This string renders inside validation
-    # failure details, where calling it OGC:CRS84 makes the message contradict
-    # the failure it explains.
+    # An explicit ``"crs": null`` means the CRS is *unknown*, not the default. Calling it
+    # OGC:CRS84 here would contradict the validation failure this string explains.
     if crs_info is None:
         return "null (CRS unknown)"
 
@@ -1376,12 +1089,8 @@ def get_crs_display_name(crs_info: dict | str | None) -> str:
     return "unknown"
 
 
-#: The EPSG code in every spelling a CRS label takes. Reads the short form
-#: (``EPSG:4326``), the OGC URN (``urn:ogc:def:crs:EPSG::4326``), OWSLib's rewrite
-#: of the legacy URN (``urn:EPSG:def:crs:::25830``), the OGC URL
-#: (``http://www.opengis.net/def/crs/EPSG/0/4326``), the GML srs URL
-#: (``http://www.opengis.net/gml/srs/epsg.xml#31287``) and the first, horizontal
-#: part of a compound URN (``urn:ogc:def:crs,crs:EPSG::4326,crs:EPSG::5773``).
+#: The EPSG code in every spelling a CRS label takes: short form, OGC URN, the ``urn:EPSG:def``
+#: form OWSLib writes, OGC and GML URLs, and the horizontal part of a compound URN.
 _EPSG_LABEL = re.compile(r"(?:^|[:/,])EPSG[^,]*?[:/#]([0-9]{1,9})\s*(?:,|$)", re.IGNORECASE)
 
 #: A label longer than this is not a CRS name. It is never parsed.
@@ -1391,10 +1100,8 @@ _MAX_CRS_LABEL_CHARS = 1024
 _CRS_84_LABEL = re.compile(r"^\s*CRS:84\s*$", re.IGNORECASE)
 
 
-#: Codes EPSG does not define that name Web Mercator: Google's legacy 900913
-#: (older Carto accounts still carry it as a PostGIS SRID) and Esri's WKIDs
-#: 102100 and 102113. One table for every extractor that reads a numeric code
-#: off a service; a label is read as written (:func:`projjson_for_label`).
+#: Codes EPSG does not define that name Web Mercator: Google's 900913 and Esri's WKIDs.
+#: For numeric codes read off a service; a label is read as written.
 _WEB_MERCATOR_ALIASES = {900913: 3857, 102100: 3857, 102113: 3785}
 
 
@@ -1418,11 +1125,7 @@ def epsg_code_of_label(label: object) -> str | None:
 
 def _label_authority_pair(label: str) -> tuple[str, str] | None:
     """The ``(authority, code)`` a text label names, aliases applied, else None.
-
-    The EPSG spellings first, then ``CRS:84``, then a bare ``<authority>:<code>``
-    (``ESRI:102001``, ``OGC:CRS84``). ``srid:`` and ``projjson:`` share that
-    shape and mean something else (a Parquet SRID, a footer key), so they are
-    not authorities.
+    ``srid:`` and ``projjson:`` share the ``AUTH:CODE`` shape but are not authorities.
     """
     code = epsg_code_of_label(label)
     if code:
@@ -1461,12 +1164,7 @@ def _load_crs_cached(kind: str, key: str):
 
 def load_crs(value: object):
     """The pyproj CRS a CRS value names, or None when nothing can read it.
-
-    The one place a pyproj ``CRS`` is built from a gpio CRS value (PROJJSON
-    dict, ``AUTH:CODE`` or URN or WKT string, a bare ``{"id": ...}`` stub, a
-    pyproj CRS handed back). ``None`` and an omitted ``crs`` key name no CRS
-    here; :func:`is_geographic` is where those mean the default. Results are
-    cached on the value, since the stats folds ask once per row group.
+    ``None`` and an omitted key name no CRS here. Results are cached on the value.
     """
     if value is None or value is CRS_ABSENT:
         return None
@@ -1500,26 +1198,14 @@ def load_crs(value: object):
 
 
 def authority_of(crs: object) -> tuple[str, str] | None:
-    """The ``(authority, code)`` PROJ matches a CRS to, or None.
-
-    For a CRS that arrives as a definition without an id (a WKT-only ArcGIS
-    spatial reference) and has to be asked for by code.
-    """
+    """The ``(authority, code)`` PROJ matches a CRS to, or None."""
     loaded = load_crs(crs)
     return loaded.to_authority() if loaded is not None else None
 
 
 def is_geographic(crs: object) -> bool:
-    """Whether a CRS is geographic (lon/lat), by pyproj and nothing else.
-
-    The one answer. An omitted ``crs`` key (:data:`CRS_ABSENT`) is the OGC:CRS84
-    default and an explicit ``null`` is answered the same way on purpose, for the
-    reason ``validate._get_crs_bounds`` gives: callers use this to sanity-check
-    coordinates, and lon/lat is the only guess worth making about an unknown CRS
-    (the null itself is reported by validate's ``_check_crs_valid``). A projected
-    CRS is False; so is one nothing can read, and a caller that needs to tell
-    those apart asks :func:`is_projected` as well. A compound CRS is geographic
-    when its horizontal part is.
+    """Whether pyproj reads a CRS as geographic; an omitted or null ``crs`` counts as lon/lat.
+    False for an unreadable CRS too, so ask :func:`is_projected` to tell the two apart.
     """
     if crs is None or crs is CRS_ABSENT:
         return True
@@ -1529,22 +1215,15 @@ def is_geographic(crs: object) -> bool:
 
 def is_projected(crs: object) -> bool:
     """Whether a CRS is *definitely* projected: pyproj reads it and it is.
-
-    The other half of :func:`is_geographic` for a caller that must not act on a
-    CRS it cannot read (``extract --bbox`` warns, ``add quadkey`` refuses). ``None``
-    and an omitted key are the lon/lat default, so not projected.
+    ``None``, an omitted key and an unreadable CRS are all False.
     """
     loaded = load_crs(crs)
     return bool(loaded is not None and loaded.is_projected)
 
 
 def column_is_geographic(parquet_file, geometry_column: str | None = None) -> bool:
-    """Whether a file's geometry column is in a geographic CRS.
-
-    The question every stats fold asks before it reads xmin > xmax as an
-    antimeridian wrap (:func:`merge_longitude_ranges`). The CRS is the one
-    :func:`crs_of` resolves; one that cannot be read is answered as no CRS is,
-    geographic (:func:`is_geographic`).
+    """Whether a file's geometry column is in a geographic CRS; an unreadable CRS counts as one.
+    Ask before reading xmin > xmax as an antimeridian wrap.
     """
     try:
         crs = crs_of(parquet_file, geometry_column=geometry_column, quiet=True)
@@ -1566,24 +1245,8 @@ def _label_identity(crs: object) -> tuple[str, str] | None:
 
 
 def crs_equal(crs1: object, crs2: object) -> bool:
-    """Whether two CRS values name the same CRS. The one equality.
-
-    Pass :data:`CRS_ABSENT` for a column with no ``crs`` key and ``None`` for an
-    explicit ``"crs": null``; the spec gives them different meanings (default
-    OGC:CRS84 vs unknown CRS) and this resolves them accordingly. Extract them
-    with :func:`crs_from_column_meta`. Otherwise, in order:
-
-    * OGC:CRS84 and EPSG:4326 differ only in axis order and GeoParquet fixes the
-      stored order to (x, y), so they are one CRS in every spelling.
-    * Two values that each carry or spell an authority id are equal when the ids
-      are (a string, a URN, a URL and a PROJJSON with an ``id`` all compare).
-    * Structurally identical values are equal even when pyproj cannot read them
-      (opaque strings, PROJJSON the reader does not know).
-    * Two PROJJSON objects without a usable id are compared by pyproj, axis
-      order ignored; one pyproj cannot read is never equal to a different one,
-      so an unverifiable CRS cannot satisfy a consistency check. A free-form
-      string is only ever equal to itself or to a value naming the same
-      authority id.
+    """Whether two CRS values name the same CRS; an unreadable one only equals itself.
+    :data:`CRS_ABSENT` is OGC:CRS84 and ``None`` is unknown, so pass the right one.
     """
     if crs1 is CRS_ABSENT or crs2 is CRS_ABSENT:
         if crs1 is CRS_ABSENT and crs2 is CRS_ABSENT:
@@ -1619,22 +1282,8 @@ def _as_comparable(crs: object):
 
 
 def merge_longitude_ranges(ranges: list[tuple[float, float]]) -> tuple[float, float]:
-    """Union of ``(xmin, xmax)`` longitude ranges, antimeridian-aware.
-
-    ``xmin > xmax`` marks a range that wraps the antimeridian -- the convention
-    of RFC 7946 5.2, which GeoParquet's ``bbox`` and Parquet's own geospatial
-    statistics both follow. Plain ``min``/``max`` over such a pair yields the
-    *complement* of the real extent, so the union is taken on the circle: the
-    arcs are merged and the result is the complement of the widest gap left
-    between them.
-
-    With no wrapping input the result is exactly ``(min(xmin), max(xmax))``, so
-    data from a producer that never wraps is reported as before.
-
-    The ranges must be **longitudes**: the split of a wrapping range happens at
-    +/-180, so callers have to establish a geographic CRS first (see
-    :func:`is_geographic`). For a projected CRS the spec gives a bbox as
-    minima then maxima with no wrap-around, and the caller takes plain min/max.
+    """Union of ``(xmin, xmax)`` longitude ranges, where ``xmin > xmax`` wraps the antimeridian.
+    Only for a geographic CRS: ranges are split at +/-180. Use plain min/max when projected.
     """
     if not ranges:
         raise ValueError("merge_longitude_ranges() needs at least one range")
@@ -1657,10 +1306,8 @@ def merge_longitude_ranges(ranges: list[tuple[float, float]]) -> tuple[float, fl
     if len(merged) == 1:
         return merged[0][0], merged[0][1]
 
-    # The widest gap is the part of the circle the data does not cover, so the
-    # answer is everything else. Reaching here means some range wrapped, which
-    # put arcs on both sides of the antimeridian: the -180/180 seam is covered
-    # and the gaps between the merged arcs are the only candidates.
+    # The widest gap is what the data does not cover, so the answer is everything else. Some range
+    # wrapped, so the -180/180 seam is covered and only gaps between merged arcs are candidates.
     _, at = max((merged[i + 1][0] - merged[i][1], i) for i in range(len(merged) - 1))
     return merged[at + 1][0], merged[at][1]
 
@@ -1671,12 +1318,7 @@ MAX_WKT_CHARS = 65_536
 
 def projjson_from_wkt(wkt: object) -> dict | None:
     """PROJJSON for a WKT1/WKT2 definition, or None when pyproj cannot parse it.
-
-    A registered CRS keeps its ``id``; a custom projection comes back as a
-    complete definition without one, which PROJJSON allows. Anything that is
-    not a string, or longer than :data:`MAX_WKT_CHARS`, is not a CRS: the text
-    arrives from remote services and is written into the output's metadata
-    verbatim, so it is bounded before PROJ ever sees it.
+    Untrusted remote text, so it is capped at :data:`MAX_WKT_CHARS` before PROJ sees it.
     """
     if not isinstance(wkt, str) or not wkt.strip() or len(wkt) > MAX_WKT_CHARS:
         return None
@@ -1690,15 +1332,8 @@ def projjson_from_wkt(wkt: object) -> dict | None:
 
 
 def projjson_for_label(label: object) -> dict:
-    """The complete PROJJSON a CRS label names, or a refusal.
-
-    The one resolver from a label to PROJJSON, for every extractor and every
-    ``--crs`` / ``--dst-crs`` flag. A label is an ``AUTH:CODE`` (``EPSG:5070``,
-    ``ESRI:102001``, ``OGC:CRS84``), an EPSG URN or URL, ``CRS:84``, or a
-    WKT/PROJJSON text pyproj reads. It fails closed: a label no authority defines
-    raises :class:`UnresolvableCRSError` naming the label, never an
-    ``{"id": ...}`` stub the output's ``crs`` would carry as if it were a
-    definition, and never ``None``, which a writer reads as OGC:CRS84.
+    """The complete PROJJSON a CRS label (AUTH:CODE, URN, URL, WKT, PROJJSON) names.
+    Raises :class:`UnresolvableCRSError`, never None, which a writer reads as OGC:CRS84.
     """
     if not isinstance(label, str) or not label.strip():
         raise _unresolvable_label(label)
@@ -1728,19 +1363,8 @@ def _unresolvable_label(label: object) -> "UnresolvableCRSError":
 #: With ``SET geometry_always_xy = true`` this is interchangeable with EPSG:4326.
 DEFAULT_TARGET_CRS = "OGC:CRS84"
 
-#: The one shape of a bare ``<authority>:<code>`` CRS, e.g. ``EPSG:32633`` or
-#: ``OGC:CRS84``: what the Parquet geospatial spec permits beside ``srid:``,
-#: ``projjson:`` and inline PROJJSON, and the only shape an authority code bound
-#: for SQL may take.
-#:
-#: Strict and quote-free. #866/#870 made the logical-type parser carry
-#: *arbitrary* free-form ``crs`` strings through so validation can fail closed on
-#: them, but a value headed for ``ST_Transform`` is headed for SQL. So only a
-#: code of this shape, or PROJJSON that pyproj wrote itself, ever leaves
-#: :func:`transform_source_crs`, and the sinks escape it once on top. Narrow on
-#: purpose: neither ``<null>`` nor an empty ``crs=`` (what DuckDB emits for a
-#: type that declares no CRS) can match. ``duckdb_metadata`` reads the logical
-#: type with this same pattern.
+#: The one shape of a bare ``<authority>:<code>`` CRS. Strict and quote-free because it is bound
+#: for SQL in ``ST_Transform``: free-form ``crs`` strings from a file must not match.
 AUTHORITY_CODE_CRS = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-]*:[A-Za-z0-9_.\-]+$")
 
 #: The largest CRS definition handed to pyproj. Real PROJJSON is a few kilobytes.
@@ -1754,9 +1378,7 @@ _REPROJECT_HINT = (
 
 class UnresolvableCRSError(GeoParquetError):
     """A CRS that cannot be turned into an ``ST_Transform`` source.
-
-    Raised only on paths that transform. Reading such coordinates as lon/lat
-    instead would write wrong output without a word (#1258).
+    Reading such coordinates as lon/lat instead would silently write wrong output.
     """
 
 
@@ -1779,13 +1401,8 @@ def _unresolvable(crs, reason: str) -> UnresolvableCRSError:
 
 
 def crs_authority_code(crs) -> str | None:
-    """Return the ``"AUTH:CODE"`` that ``crs`` names, or ``None``.
-
-    For comparing two CRS declarations by their authority code (#1014), not
-    for transforming. ``None`` means the CRS is absent, the default
-    (OGC:CRS84 / EPSG:4326) or names no code of the strict
-    :data:`AUTHORITY_CODE_CRS`. A transform reads its source through
-    :func:`transform_source_crs`, which also handles a CRS with no code.
+    """Return the ``"AUTH:CODE"`` that ``crs`` names, or ``None`` for absent, default or no code.
+    For comparing declarations only; a transform uses :func:`transform_source_crs`.
     """
     if not crs or is_default_crs(crs):
         return None
@@ -1801,11 +1418,8 @@ def crs_authority_code(crs) -> str | None:
 
 @lru_cache(maxsize=64)
 def _canonical_projjson(key: str) -> tuple[bool, str | None]:
-    """``(parsed, projjson)`` for a JSON-encoded CRS body.
-
-    ``projjson`` is pyproj's own rendering, or ``None`` when the body is
-    pyproj-equal to OGC:CRS84 ignoring axis order (no transform needed).
-    ``parsed`` is False when pyproj cannot read the body at all.
+    """``(parsed, projjson)`` for a JSON-encoded CRS body; ``parsed`` is False if unreadable.
+    ``projjson`` is ``None`` when the body equals OGC:CRS84 (no transform needed).
     """
     from pyproj import CRS
     from pyproj.exceptions import CRSError
@@ -1823,9 +1437,7 @@ def _canonical_projjson(key: str) -> tuple[bool, str | None]:
 
 def _resolvable_authority_code(crs: dict) -> str | None:
     """``crs``'s own id as ``"AUTH:CODE"`` when PROJ knows it, else ``None``.
-
-    An id that is present but unusable is named in a warning, because the body
-    is used instead and the user should know which one won.
+    Warns about an unusable id, because the body is used instead.
     """
     if "id" not in crs:
         return None
@@ -1910,9 +1522,8 @@ def _transform_source_from_string(text: str) -> str | None:
     return source
 
 
-#: A PROJ ``init=`` parameter, with or without ``+``. PROJ opens the file (or,
-#: with PROJ_NETWORK=ON, fetches the URL) it names, and the string comes from
-#: an untrusted file, so it is refused before pyproj sees it.
+#: A PROJ ``init=`` parameter. PROJ opens the file (or, with PROJ_NETWORK=ON, fetches the URL)
+#: it names, so a string from an untrusted file is refused before pyproj sees it.
 _PROJ_INIT_PARAM = re.compile(r"init\s*=", re.IGNORECASE)
 
 
@@ -1923,17 +1534,8 @@ def names_proj_init_file(text: str) -> bool:
 
 @lru_cache(maxsize=64)
 def _free_form_source(text: str) -> tuple[bool, str | None]:
-    """``(parsed, source)`` for a free-form CRS string, read the way the GeoArrow field is.
-
-    DuckDB ``ST_SetCRS`` writes any string into the native GEOMETRY type, so a
-    file can say ``WGS84``, ``NAD83``, ``EPSG:4326+5773`` or a PROJ string. The
-    Table API reads that string through pyproj, and so does this.
-
-    ``source`` is ``None`` when the CRS (a compound CRS by its horizontal part)
-    is OGC:CRS84 ignoring axis order, an ``"AUTH:CODE"`` when PROJ matches it
-    with confidence 100, and pyproj's own PROJJSON otherwise. The raw string is
-    never returned, so it never reaches SQL. ``parsed`` is False when pyproj
-    cannot read it. The caller has already refused an ``init=`` string.
+    """``(parsed, source)`` for a free-form CRS string; ``source`` is ``None`` for lon/lat.
+    Never returns the raw string, so it cannot reach SQL. The caller has refused ``init=``.
     """
     from pyproj import CRS
     from pyproj.exceptions import CRSError
@@ -1954,34 +1556,8 @@ def _free_form_source(text: str) -> tuple[bool, str | None]:
 
 
 def transform_source_crs(crs) -> str | None:
-    """The one resolver from a CRS gpio read to an ``ST_Transform`` source (#1264).
-
-    ``crs`` is any CRS value gpio reads. A PROJJSON dict or string, an
-    ``AUTH:CODE`` or URN string, a WKT string, ``None`` or :data:`CRS_ABSENT`.
-
-    An empty value (``""``, ``{}``, ``[]``, ``0``) names nothing. It is unknown,
-    like ``null`` (#1267), so it warns once and needs no transform.
-
-    Returns one of three things.
-
-    - ``None`` when the coordinates are already lon/lat. The CRS is absent, the
-      default (OGC:CRS84 / EPSG:4326 by id or spelling), or a body pyproj finds
-      equal to OGC:CRS84 ignoring axis order.
-    - ``"AUTH:CODE"`` when the id (a CompoundCRS's horizontal component's id
-      when it has none) matches :data:`AUTHORITY_CODE_CRS` and PROJ knows it.
-    - pyproj's canonical PROJJSON when there is no usable id and the body
-      parses. An id PROJ does not know is dropped with a warning.
-
-    - For a PROJ string or a bare name such as ``NAD83`` or ``EPSG:4326+5773``,
-      what the GeoArrow field reader gets from pyproj. ``None`` when it (a
-      compound CRS by its horizontal part) is lon/lat, the code PROJ matches
-      with confidence 100, else pyproj's PROJJSON. The raw string is never
-      returned, and one with a PROJ ``init=`` parameter is refused unread.
-
-    Anything else, including a string pyproj cannot read, raises
-    :class:`UnresolvableCRSError` with a ``--src-crs`` hint. The result
-    is idempotent, ``transform_source_crs(transform_source_crs(x))`` gives the
-    same answer, so a caller may hand an already-resolved string back in.
+    """Resolve any CRS value to an ``ST_Transform`` source: ``None`` if lon/lat, a code or PROJJSON.
+    Idempotent; never returns a raw string. Raises :class:`UnresolvableCRSError` if unreadable.
     """
     if is_empty_crs_value(crs):
         warn_empty_crs_once(crs)
@@ -2013,9 +1589,7 @@ def _printable_label(text: str, limit: int = _LABEL_MAX_CHARS) -> str:
 
 def transform_source_label(source: str | None) -> str:
     """A short, printable name for a :func:`transform_source_crs` result, for log lines.
-
-    The name inside a PROJJSON comes from the input file, so escape sequences
-    and control characters are dropped and the label is bounded.
+    The name comes from the input file, so control characters are dropped and it is bounded.
     """
     if not source:
         return "OGC:CRS84"
@@ -2031,12 +1605,7 @@ def transform_source_label(source: str | None) -> str:
 
 
 def lonlat_source_name(crs) -> str:
-    """The ``ST_Transform`` source to name for a lon/lat ``crs``, ``"EPSG:4326"`` when absent.
-
-    A CRS that names its own default code keeps it, and any other lon/lat CRS
-    (a body with no id, ``WGS84``) is OGC:CRS84, so a summary line says what
-    the file says.
-    """
+    """The ``ST_Transform`` source to name for a lon/lat ``crs``, ``"EPSG:4326"`` when absent."""
     if not crs or crs is CRS_ABSENT:
         return "EPSG:4326"
     identifier = _transform_identifier(_parse_crs_value(crs))
@@ -2048,16 +1617,8 @@ def lonlat_source_name(crs) -> str:
 
 
 def transform_geom_sql(geom_expr: str, source_crs, target_crs: str = DEFAULT_TARGET_CRS) -> str:
-    """Wrap ``geom_expr`` in ``ST_Transform`` to ``target_crs`` when needed.
-
-    The source is resolved by :func:`transform_source_crs`. ``geom_expr`` comes
-    back unchanged for an absent or lon/lat source, so the common (CRS84) path
-    pays nothing, and an unresolvable source raises
-    :class:`UnresolvableCRSError`. The caller's DuckDB session should have
-    ``geometry_always_xy = true`` so transformed coordinates come out as lon/lat.
-
-    This is the shared "normalize geometry to the operation's expected CRS"
-    utility used by the admin spatial joins and the lon/lat grid keying (#525).
+    """Wrap ``geom_expr`` in ``ST_Transform``, unless the source is absent or lon/lat.
+    Needs ``geometry_always_xy = true``; raises :class:`UnresolvableCRSError` on a bad source.
     """
     src = transform_source_crs(source_crs)
     if src is None:
@@ -2068,22 +1629,13 @@ def transform_geom_sql(geom_expr: str, source_crs, target_crs: str = DEFAULT_TAR
 def source_crs_string(
     parquet_file, verbose: bool = False, geometry_column: str | None = None
 ) -> str | None:
-    """Detect ``parquet_file``'s primary CRS as an ``ST_Transform`` source.
-
-    ``geometry_column`` is the column the caller is about to transform, when it
-    knows it (see :func:`crs_of`). Returns what
-    :func:`transform_source_crs` returns, ``None`` for lon/lat input.
-    """
+    """Detect ``parquet_file``'s CRS as an ``ST_Transform`` source, ``None`` for lon/lat input."""
     return transform_source_crs(crs_of(parquet_file, verbose, geometry_column=geometry_column))
 
 
 def source_crs_name(source, verbose: bool = False, geometry_column: str | None = None) -> str:
-    """``source``'s CRS as an ``ST_Transform`` source, naming lon/lat too.
-
-    ``source`` is anything :func:`crs_of` reads (a RAW path/URL or a table).
-    What :func:`source_crs_string` returns, except that lon/lat input is named
-    by :func:`lonlat_source_name` (``"EPSG:4326"`` when absent, per the
-    GeoParquet spec) instead of ``None``, for a caller that always transforms.
+    """``source``'s CRS as an ``ST_Transform`` source, naming lon/lat too instead of ``None``.
+    ``source`` is a RAW path/URL or a table.
     """
     crs = crs_of(source, verbose, geometry_column=geometry_column)
     resolved = transform_source_crs(crs)
@@ -2095,15 +1647,8 @@ def source_crs_name(source, verbose: bool = False, geometry_column: str | None =
 
 
 def reproject_to_source_sql(geom_expr: str, source_crs, base_crs: str = DEFAULT_TARGET_CRS) -> str:
-    """Wrap ``geom_expr`` to reproject FROM ``base_crs`` (default CRS84) TO ``source_crs``.
-
-    The inverse direction of :func:`transform_geom_sql`. Used to bring the
-    (small) OGC:CRS84 admin polygons into a non-CRS84 input's CRS so the spatial
-    join and its bbox pre-filter run in one CRS *without* transforming the large
-    input per row — this restores the cheap bbox pre-filter on non-CRS84 admin
-    joins instead of degrading to a full nested-loop ``ST_Intersects`` (#525).
-
-    Returns ``geom_expr`` unchanged when ``source_crs`` is absent/default.
+    """Wrap ``geom_expr`` to reproject ``base_crs`` to ``source_crs``; a no-op for the default.
+    Moving the small admin side keeps the bbox pre-filter and avoids a per-row input transform.
     """
     src = transform_source_crs(source_crs)
     if src is None:
@@ -2140,9 +1685,7 @@ def _srid_text_or_none(value: str) -> str | None:
 
 def _crs_from_extension_metadata(parsed: object):
     """The ``crs`` in parsed ``ARROW:extension:metadata``, ``srid`` kept as ``srid:<N>``.
-
-    ``srid:0`` (unknown) is ``None``. An empty value is returned as it is, so
-    the caller can warn about it (#1267).
+    ``srid:0`` (unknown) is ``None``; an empty value is returned so the caller can warn.
     """
     if not isinstance(parsed, dict):
         return None
@@ -2151,46 +1694,18 @@ def _crs_from_extension_metadata(parsed: object):
 
 
 def geoarrow_crs_to_projjson(crs: object) -> dict | str | None:
-    """Return an Arrow extension type's ``.crs`` as PROJJSON, or ``None``.
-
-    The single reader for "what is on ``field.type.crs``" — ``streaming``,
-    ``duckdb_metadata`` and :func:`_crs_from_extension_type` all delegate here so
-    the same object cannot resolve three different ways depending on which read
-    path touched it (issue #863).
-
-    ``geom_type.crs`` is whatever the extension type chose to hold. Once
-    ``geoarrow.pyarrow`` is imported, PyArrow resolves ``geoarrow.wkb`` fields
-    into real extension types and this is a ``geoarrow.types.crs.Crs`` object
-    (``ProjJsonCrs``, ``StringCrs``, or a ``pyproj.CRS``) — never a plain value.
-
-    Those objects must be read through their PROJJSON accessor. ``str()`` on one
-    returns its *repr* (``"ProjJsonCrs(OGC:CRS84)"``), which downstream code then
-    split on ``:`` into the fabricated identifier
-    ``{"id": {"authority": "PROJJSONCRS(OGC", "code": "CRS84)"}}`` — invalid
-    GeoParquet that gpio's own validator rejects (issue #816).
-
-    Unknown objects are rejected (``None`` + a warning) rather than stringified: a
-    repr is never a CRS, and inventing one writes a file that lies about its
-    coordinates. ``None`` lets the caller fall back to the ``geo`` metadata, which
-    is where the truth usually is; raising would fail an otherwise-fine read over
-    a metadata detail this function documents as optional. Every rejection warns,
-    so a CRS is never dropped silently.
+    """Return an Arrow extension type's ``.crs`` as PROJJSON or a string, or warn and return None.
+    Never ``str()`` a geoarrow CRS object: that is its repr, not a CRS.
     """
     if crs is None:
         return None
 
-    # Already a usable representation: PROJJSON dict, or a string identifier
-    # such as "EPSG:3857" that callers normalise themselves. An *empty* dict or
-    # string is not a CRS — returning it would shadow the real `geo` metadata on
-    # the caller's ``is not None`` check, so it is rejected like any other
-    # unreadable value.
+    # Already usable: a PROJJSON dict, or a string such as "EPSG:3857". An *empty* one is rejected,
+    # because it would shadow the real `geo` metadata on the caller's ``is not None`` check.
     if isinstance(crs, dict | str):
         return _srid_text_or_none(crs) if isinstance(crs, str) else crs or None
-    # A geoarrow ``StringCrs`` hands its text to pyproj, which opens the file
-    # an ``init=`` parameter names. Return the text unparsed so the resolver
-    # refuses it like any other ``init=`` string. pyproj cannot read the
-    # Parquet ``srid:<N>`` spelling either (the geoarrow compat shim gives a
-    # srid type that text), so it is returned for the resolver too.
+    # A geoarrow ``StringCrs`` hands its text to pyproj, which opens the file an ``init=``
+    # names and cannot read ``srid:<N>``. Return the text unparsed for the resolver.
     raw = getattr(crs, "_crs", None)
     if isinstance(raw, str) and (names_proj_init_file(raw) or _is_srid_text(raw)):
         return _srid_text_or_none(raw)
@@ -2224,13 +1739,8 @@ def geoarrow_crs_to_projjson(crs: object) -> dict | str | None:
 
 
 def _crs_from_extension_type(field_type):
-    """Extract a ``crs`` (PROJJSON dict/str) from a registered GeoArrow type.
-
-    When ``geoarrow.pyarrow`` is imported anywhere in the process it registers
-    its extension types, and ``pyarrow.parquet`` then returns geometry columns
-    as those types — moving the CRS onto ``field.type.crs`` and *consuming* the
-    raw ``ARROW:extension:metadata`` key off ``field.metadata``. Returns ``None``
-    for non-GeoArrow types or when no CRS is present.
+    """Extract a ``crs`` from a registered GeoArrow type, or ``None``.
+    Importing ``geoarrow.pyarrow`` moves the CRS here and off ``field.metadata``.
     """
     if getattr(field_type, "extension_name", None) not in _GEOARROW_EXTENSION_NAMES:
         return None
@@ -2248,19 +1758,8 @@ def _crs_from_extension_type(field_type):
 
 
 def _crs_from_geoarrow_field(table, geom_col: str):
-    """Return the PROJJSON ``crs`` from a geometry field's GeoArrow metadata.
-
-    Parquet-geo-only / GeoArrow inputs carry the CRS on the geometry field, but
-    *where* depends on whether ``geoarrow.pyarrow`` has been imported in the
-    process (it registers extension types globally — many code paths and tests
-    do this transitively):
-
-    1. Imported -> the field is a registered extension type and the CRS lives on
-       ``field.type.crs`` (the raw metadata key is consumed off the field).
-    2. Not imported -> the CRS is in ``field.metadata['ARROW:extension:metadata']``.
-
-    Both are checked so detection is import-order-independent. Returns the raw
-    ``crs`` value (PROJJSON dict or string), or ``None``.
+    """Return the raw ``crs`` from a geometry field's GeoArrow type or metadata, or ``None``.
+    Both are checked because importing ``geoarrow.pyarrow`` anywhere moves the CRS.
     """
     try:
         field = getattr(table, "schema", table).field(geom_col)
@@ -2272,9 +1771,8 @@ def _crs_from_geoarrow_field(table, geom_col: str):
     if crs is not None:
         return crs
 
-    # Any extension type that carries a ``crs`` attribute (a GeoArrow-compatible
-    # type from another library). An unreadable object falls through to the raw
-    # metadata rather than being returned as if it were a CRS (#816).
+    # Any extension type with a ``crs`` attribute. An unreadable object falls through
+    # to the raw metadata rather than being returned as if it were a CRS.
     carried = getattr(field.type, "crs", None)
     if carried is not None:
         resolved = geoarrow_crs_to_projjson(carried)
@@ -2298,11 +1796,7 @@ def _crs_from_geoarrow_field(table, geom_col: str):
 
 
 def _table_unknown_by_field_only(table, geo_meta: dict | None, geom_col: str) -> bool:
-    """True when only the field's ``srid:0`` speaks for ``geom_col``, saying "unknown".
-
-    A ``geo`` entry with a ``crs`` key has answered already (and warned for a
-    null or empty one), so only an entry without it, or no entry, gets here.
-    """
+    """True when only the field's ``srid:0`` speaks for ``geom_col``, saying "unknown"."""
     columns = geo_meta.get("columns") if isinstance(geo_meta, dict) else None
     entry = columns.get(geom_col) if isinstance(columns, dict) else None
     if isinstance(entry, dict) and "crs" in entry:

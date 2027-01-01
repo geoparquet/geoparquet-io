@@ -1,36 +1,6 @@
 """Self-tests for the ``duckdb-antipatterns`` hook's hand-rolled-quoting arm.
 
-The rule bans ``f'"{col}"'`` and ``col.replace('"', '""')`` in favour of
-:func:`duckdb_utils.quote_identifier` / :func:`duckdb_utils._escape_sql_string`,
-because a column name can arrive from a file's own ``geo.primary_column`` or
-from ``--column`` / ``--geography-column`` -- an injection surface, not a nit.
-
-Why these tests exist (#946). When #939 unanchored the ``\\"{`` arm, the newly
-visible sites in ``core/extract_bigquery.py`` were silenced with a **file-scoped**
-exclusion in ``.pre-commit-config.yaml``::
-
-    | grep -v '^geoparquet_io/core/extract_bigquery.py:' \\
-
-That switched the whole rule off over an entire module, not just the three
-BigQuery-dialect lines the rationale covered, and nothing in the suite noticed.
-#944 fixed the sites and dropped the exclusion; these tests keep it dropped:
-
-* the spelling tests run their hostile source **from that exact path**, so any
-  path-scoped exclusion for it turns straight back into a failure, and
-* :class:`TestManualQuoteRuleHasNoPathExemptions` reads the config and pins the
-  arm's pipeline stage by stage, so any added filter fails whatever spelling it
-  uses -- and the one path it may name is ``core/duckdb_utils.py``, which
-  implements the two helpers and so cannot use them.
-
-The stage list is deliberately a whitelist rather than a list of exclusion
-spellings to recognise. A blacklist is only as good as its list, and a
-whole-module exemption has many shapes: ``grep -v`` without the ``^``, a
-double-quoted path, an ``awk`` regex match, a ``--exclude=`` on the search, or
-the path held in a shell variable. Pinning the stages catches all of them,
-including shapes nobody has thought of.
-
-The sibling arm that bans bare ``duckdb.connect(`` is self-tested in
-``tests/test_duckdb_connection_factory_bypass.py``.
+Column names come from untrusted files, so only ``core/duckdb_utils.py`` may be exempt.
 """
 
 from __future__ import annotations
@@ -52,13 +22,10 @@ from tests._precommit_hook import (
 
 HOOK_ID = "duckdb-antipatterns"
 
-# The one module the hook is allowed to exempt: quote_identifier() and
-# _escape_sql_string() live there, so their own implementations necessarily
-# spell out the quoting the rule forbids everywhere else.
+# The one module the hook may exempt: quote_identifier() and _escape_sql_string() live there.
 FACTORY_MODULE = "geoparquet_io/core/duckdb_utils.py"
 
-# The module #939 exempted wholesale. Every rejection test below plants its
-# source here, so re-adding an exclusion for it fails these tests.
+# Every rejection test below plants its source at this path, so an exclusion for it fails them.
 FORMERLY_EXEMPT_MODULE = "extract_bigquery.py"
 
 
@@ -76,8 +43,8 @@ def _hook_script() -> str:
     return hook_script(HOOK_ID)
 
 
-# Each spelling the rule has to catch. The escaped-quote one is #936's shape:
-# it sits mid-f-string, which is why #939 had to unanchor the pattern.
+# Each spelling the rule has to catch. The escaped-quote one sits mid-f-string, so the pattern
+# must stay unanchored.
 MANUAL_QUOTE_SPELLINGS = {
     "f_string_quotes": "def build(col):\n    return f'\"{col}\"'\n",
     "escaped_mid_string": (
@@ -89,8 +56,7 @@ MANUAL_QUOTE_SPELLINGS = {
 
 @_NEEDS_BASH
 class TestHookRejectsManualQuoting:
-    """The rule must fire on every spelling, in every module -- including the
-    one #939 exempted by path."""
+    """The rule must fire on every spelling, in every module."""
 
     def _run_hook(self, cwd: Path) -> subprocess.CompletedProcess[str]:
         return run_hook_script(_hook_script(), cwd)
@@ -102,8 +68,7 @@ class TestHookRejectsManualQuoting:
 
     @pytest.mark.parametrize("spelling", sorted(MANUAL_QUOTE_SPELLINGS))
     def test_rejected_in_the_formerly_exempt_module(self, tmp_path, spelling):
-        """#946: hand-rolled quoting in core/extract_bigquery.py must fail the
-        hook. Under #939's file-scoped ``grep -v`` it passed."""
+        """Hand-rolled quoting in core/extract_bigquery.py must fail the hook."""
         workspace = self._workspace(
             tmp_path, {FORMERLY_EXEMPT_MODULE: MANUAL_QUOTE_SPELLINGS[spelling]}
         )
@@ -117,9 +82,7 @@ class TestHookRejectsManualQuoting:
 
     @pytest.mark.parametrize("spelling", sorted(MANUAL_QUOTE_SPELLINGS))
     def test_rejected_in_an_ordinary_module(self, tmp_path, spelling):
-        """Control for the test above: the same source in a module that was
-        never exempt fails too, so a pass there would be a real regression and
-        not an artefact of the fixture."""
+        """Control: the same source in an ordinary module fails too."""
         workspace = self._workspace(tmp_path, {"some_module.py": MANUAL_QUOTE_SPELLINGS[spelling]})
 
         result = self._run_hook(workspace)
@@ -177,31 +140,13 @@ class TestHookRejectsManualQuoting:
 
 
 class TestManualQuoteRuleHasNoPathExemptions:
-    """#946's structural half: a whole-file exclusion must not come back.
+    """No filter may exempt a module: the arm's pipeline stages are pinned as a whitelist.
 
-    The spelling tests above catch an exclusion for *this* module, whatever
-    shape it takes, because ``extract_bigquery.py`` is their fixture. This one
-    has to catch an exclusion for **any** module, and it does that by pinning
-    the arm's pipeline rather than by recognising exclusion spellings.
-
-    The difference matters. A blacklist of known spellings is only ever as good
-    as the list: ``grep -v '...'`` without the ``^``, a double-quoted path, an
-    ``awk`` regex match instead of ``!=``, a ``--exclude=`` on the ``grep -r``,
-    or the path in a shell variable are all whole-module exemptions, and none of
-    them looks like the two shapes the arm happens to use today. Asserting the
-    stage list instead inverts that: any new filter fails, in any spelling,
-    including ones nobody has thought of.
-
-    Scoping to the arm matters too. The script has six arms and two of the
-    others legitimately exempt ``duckdb_utils.py`` as well, so a check that
-    scanned the whole script would stay green on their matches while this arm
-    was reworded out from under it.
+    A blacklist of exclusion spellings would miss the shapes nobody listed.
     """
 
-    #: Every stage of the manual-quote pipeline, in order, normalised for
-    #: whitespace. `grep -rnE` finds the banned spellings; the exemption for the
-    #: module that *implements* the helpers; the per-line escape hatch; a filter
-    #: dropping commented-out lines; and `grep .` to set the exit status.
+    #: Every stage of the manual-quote pipeline, in order, normalised for whitespace: the search,
+    #: the helper-module exemption, the per-line escape hatch, a comment filter, and `grep .`.
     _EXPECTED_STAGES = (
         "grep -rnE",
         "grep -v '^geoparquet_io/core/duckdb_utils.py:'",
@@ -280,10 +225,10 @@ class TestManualQuoteRuleHasNoPathExemptions:
         )
 
     def test_the_real_extract_bigquery_module_needs_no_exemption(self):
-        """The reason the exclusion could go: the module quotes properly now --
-        quote_identifier() for its DuckDB-dialect sites and
-        _quote_bigquery_identifier() for its GoogleSQL ones, where ``"..."``
-        is a string literal rather than an identifier."""
+        """extract_bigquery.py quotes identifiers per dialect.
+
+        In GoogleSQL ``"..."`` is a string literal, so it needs _quote_bigquery_identifier().
+        """
         source = (REPO_ROOT / "geoparquet_io" / "core" / FORMERLY_EXEMPT_MODULE).read_text(
             encoding="utf-8"
         )

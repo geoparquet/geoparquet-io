@@ -1,9 +1,4 @@
-"""``gpio extract`` - pull data out of files and services into GeoParquet.
-
-Registered on the root ``gpio`` group by ``cli/main.py`` via
-``cli.add_command(extract)``. This module must not import ``cli.main``: the
-dependency runs one way, ``main`` -> ``commands`` -> ``_shared``/``decorators``.
-"""
+"""``gpio extract`` - pull data out of files and services into GeoParquet."""
 
 import click
 
@@ -477,16 +472,7 @@ def _resolve_bigquery_positionals(
     output_file: str | None,
 ) -> tuple[str | None, str | None]:
     """Decide which of the two positionals is which, given ``--sql``.
-
-    Click binds positionals left to right, so once TABLE_ID is optional,
-    ``gpio extract bigquery --sql "..." out.parquet`` binds out.parquet to
-    TABLE_ID and leaves OUTPUT_FILE empty -- gpio would then go looking for a
-    BigQuery table called "out.parquet" and write nothing. With --sql there is
-    no table source at all, so a lone positional can only be the output.
-
-    Two positionals with --sql is left alone and falls through to
-    :func:`~geoparquet_io.core.extract_bigquery._validate_sql_source`, which
-    refuses a TABLE_ID and a statement together by name.
+    Click binds a lone positional to TABLE_ID, but with --sql it can only be the output.
     """
     if sql is not None and table_id is not None and output_file is None:
         return None, table_id
@@ -511,18 +497,7 @@ def _check_bigquery_source(
 
 def _reject_query_shaping_with_sql(ctx: click.Context, sql: str | None) -> None:
     """Refuse ``--sql`` combined with any flag that shapes the query.
-
-    ``ctx.get_parameter_source`` rather than a comparison against the default,
-    because ``--bbox-mode`` and ``--bbox-threshold`` have non-None defaults:
-    ``auto`` and ``500000`` are what an untouched command line carries too, so
-    a value check cannot tell "the user asked for server-side filtering" from
-    "the user said nothing". Typing the default explicitly is still a
-    contradiction worth naming, and this catches it.
-
-    The core runs the same rule on the values it was given
-    (:func:`~geoparquet_io.core.extract_bigquery._validate_sql_source`), which
-    is what a Python API caller gets; this adds the one judgement only Click
-    can make.
+    Checks the parameter source, because a value cannot show that a default was typed.
     """
     if sql is None:
         return

@@ -1,23 +1,5 @@
 """Source text encoding for GDAL reads: decode what GDAL cannot, refuse what nobody named.
-
-DuckDB spatial's bundled GDAL is built without iconv. Its shapefile driver
-recodes a DBF to UTF-8 only from ISO-8859-1, whatever the ``.cpg`` file, the
-DBF language driver id or the ``ENCODING`` open option say. Every other code
-page (Shift_JIS, GBK, CP1251, even CP1252) reaches DuckDB byte for byte as a
-VARCHAR that is not UTF-8, and ``COPY ... TO parquet`` writes those bytes into
-STRING columns no reader can open (#1242).
-
-Two pieces close that gap.
-
-* :func:`plan_source_text` resolves the shapefile's encoding the way GDAL would
-  (``--encoding``, then the ``.cpg``, then the DBF language driver id) and, for
-  a code page GDAL cannot recode, asks GDAL for ISO-8859-1 instead. That read is
-  lossless, one byte to one code point, so a Python codec can turn the values
-  and column names back into the source's real text.
-* :func:`text_safe_expr` wraps the read. With a codec it decodes every VARCHAR
-  column and every column name. Without one it checks every VARCHAR value is
-  UTF-8 and stops the query with an error that names the column and the
-  ``--encoding`` option, so invalid strings never reach an output.
+DuckDB spatial's GDAL has no iconv, so its shapefile driver recodes only ISO-8859-1 to UTF-8.
 """
 
 from __future__ import annotations
@@ -53,9 +35,8 @@ _LDID_CODE_PAGES = {
 #: LDID 87 is the one id GDAL spells as a name rather than a code page.
 _LDID_ISO_8859_1 = 87
 
-#: Codec names a DBF declares that Python spells differently, or that are
-#: narrower than what the files really hold. Windows writes CP932 and CP936
-#: under the names Shift_JIS and GB2312, extensions included.
+#: Codec names a DBF declares that Python spells differently or defines too narrowly: Windows
+#: writes CP932 and CP936 under the names Shift_JIS and GB2312.
 _CODEC_ALIASES = {
     "cp10000": "mac_roman",
     "cp10007": "mac_cyrillic",
@@ -81,10 +62,8 @@ _ENCODING_HINT = (
 
 @dataclass(frozen=True)
 class SourceText:
-    """How one GDAL source's text is read.
-
-    ``open_options`` go to ``ST_Read``. ``codec``, when set, is the Python codec
-    that turns the ISO-8859-1 read back into the source's text.
+    """How one GDAL source's text is read; ``open_options`` go to ``ST_Read``.
+    ``codec``, when set, is the Python codec that decodes the ISO-8859-1 read.
     """
 
     open_options: list[str] | None = None
@@ -132,9 +111,7 @@ def _ldid_encoding(dbf: Path) -> str | None:
 
 def dbf_encoding(input_file: str) -> str | None:
     """The encoding a local shapefile declares: its ``.cpg``, else its DBF LDID.
-
-    Remote and zipped shapefiles are not probed (None): fetching side files
-    just to look is not worth it, and the UTF-8 check still fails closed.
+    None for remote and zipped shapefiles, which are not probed; the UTF-8 check still applies.
     """
     if is_remote_url(input_file) or not input_file.lower().endswith((".shp", ".dbf")):
         return None
@@ -166,14 +143,7 @@ def encoding_name(encoding: str) -> str:
 
 def plan_source_text(input_file: str, encoding: str | None) -> SourceText:
     """Resolve how to read a GDAL source's text: ``encoding``, then what the DBF declares.
-
-    UTF-8 and ISO-8859-1 are left to GDAL, which recodes both itself. Any other
-    codec Python knows is read from a shapefile as ISO-8859-1 and decoded by
-    :func:`text_safe_expr`, since the shapefile driver is the one whose
-    ``ENCODING`` is known to mean that. A name Python does not know, and any
-    name for another driver, goes to GDAL as given. A name only the file
-    declares is never passed on as an open option, since GDAL reads it there
-    itself.
+    A shapefile codec GDAL cannot recode is read losslessly as ISO-8859-1 and decoded in Python.
     """
     shapefile = _is_shapefile(input_file)
     name: str | None
@@ -276,10 +246,7 @@ def _decoded(con, table_expr: str, codec: str, text: list[str], names: list[str]
 
 def text_safe_expr(con, table_expr: str, plan: SourceText, columns=None) -> str:
     """``table_expr`` with every VARCHAR column decoded by ``plan`` or proven UTF-8.
-
-    ``columns`` is ``[(name, type), ...]`` from a bind the caller already ran,
-    so a GeoJSON source is not parsed twice. None binds here. An empty list
-    means nothing was captured, and the expression comes back unchanged.
+    ``columns`` None binds here; an empty list returns the expression unchanged.
     """
     if columns is not None and not columns:
         return table_expr
@@ -293,11 +260,7 @@ def text_safe_expr(con, table_expr: str, plan: SourceText, columns=None) -> str:
 
 def text_error(error: BaseException) -> GeoParquetError | None:
     """The fail-closed refusal as a clean :class:`GeoParquetError`, else None.
-
-    A column *name* that is not UTF-8 never reaches the value check: Python
-    fails decoding it from the bind, before any query runs. DuckDB 1.5 raises
-    that as ``UnicodeDecodeError``; 2.0's nanobind client raises a
-    ``RuntimeError`` naming the failed ``nanobind::str()`` conversion.
+    A non-UTF-8 column *name* fails at bind: UnicodeDecodeError on DuckDB 1.5, RuntimeError on 2.0.
     """
     if isinstance(error, UnicodeDecodeError) or (
         isinstance(error, RuntimeError) and _NANOBIND_STR_ERROR in str(error)
@@ -312,9 +275,7 @@ def text_error(error: BaseException) -> GeoParquetError | None:
 
 def check_arrow_text(batch) -> None:
     """Refuse an Arrow batch whose string columns hold invalid UTF-8.
-
-    Arrow does not check UTF-8 when DuckDB hands a batch over, so a read that
-    leaves SQL (the curved-geometry path strokes WKB in Python) checks here.
+    Arrow does not check UTF-8 when DuckDB hands a batch over.
     """
     import pyarrow as pa
 

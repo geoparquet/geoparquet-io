@@ -1,18 +1,5 @@
 """Readers and fixture builders for native-geo-only GeoParquet files.
-
-A GeoParquet 2.0 file states its CRS in **two** places -- the ``geo`` block's
-``columns.<name>.crs`` and the Parquet ``GEOMETRY``/``GEOGRAPHY`` logical type --
-and the interesting failure is the two disagreeing. ``crs_utils.source_crs_string``
-reads the first, falls back to the second and returns whichever answered, so it
-reports *an* answer for a file that holds two: structurally incapable of seeing
-the defect. #993 shipped green under exactly that oracle.
-
-Everything here therefore comes in pairs. :func:`geo_block_crs_id` reads the
-``geo`` block and only the ``geo`` block; :func:`logical_crs_id` reads the
-Parquet schema and only the Parquet schema; :func:`spec_problems` asks gpio's
-own validator whether what they say adds up.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/993
+The ``geo`` block and the Parquet logical type are read separately, so a disagreement shows.
 """
 
 from __future__ import annotations
@@ -27,9 +14,8 @@ import pyarrow.parquet as pq
 EPSG_5070 = {"authority": "EPSG", "code": 5070}
 EPSG_3857 = {"authority": "EPSG", "code": 3857}
 
-#: What a CRS reader returns instead of ``None`` when its carrier says nothing.
-#: Markers rather than ``None``, so a missing ``crs`` key cannot be mistaken for
-#: a deliberate ``crs: null`` and neither can slip past an ``is not None``.
+#: What a CRS reader returns instead of ``None`` when its carrier says nothing, so a missing
+#: ``crs`` key cannot be mistaken for a deliberate ``crs: null``.
 NO_GEO_KEY = "<no geo key>"
 COLUMN_NOT_DESCRIBED = "<column not described>"
 NO_NATIVE_GEO_TYPE = "<no native geo type>"
@@ -40,11 +26,6 @@ CRS_NULL = "<crs: null -- unknown>"
 #: The markers meaning *this carrier is silent*, and *silent means CRS84*.
 SILENT_CRS = frozenset({NO_GEO_KEY, COLUMN_NOT_DESCRIBED, NO_NATIVE_GEO_TYPE})
 DEFAULTED_CRS = frozenset({NO_CRS_KEY, NO_NATIVE_CRS})
-
-
-# ---------------------------------------------------------------------------
-# Reader 1: the `geo` block, and only the `geo` block
-# ---------------------------------------------------------------------------
 
 
 def geo_block(path) -> dict | None:
@@ -62,10 +43,7 @@ def geo_version(path) -> str | None:
 
 def geo_block_crs_id(path, column: str = "geometry"):
     """One column's CRS as the ``geo`` block states it, and nothing else.
-
-    Returns the PROJJSON ``id`` object, or a string naming why there is none --
-    a marker rather than ``None``, so a missing ``crs`` key cannot be mistaken
-    for a deliberate ``crs: null`` and neither can slip past an ``is not None``.
+    Returns the PROJJSON ``id`` object, or a marker string (never ``None``) naming why it is absent.
     """
     block = geo_block(path)
     if block is None:
@@ -81,17 +59,8 @@ def geo_block_crs_id(path, column: str = "geometry"):
     return (col_meta["crs"] or {}).get("id")
 
 
-# ---------------------------------------------------------------------------
-# Reader 2: the Parquet schema, and only the Parquet schema
-# ---------------------------------------------------------------------------
-
-
 def logical_geo_types(path) -> dict[str, tuple[str, dict | None]]:
-    """``{column: (GEOMETRY|GEOGRAPHY, crs id)}`` read straight off the schema.
-
-    Never through the ``geo`` block: the input class this exists for has no
-    ``geo`` block, and its CRS lives only here.
-    """
+    """``{column: (GEOMETRY|GEOGRAPHY, crs id)}`` from the Parquet schema, not the ``geo`` block."""
     with pq.ParquetFile(str(path)) as reader:
         schema = reader.schema
     native: dict[str, tuple[str, dict | None]] = {}
@@ -107,18 +76,8 @@ def logical_geo_types(path) -> dict[str, tuple[str, dict | None]]:
 
 
 def native_geo_edges(path, column: str = "geometry") -> tuple[str | None, str | None]:
-    """``(GEOMETRY|GEOGRAPHY, edge type)`` for one column, read from both carriers.
-
-    The Parquet logical type names the family, but the edge interpolation that
-    separates a *spherical* GEOGRAPHY from a planar one is not in
-    ``logical_type.to_json()`` -- it is the ``algorithm`` property, which pyarrow
-    surfaces on the GeoArrow extension type it materialises the column as. So the
-    family comes from :func:`logical_geo_types` and the edges from the Arrow
-    field, and a rewrite that quietly replanned spherical edges as straight lines
-    over the same bytes changes the second half of the pair.
-
-    Requires ``geoarrow.pyarrow`` to have been imported in this process; without
-    it the column is plain ``binary`` and the edge type reads ``None``.
+    """``(GEOMETRY|GEOGRAPHY, edge type)`` for one column: Parquet logical type, then Arrow field.
+    The edge type reads ``None`` unless ``geoarrow.pyarrow`` was imported in this process.
     """
     described = logical_geo_types(path).get(column)
     field = pq.read_schema(str(path)).field(column)
@@ -134,19 +93,9 @@ def logical_crs_id(path, column: str = "geometry"):
     return described[1] if described[1] is not None else NO_NATIVE_CRS
 
 
-# ---------------------------------------------------------------------------
-# The arbiter: gpio's own validator
-# ---------------------------------------------------------------------------
-
-
 def spec_failures(path) -> dict[str, str]:
     """``{check name: message}`` for every FAILED check, straight from the validator.
-
-    ``validate_geoparquet``'s defaults are the ones ``gpio check spec`` passes
-    when given no options (``validate_data=True``, ``sample_size=1000``), so the
-    verdict here is the verdict a user gets from the CLI, without the CLI.
-    :func:`spec_problems` below goes through the CLI and its ``--json`` report
-    instead; use this one when the *set* of failing checks is the assertion.
+    Uses the defaults of ``gpio check spec``; :func:`spec_problems` goes through the CLI instead.
     """
     from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 
@@ -163,12 +112,8 @@ def spec_report(path) -> dict:
     from geoparquet_io.cli.main import cli
 
     result = CliRunner().invoke(cli, ["check", "spec", "--json", str(path)])
-    # `check spec` exits non-zero when the file fails, which is the thing under
-    # test, so a failing report is not an error here. A crash before the report
-    # is, and it has to say so: slicing from the first `{` raised `ValueError:
-    # substring not found` when there was no report at all, and sliced from the
-    # wrong place when a log line printed ahead of it happened to contain one.
-    # So try each `{` in turn and take the first that decodes.
+    # `check spec` exits non-zero when the file fails, so only a missing report is an error here.
+    # Log lines ahead of the report may contain `{`, so take the first `{` that decodes.
     decoder = json.JSONDecoder()
     for start, char in enumerate(result.output):
         if char != "{":
@@ -192,19 +137,8 @@ def spec_problems(path, status: str = "failed") -> list[str]:
     ]
 
 
-# ---------------------------------------------------------------------------
-# Fixture builders
-# ---------------------------------------------------------------------------
-
-
-#: 200 small polygons on a grid across the lower 48, as lon/lat degrees.
-#:
-#: Spread matters twice over. ``tests/data/fields_pgo_5070_snappy.parquet`` is
-#: labelled EPSG:5070 but its coordinates are over Europe, so ``check spec``
-#: scores it ``✗ coordinates outside valid range for CRS`` whatever the command
-#: under test did. "Clean" has to mean *zero* failures rather than "the same one
-#: failure as before", or the assertion stops being able to see a new failure
-#: appear.
+#: 200 small polygons on a grid across the lower 48, as lon/lat degrees. They sit inside
+#: EPSG:5070's valid range, so a clean file has zero `check spec` failures.
 _CONUS_GRID = """
     SELECT i, -122.0 + (i % 20) * 2.6 AS lon, 26.0 + (i // 20) * 2.1 AS lat
     FROM range(200) t(i)
@@ -213,9 +147,7 @@ _CONUS_GRID = """
 
 def conus_wkb(*projections: str) -> list[tuple]:
     """``id``, ``grp`` and one WKB column per projection, over the same 200 cells.
-
     ``projections`` are SQL expressions over a ``cell`` GEOMETRY in lon/lat.
-    ``grp`` is the low-cardinality column ``gpio partition string`` needs.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
@@ -238,21 +170,7 @@ def conus_wkb(*projections: str) -> list[tuple]:
 
 def write_native_geo_only(path, rows, columns, compression="zstd", **write_options) -> Path:
     """Write a Parquet file with native geo logical types and **no** ``geo`` key.
-
-    Written through pyarrow rather than DuckDB because that is the only way to
-    get this shape on purpose: a Parquet ``GEOMETRY``/``GEOGRAPHY`` logical type
-    carrying the CRS, with nothing in the file-level metadata repeating it. It is
-    exactly the shape the write facade had no witness for -- the version question
-    and the CRS question both have to be answered from the schema, because there
-    is no ``geo`` block to answer either.
-
-    ``columns`` maps a column name to ``(row index, geoarrow type)``.
-
-    ``compression`` and ``write_options`` (``row_group_size``, ...) go straight
-    to ``pq.write_table``. They are what a ``gpio check --fix`` test needs: a fix
-    only rewrites a file it finds something wrong with, so an input written
-    SNAPPY or in 5-row groups is how those tests get a rewrite to measure at all
-    (#1001).
+    ``columns`` maps a name to ``(row index, geoarrow type)``; options go to ``pq.write_table``.
     """
     arrays = {
         "id": pa.array([row[0] for row in rows], type=pa.int64()),
@@ -267,12 +185,7 @@ def write_native_geo_only(path, rows, columns, compression="zstd", **write_optio
 
 
 def projjson(epsg: int) -> str:
-    """Full PROJJSON for an EPSG code.
-
-    Not a hand-written ``{"id": ...}`` stub: GeoParquet requires a ``type``
-    member, and a stub makes ``check spec`` report the *fixture* rather than the
-    command under test.
-    """
+    """Full PROJJSON for an EPSG code; a bare ``{"id": ...}`` stub would fail ``check spec``."""
     from pyproj import CRS
 
     return json.dumps(CRS.from_epsg(epsg).to_json_dict())

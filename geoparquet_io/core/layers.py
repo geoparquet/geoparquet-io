@@ -1,31 +1,4 @@
-"""
-Layer enumeration for multi-layer spatial formats.
-
-Provides utilities for listing layers in GeoPackage and FileGDB files.
-Single-layer formats (GeoJSON, Shapefile, etc.) return None.
-
-Semantic Behavior:
-    - Multi-layer file with 2+ layers: Returns list of layer names
-    - Multi-layer file with 1 layer: Returns None (degenerate case)
-    - Multi-layer file with 0 layers: Returns None (empty file)
-    - Single-layer format (GeoJSON, Shapefile, Parquet): Returns None
-    - Unsupported/unknown format: Returns None
-
-Example:
-    from geoparquet_io.core.layers import list_layers
-
-    # Multi-layer GeoPackage
-    layers = list_layers('multilayer.gpkg')
-    # ['buildings', 'roads', 'parcels']
-
-    # FileGDB
-    layers = list_layers('data.gdb')
-    # ['points', 'lines', 'polygons']
-
-    # Single-layer format
-    layers = list_layers('single.geojson')
-    # None
-"""
+"""Layer enumeration for multi-layer spatial formats."""
 
 from __future__ import annotations
 
@@ -55,29 +28,14 @@ def _is_filegdb(path: str) -> bool:
 
 
 def _list_geopackage_layers(path: str) -> list[str] | None:
-    """
-    List layers in a GeoPackage file by querying gpkg_contents.
-
-    Uses sqlite3 in read-only mode. Only returns feature layers (not tiles)
-    since "layers" in the context of gpio means vector layers.
-
-    Args:
-        path: Path to the GeoPackage file
-
-    Returns:
-        List of layer names if 2+ layers, None otherwise
-
-    Raises:
-        FileNotFoundError: If file doesn't exist
-        ValueError: If file isn't a valid GeoPackage or has other issues
+    """List feature layers (not tiles) in a GeoPackage, or None if fewer than 2.
+    Raises FileNotFoundError if it is missing and ValueError if it is not a valid GeoPackage.
     """
     # Normalize path for consistent handling
     path = os.path.normpath(path)
     debug(f"Listing layers in GeoPackage: {path}")
 
-    # Use URI format with proper encoding for paths with special characters
-    # sqlite3 URI format: file:path?mode=ro
-    # Path must be URL-encoded for special characters
+    # sqlite3 URI format is file:path?mode=ro, so the path must be URL-encoded.
     encoded_path = url_quote(path, safe="/:\\")
     uri = f"file:{encoded_path}?mode=ro"
 
@@ -120,21 +78,8 @@ def _list_geopackage_layers(path: str) -> list[str] | None:
 
 
 def _list_filegdb_layers(path: str) -> list[str] | None:
-    """
-    List layers in a FileGDB directory using DuckDB's OpenFileGDB driver.
-
-    First attempts to read the GDB_Items catalog table (a00000004.gdbtable),
-    falling back to iterating .gdbtable files if that fails.
-
-    Args:
-        path: Path to the FileGDB directory (.gdb)
-
-    Returns:
-        List of layer names if 2+ layers, None otherwise
-
-    Raises:
-        FileNotFoundError: If directory doesn't exist
-        RuntimeError: If DuckDB can't read the FileGDB
+    """List layers in a FileGDB directory (.gdb), or None if fewer than 2.
+    Raises FileNotFoundError if it is missing and RuntimeError if DuckDB can't read it.
     """
     # Normalize path
     path = os.path.normpath(path)
@@ -166,22 +111,8 @@ def _list_filegdb_layers(path: str) -> list[str] | None:
 
 
 def _list_filegdb_via_catalog(path: str, con) -> list[str]:
-    """
-    List FileGDB layers by querying the GDB_Items catalog table.
-
-    The a00000004.gdbtable file contains the catalog of all items in the GDB.
-    This is faster than iterating through all .gdbtable files.
-
-    Args:
-        path: Path to the FileGDB directory
-        con: DuckDB connection with spatial extension loaded
-
-    Returns:
-        List of layer names (may be empty)
-
-    Raises:
-        FileNotFoundError: If catalog table doesn't exist
-        RuntimeError: If query fails
+    """List FileGDB layers from the GDB_Items catalog table (a00000004.gdbtable); may be empty.
+    Raises FileNotFoundError if there is no catalog table and RuntimeError if the query fails.
     """
     # The catalog table is at a fixed location in FileGDB structure
     # This is part of the ESRI FileGDB specification
@@ -211,21 +142,8 @@ def _list_filegdb_via_catalog(path: str, con) -> list[str]:
 
 
 def _list_filegdb_layers_fallback(path: str, con) -> list[str]:
-    """
-    Fallback method: enumerate layers by trying ST_Read_Meta on each .gdbtable file.
-
-    This is slower but more robust when the catalog table approach fails
-    (e.g., for older or non-standard FileGDB structures).
-
-    Args:
-        path: Path to the FileGDB directory
-        con: DuckDB connection with spatial extension loaded
-
-    Returns:
-        List of layer names (may be empty)
-
-    Raises:
-        RuntimeError: If no layers can be read
+    """List FileGDB layers by trying ST_Read_Meta on each .gdbtable file; may be empty.
+    Slower than the catalog, but works on non-standard files. Raises RuntimeError if none reads.
     """
     debug(f"Using fallback method to enumerate FileGDB layers: {path}")
 
@@ -270,40 +188,8 @@ def _list_filegdb_layers_fallback(path: str, con) -> list[str]:
 
 
 def list_layers(path: str | os.PathLike) -> list[str] | None:
-    """
-    List layers in a multi-layer spatial file.
-
-    Supports GeoPackage (.gpkg) and FileGDB (.gdb) formats.
-
-    Return Value Semantics:
-        - Returns list of layer names when file has 2+ layers
-        - Returns None when:
-            - File has 0 or 1 layers (degenerate multi-layer)
-            - Format is inherently single-layer (GeoJSON, Shapefile, Parquet)
-            - Format is unrecognized
-
-    This function only works with local files. Remote URLs (S3, HTTP, etc.)
-    are not supported because layer enumeration requires random file access.
-
-    Args:
-        path: Path to the spatial file or directory (local only)
-
-    Returns:
-        List of layer names for files with 2+ layers, None otherwise
-
-    Raises:
-        FileNotFoundError: If file/directory doesn't exist
-        ValueError: If path is empty or a remote URL
-        RuntimeError: If FileGDB cannot be read
-
-    Example:
-        >>> from geoparquet_io import list_layers
-        >>> list_layers('multilayer.gpkg')
-        ['buildings', 'roads', 'parcels']
-        >>> list_layers('single.geojson')
-        None
-        >>> list_layers('single_layer.gpkg')
-        None
+    """List layers of a local GeoPackage or FileGDB; None if fewer than 2 or for other formats.
+    Raises FileNotFoundError, ValueError (empty path or URL) or RuntimeError (unreadable GDB).
     """
     if not path:
         raise ValueError("Path cannot be empty")

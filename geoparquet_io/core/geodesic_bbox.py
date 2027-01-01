@@ -1,71 +1,6 @@
-"""Geodesic bounding boxes for GEOGRAPHY columns (#1272).
+"""Geodesic bounding boxes for GEOGRAPHY columns.
 
-A planar min/max over the vertices does not bound a geodesic edge: a long
-east-west great-circle edge at high latitude bulges poleward, so a reader that
-prunes row groups by a vertex box can skip rows that really match. #1254
-therefore *dropped* the bounding box when it retyped a column GEOGRAPHY, which
-is safe but gives up row-group pruning entirely. This module computes a box
-that actually bounds the edges, so the statistics can be written instead.
-
-What "bounds" means here follows the Parquet geospatial statistics and
-RFC 7946 5.2: X and Y are canonical lon/lat ([-180, 180], [-90, 90]) and
-``xmin > xmax`` marks a box that wraps the antimeridian. Every result is a
-*bound*, never a guess: where the geometry cannot be bounded provably, the
-answer is wider (up to the globe) or ``None`` (no box at all, which is always
-legal -- it only gives up pruning).
-
-**Latitude.** An edge's latitude extremes are its endpoints plus, when the
-geodesic's vertex (its Clairaut turning point) falls inside the edge, that
-vertex. ``SPHERICAL`` edges are minor great-circle arcs: the vertex latitude is
-``acos(|n_z|)`` for the arc's unit normal ``n``, and it lies inside the arc
-exactly when the arc's northward heading changes sign between its ends. The
-ellipsoidal algorithms (``VINCENTY``, ``THOMAS``, ``ANDOYER``, ``KARNEY``) use
-the same test on the geodesic's own azimuths -- ``pyproj.Geod.inv`` on the
-column CRS's ellipsoid (WGS84 when it has none) -- and Clairaut's relation on
-the auxiliary sphere: ``sin(alpha0) = sin(alpha1) cos(beta1)`` with
-``beta = atan((1 - f) tan(phi))`` the reduced latitude, so the vertex is at
-``beta0 = acos(|sin(alpha0)|)``, ``phi0 = atan(tan(beta0) / (1 - f))``. Vertex
-latitudes get an outward margin, :data:`LAT_MARGIN_DEG`, orders of magnitude
-above the floating-point error of either computation; the data's own vertices
-and points get none. ``THOMAS`` and ``ANDOYER`` are first-order approximations
-of the geodesic, so their margin is the wider
-:data:`APPROXIMATE_ALGORITHM_MARGIN_DEG`.
-
-**Longitude.** Longitude is monotonic along both a great circle and an
-ellipsoidal geodesic, so an edge covers the lon interval between its endpoints
-taken the short way round; the union of those intervals is folded into a
-bounded set of arcs per row group and the box is the complement of the widest
-gap (``merge_longitude_ranges``'s rule).
-
-**Degenerate edges.** Coincident vertices -- repeated points, the two sides of
-the antimeridian seam, different longitudes at one pole -- are skipped. Edges
-whose endpoints are antipodal (or near enough that the direction of the
-geodesic is numerically undefined), and ellipsoidal edges longer than
-:data:`ELLIPSOIDAL_MAX_ARC_DEG` (where geodesics between nearby endpoints can
-take very different paths), bound to the globe. A vertex or edge within
-:data:`POLE_PROXIMITY_DEG` of a pole puts that pole, and every longitude, in
-the box.
-
-**Poles inside polygons.** A ring splits the sphere in two; a pole on the
-interior side joins the box. Which side is the interior depends on the
-column's ``orientation``: declared ``counterclockwise``, it is the left of the
-traversal (RFC 7946's right-hand rule); absent -- the usual case -- the
-GeoParquet spec notes that readers typically take the *smaller* of the two
-regions, so that is used, and a ring that splits the sphere into halves too
-close to call covers both. Membership comes from two fans of signed spherical
-triangles (Van Oosterom-Strackee) anchored at each pole, which give the left
-region's area and whether the opposite pole is in it. Holes only remove area,
-so they never add a pole.
-
-**Unreadable data.** WKB this reader cannot parse, a non-finite coordinate, or
-a latitude outside [-90, 90] makes the whole row group unboundable (``None``):
-a bound that skipped the bad row could under-cover it.
-
-The computation is vectorized with numpy over each row group's WKB buffer,
-read a bounded slice at a time; only multi-part and multi-ring geometries take
-a per-part Python step, and the longitude state per row group is capped at
-:data:`_MAX_LON_ARCS` arcs (filling only the smallest gaps, which can only
-widen the box).
+Every box is a bound, never a guess: when unsure, widen it or return None.
 """
 
 from __future__ import annotations
@@ -88,9 +23,8 @@ Box = tuple[float, float, float, float]
 
 _APPROXIMATE_ALGORITHMS = frozenset({THOMAS, ANDOYER})
 
-#: Outward margin on a geodesic vertex latitude (~0.1 m). The floating-point
-#: error of the vertex computation is below 1e-8 degrees for every edge not
-#: already handled as short or antipodal.
+#: Outward margin on a geodesic vertex latitude (~0.1 m), far above the computation's
+#: floating-point error.
 LAT_MARGIN_DEG = 1e-6
 #: Margin for the first-order approximate algorithms, whose path deviates from
 #: the true geodesic by O(f^2) (~1e-5 rad).
@@ -129,12 +63,8 @@ class _WkbError(ValueError):
 
 
 class ColumnBounds(NamedTuple):
-    """One column's geodesic bounds.
-
-    ``per_group`` has a box (or ``None``) per row group; ``file_bbox`` is their
-    union, ``None`` when nothing could be bounded or any row group was
-    unreadable; ``unreadable_groups`` counts the row groups that held data the
-    reader could not bound (as opposed to only nulls and empties).
+    """One column's geodesic bounds per row group, and their union.
+    ``None`` means no bound; one unreadable row group makes ``file_bbox`` ``None`` too.
     """
 
     per_group: list[Box | None]
@@ -163,11 +93,6 @@ def ellipsoid_for_crs(crs: Any) -> tuple[float, float]:
         return WGS84_ELLIPSOID
 
 
-# ---------------------------------------------------------------------------
-# WKB decoding: chain descriptors, then one vectorized coordinate gather
-# ---------------------------------------------------------------------------
-
-
 class _Chains(NamedTuple):
     offset: Any  # byte offset of the first coordinate
     count: Any  # number of coordinates
@@ -188,9 +113,7 @@ def _require(condition: Any, message: str) -> None:
 
 def _fast_chains(np: Any, data: Any, starts: Any, lens: Any) -> tuple[list, Any]:
     """Chains of the little-endian ISO points, lines and one-ring polygons.
-
-    Returns ``(chains, slow)``: descriptor arrays for the values handled here,
-    and the mask of values left for :func:`_slow_parse`.
+    Returns ``(chains, slow)``, where ``slow`` masks the values left for :func:`_slow_parse`.
     """
     _require((lens >= 5).all(), "value shorter than a WKB header")
     order = data[starts]
@@ -334,11 +257,6 @@ def _normalized_lon(np: Any, lon: Any) -> Any:
     return np.where(outside, wrapped, lon)
 
 
-# ---------------------------------------------------------------------------
-# The running bound
-# ---------------------------------------------------------------------------
-
-
 def _union_arcs(np: Any, lo: Any, hi: Any) -> tuple[Any, Any]:
     """Disjoint sorted arcs covering ``[lo, hi]`` (``lo > hi`` wraps)."""
     wrap = lo > hi
@@ -423,11 +341,6 @@ class _Bound:
         return (xmin, max(self.lat_lo, -90.0), xmax, min(self.lat_hi, 90.0))
 
 
-# ---------------------------------------------------------------------------
-# Edge geometry
-# ---------------------------------------------------------------------------
-
-
 class _Edges(NamedTuple):
     a: Any  # start vertex index
     b: Any  # end vertex index
@@ -506,12 +419,7 @@ def _lon_arcs(
     np: Any, lon: Any, chain_of: Any, role: Any, edges: _Edges, geom: _Geometry
 ) -> tuple[Any, Any, bool]:
     """The lon intervals to cover, east-going; and whether an edge passes over a pole.
-
-    Each moving edge covers its interval the short way round. A chain none of
-    whose edges crosses the antimeridian covers exactly ``[min lon, max lon]``
-    of its vertices -- its edges are contiguous intervals on the plain line --
-    so it contributes that one arc instead of one per edge. Points, and the
-    vertices of chains that do cross, cover their own longitude.
+    Each moving edge covers its interval the short way round.
     """
     raw = lon[edges.b] - lon[edges.a]
     step = np.where(raw > 180.0, raw - 360.0, np.where(raw <= -180.0, raw + 360.0, raw))
@@ -620,14 +528,7 @@ def _pole_flags(
     np: Any, lat: Any, edges: _Edges, role: Any, extremes: tuple, geom: _Geometry, ctx: _Context
 ) -> tuple[bool, bool]:
     """Whether some polygon's interior holds the north / south pole.
-
-    Anchored at S, the signed triangles (S, a, b) of a ring sum to the area of
-    the region left of it, less 4 pi when N is inside that region; anchored at
-    N, likewise for S. A fan loses its area to rounding for a ring near its
-    anchor's antipode (a ring at 89.998 N read just below -4 pi from S), so
-    each ring takes its area from the fan with the smaller error bound -- the
-    one anchored at the pole nearer it -- and both poles' sides follow from
-    that area and the two sums, whose 4 pi offsets survive the rounding.
+    Sums signed triangles anchored at each pole; 4 pi offsets say which side a pole is on.
     """
     exterior = role[edges.chain] == _EXTERIOR
     if not exterior.any():
@@ -646,9 +547,8 @@ def _pole_flags(
         for num, den in terms
     )
     err_s, err_n = _fan_errors(np, chain, size, terms, rings)
-    # Read the area from the better-conditioned fan (the one anchored at the
-    # pole nearer the ring), and each pole's side relative to that area, so a
-    # rounding slip across 0 / 4 pi moves the area and both sides together.
+    # Read the area from the fan anchored at the pole nearer the ring: the other loses it to
+    # rounding. Both sides are relative to that area, so a slip across 0 / 4 pi moves them together.
     use_n = err_n < err_s
     err = np.where(use_n, err_n, err_s)
     area = np.mod(np.where(use_n, from_n, from_s), _FOUR_PI)
@@ -785,12 +685,8 @@ def row_group_geography_bboxes(
     orientation: str | None = None,
     ellipsoid: tuple[float, float] | None = None,
 ) -> ColumnBounds:
-    """Each row group's geodesic bound for one column, and the whole file's.
-
-    Reads one batch of one row group of the one column at a time, so the
-    memory bound is a batch, not the file. A row group that cannot be bounded
-    gets ``None``; an unreadable one also makes the file-level answer
-    ``None``, since a whole-file bound that skips rows would under-cover.
+    """Each row group's geodesic bound for one column, and the whole file's, read by batch.
+    ``None`` means unbounded; an unreadable row group makes the file-level answer ``None``.
     """
     import pyarrow.parquet as pq
 
@@ -834,9 +730,7 @@ def geography_statistics(
     ellipsoids: Mapping[str, tuple[float, float]] | None = None,
 ) -> dict[str, ColumnBounds]:
     """Geodesic bounds for every column about to be retyped GEOGRAPHY.
-
-    ``geography`` maps column -> edges; ``orientations`` and ``ellipsoids``
-    give each column's declared ``orientation`` and its CRS's ellipsoid.
+    ``geography`` maps column to edges.
     """
     return {
         name: row_group_geography_bboxes(

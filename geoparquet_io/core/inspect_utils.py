@@ -1,9 +1,4 @@
-"""
-Utilities for inspecting GeoParquet files.
-
-Provides functions to extract metadata, preview data, calculate statistics,
-and format output for terminal, JSON, and Markdown.
-"""
+"""Utilities for inspecting GeoParquet files."""
 
 import datetime
 import os
@@ -71,16 +66,7 @@ from geoparquet_io.core.sizing import format_size
 
 
 def extract_file_info(parquet_file: str, con=None) -> dict[str, Any]:
-    """
-    Extract basic file information from a Parquet file.
-
-    Args:
-        parquet_file: Path to the parquet file
-        con: Optional existing DuckDB connection for reuse
-
-    Returns:
-        dict: File info including size, rows, row_groups, compression
-    """
+    """Extract file info: size, rows, row groups and compression."""
 
     # Get file metadata using DuckDB
     file_meta = get_file_metadata(parquet_file, con=con)
@@ -135,19 +121,7 @@ def _extract_crs_string(crs_info: Any) -> str | None:
 
 
 def _format_crs_for_display(crs_info: Any, include_default: bool = True) -> str:
-    """
-    Format CRS for display output.
-
-    Converts any CRS format (PROJJSON dict, EPSG string, None) to a
-    consistent display string like "EPSG:31287" or "OGC:CRS84 (default)".
-
-    Args:
-        crs_info: CRS in any format (PROJJSON dict, EPSG string, None)
-        include_default: Whether to show "(default)" for None CRS
-
-    Returns:
-        Display string like "EPSG:31287" or "OGC:CRS84 (default)"
-    """
+    """Format any CRS as "EPSG:31287" or "OGC:CRS84 (default)"; None is the default CRS."""
     if crs_info is None:
         return "OGC:CRS84 (default)" if include_default else "Not specified"
 
@@ -167,9 +141,7 @@ def _format_crs_for_display(crs_info: Any, include_default: bool = True) -> str:
     return crs_str[:50] + "..." if len(crs_str) > 50 else crs_str
 
 
-# Note: _extract_crs_identifier is imported from common.py to avoid duplication
-# and circular imports. It's re-exported here for backwards compatibility with
-# tests that import from inspect_utils.
+# _extract_crs_identifier is re-exported here for callers that import it from inspect_utils.
 
 
 def _detect_metadata_mismatches(
@@ -235,29 +207,8 @@ def _detect_metadata_mismatches(
 
 
 def extract_geo_info(parquet_file: str, con=None) -> dict[str, Any]:
-    """
-    Extract geospatial information from both Parquet native types and GeoParquet metadata.
-
-    This function detects:
-    1. Native Parquet GEOMETRY/GEOGRAPHY logical types
-    2. GeoParquet metadata from the 'geo' key
-    3. Mismatches between the two (returned as warnings)
-
-    Args:
-        parquet_file: Path to the parquet file
-        con: Optional existing DuckDB connection for reuse
-
-    Returns:
-        dict: Geo info including:
-            - parquet_type: "Geometry", "Geography", or "No Parquet geo logical type"
-            - has_geo_metadata: Whether GeoParquet metadata exists
-            - version: GeoParquet version
-            - crs: CRS (from GeoParquet or Parquet type, with source noted)
-            - bbox: Bounding box
-            - primary_column: Primary geometry column name
-            - geometry_types: List of geometry types (from GeoParquet metadata)
-            - edges: Edge interpretation (for Geography type)
-            - warnings: List of mismatch warnings (if any)
+    """Extract geo info from the Parquet native types and the 'geo' key.
+    Mismatches between the two come back under ``warnings``.
     """
     from geoparquet_io.core.duckdb_metadata import (
         detect_geometry_columns,
@@ -267,7 +218,7 @@ def extract_geo_info(parquet_file: str, con=None) -> dict[str, Any]:
         resolve_crs_reference,
     )
 
-    # The geo block's facts, read as Table.metadata reads them (#1087).
+    # Read the geo block's facts the way Table.metadata does.
     block_info = geo_info_of_file(parquet_file, con=con)
     geo_meta = block_info["geo"]
     schema_info = get_schema_info(parquet_file, con=con)
@@ -277,8 +228,7 @@ def extract_geo_info(parquet_file: str, con=None) -> dict[str, Any]:
     parquet_type = "No Parquet geo logical type"
     parquet_geo_info = {}
 
-    # The primary column is the owner's answer (#1367); its logical type, when
-    # it has a native one, is the file's Parquet geo type.
+    # The primary's logical type, when it has a native one, is the file's Parquet geo type.
     geometry_column = primary_geometry_column(parquet_file, geo=geo_meta, con=con)
     index = root_schema_index(schema_info, geometry_column)
     if index is not None and geometry_column in geo_columns:
@@ -369,15 +319,7 @@ def _effective_edges(parquet_geo_info: dict, geoparquet_info: dict, column: str)
 
 
 def parse_wkb_type(wkb_bytes: bytes) -> str:
-    """
-    Parse WKB bytes to extract geometry type.
-
-    Args:
-        wkb_bytes: WKB binary data
-
-    Returns:
-        str: Geometry type name (POINT, LINESTRING, POLYGON, etc.)
-    """
+    """Parse WKB bytes to a geometry type name (POINT, LINESTRING, POLYGON, etc.)."""
     if not wkb_bytes or len(wkb_bytes) < 5:
         return "GEOMETRY"
 
@@ -410,23 +352,14 @@ def parse_wkb_type(wkb_bytes: bytes) -> str:
 
 
 def wkb_to_wkt_preview(wkb_bytes: bytes, max_length: int = 45) -> str:
-    """
-    Convert WKB bytes to WKT and truncate for preview display.
-
-    Handles both standard ISO WKB format and DuckDB's internal GEOMETRY format.
-
-    Args:
-        wkb_bytes: WKB binary data (ISO WKB or DuckDB GEOMETRY format)
-        max_length: Maximum length of WKT string to return
-
-    Returns:
-        str: Truncated WKT string or fallback geometry type
+    """Convert WKB bytes to WKT, truncated for preview, or fall back to the geometry type.
+    Accepts ISO WKB and DuckDB's internal GEOMETRY format.
     """
     if not wkb_bytes or len(wkb_bytes) < 5:
         return "<GEOMETRY>"
 
     try:
-        # load_spatial=None: DuckDB core covers ST_AsText/ST_GeomFromWKB on >= 2.0 (#1353).
+        # load_spatial=None: DuckDB core covers ST_AsText/ST_GeomFromWKB on >= 2.0.
         with get_duckdb_connection(load_spatial=None, load_httpfs=False) as con:
             # Check if this is DuckDB's internal GEOMETRY format (starts with 0x02)
             # vs standard ISO WKB (starts with 0x00 or 0x01 for byte order)
@@ -453,16 +386,7 @@ def wkb_to_wkt_preview(wkb_bytes: bytes, max_length: int = 45) -> str:
 
 
 def format_geometry_display(value: Any, max_length: int = 45) -> str:
-    """
-    Format a geometry value for display.
-
-    Args:
-        value: Geometry value (WKB bytes, WKT string, or other)
-        max_length: Maximum length for WKT preview
-
-    Returns:
-        str: Formatted geometry display string (WKT preview or fallback)
-    """
+    """Format a geometry value as a WKT preview, or a fallback string."""
     if value is None:
         return "NULL"
 
@@ -477,16 +401,7 @@ def format_geometry_display(value: Any, max_length: int = 45) -> str:
 
 
 def format_bbox_display(value: dict, max_length: int = 45) -> str:
-    """
-    Format a bbox struct value for display.
-
-    Args:
-        value: Dict with xmin, ymin, xmax, ymax keys
-        max_length: Maximum length of output string
-
-    Returns:
-        str: Formatted bbox string like [xmin, ymin, xmax, ymax]
-    """
+    """Format a bbox struct value as [xmin, ymin, xmax, ymax]."""
     if not isinstance(value, dict):
         return str(value)
     try:
@@ -513,18 +428,7 @@ def is_bbox_value(value: Any) -> bool:
 def format_value_for_display(
     value: Any, column_type: str, is_geometry: bool, max_length: int = 45
 ) -> str:
-    """
-    Format a cell value for terminal display.
-
-    Args:
-        value: Cell value
-        column_type: Column type string
-        is_geometry: Whether this is a geometry column
-        max_length: Maximum length for geometry/bbox preview
-
-    Returns:
-        str: Formatted display string
-    """
+    """Format a cell value for terminal display."""
     if value is None:
         return "NULL"
 
@@ -544,16 +448,7 @@ def format_value_for_display(
 
 
 def format_value_for_json(value: Any, is_geometry: bool) -> Any:
-    """
-    Format a cell value for JSON output.
-
-    Args:
-        value: Cell value
-        is_geometry: Whether this is a geometry column
-
-    Returns:
-        JSON-serializable value
-    """
+    """Format a cell value for JSON output."""
     if value is None:
         return None
 
@@ -562,35 +457,22 @@ def format_value_for_json(value: Any, is_geometry: bool) -> Any:
             return format_geometry_display(value)
         return str(value)
 
-    # Dates, decimals, bytes, nested values and non-finite floats all get the
-    # one conversion every --json report shares (#1226).
+    # Use the conversion every --json report shares.
     return to_jsonable(value)
 
 
 def get_preview_data(
     parquet_file: str, head: int | None = None, tail: int | None = None
 ) -> tuple[pa.Table, str]:
-    """
-    Read preview data from a Parquet file.
-
-    Geometry columns are automatically converted to WKT strings for display.
-
-    Args:
-        parquet_file: Path to the parquet file
-        head: Number of rows from start (mutually exclusive with tail)
-        tail: Number of rows from end (mutually exclusive with head)
-
-    Returns:
-        tuple: (PyArrow table with data, mode: "head" or "tail")
+    """Read preview rows as (table, "head" or "tail"), with geometry as WKT.
+    ``head`` and ``tail`` are mutually exclusive.
     """
 
     raw_url = resolve_file_url(parquet_file, verbose=False)
     total_rows = get_row_count(parquet_file)
 
-    # Auto spatial: the preview needs nothing beyond DuckDB's core geometry set
-    # (#1353); _preview_table_from_query loads spatial on demand if a file still
-    # turns out to need it. Resolved once, so the connection and the preview
-    # below act on the same answer.
+    # The preview needs only DuckDB's core geometry set where it exists. Resolve this once, so
+    # the connection and the preview below act on the same answer.
     load_spatial = resolve_load_spatial(None)
     con = get_duckdb_connection(load_spatial=load_spatial, load_httpfs=needs_httpfs(parquet_file))
 
@@ -610,9 +492,8 @@ def get_preview_data(
         all_columns = [row[0] for row in schema_result]
         col_types = {row[0]: row[1] for row in schema_result}
 
-        # Native GeoArrow geometry is exposed by DuckDB as a raw STRUCT/LIST, which
-        # ST_AsText cannot consume. Select those columns raw and convert them to WKT
-        # via geoarrow after the query. Serialized (WKB/GEOMETRY) columns keep ST_AsText.
+        # DuckDB exposes native GeoArrow geometry as a raw STRUCT/LIST, which ST_AsText cannot
+        # consume. Select it raw and convert it to WKT via geoarrow after the query.
         native_geo_columns = {
             c for c in geo_columns if GeometryRead.for_type(c, col_types.get(c)).kind == "geoarrow"
         }
@@ -625,10 +506,8 @@ def get_preview_data(
                 # Convert serialized geometry to WKT for display
                 column_expressions.append(f"ST_AsText({quoted_col}) AS {quoted_col}")
             elif _type_contains_variant(col_types.get(col, "")):
-                # DuckDB 1.5 cannot export VARIANT over Arrow at all, and 2.0
-                # exports an opaque binary struct; JSON text reads right on
-                # both (#1352). The CASE keeps a SQL NULL a NULL: 1.5 renders
-                # CAST(NULL::VARIANT AS JSON) as the text 'null'.
+                # DuckDB 1.5 cannot export VARIANT over Arrow and 2.0 exports opaque binary, so use
+                # JSON text. The CASE keeps NULL a NULL: 1.5 renders it as the text 'null'.
                 column_expressions.append(
                     f"CASE WHEN {quoted_col} IS NULL THEN NULL "
                     f"ELSE CAST({quoted_col} AS JSON) END AS {quoted_col}"
@@ -670,30 +549,20 @@ def get_preview_data(
 
 
 def _preview_table_from_query(con, query: str, has_spatial: bool) -> pa.Table:
-    """Run the preview SELECT, loading spatial on demand if core cannot bind it.
-
-    A connection opened without spatial (DuckDB >= 2.0 core GEOMETRY, #1353)
-    covers every function the preview builds today; if a file ever routes the
-    query to a function outside that core set, load the extension and retry
-    once rather than failing.
-    """
+    """Run the preview SELECT, loading spatial and retrying once if DuckDB core cannot bind it."""
     try:
         return con.sql(query).arrow().read_all()
     except duckdb.CatalogException as exc:
-        # A missing-function catalog error is the only failure the fallback
-        # exists for. Everything else -- an interrupt, an IO or out-of-memory
-        # failure -- propagates as itself, so no is_interrupt re-raise guard
-        # is needed here (unlike compute_column_stats): InterruptException is
-        # not a CatalogException.
+        # Only a missing-function catalog error triggers the fallback; anything else propagates.
+        # No is_interrupt guard is needed: InterruptException is not a CatalogException.
         if has_spatial:
             raise
         debug("Preview query hit a function outside DuckDB core; loading spatial and retrying")
         try:
             load_spatial_extension(con)
         except Exception:
-            # Air-gapped host: the user's problem is the function missing from
-            # the catalog, not the failed extension download. Re-raise the
-            # original error; the load failure rides along as __context__.
+            # Offline host: the user's problem is the missing function, not the failed
+            # extension download. The load failure rides along as __context__.
             raise exc  # noqa: B904 -- implicit chaining keeps the load failure
         return con.sql(query).arrow().read_all()
 
@@ -702,22 +571,14 @@ def _native_geoarrow_columns_to_wkt(
     table: pa.Table, native_columns: set[str], columns_meta: dict
 ) -> pa.Table:
     """Replace native GeoArrow geometry columns with WKT strings for display.
-
-    DuckDB returns native GeoArrow geometry as a raw STRUCT/LIST without the
-    geoarrow extension type. Re-wrap each column with the geoarrow type implied
-    by its GeoParquet ``encoding`` and render it to WKT. Columns that cannot be
-    converted (e.g. unexpected encoding or dimensionality) are left untouched.
+    Columns that cannot be converted are left untouched.
     """
     import geoarrow.pyarrow as ga
     import pyarrow as pa
 
     def _nullable_type(t):
         """Rebuild an Arrow type with all nested fields/elements nullable.
-
-        DuckDB returns native geometry as large_list with nullable subfields, while
-        a geoarrow type's storage uses (non-nullable) list. Casting to a nullable
-        variant bridges both the large_list->list and nullability differences so
-        rows with NULL geometry survive the cast.
+        Lets DuckDB's large_list geometry with NULL rows cast to geoarrow's non-nullable list.
         """
         if pa.types.is_struct(t):
             return pa.struct([pa.field(f.name, _nullable_type(f.type), nullable=True) for f in t])
@@ -774,10 +635,7 @@ def compute_column_stats(
     con, col_name: str, is_geometry: bool, source: str, column_type: str | None = None
 ) -> dict[str, Any]:
     """Stats for one column of ``source`` (a SQL-ready relation or path literal).
-
-    ``column_type`` is the column's DuckDB type, when known, which spares a
-    DESCRIBE of the stats query. A failed query reports every figure as unknown
-    (None). An interrupt propagates.
+    A failed query reports every figure as unknown (None); an interrupt propagates.
     """
     query = _column_stats_query(col_name, is_geometry, source)
     try:
@@ -834,13 +692,8 @@ def _batched_stats_row(con, source: str, names: list[str], types: dict[str, str]
 def compute_column_statistics(
     con, source: str, columns_info: list[dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
-    """Stats per column of ``source`` (a SQL-ready relation or path literal), in ``columns_info`` order.
-
-    One batched query covers every non-geometry column (``is_geometry`` false);
-    if it fails, each column is queried on its own, so one bad column reports
-    unknown figures (None) without taking the rest with it. Geometry columns
-    only count nulls. ``source`` is described once for every column's type.
-    An interrupt propagates.
+    """Stats per column of ``source`` (a SQL-ready relation or path literal), in input order.
+    A column that fails reports None. Geometry columns only count nulls. An interrupt propagates.
     """
     types = _source_column_types(con, source)
     names = [col["name"] for col in columns_info if not col["is_geometry"]]
@@ -865,21 +718,8 @@ def compute_column_statistics(
 def get_column_statistics(
     parquet_file: str, columns_info: list[dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
-    """
-    Calculate column statistics using DuckDB.
-
-    Rows come through :func:`fetch_row`, so TIMESTAMP WITH TIME ZONE min and
-    max are fetched as UTC and come back as datetimes aware of the session time
-    zone (``zoneinfo``), without DuckDB needing ``pytz``. The work is
-    :func:`compute_column_statistics`: one batched query with a per-column
-    fallback. A figure that could not be computed is None, never a made-up zero.
-
-    Args:
-        parquet_file: Path to the parquet file
-        columns_info: Column dictionaries containing name, type, and geometry flags
-
-    Returns:
-        dict: Statistics per column
+    """Calculate statistics per column; a figure that could not be computed is None, never zero.
+    TIMESTAMP WITH TIME ZONE values are datetimes aware of the session time zone.
     """
     raw_url = resolve_file_url(parquet_file, verbose=False)
     source = sql_path(raw_url)
@@ -953,11 +793,8 @@ _PREVIEW_BORDER_WIDTH = 1
 
 
 def _columns_that_fit(num_columns: int, console_width: int, max_columns: int | None = None) -> int:
-    """Return how many columns to show in a preview at the given terminal width.
-
-    With max_columns set, returns that count clamped to [1, num_columns]. Otherwise
-    computes how many columns fit console_width at a readable minimum width, always
-    at least 1 and never more than num_columns.
+    """Return how many columns a preview shows: max_columns, or as many as fit console_width.
+    Always between 1 and num_columns.
     """
     if num_columns <= 0:
         return 0
@@ -977,16 +814,8 @@ def _create_preview_table(
     max_columns: int | None = None,
     no_truncate: bool = False,
 ) -> tuple[Table, int]:
-    """Create the preview data table.
-
-    Returns (table, hidden_column_count). In the default mode only the columns that
-    fit the console width (or max_columns) are shown, with one-line ellipsis cells;
-    remaining columns are reported via hidden_column_count. With no_truncate=True every
-    column is shown with full, wrapped values.
-
-    Fit-to-width only applies to a real terminal: when output is redirected or piped
-    (console.is_terminal is False) and max_columns was not explicitly requested, every
-    column is shown so scripts and pipes keep seeing all columns as they did before.
+    """Create the preview table and return (table, hidden_column_count).
+    Fit-to-width applies only to a real terminal, so pipes and redirects see every column.
     """
     non_tty = console is not None and not console.is_terminal
     full_columns = no_truncate or (non_tty and max_columns is None)
@@ -1100,18 +929,7 @@ def format_terminal_output(
     max_columns: int | None = None,
     no_truncate: bool = False,
 ) -> None:
-    """
-    Format and print terminal output using Rich.
-
-    Args:
-        file_info: File information dict
-        geo_info: Geo information dict
-        columns_info: Column information list
-        preview_table: Optional preview data table
-        preview_mode: "head" or "tail" (when preview_table is provided)
-        stats: Optional statistics dict
-        compression_stats: Optional per-column compression ratios
-    """
+    """Format and print terminal output using Rich."""
     console = Console()
 
     # File header
@@ -1185,20 +1003,7 @@ def format_json_output(
     stats: dict[str, dict[str, Any]] | None = None,
     compression_stats: list[dict] | None = None,
 ) -> str:
-    """
-    Format output as JSON.
-
-    Args:
-        file_info: File information dict
-        geo_info: Geo information dict
-        columns_info: Column information list
-        preview_table: Optional preview data table
-        stats: Optional statistics dict
-        compression_stats: Optional per-column compression ratios
-
-    Returns:
-        str: JSON string
-    """
+    """Format output as a JSON string."""
     output = {
         "file": file_info["file_path"],
         "size_bytes": file_info["size_bytes"],
@@ -1251,32 +1056,15 @@ def format_json_output(
 
 
 def extract_partition_summary(files: list[str], verbose: bool = False) -> dict[str, Any]:
-    """
-    Extract aggregated summary from all files in a partition.
-
-    Args:
-        files: List of parquet file paths
-        verbose: Print debug messages
-
-    Returns:
-        dict: Aggregated info including:
-            - file_count: Number of files
-            - total_rows: Sum of rows across all files
-            - total_size_bytes: Sum of file sizes
-            - total_size_human: Human-readable total size
-            - combined_bbox: Union of all bboxes
-            - schema_consistent: Whether schemas match
-            - compressions: Set of compression types used
-            - geoparquet_versions: Set of versions found
-            - per_file_info: List of per-file details
+    """Extract totals, combined bbox, formats and per-file details from a partition's files.
+    ``schema_consistent`` says whether all schemas match.
     """
     from geoparquet_io.core.geo_metadata import bbox_xy_or_none
 
     total_rows = 0
     total_size_bytes = 0
-    # Each file's declared bbox, folded once below by the stats owner. The wrap
-    # reading of xmin > xmax belongs to geographic CRS only, so one projected
-    # member is enough to disqualify it for the whole partition (#886).
+    # xmin > xmax means a wrap only in a geographic CRS, so one projected member
+    # disqualifies that reading for the whole partition.
     file_boxes: list[GeometryStats] = []
     all_geographic = True
     compressions = set()
@@ -1311,9 +1099,8 @@ def extract_partition_summary(files: list[str], verbose: bool = False) -> dict[s
         if geo_info.get("version"):
             geoparquet_versions.add(geo_info.get("version"))
 
-        # Merge bbox. A GeoParquet bbox interleaves its dimensions -- the 6- and
-        # 8-element forms read [xmin, ymin, zmin, ...], so indices 2 and 3 are
-        # not xmax/ymax; bbox_xy_or_none pulls the X/Y bounds out of any of the three.
+        # A GeoParquet bbox interleaves its dimensions: with 6 or 8 values, indices 2 and 3
+        # are not xmax/ymax.
         xy = bbox_xy_or_none(geo_info.get("bbox"))
         if xy:
             file_boxes.append(GeometryStats(list(xy), []))
@@ -1365,10 +1152,7 @@ def extract_partition_summary(files: list[str], verbose: bool = False) -> dict[s
 
 def _combined_bbox_wrap_note(bbox: list, geographic: bool | None = None) -> str:
     """Trailing note for a combined bbox whose X range wraps the antimeridian.
-
-    ``extract_partition_summary`` can now emit ``xmin > xmax`` (#886). Printed
-    bare, that is indistinguishable from corrupt metadata, so every path that
-    shows the numbers to a person says how they are meant to be read.
+    Without it, ``xmin > xmax`` looks like corrupt metadata.
     """
     wraps = BBox(*bbox[:4]).crosses_antimeridian(geographic)
     return " (antimeridian-crossing, RFC 7946 5.2)" if wraps else ""
@@ -1379,13 +1163,8 @@ def format_partition_terminal_output(
     geo_info: dict[str, Any],
     columns_info: list[dict[str, Any]],
 ) -> None:
-    """
-    Format and print partition summary terminal output using Rich.
-
-    Args:
-        partition_summary: Aggregated partition info from extract_partition_summary
-        geo_info: Geo info from first file
-        columns_info: Column info from first file
+    """Format and print partition summary terminal output using Rich.
+    ``geo_info`` and ``columns_info`` come from the first file.
     """
     console = Console()
 
@@ -1480,16 +1259,8 @@ def format_partition_json_output(
     geo_info: dict[str, Any],
     columns_info: list[dict[str, Any]],
 ) -> str:
-    """
-    Format partition summary as JSON.
-
-    Args:
-        partition_summary: Aggregated partition info
-        geo_info: Geo info from first file
-        columns_info: Column info from first file
-
-    Returns:
-        str: JSON string
+    """Format partition summary as a JSON string.
+    ``geo_info`` and ``columns_info`` come from the first file.
     """
     output = {
         "partition": True,
@@ -1522,16 +1293,8 @@ def format_partition_markdown_output(
     geo_info: dict[str, Any],
     columns_info: list[dict[str, Any]],
 ) -> str:
-    """
-    Format partition summary as Markdown.
-
-    Args:
-        partition_summary: Aggregated partition info
-        geo_info: Geo info from first file
-        columns_info: Column info from first file
-
-    Returns:
-        str: Markdown string
+    """Format partition summary as Markdown.
+    ``geo_info`` and ``columns_info`` come from the first file.
     """
     lines = []
 
@@ -1616,21 +1379,7 @@ def format_markdown_output(
     stats: dict[str, dict[str, Any]] | None = None,
     compression_stats: list[dict] | None = None,
 ) -> str:
-    """
-    Format output as Markdown for README files or documentation.
-
-    Args:
-        file_info: File information dict
-        geo_info: Geo information dict
-        columns_info: Column information list
-        preview_table: Optional preview data table
-        preview_mode: "head" or "tail" (when preview_table is provided)
-        stats: Optional statistics dict
-        compression_stats: Optional per-column compression ratios
-
-    Returns:
-        str: Markdown string
-    """
+    """Format output as Markdown for README files or documentation."""
     lines = []
 
     # File header

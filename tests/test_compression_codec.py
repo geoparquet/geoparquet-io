@@ -1,17 +1,6 @@
-"""One codec list and one level policy: ``compression.resolve_codec`` (#1367 T2a).
+"""One codec list and one level policy: ``compression.resolve_codec``.
 
-Every write path used to carry its own codec map and its own idea of what an
-unset level means: 15 in the Arrow funnel, 9 in ``gpio process``, DuckDB's own
-3 on every plain ``COPY`` (#1335), and pyarrow's default on the unpatched
-rewrites. ``none`` became ``UNCOMPRESSED`` on one path and ``NONE`` on another;
-``LZ4_RAW`` was accepted by one rewriter and refused by every validator.
-
-These tests pin the owner's table (every spelling, every codec's level), run
-``none`` through every CLI entry and ``Table.write`` strategy that takes a
-codec, show the shared ``--compression`` option's refusals on one command, hold
-each internal write site to the owner's unset level (``Table.write`` and the
-G7 CLI paths are G7's ``level`` cells), and walk the package for a codec map or
-list outside the owner.
+Pins the owner's table, every write path that takes a codec, and that no other codec list exists.
 """
 
 from __future__ import annotations
@@ -39,10 +28,6 @@ DATA = Path(__file__).parent / "data"
 PLACES = DATA / "places_test.parquet"
 BUILDINGS = DATA / "buildings_test.parquet"
 
-
-# ---------------------------------------------------------------------------
-# The resolve table
-# ---------------------------------------------------------------------------
 
 #: (name, level, context) -> (canonical, level, COPY clauses, pyarrow kwargs)
 RESOLVE_TABLE = [
@@ -292,16 +277,8 @@ def test_pyarrow_kwargs_give_uncompressed_as_pyarrows_none():
     assert resolve_codec("none", None, context="write").pyarrow_kwargs() == {"compression": None}
 
 
-# ---------------------------------------------------------------------------
-# GZIP and BROTLI on a DuckDB COPY: the level DuckDB writes, stated once
-# ---------------------------------------------------------------------------
-#
-# DuckDB 1.5.6 and 2.0.0 refuse COMPRESSION_LEVEL for every codec but ZSTD
-# (a binder error), and write GZIP at miniz's MZ_DEFAULT_LEVEL (6) and BROTLI
-# at BROTLI_DEFAULT_QUALITY (11) -- extension/parquet/column_writer.cpp and
-# third_party/miniz/miniz_wrapper.hpp at both tags. Parquet records no level and
-# miniz and zlib emit different deflate bytes at the same level, so no file
-# comparison can read the level back; the owner states it instead.
+# DuckDB refuses COMPRESSION_LEVEL for every codec but ZSTD, and writes GZIP at level 6 and
+# BROTLI at 11. Parquet records no level, so the owner states it.
 
 
 @pytest.mark.parametrize("codec", ["GZIP", "BROTLI"])
@@ -385,11 +362,6 @@ def test_level_help_is_the_owner_level_per_codec(monkeypatch):
     assert "ZSTD: 1-22 (default: 9)" in text and "GZIP: 1-9 (default: 6)" in text
 
 
-# ---------------------------------------------------------------------------
-# Every write path that takes a codec name goes through the owner
-# ---------------------------------------------------------------------------
-
-
 # One spelling per strategy: ``none`` / ``uncompressed`` / ``NONE`` are one codec
 # in the owner (``test_resolve_table``); the strategy is what routes it.
 @pytest.mark.parametrize("strategy", ["duckdb-kv", "in-memory", "streaming", "disk-rewrite"])
@@ -422,11 +394,6 @@ def test_copy_strategies_reject_an_injected_level_with_the_owner_error(tmp_path,
             str(out), compression_level="1; DROP TABLE t", write_strategy=strategy
         )
     assert excinfo.value.param_name == "compression_level"
-
-
-# ---------------------------------------------------------------------------
-# The same outcome through every CLI entry that takes --compression
-# ---------------------------------------------------------------------------
 
 
 def _codecs(path: Path) -> set[str]:
@@ -489,12 +456,8 @@ CLI_COMMANDS = [
 ]
 
 
-#: ``--compression`` / ``--compression-level`` are one decorator pair
-#: (``cli/decorators._add_compression_options``) on every command, and the
-#: refusals below are its Click type and callback: one command shows them, and
-#: tests/test_cli_surface.py's snapshot pins each command's choice list and
-#: level range. What a command does with an accepted codec is its own, so the
-#: write itself runs on every command (one spelling: the owner folds the rest).
+#: ``--compression``/``--compression-level`` are one decorator pair, so one command shows the
+#: refusals. The write itself runs on every command.
 USAGE_COMMANDS = ["convert geoparquet"]
 
 
@@ -544,11 +507,6 @@ def test_cli_gzip_level_inside_its_range_is_accepted(tmp_path):
     assert _codecs(out) == {"GZIP"}
 
 
-# ---------------------------------------------------------------------------
-# #1335: an unset level on the COPY paths is the documented 15
-# ---------------------------------------------------------------------------
-
-
 # Keep one exact default pin for the G7 paths; sort hilbert and extract
 # retain G7's nearest-reference level check. ``add bbox`` is not a G7 path.
 @pytest.mark.parametrize("command", ["convert geoparquet", "add bbox"])
@@ -569,10 +527,6 @@ def test_cli_unset_level_is_the_documented_fifteen(tmp_path, command):
         assert l3.read_bytes() != l15.read_bytes(), "3 and 15 must differ here"
     assert unset.read_bytes() == l15.read_bytes()
 
-
-# ---------------------------------------------------------------------------
-# Guard: no codec map or codec list outside the owner
-# ---------------------------------------------------------------------------
 
 CODEC_NAMES = {"zstd", "gzip", "brotli", "lz4", "lz4_raw", "snappy", "uncompressed", "none"}
 #: Names that only count as codecs beside a real one: ``"none"`` alone is a
@@ -646,16 +600,8 @@ def test_the_owner_is_the_only_codec_list():
     assert codec_collections(ast.parse(OWNER.read_text(encoding="utf-8"))) != []
 
 
-# ---------------------------------------------------------------------------
-# Guard: no second default, case fold, COPY clause or pyarrow codec kwarg
-# ---------------------------------------------------------------------------
-#
-# The collection guard above misses the shapes the T2a audit found: a codec or
-# level filled in beside the call (`compression or "ZSTD"`, `compression_level
-# or 15`, a parameter or field default of `"ZSTD"`/`15`), a codec name folded
-# by hand (`compression.lower()`), a COPY clause spelled out (`f"COMPRESSION
-# {c}"`), and pyarrow handed `compression=`/`compression_level=` directly
-# instead of `**codec.pyarrow_kwargs()`.
+# These guards catch a codec or level filled in beside the call, a hand-folded codec name, a
+# spelled-out COPY clause, and pyarrow handed `compression=` instead of `codec.pyarrow_kwargs()`.
 
 #: pyarrow writers whose codec kwargs must come from ``pyarrow_kwargs()``.
 PYARROW_WRITERS = {"write_table", "ParquetWriter", "write_to_dataset", "write_dataset"}
@@ -805,12 +751,8 @@ SHAPES = {
 #: Docstring nodes of the tree being scanned: prose may name a clause.
 _DOCSTRINGS: set[int] = set()
 
-#: Literal codec or level choices outside the owner that are justified, each
-#: with its count and reason: internal files gpio writes for itself (a staging
-#: file, a download cache, PMTiles chunks) at a codec picked for speed; the
-#: benchmark baselines, fixed so runs compare across versions and tools; and a
-#: case fold of a *text*-encoding codec name, which is not compression. Every
-#: gpio write among them still resolves its codec through the owner.
+#: Justified literal codec or level choices outside the owner, each with its count and reason:
+#: gpio's internal files, benchmark baselines, and a case fold of a text-encoding codec name.
 JUSTIFIED_CALL_SITES = {
     ("geoparquet_io/core/admin_datasets.py", "codec-literal-arg"): (
         1,
@@ -930,11 +872,6 @@ def test_the_policy_guard_ignores_the_owner_routes(source):
     assert codec_policy_copies(ast.parse(source)) == {}
 
 
-# ---------------------------------------------------------------------------
-# #1026: the geometry-less BigQuery branch skipped the owner and the remote write
-# ---------------------------------------------------------------------------
-
-
 def _bigquery_plain(out: str, **kwargs) -> None:
     from tests.test_extract_bigquery import _bq_result_table, _extract_to
 
@@ -981,14 +918,8 @@ def test_1026_bigquery_plain_branch_writes_to_a_remote_url(tmp_path, monkeypatch
     assert _codecs(local) == {"ZSTD"}
 
 
-# ---------------------------------------------------------------------------
-# Every COPY and pyarrow site writes the owner's level (read back from the file)
-# ---------------------------------------------------------------------------
-#
-# Parquet records no level, so each site is fingerprinted: written unset, at an
-# explicit 15 and at 3, the unset bytes must equal 15's and differ from 3's,
-# with the footer naming ZSTD. A site that drops its level falls to DuckDB's 3
-# or pyarrow's 1 and fails here (the T2a verifier's untested sites).
+# Parquet records no level, so each site is fingerprinted: its unset bytes must equal an explicit
+# 15's and differ from 3's.
 
 
 def _plain_table():
@@ -1103,11 +1034,6 @@ def test_every_write_site_writes_the_owner_level(tmp_path, site):
     assert outputs["unset"].read_bytes() == outputs["l15"].read_bytes()
 
 
-# ---------------------------------------------------------------------------
-# Dry-run displays print the clauses the real write emits
-# ---------------------------------------------------------------------------
-
-
 def test_extract_dry_run_prints_the_owner_clauses():
     result = CliRunner().invoke(cli, ["extract", str(PLACES), "out.parquet", "--dry-run"])
     assert result.exit_code == 0, result.output
@@ -1185,13 +1111,8 @@ def test_one_spatial_join_dry_run_display(caplog, strategy, note):
     assert "Using BROTLI:11 compression" in caplog.text
 
 
-# ---------------------------------------------------------------------------
-# One COPY dry-run body, the admin cache codec, the COPY-context description
-# ---------------------------------------------------------------------------
-
-
 def test_the_gaul_cache_copy_names_its_codec(tmp_path, monkeypatch):
-    """The default cache COPY writes ZSTD 3, not DuckDB's unnamed SNAPPY (#1335)."""
+    """The default cache COPY writes ZSTD 3, not DuckDB's unnamed SNAPPY."""
     from geoparquet_io.core.admin_datasets import GAULAdminDataset
 
     dataset = GAULAdminDataset()

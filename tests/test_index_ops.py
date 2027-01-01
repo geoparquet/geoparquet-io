@@ -19,9 +19,8 @@ from geoparquet_io.core.index_ops import (
 )
 from tests.test_spatial_index_golden import A5_BUILD_CELLS, GOLDEN, INDEX_SPECS, golden_fixture
 
-#: The names only an index streaming copy calls. ``computed_column_query`` is not
-#: one of them: it is the general ``duckdb_utils`` composer every computed-column
-#: write uses, so keying on it flagged any ``make_query`` that adds a column.
+#: The names only an index streaming copy calls. ``computed_column_query`` is not one: every
+#: computed-column write uses it.
 INDEX_ONLY_NAMES = frozenset(
     {"index_expression", "load_index"}
     | {f"_make_add_{name}_query" for name in ("h3", "a5", "s2", "quadkey")}
@@ -84,8 +83,8 @@ def test_index_workflow_guard_leaves_near_misses_alone(source):
 
 
 INDICES = ("h3", "a5", "s2", "quadkey")
-# Observed on the unchanged base with DuckDB 1.5.6's installed A5 extension.
-# #1361: A5 IDs vary with extension builds; never remap them in the driver.
+# Observed with DuckDB 1.5.6's A5 extension. A5 IDs vary with extension builds; never remap
+# them in the driver.
 
 
 @pytest.mark.parametrize("index", INDICES)
@@ -115,9 +114,8 @@ def test_public_api_keeps_base_cells(index):
     assert result["name"].to_pylist() == golden_fixture()["name"].to_pylist()
 
 
-#: ``ensure_index_column`` is one owner for every index: each index adds its
-#: own column (``absent``, the per-index cell function), and the reuse branches
-#: (``same``, ``case``) are the owner's, run once on h3 (#1402).
+#: ``ensure_index_column`` owns every index: each index adds its own column (``absent``), and
+#: the reuse branches (``same``, ``case``) run once on h3.
 ENSURE_CASES = [
     *(pytest.param(index, "absent", id=f"absent-{index}") for index in INDICES),
     pytest.param("h3", "same", id="same-h3"),
@@ -307,7 +305,7 @@ def test_index_drivers_use_shared_funnels():
 
 
 def test_add_computed_column_has_no_query_override():
-    """The funnel builds its own query; a caller hands it an expression (#1367)."""
+    """The funnel builds its own query; a caller hands it an expression."""
     import inspect
 
     from geoparquet_io.core.common import add_computed_column

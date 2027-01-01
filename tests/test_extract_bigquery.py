@@ -1,9 +1,5 @@
-"""
-Tests for the extract bigquery command and API.
-
-Tests are organized into:
-- Unit tests (no BigQuery access needed): CLI structure, dry-run, backwards compatibility
-- Integration tests (marked @pytest.mark.network): require BQ_TEST_TABLE env var
+"""Tests for the extract bigquery command and API.
+Integration tests are marked network and require the BQ_TEST_TABLE env var.
 """
 
 from __future__ import annotations
@@ -346,10 +342,8 @@ class TestDryRun:
 
 
 class TestWhereClauseValidation:
-    """--where must be routed through validate_where_clause (gpio #612 parity).
-
-    A statement-separator injection must be rejected before any network call,
-    on both the dry-run path and the real (non-dry-run) path.
+    """--where goes through validate_where_clause on both the dry-run and the real path.
+    An injected statement must be rejected before any network call.
     """
 
     INJECTION_WHERE = "1=1); COPY (SELECT 1) TO 's3://attacker/x'; --"
@@ -457,9 +451,7 @@ class TestWhereClauseCannotSwallowLaterClauses:
 
 def _filter_literal(sql: str) -> str:
     """Decode the ``filter='...'`` DuckDB string literal out of a bigquery_scan call.
-
-    DuckDB itself does the decoding, so the assertion is about what the BigQuery
-    extension actually receives, not about how the Python f-string looked.
+    DuckDB does the decoding, so the assertion sees what the BigQuery extension receives.
     """
     literal = sql.split("filter=", 1)[1].rsplit(")", 1)[0]
     con = duckdb.connect()
@@ -470,17 +462,8 @@ def _filter_literal(sql: str) -> str:
 
 
 class TestGeometryIdentifierQuoting:
-    """The geometry column name is BigQuery schema text, so it must be quoted.
-
-    ``geom_col`` comes from ``_detect_geometry_column_from_schema`` (a DESCRIBE
-    over the remote table), so the *table publisher* chooses the string. A
-    BigQuery flexible column name may legally contain an apostrophe, and the
-    server-side filter is carried inside a DuckDB ``filter='...'`` literal, so an
-    unescaped name breaks out of that literal. See gpio #932.
-
-    Two dialects are in play and they disagree: DuckDB quotes identifiers with
-    ``"..."`` while BigQuery reads ``"..."`` as a STRING literal and quotes
-    identifiers with backticks.
+    """The geometry column name is the table publisher's text, so it must be quoted.
+    BigQuery reads ``"..."`` as a STRING literal and quotes identifiers with backticks.
     """
 
     # Legal as a BigQuery flexible column name (apostrophe is in the allowed
@@ -660,25 +643,8 @@ class TestGeometryIdentifierQuoting:
 
 
 class TestColumnValidation:
-    """``--include-cols``/``--exclude-cols`` are checked against the table (#969).
-
-    The parquet backend has run its column check since #731; the BigQuery
-    backend had no equivalent, so a name the table does not carry was quoted
-    into the SELECT and failed as a DuckDB binder error (or, for
-    ``--exclude-cols``, silently excluded nothing). A blank entry was worse
-    still: it reached ``quote_identifier()`` and raised
-    ``ValueError: cannot quote an empty SQL identifier``.
-
-    The Click layer rejects blank entries before any connection is opened
-    (``tests/test_cli_column_list_guard.py``); this is the schema half, which
-    only the backend can do, and it matches the parquet precedent by raising
-    ``InvalidParameterError`` -- mapped to exit 2 by ``handle_core_exception``.
-
-    The validator itself moved to ``core/column_selection.py`` when Carto and
-    ArcGIS turned out to need the same check (#980); only the ``DESCRIBE`` that
-    feeds it is BigQuery's. These cases stay here because the schema they
-    exercise is one this module produces -- notably the local-table schema
-    carrying both ``id`` and ``ID``.
+    """``--include-cols``/``--exclude-cols`` are checked against the table's schema.
+    An unknown name raises ``InvalidParameterError``, as on the parquet backend.
     """
 
     def test_none_is_passed_through(self):
@@ -695,9 +661,7 @@ class TestColumnValidation:
         assert result == ["id", "geom"]
 
     def test_case_is_resolved_to_the_schema_spelling(self):
-        """DuckDB matches a quoted identifier case-insensitively, but the exclude
-        filter in ``_build_column_list`` compares strings, so ``--exclude-cols
-        ID`` used to exclude nothing at all. Resolving here makes both agree."""
+        """A name in another case takes the schema spelling, so ``--exclude-cols ID`` excludes."""
         from geoparquet_io.core.column_selection import resolve_columns_against_schema
 
         result = resolve_columns_against_schema(["ID", "GeoM"], ["id", "geom"], "--exclude-cols")
@@ -706,9 +670,7 @@ class TestColumnValidation:
     @pytest.mark.parametrize("requested", ["id", "ID"])
     def test_an_exact_spelling_does_not_rescue_a_case_twin(self, requested):
         """DuckDB binds ``id`` and ``ID`` to one name, so an exact spelling is no answer.
-
-        ``_schema_column_names`` also serves ``table_source="local"``, and DuckDB
-        lets a local table carry both. The request is refused, naming both.
+        A local table can carry both; the request is refused, naming both.
         """
         from geoparquet_io.core.column_selection import resolve_columns_against_schema
         from geoparquet_io.core.exceptions import InvalidParameterError
@@ -721,12 +683,7 @@ class TestColumnValidation:
 
     @pytest.mark.parametrize("requested", ["Id", "iD"])
     def test_an_ambiguous_fold_raises_instead_of_picking_one(self, requested):
-        """A third spelling could mean either column, so the caller is asked which.
-
-        ``{col.lower(): col}`` silently kept the last, which is arbitrary -- and
-        on ``--exclude-cols`` an arbitrary choice deletes a column the caller did
-        not name.
-        """
+        """A third spelling could mean either column, so the caller is asked which."""
         from geoparquet_io.core.column_selection import resolve_columns_against_schema
         from geoparquet_io.core.exceptions import InvalidParameterError
 
@@ -863,15 +820,7 @@ class TestColumnValidation:
 
 class TestSchemaIsReadOnce:
     """Every schema read in this module goes through ``_schema_rows``.
-
-    Five call sites each spelled out their own
-    ``DESCRIBE SELECT * FROM bigquery_scan(...) LIMIT 0``. Consolidating them
-    has two payoffs beyond the duplication: the raw ``{table_id}``
-    interpolation that ``bigquery_scan`` forces (it takes a string literal, so
-    ``sql_path``/``quote_identifier`` do not apply) now exists in exactly one
-    place with the pre-validation contract written next to it; and a caller that
-    already holds the rows can hand them on instead of paying for a second
-    round-trip against BigQuery.
+    The raw ``{table_id}`` that ``bigquery_scan`` forces then exists in exactly one place.
     """
 
     def test_describe_is_spelled_in_exactly_one_helper(self):
@@ -883,10 +832,8 @@ class TestSchemaIsReadOnce:
         module_source = Path(inspect.getsourcefile(extract_bigquery)).read_text(encoding="utf-8")
         helper_source = inspect.getsource(extract_bigquery._schema_rows)
 
-        # One, now that the three sources a schema can come from -- a scan, a
-        # local table, a pre-built --sql relation -- differ only in the
-        # relation they name, and the probe around it is called once. The
-        # DESCRIBE itself is spelled only in duckdb_utils.describe_query (#1367).
+        # One: a scan, a local table and a --sql relation differ only in the relation they name. The
+        # DESCRIBE itself is spelled only in duckdb_utils.describe_query.
         assert helper_source.count("describe_query(") == 1
         assert module_source.count("describe_query(") == 1
         assert "DESCRIBE SELECT" not in module_source
@@ -925,12 +872,7 @@ class TestSchemaIsReadOnce:
         assert '"id"' in select_cols and '"geom"' in select_cols
 
     def test_column_validation_costs_no_extra_schema_read(self):
-        """``--include-cols`` used to add a DESCRIBE the detection already paid for.
-
-        The invariant: by the time ``_build_column_list`` is reached, the schema
-        has been read exactly once, whether or not either column option was
-        given.
-        """
+        """The schema is read exactly once by ``_build_column_list``, column options or not."""
         import functools
 
         from geoparquet_io.core.extract_bigquery import extract_bigquery
@@ -1133,10 +1075,7 @@ def _wkb_point(x: float, y: float) -> bytes:
 
 def _bq_result_table(num_rows: int) -> pa.Table:
     """One table both branches write, so a row-size estimate is identical.
-
-    The geometry column is called ``geom`` -- a name
-    the owner's name match takes -- on purpose: the
-    geometry-less branch must stay plain Parquet even then.
+    The column is called ``geom`` on purpose: the geometry-less branch must still stay plain.
     """
     return pa.table(
         {
@@ -1151,9 +1090,7 @@ def _bq_result_table(num_rows: int) -> pa.Table:
 
 def _extract_to(out: Path, *, table: pa.Table, with_geometry: bool, **kwargs) -> None:
     """Run ``extract_bigquery`` against a stubbed connection that returns ``table``.
-
-    ``with_geometry`` only changes the type DuckDB reports for ``geom``, which
-    is the single input that picks the write branch.
+    ``with_geometry`` changes only the type DuckDB reports for ``geom``, which picks the branch.
     """
     from geoparquet_io.core.extract_bigquery import extract_bigquery
 
@@ -1187,13 +1124,7 @@ def bq_result_table() -> pa.Table:
 
 
 class TestRowGroupsMatchTheWriteFacade:
-    """#1021: the geometry-less branch wrote one row group for the whole file.
-
-    It called ``pq.write_table`` directly with a *byte* count in
-    ``row_group_size`` (a row count), and with ``None`` when no flag was given
-    -- so ``DEFAULT_ROW_GROUP_ROWS`` never applied. Same command, same flags,
-    same input: five row groups with a geometry column and one without.
-    """
+    """The geometry-less branch writes the same row groups as the branch with a geometry column."""
 
     ROWS = _FACADE_TEST_ROWS
 
@@ -1238,7 +1169,7 @@ class TestRowGroupsMatchTheWriteFacade:
         assert _row_group_rows(plain_out) == _row_group_rows(geo_out)
 
     def test_a_sub_vector_mb_target_floors_at_one_writer_vector(self, tmp_path, bq_result_table):
-        """``--row-group-size-mb 1KB`` used to mean 8,572 seven-row groups."""
+        """A tiny ``--row-group-size-mb`` floors at one writer vector."""
         from geoparquet_io.core.parquet_writer import WRITER_VECTOR_ROWS
 
         out = tmp_path / "plain-tiny-mb.parquet"
@@ -1252,9 +1183,7 @@ class TestRowGroupsMatchTheWriteFacade:
     def test_a_zero_mb_target_is_rejected_on_both_branches(
         self, tmp_path, bq_result_table, with_geometry
     ):
-        """``0MB`` parses. It meant "given" to the facade and "absent" to the writer,
-        and the geometry-less branch wrote one row group for the whole file --
-        #1021 again, through the one value nobody had typed on purpose."""
+        """``0MB`` parses as a size, but both branches reject it."""
         from geoparquet_io.core.exceptions import InvalidParameterError
 
         out = tmp_path / "never.parquet"
@@ -1281,10 +1210,7 @@ class TestRowGroupsMatchTheWriteFacade:
 
     def test_a_geom_named_column_stays_plain_parquet(self, tmp_path, bq_result_table):
         """Routing must not start auto-detecting geometry by column name.
-
-        ``geom`` is in ``STANDARD_GEOMETRY_NAMES``, but DuckDB reported it as
-        ``VARCHAR``: BigQuery said it is not geography, and the output must not
-        claim otherwise.
+        DuckDB reports this ``geom`` as ``VARCHAR``, so the output must not claim it is geography.
         """
         out = tmp_path / "plain-geo-name.parquet"
         _extract_to(out, table=bq_result_table, with_geometry=False)
@@ -1403,9 +1329,7 @@ class TestFacadeSizesAnMbTarget:
 @pytest.mark.network
 class TestBigQueryIntegration:
     """Integration tests requiring BigQuery access.
-
-    Set BQ_TEST_TABLE environment variable to run these tests:
-    export BQ_TEST_TABLE=project.dataset.table
+    Run them with: export BQ_TEST_TABLE=project.dataset.table
     """
 
     @pytest.fixture
@@ -1477,12 +1401,7 @@ class TestBigQueryIntegration:
 
 def _inner_googlesql(sql: str) -> str:
     """Decode the GoogleSQL string literal out of a ``bigquery_query`` call.
-
-    Scans for the second argument's quoted literal, honouring DuckDB's
-    doubled-quote escape, because the call may be followed by an outer
-    WHERE or LIMIT whose own parens and quotes would defeat a naive split.
-    DuckDB does the final decoding, so the assertion is about the SQL
-    BigQuery actually receives rather than how the f-string looked.
+    DuckDB does the final decoding, so the assertion sees the SQL BigQuery receives.
     """
     rest = sql.split("bigquery_query(", 1)[1].split(",", 1)[1]
     start = rest.index("'")
@@ -1503,12 +1422,8 @@ def _inner_googlesql(sql: str) -> str:
 
 
 class TestViewsRouteThroughBigQueryQuery:
-    """A view or materialized view cannot be read with ``bigquery_scan``.
-
-    The Storage Read API rejects it with "non-table entities cannot be read
-    with the storage API". The same DuckDB extension ships ``bigquery_query``,
-    which runs a real query job and reads a view fine, so the fix is to route
-    the relation through that instead of refusing the source.
+    """A view or materialized view is read with ``bigquery_query``, not ``bigquery_scan``.
+    The Storage Read API behind the scan rejects non-table entities.
     """
 
     def test_view_query_uses_bigquery_query_not_scan(self):
@@ -1657,14 +1572,8 @@ class TestViewBboxStrategy:
 
 
 class TestViewFallsBackOnTheReadError:
-    """Detection happens on the read, because the DESCRIBE does not fail.
-
-    BigQuery answers ``DESCRIBE SELECT * FROM bigquery_scan('a.view')`` from
-    table metadata without opening a Storage Read API session, so the schema
-    comes back fine for a view and only the data read is refused. Anything
-    that decided table-vs-view from the DESCRIBE would therefore never fire.
-    Verified against a real materialized view and a real logical view: both
-    describe and neither reads.
+    """A view is detected on the read, because its DESCRIBE through ``bigquery_scan`` succeeds.
+    BigQuery answers the DESCRIBE from table metadata without opening a read session.
     """
 
     SCHEMA = [("id", "VARCHAR"), ("geom", "GEOMETRY")]
@@ -1741,13 +1650,7 @@ class TestViewFallsBackOnTheReadError:
 
 class TestViewPushesFiltersIntoTheQueryJob:
     """On the view path --where and --limit must reach BigQuery, not DuckDB.
-
-    ``bigquery_scan`` streams, so an outer DuckDB filter merely wastes
-    bandwidth. A query job has to produce its whole result first, so the same
-    outer filter asks BigQuery to materialise the entire relation: against a
-    7.7-billion-row materialized view that returns "Response too large to
-    return" rather than any rows. ``--where`` is documented as BigQuery SQL
-    anyway, so BigQuery is where it belongs.
+    A query job builds its whole result first, so an outer filter hits "Response too large".
     """
 
     def _view_sql(self, **over):
@@ -1814,10 +1717,9 @@ class TestViewPushesFiltersIntoTheQueryJob:
 
     @pytest.mark.parametrize("where", ["-- only a comment", "/* x */", "   ", ""])
     def test_a_tokenless_where_is_refused_not_crashed(self, where):
-        """A clause that tokenizes to nothing (1.5 skips comments; blank input
-        on both versions) must be a clean refusal, not a zip() ValueError.
-        The CLI path never gets here (validate_where_clause rejects these
-        first); this pins the guard's own behavior for any future caller."""
+        """A clause that tokenizes to nothing is a clean refusal, not a zip() ValueError.
+        The CLI rejects these earlier, in validate_where_clause.
+        """
         from geoparquet_io.core.exceptions import ValidationError
         from geoparquet_io.core.extract_bigquery import _require_where_portable_to_googlesql
 
@@ -1848,14 +1750,8 @@ class TestViewPushesFiltersIntoTheQueryJob:
 # Integration test that requires BigQuery access to a view
 @pytest.mark.network
 class TestBigQueryViewIntegration:
-    """Set BQ_TEST_VIEW to a view or materialized view to run this.
-
-    export BQ_TEST_VIEW=project.dataset.view
-
-    Verified during development against a BigQuery materialized view of
-    7.7 billion rows and against a logical view. Both describe through
-    ``bigquery_scan`` and neither reads through it, which is the behaviour the
-    fallback exists for.
+    """A view describes through ``bigquery_scan`` and is read through the fallback.
+    Run with: export BQ_TEST_VIEW=project.dataset.view
     """
 
     @pytest.fixture
@@ -1881,12 +1777,8 @@ class TestBigQueryViewIntegration:
 
 
 class TestViewWithALocalBboxFilter:
-    """--bbox-mode local on a view: the filter runs in DuckDB, so LIMIT
-    cannot be pushed down with it.
-
-    The inner query would otherwise cut candidates before the spatial filter
-    saw them, returning fewer rows than asked for. This combination is the
-    only path where the view relation carries an outer WHERE.
+    """With --bbox-mode local on a view, LIMIT is not pushed down with the inner query.
+    It would cut candidates before the spatial filter and return too few rows.
     """
 
     def _sql(self, limit):
@@ -1988,9 +1880,7 @@ class TestShowSqlDuringTheViewRetry:
 
 
 class TestViewQueryProjectsOnlyTheRequestedColumns:
-    """A query job is billed by the columns it reads, so ``SELECT *`` over a
-    view bills every column even when --include-cols asked for two. BigQuery
-    prunes columns through a view only when the statement names them."""
+    """A view query names only the requested columns, because a query is billed by column read."""
 
     def _sql(self, **over):
         from geoparquet_io.core.extract_bigquery import _build_bigquery_query
@@ -2042,11 +1932,9 @@ class TestViewQueryProjectsOnlyTheRequestedColumns:
 
 
 class TestViewWhereMustReadTheSameInGoogleSQL:
-    """On a view --where runs inside BigQuery. Two DuckDB spellings parse
-    there too but mean something else, silently: ``"col"`` is a STRING
-    literal in GoogleSQL (so ``"name" = 'x'`` compares two constants and
-    returns no rows), and a backslash in a string literal is an escape
-    sequence. Refuse those rather than return a wrong answer."""
+    """A view's --where is refused when GoogleSQL would silently read it differently.
+    There ``"col"`` is a STRING literal, and a backslash in a string starts an escape sequence.
+    """
 
     def _sql(self, where, is_view=True):
         from geoparquet_io.core.extract_bigquery import _build_bigquery_query
@@ -2160,12 +2048,8 @@ class TestViewFallbackTellsTheUserAboutBilling:
         assert _inner_googlesql(job).startswith("SELECT `id`, `geom` FROM")
 
 
-# --- gpio extract bigquery --sql -------------------------------------------
-#
-# --sql replaces the table source: the user's GoogleSQL becomes the relation,
-# run through the same bigquery_query() machinery a view goes through. The
-# point of the flag is everything --where cannot express -- a window function,
-# a join, a GROUP BY -- so there is no attempt to parse or rewrite it.
+# --sql replaces the table source with the user's GoogleSQL, run through bigquery_query().
+# It is not parsed for meaning or rewritten.
 
 _WINDOW_SQL = (
     "SELECT * EXCEPT(rn) FROM ("
@@ -2180,12 +2064,7 @@ def _relation_googlesql(sql: str) -> str:
 
 
 class TestBigQueryQueryRelation:
-    """``_bigquery_query_relation`` is the one place GoogleSQL is wrapped.
-
-    The view path (PR #1) and the --sql path both end up calling it, so the
-    escaping contract -- escape exactly once, at the point of interpolation --
-    is stated and tested in exactly one place.
-    """
+    """``_bigquery_query_relation`` alone wraps GoogleSQL, and it escapes exactly once."""
 
     def test_it_builds_a_bigquery_query_relation(self):
         from geoparquet_io.core.extract_bigquery import _bigquery_query_relation
@@ -2209,7 +2088,7 @@ class TestBigQueryQueryRelation:
         assert _relation_googlesql(f"SELECT * FROM {relation}") == user_sql
 
     def test_the_view_relation_still_delegates_to_it_unchanged(self):
-        """PR #1's output is byte-for-byte what it was before the generalization."""
+        """The view relation is byte-for-byte what the shared wrapper returns."""
         from geoparquet_io.core.extract_bigquery import _bigquery_view_relation
 
         assert _bigquery_view_relation("my-project.ds.v", ["a = 1"], 5) == (
@@ -2218,14 +2097,8 @@ class TestBigQueryQueryRelation:
 
 
 class TestHostileSqlCannotBreakTheDuckDbWrapper:
-    """The goal is statement containment, not SQL safety.
-
-    --sql exists so a user can run arbitrary BigQuery SQL; refusing arbitrary
-    BigQuery SQL would refuse the feature. What must hold is that the value
-    cannot escape the DuckDB string literal it travels in and become a second
-    *DuckDB* statement -- which is where it could reach COPY TO, ATTACH, or
-    the local filesystem. Mirrors
-    ``test_hostile_column_cannot_break_out_of_the_googlesql_literal``.
+    """A --sql value cannot escape its DuckDB string literal and become a second *DuckDB* statement.
+    The goal is statement containment: arbitrary BigQuery SQL is what the flag is for.
     """
 
     HOSTILE = [
@@ -2477,10 +2350,8 @@ class TestSqlCommandLine:
         return result, (mock.call_args.kwargs if mock.call_args else None)
 
     def test_a_lone_positional_after_sql_is_the_output_not_the_table_id(self, tmp_path):
-        """The arity trap: Click binds positionals left to right.
-
-        ``gpio extract bigquery --sql "..." out.parquet`` must write
-        out.parquet, not try to read a BigQuery table called "out.parquet".
+        """``--sql "..." out.parquet`` writes out.parquet, not a read of a table by that name.
+        Click binds positionals left to right.
         """
         out = str(tmp_path / "out.parquet")
         result, kwargs = self._invoke_captured(
@@ -2520,10 +2391,8 @@ class TestSqlCommandLine:
         assert result.exit_code != 0
         assert "--project" in result.output
 
-    # Every query-shaping flag, including the two with non-None defaults:
-    # --bbox-mode and --bbox-threshold have to be detected with
-    # ctx.get_parameter_source, because "auto" and 500000 are what an
-    # untouched command line also carries.
+    # Every query-shaping flag. --bbox-mode and --bbox-threshold have non-None defaults, so they
+    # must be detected with ctx.get_parameter_source.
     @pytest.mark.parametrize(
         "flag",
         [
@@ -2643,12 +2512,8 @@ class TestSqlPythonApi:
 # Integration test that requires BigQuery access
 @pytest.mark.network
 class TestBigQuerySqlIntegration:
-    """Set BQ_TEST_SQL_PROJECT to a project you can bill a query job to.
-
-    export BQ_TEST_SQL_PROJECT=my-project
-
-    The statement is a window function over a public dataset, which is the
-    case --where cannot express and so the reason this flag exists.
+    """A window function over a public dataset runs through --sql.
+    Run with: export BQ_TEST_SQL_PROJECT=my-project (a project you can bill a query job to).
     """
 
     @pytest.fixture
@@ -2699,9 +2564,7 @@ class TestSqlFalsyQueryShapingValues:
 
 
 class TestSqlMustBeOneReadOnlyQuery:
-    """``extract`` reads. A DML/DDL statement, or a script that smuggles one
-    in after a ``;``, would run in BigQuery -- during the DESCRIBE that
-    reads the schema, before gpio sees a row -- so it is refused up front."""
+    """``--sql`` refuses DML, DDL and scripts up front, before the DESCRIBE could run them."""
 
     @pytest.mark.parametrize(
         "sql",
@@ -2753,9 +2616,7 @@ class TestSqlMustBeOneReadOnlyQuery:
 
 
 class TestEmptySqlIsNotAbsentSql:
-    """``--sql ""`` was read as "no --sql", so with a TABLE_ID it silently read
-    the table instead, and with one positional it parsed the output path as a
-    table id. An empty statement is a statement, and not a query."""
+    """``--sql ""`` is refused as an empty statement, never read as "no --sql"."""
 
     def test_cli_empty_sql_with_a_table_id_is_refused(self, tmp_path):
         with patch("geoparquet_io.core.extract_bigquery.BigQueryConnection") as conn:

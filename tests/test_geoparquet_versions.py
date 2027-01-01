@@ -1,14 +1,4 @@
-"""
-Tests for GeoParquet version writing support.
-
-Tests verify:
-- Version constants and configuration
-- Writing GeoParquet 1.0, 1.1, 2.0
-- Writing parquet-geo-only (no GeoParquet metadata)
-- Version conversions between formats
-- CLI options for version control
-- Round-trip preservation of data
-"""
+"""GeoParquet 1.0, 1.1, 2.0 and parquet-geo-only output, conversions between them, and CLI flags."""
 
 import os
 
@@ -31,11 +21,7 @@ from tests.fix_output_oracle import CRS84, assert_fix_output_is_sound
 
 
 def _is_wkb_type(arrow_type) -> bool:
-    """True when an Arrow type is WKB (plain/large binary or a geoarrow.wkb extension).
-
-    Uses pyarrow type predicates rather than a string comparison so it also catches
-    large_binary and geoarrow.wkb, which a ``str(type) != "binary"`` check would miss.
-    """
+    """True for plain or large binary and geoarrow.wkb; ``str(type)`` would miss two."""
     import pyarrow as pa
 
     return (
@@ -252,21 +238,13 @@ class TestWriteParquetGeoOnly:
 
 
 class TestVersionCLI:
-    """Test CLI options for version control.
-
-    One parametrized matrix over (flags, expected version, native types);
-    every cell has a distinct expected outcome, so every former test survives
-    as a param case (issue #666 item 10).
-    """
+    """CLI version options, as one matrix over (flags, expected version, native types)."""
 
     @pytest.mark.parametrize(
         ("extra_args", "expected_version", "expect_native_types", "output_contains"),
         [
-            # expected_version: metadata version string; None = no geo metadata
-            # expected at all; "invalid" = the CLI must reject the invocation.
-            # "Done in" pins the non-verbose progress message: the dropped
-            # test_cli_output_messages asserted it in default mode, and line
-            # coverage alone cannot notice it moving behind --verbose.
+            # expected_version: None = no geo metadata expected; "invalid" = the CLI must reject the
+            # invocation. "Done in" pins the non-verbose progress message.
             pytest.param([], "1.1.0", False, "Done in", id="default-1.1"),
             pytest.param(["--geoparquet-version", "1.0"], "1.0.0", False, None, id="explicit-1.0"),
             pytest.param(["--geoparquet-version", "1.1"], "1.1.0", False, None, id="explicit-1.1"),
@@ -526,14 +504,7 @@ class TestCheckBboxVersionAware:
 
 
 class TestCheckBboxFix:
-    """Test bbox fix functionality for different versions.
-
-    Each test below also runs the shared ``--fix`` oracle (WP-1 of #1018) over
-    the file the fix wrote: ``check spec`` clean, the 100 rows preserved, and the
-    CRS read from the ``geo`` block and the Parquet logical type separately --
-    which for a native-geo-only input means the logical type alone, the one place
-    that shape has to keep it (#1001).
-    """
+    """Bbox fixes for each version, with the shared ``--fix`` oracle run on every output."""
 
     @staticmethod
     def assert_removal_output_is_sound(path):
@@ -1255,12 +1226,9 @@ class TestPartitionGeoParquetVersion:
 
 
 class TestGeoParquet11GeoArrow:
-    """Tests for --geoparquet-version 1.1-geoarrow output.
+    """--geoparquet-version 1.1-geoarrow writes 1.1.0 metadata, native geometry and no bbox column.
 
-    This version writes GeoParquet 1.1.0 metadata, skips the bbox column, and
-    encodes geometry using native GeoArrow nested-coordinate types. Native input
-    encoding is preserved; WKB/text inputs are converted to native GeoArrow
-    (falling back to WKB only for geometry-type mixes that cannot be unified).
+    WKB/text input is converted, with WKB kept only for type mixes that cannot be unified.
     """
 
     def test_version_constant_exists(self):
@@ -1504,11 +1472,7 @@ class TestGeoParquet11GeoArrow:
         assert gdf.geometry.notna().all()
 
     def test_python_api_write_produces_native_encoding(self, geojson_input, temp_output_file):
-        """The public Python API (Table.write) must produce native GeoArrow, not WKB.
-
-        Drives the Table.write path (gpio.convert(...).write(...)), which is a
-        different code path from convert_to_geoparquet and was previously emitting WKB.
-        """
+        """Table.write produces native GeoArrow, without convert_to_geoparquet."""
         import json
 
         import pyarrow.parquet as pq
@@ -1525,12 +1489,7 @@ class TestGeoParquet11GeoArrow:
         assert not _is_wkb_type(schema.field(geom_col).type)
 
     def test_3d_input_preserves_z(self, tmp_path):
-        """3D (Point Z) WKB input must keep its Z ordinate under 1.1-geoarrow.
-
-        Regression for silent Z/M data loss: the native target type was always 2D,
-        so a forced conversion dropped the Z. Either Z survives in a native XYZ type
-        or the column falls back to WKB — never a silent 2D coercion.
-        """
+        """3D WKB input keeps its Z under 1.1-geoarrow, in a native XYZ type or as WKB."""
         import pyarrow as pa
         import pyarrow.parquet as pq
         import shapely.wkb
@@ -1561,11 +1520,7 @@ class TestGeoParquet11GeoArrow:
         assert "POINT Z" in wkt, f"Z ordinate dropped, got {wkt}"
 
     def test_python_api_write_preserves_crs(self, tmp_path):
-        """A non-default CRS must survive Table.write(1.1-geoarrow) (no silent CRS84).
-
-        Regression for dropped CRS: write_from_table was never given self.crs, so the
-        native type and geo metadata both lost a non-default CRS.
-        """
+        """A non-default CRS survives Table.write(1.1-geoarrow)."""
         import json
 
         import pyarrow as pa
@@ -1606,12 +1561,9 @@ class TestGeoParquet11GeoArrow:
 
 
 class TestWriteGeoParquetTableParquetGeoOnly:
-    """write_geoparquet_table must honor an explicit parquet-geo-only request (#687).
+    """write_geoparquet_table omits the ``geo`` key for an explicit parquet-geo-only request.
 
-    The table writer converts the geometry column to a native Parquet GEOMETRY
-    logical type for parquet-geo-only, so any ``geo`` key carried in from the
-    input declares a version whose spec forbids native geo types. The other
-    write paths omit the key entirely; this one must too.
+    A carried key would declare a version whose spec forbids native geo types.
     """
 
     @staticmethod
@@ -1716,12 +1668,9 @@ class TestWriteGeoParquetTableParquetGeoOnly:
         assert result.detected_version == "parquet-geo-only"
 
     def test_pgo_drops_stale_arrow_schema_descriptor(self, tmp_path):
-        """A carried ARROW:schema/pandas describes the input, not the output.
+        """A carried ARROW:schema/pandas describes the input, not the output, so it is dropped.
 
-        pyarrow writes such a carried blob through verbatim rather than
-        replacing it with a fresh one, so the output would otherwise ship a
-        serialized schema naming a column the file does not have. Read-back
-        typing must still be the native geoarrow extension type.
+        pyarrow would write such a carried blob through verbatim.
         """
         import geoarrow.pyarrow  # noqa: F401  (registers the extension types)
         import pyarrow as pa
@@ -1782,12 +1731,9 @@ class TestWriteGeoParquetTableParquetGeoOnly:
 
 
 class TestParquetGeoOnlyWithoutGeometryColumn:
-    """parquet-geo-only must drop the carried geo key with no geometry column too (#701).
+    """parquet-geo-only drops the carried geo key with no geometry column too.
 
-    #687 fixed the geometry-present case. The strip sat inside geometry-present
-    guards, so a table whose geometry column was dropped by a projection still
-    wrote the carried `geo` key -- and that key names a `primary_column` the file
-    does not contain.
+    The key would name a `primary_column` the file does not contain.
     """
 
     @staticmethod
@@ -1807,7 +1753,7 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
         return pa.table({"id": pa.array([1, 2])}).replace_schema_metadata(metadata)
 
     def test_pgo_strips_geo_key_when_geometry_column_is_absent(self, tmp_path):
-        """The reproducer from #701."""
+        """The geo key goes when a projection has dropped the geometry column."""
         import pyarrow.parquet as pq
 
         from geoparquet_io.core.write_funnels import write_geoparquet_table
@@ -1826,16 +1772,9 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
         )
 
     def test_pgo_without_geometry_keeps_non_geo_kv_metadata(self, tmp_path):
-        """Stripping takes the carried schema descriptors, and nothing else.
+        """Stripping takes only `geo`, `ARROW:schema` and `pandas`, which describe the input.
 
-        `_strip_geo_metadata_key` drops the whole
-        `_CARRIED_SCHEMA_METADATA_KEYS` set -- `geo`, `ARROW:schema` and
-        `pandas` -- not just `geo`. That is deliberate and matches the
-        geometry-present case: all three describe the *input's* schema, and a
-        carried `pandas` block names columns and dtypes the output no longer
-        has. Pinned here so the loss of a round-tripped `pandas` key is a
-        stated behaviour rather than a surprise. Unrelated sidecar payloads
-        (`fiboa`, `vecorel`, STAC fragments) must survive.
+        Unrelated sidecar payloads (`fiboa`, `vecorel`, STAC fragments) survive.
         """
         import base64
         import json
@@ -1845,10 +1784,8 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
 
         from geoparquet_io.core.write_funnels import write_geoparquet_table
 
-        # A real serialized schema for a shape the output does not have. It has
-        # to be well-formed: pyarrow reconstructs `schema_arrow` from whatever
-        # `ARROW:schema` holds, so garbage here fails the read rather than the
-        # assertion, and the file-level KV block is read directly below.
+        # A well-formed schema for a shape the output does not have: pyarrow rebuilds `schema_arrow`
+        # from `ARROW:schema`, so garbage here would fail the read instead.
         stale_arrow_schema = base64.b64encode(
             pa.schema([pa.field("stale_input_col", pa.float64())]).serialize()
         )
@@ -1875,11 +1812,9 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
         )
 
     def test_pgo_helper_drops_every_carried_schema_key(self):
-        """The in-memory view of the same rule, free of writer regeneration.
+        """At the helper boundary all three carried keys are absent.
 
-        `pq.write_table` regenerates `ARROW:schema` from the output schema, so
-        the on-disk assertion above can only show the stale value is gone. At
-        the helper boundary all three keys are simply absent.
+        On disk, `pq.write_table` regenerates `ARROW:schema`, so only a stale value is ruled out.
         """
         import json
 
@@ -1902,11 +1837,7 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
 
     @pytest.mark.parametrize("version", ["1.0", "1.1", "2.0"])
     def test_other_versions_without_geometry_are_unchanged(self, version, tmp_path):
-        """Only parquet-geo-only strips; the other explicit versions still no-op.
-
-        The geometry-absent branch is a no-op for them, and this pins that the
-        new strip did not widen into one.
-        """
+        """Only parquet-geo-only strips; other explicit versions are a no-op without geometry."""
         import pyarrow.parquet as pq
 
         from geoparquet_io.core.write_funnels import write_geoparquet_table
@@ -1935,11 +1866,8 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
                 verbose=True,
             )
 
-        # Assert on text only the new branch emits. The pre-existing
-        # "not found in table, skipping metadata" line and the earlier
-        # "Applying GeoParquet metadata for version: parquet-geo-only" line
-        # are both reachable without the fix, so matching those would make
-        # this test pass against the unfixed code.
+        # Only this branch emits this text; the "not found in table" and "Applying GeoParquet
+        # metadata" lines are reachable without it.
         assert "dropping carried geo metadata for parquet-geo-only" in caplog.text
         assert "parquet-geo-only: dropped the input's geo metadata key(s)" in caplog.text
 
@@ -1957,13 +1885,9 @@ class TestParquetGeoOnlyWithoutGeometryColumn:
 
 
 class TestCarriedSchemaMetadataKeysHasOneDefinition:
-    """The two write paths must exclude the same keys, structurally.
+    """Both write paths must exclude the same keys, from one constant.
 
-    `_strip_geo_metadata_key` (parquet-geo-only, sees `bytes` keys off a
-    pyarrow schema) and `write_parquet_with_metadata`'s preserved-keys loop
-    (sees them decoded) were two hand-maintained literals of the same set.
-    A key added to one and not the other is a silent metadata leak: the
-    descriptor rides into the output naming the input's columns and CRS.
+    A key excluded by only one of them leaks the input's columns and CRS into the output.
     """
 
     def test_bytes_form_is_derived_from_the_string_form(self):
@@ -1977,22 +1901,15 @@ class TestCarriedSchemaMetadataKeysHasOneDefinition:
         }
 
     def test_no_second_literal_copy_of_the_set(self):
-        """Guard against the literal being reintroduced next to the constant.
-
-        Scanned across all of ``geoparquet_io/core`` rather than one module: the
-        constant and its two consumers no longer share an address, and a guard
-        that watched only the module the constant happens to live in would miss
-        a copy pasted into the other consumer -- which is the drift.
-        """
+        """No second literal copy of the key set exists anywhere in ``geoparquet_io/core``."""
         import re
         from pathlib import Path
 
         import geoparquet_io.core
 
         core_dir = Path(geoparquet_io.core.__file__).parent
-        # The keys spelled out as a literal tuple/set/list. Exactly one such
-        # spelling is legitimate -- the constant's own definition; a second is
-        # the duplicate this guards against.
+        # The keys spelled out as a literal tuple/set/list. The constant's own definition is the one
+        # legitimate spelling.
         pattern = re.compile(r"""[\(\[\{]\s*["']geo["']\s*,\s*["']ARROW:schema["']""")
         sites = [
             path.relative_to(core_dir).as_posix()
@@ -2006,14 +1923,7 @@ class TestCarriedSchemaMetadataKeysHasOneDefinition:
         )
 
     def test_both_write_paths_reference_the_constant(self):
-        """Both paths must reach the one constant — directly or through the helper.
-
-        The query path no longer names the constant itself: it filters through
-        ``extract_preserved_kv_metadata``, which is where the comparison now
-        lives. Following that indirection keeps the guard honest; asserting the
-        literal name in ``write_parquet_with_metadata`` would only have been
-        satisfiable by inlining the loop back into it.
-        """
+        """Both paths reach the one constant, one via ``extract_preserved_kv_metadata``."""
         import inspect
 
         from geoparquet_io.core.arrow_geo_metadata import _strip_geo_metadata_key

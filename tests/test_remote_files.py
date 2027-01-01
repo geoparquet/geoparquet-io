@@ -77,12 +77,12 @@ class TestResolveFileURL:
         assert resolve_file_url(url) == url
 
     def test_resolve_file_url_https_percent_encoded(self):
-        """An already-encoded HTTPS URL is not encoded a second time (#825)."""
+        """An already-encoded HTTPS URL is not encoded a second time."""
         url = "https://example.com/path%20with%20spaces/file.parquet"
         assert resolve_file_url(url) == url
 
     def test_resolve_file_url_https_with_raw_spaces_is_not_encoded(self):
-        """BREAKING (#825): a raw space is passed through, not encoded."""
+        """A raw space is passed through, not encoded."""
         url = "https://example.com/path with spaces/file.parquet"
         assert resolve_file_url(url) == url
 

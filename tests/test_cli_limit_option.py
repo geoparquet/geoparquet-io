@@ -1,4 +1,4 @@
-"""``--limit`` is one declaration: a non-negative row count on every extract command (#1367 G13)."""
+"""``--limit`` is one declaration: a non-negative row count on every extract command."""
 
 from __future__ import annotations
 

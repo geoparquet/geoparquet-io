@@ -1,14 +1,6 @@
-"""A tabular source that already has a column named ``geometry`` (#1176).
+"""A tabular source with a non-geometry column named ``geometry`` converts.
 
-The CSV/Parquet-tabular conversion query aliases the parsed geometry
-``AS geometry`` next to ``SELECT * EXCLUDE (<source cols>)``. A *non-geometry*
-column called ``geometry`` -- a label, say -- beside ``--wkt-column`` or
-``--lat-column/--lon-column`` therefore collided with it: DuckDB renamed the
-computed struct and the Hilbert key, the repair pass and the geo block all bound
-to the VARCHAR column instead ("Invalid geometry data: ... ST_IsEmpty(VARCHAR)").
-
-The fix is the one #1079/#1168 gave the computed bbox: pick a free name up front
-and use that one name everywhere.
+The computed geometry takes a free name, used everywhere, so it does not collide.
 """
 
 import json
@@ -74,7 +66,7 @@ class TestCsvGeometryColumnCollision:
         assert table.column("geometry").to_pylist() == ["first", "second"]
 
     def test_wkt_column_named_geometry_still_becomes_the_geometry(self, tmp_path):
-        """No collision: the WKT column is consumed, so ``geometry`` is free (#1164)."""
+        """No collision: the WKT column is consumed, so ``geometry`` is free."""
         source = tmp_path / "wkt.csv"
         source.write_text("name,geometry\na,POINT (1 2)\nb,POINT (3 4)\n")
         output = tmp_path / "out.parquet"

@@ -1,11 +1,5 @@
-"""Tests for the botocore-backed AWS credential chain (#865).
-
-Every test here runs offline: botocore is pointed at temporary ``AWS_CONFIG_FILE``
-and ``AWS_SHARED_CREDENTIALS_FILE`` files, instance-metadata lookups are disabled,
-and the ``credential_process`` case runs a local Python script rather than any
-AWS service. SSO and assume-role are not exercised end to end -- both need STS --
-but the ``credential_process`` case proves the resolution is botocore's chain and
-not a hand-rolled read of ``~/.aws/credentials``.
+"""Tests for the botocore-backed AWS credential chain, run offline against temporary AWS files.
+SSO and assume-role are not exercised end to end, because both need STS.
 """
 
 import sys
@@ -127,7 +121,7 @@ class TestResolveAwsCredentials:
         assert resolve_aws_credentials()["access_key_id"] == "DEFAULT-KEY"
 
     def test_explicit_profile_wins_over_environment_keys(self, aws_home, monkeypatch):
-        """Naming a profile means that profile, exactly as it did before #865."""
+        """Naming a profile means that profile, even when environment keys are set."""
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ENV-KEY")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env-secret")
         _write_credentials(
@@ -142,12 +136,7 @@ class TestResolveAwsCredentials:
         assert resolve_aws_credentials("other")["access_key_id"] == "OTHER-KEY"
 
     def test_credential_process_profile(self, aws_home):
-        """The case the old configparser read could never serve.
-
-        ``credential_process`` lives in the config file and is executed by
-        botocore; a profile carrying it has no ``aws_access_key_id`` at all, so
-        resolving it proves gpio is walking botocore's chain.
-        """
+        """A ``credential_process`` profile, with no static keys, resolves via botocore's chain."""
         _write_config(
             aws_home,
             f"""
@@ -317,7 +306,7 @@ class TestSetupStorePassesTheChainToS3Store:
         assert "session_token" not in kwargs
 
     def test_copy_path_hands_the_same_credentials_to_s3store(self, aws_home):
-        """The #849 copy shares the one choke point, so SSO-style creds reach it too."""
+        """The copy path shares the one choke point, so SSO-style creds reach it too."""
         from geoparquet_io.core.duckdb_utils import s3_config_scope
         from geoparquet_io.core.file_utils import resolve_object_store
 

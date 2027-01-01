@@ -1,22 +1,5 @@
-"""One row-group answer, for every write path and both front ends.
-
-The facade (``core/parquet_writer.py``) owns how many rows a row group gets.
-Before it, each write path inherited whatever its writer happened to default to
-and gpio shipped three different answers for the same request:
-
-* ``gpio sort --row-group-size 50000`` wrote 49,152 (#967) while
-  ``Table.write(row_group_rows=50000)`` wrote 51,200 (#971);
-* ``gpio convert geoparquet`` wrote DuckDB's 122,880 while its docstring claimed
-  100,000 and nothing set either (#981);
-* the Arrow-side writers fell through to ``ParquetWriteSettings``' own 100,000.
-
-Two of those three are outside the 10,000-50,000 band ``gpio check
-optimization`` scores, so gpio failed files gpio had just written (#972).
-
-The assertions here are about the *file*, read back from its footer, not about
-what a function was handed -- which is the half
-``tests/test_cli_api_call_parity_scaffold.py`` cannot see, because its two
-patch points sit on opposite sides of the facade call.
+"""Every write path and both front ends get their row-group size from ``core/parquet_writer.py``.
+The assertions read the written file's footer, not what a function was handed.
 """
 
 from __future__ import annotations
@@ -74,11 +57,6 @@ def _run_cli(*args) -> None:
     assert result.exit_code == 0, result.output
 
 
-# ---------------------------------------------------------------------------
-# The default: one number, not three
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "command",
     [
@@ -88,12 +66,7 @@ def _run_cli(*args) -> None:
     ],
 )
 def test_cli_writes_the_default_row_group_size(command, many_rows, tmp_path):
-    """No --row-group-size means DEFAULT_ROW_GROUP_ROWS, whatever the command.
-
-    ``sort hilbert`` already did (#967). ``convert geoparquet`` wrote DuckDB's
-    122,880 (#981) and ``extract geoparquet`` the same, because neither passed a
-    row count and the writer picked.
-    """
+    """No --row-group-size means DEFAULT_ROW_GROUP_ROWS, whatever the command."""
     out = tmp_path / "out.parquet"
 
     _run_cli(*command, many_rows, out)
@@ -102,7 +75,7 @@ def test_cli_writes_the_default_row_group_size(command, many_rows, tmp_path):
 
 
 def test_api_write_matches_the_cli_default(many_rows, tmp_path):
-    """``Table.write()`` lands on the same default as the CLI (#971)."""
+    """``Table.write()`` lands on the same default as the CLI."""
     out = tmp_path / "api.parquet"
 
     gpio.read(str(many_rows)).write(out)
@@ -111,12 +84,7 @@ def test_api_write_matches_the_cli_default(many_rows, tmp_path):
 
 
 def test_cli_and_api_write_the_same_layout_for_the_same_request(many_rows, tmp_path):
-    """The parity the call-site harness cannot measure: the files agree.
-
-    Its two patch points sit on opposite sides of the facade call, so it sees
-    ``None`` on one side and the resolved number on the other. What a user gets
-    is the file, and the files are identical in layout.
-    """
+    """The CLI and the API write files with the same layout for the same request."""
     from_cli = tmp_path / "cli.parquet"
     from_api = tmp_path / "api.parquet"
 
@@ -126,18 +94,9 @@ def test_cli_and_api_write_the_same_layout_for_the_same_request(many_rows, tmp_p
     assert _row_group_sizes(from_cli) == _row_group_sizes(from_api)
 
 
-# ---------------------------------------------------------------------------
-# An explicit request: the number asked for is the number that lands
-# ---------------------------------------------------------------------------
-
-
 def test_api_aligns_an_explicit_request_like_the_cli(many_rows, tmp_path):
-    """#971 head-on: ``row_group_rows=50000`` wrote 51,200 through the API.
-
-    The band's literal top is not a size a row group can have -- the writer
-    rounds a request up to a whole 2,048-row vector -- so 50,000 landed at
-    51,200, outside the band ``gpio check optimization`` scores, while
-    ``gpio sort --row-group-size 50000`` wrote 49,152 for the same number.
+    """``row_group_rows=50000`` writes 49,152-row groups through the API, as the CLI does.
+    DuckDB would round the request up to 51,200, outside the band ``gpio check`` scores.
     """
     from_cli = tmp_path / "cli.parquet"
     from_api = tmp_path / "api.parquet"
@@ -161,10 +120,7 @@ def test_an_explicit_whole_vector_request_is_honoured_exactly(many_rows, tmp_pat
 
 def test_a_megabyte_target_still_sizes_by_bytes(many_rows, tmp_path):
     """``row_group_size_mb`` is not overridden by the row-count default.
-
-    The facade returns ``None`` for a byte target so the byte-based estimator
-    stays in charge; forcing the default here would silently ignore the option
-    the caller actually passed.
+    The facade returns ``None`` for a byte target, so the byte-based estimator stays in charge.
     """
     out = tmp_path / "out.parquet"
 
@@ -173,18 +129,8 @@ def test_a_megabyte_target_still_sizes_by_bytes(many_rows, tmp_path):
     assert set(_full_groups(out)) != {DEFAULT_ROW_GROUP_ROWS}
 
 
-# ---------------------------------------------------------------------------
-# The reason the number is what it is
-# ---------------------------------------------------------------------------
-
-
 def test_the_default_is_inside_the_band_check_scores(many_rows, tmp_path):
-    """gpio must not write a file its own optimization check then fails (#972).
-
-    This is the whole point of the constant: ``check optimization`` scores row
-    groups against the 10,000-50,000 band, and before the facade the default
-    write landed at 122,880 and was told to re-partition.
-    """
+    """gpio must not write a file its own optimization check then fails."""
     from geoparquet_io.core.check_parquet_structure import SPATIAL_ROW_COUNT_RANGE
 
     out = tmp_path / "out.parquet"
@@ -194,23 +140,8 @@ def test_the_default_is_inside_the_band_check_scores(many_rows, tmp_path):
     assert all(low <= size <= high for size in _full_groups(out))
 
 
-# ---------------------------------------------------------------------------
-# `--help` has to state the rule the facade actually applies
-# ---------------------------------------------------------------------------
-#
-# The facade moved the effective default onto every write path, and the help
-# text was left describing the rule it replaced: "if neither is given the
-# writer's own default applies (122,880 rows for DuckDB-backed writes)". Both
-# halves were false the moment this landed -- gpio snaps *down* to 49,152 and
-# does not fall through to the writer -- while `docs/guide/convert.md`, edited
-# in the same commit, correctly said 49,152. A tool contradicting its own new
-# docs in one commit is #967's failure shape, and the repo had shipped it twice.
-#
-# `tests/data/cli_surface.json` structurally cannot catch this: it records
-# Click's *declared* default, which is still `None` (a real Click default would
-# collide with `--row-group-size-mb` and raise the mutually-exclusive error).
-# Only the help string names the effective default, so only the help string can
-# be checked.
+# Only the help string names the effective default: Click's declared default is ``None``,
+# because a real one would collide with ``--row-group-size-mb``.
 
 
 def _leaf_commands(group, path=()):
@@ -262,18 +193,8 @@ def test_help_does_not_advertise_the_rule_the_facade_deleted(command):
     assert "writer's own default" not in help_text, help_text
 
 
-# ---------------------------------------------------------------------------
-# The facade is shared, so its errors have to name the caller's own parameter
-# ---------------------------------------------------------------------------
-
-
 def test_the_api_rejection_names_the_python_argument_not_the_cli_flag():
-    """``Table.write(row_group_rows=0)`` must not blame ``--row-group-size``.
-
-    The facade is one function serving two front ends. A Python caller never
-    typed a flag, and telling them "Invalid parameter '--row-group-size'" sends
-    them looking for something that is not in their code.
-    """
+    """``Table.write(row_group_rows=0)`` must not blame ``--row-group-size``."""
     from geoparquet_io.core.exceptions import InvalidParameterError
 
     with pytest.raises(InvalidParameterError) as raised:

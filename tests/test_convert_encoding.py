@@ -1,8 +1,6 @@
 """Source text encoding on ``gpio convert geoparquet`` (``--encoding``).
 
-The Estonian Land Board's EHAK shapefiles (2026-09-19) are Windows-ANSI DBFs
-without a ``.cpg``: GDAL hands the bytes through, DuckDB rejects "Lääne maakond"
-as invalid UTF-8, and the conversion failed with no knob to name the encoding.
+A Windows-ANSI DBF without a ``.cpg`` reaches DuckDB as invalid UTF-8.
 """
 
 from __future__ import annotations
@@ -38,9 +36,7 @@ LATIN1_NAME = "Lääne maakond"
 def _write_dbf(path: Path, values: list[str], encoding: str) -> None:
     """A minimal dBASE III table with one character field and no .cpg.
 
-    The language driver byte is 0x03 (Windows ANSI), exactly what the Estonian
-    EHAK files carry: GDAL then tries to recode from CP1252, which DuckDB's GDAL
-    build cannot, and the bytes reach DuckDB unchanged and invalid.
+    The language driver byte is 0x03 (Windows ANSI), which DuckDB's GDAL build cannot recode.
     """
     field_len = 40
     header_len = 32 + 32 + 1
@@ -93,12 +89,9 @@ class TestSourceEncoding:
             plan_source_text("a.gpkg", "latin 1; drop")
 
     def test_latin1_dbf_without_encoding_fails_or_is_recoded(self, latin1_shapefile, tmp_path):
-        """Whether the bare read fails depends on the GDAL build behind DuckDB.
+        """Without --encoding the read fails or recodes correctly, but never corrupts.
 
-        The pipeline's DuckDB 1.5.5 build raised "Invalid unicode" on the real
-        EHAK files (2026-09-19); a build that recodes LDID 0x03 itself must at
-        least not corrupt the value. Either outcome leaves --encoding as the
-        explicit, build-independent knob.
+        Which one happens depends on the GDAL build behind DuckDB.
         """
         out = tmp_path / "out.parquet"
         try:

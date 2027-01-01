@@ -1,16 +1,5 @@
-"""Every command reads the PRIMARY geometry's CRS, not a secondary's (#1248).
-
-A Parquet input with no ``geo`` block records each geometry column's CRS only
-in its native logical type. ``crs_of`` asked with no column
-answered with the first non-default CRS in schema order, so a secondary column
-ahead of the primary lent the primary its CRS. #1235 patched ``convert`` by
-naming the column at two call sites. Every other caller (``convert reproject``,
-the ``add`` grid keys, ``process aggregate``, the GDAL writers) still asked
-without one.
-
-The resolver now finds the primary itself: the column a ``geo`` block names,
-else the column the caller names, else gpio's own name-based primary detection
-over the file's native geometry columns. These tests hold each caller to it.
+"""Every command reads the PRIMARY geometry's CRS, not a secondary's.
+With no ``geo`` block, the caller's column wins, then name-based detection.
 """
 
 from __future__ import annotations
@@ -84,11 +73,6 @@ def _crs_code(crs):
     return crs
 
 
-# --------------------------------------------------------------------------- #
-# The resolver
-# --------------------------------------------------------------------------- #
-
-
 class TestPrimaryCrsResolver:
     def test_default_primary_after_projected_secondary(self, secondary_first):
         assert crs_of(str(secondary_first)) is None
@@ -155,11 +139,6 @@ class TestPrimaryCrsResolver:
         assert source_crs_string(str(secondary_first), geometry_column="other") == "EPSG:3857"
 
 
-# --------------------------------------------------------------------------- #
-# The callers
-# --------------------------------------------------------------------------- #
-
-
 def _first_row(path, expr: str):
     con = get_duckdb_connection(load_spatial=True)
     try:
@@ -220,11 +199,7 @@ def test_gdal_writer_srs_reads_primary_crs(secondary_first):
 
 @pytest.mark.parametrize("secondary", [False, True], ids=["alone", "secondary-first"])
 def test_geojson_export_reprojects_native_only_primary(secondary, tmp_path):
-    """RFC 7946 output: a native-geo-only projected primary is reprojected, not copied.
-
-    ``convert geojson`` read the CRS from the ``geo`` block alone, so a file with
-    none wrote projected metres as GeoJSON coordinates.
-    """
+    """RFC 7946 output: a native-geo-only projected primary is reprojected, not copied."""
     src = tmp_path / "utm.parquet"
     other = (
         "ST_SetCRS(ST_Point(1113194.9, 1118889.97), 'EPSG:3857') AS other, " if secondary else ""

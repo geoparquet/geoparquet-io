@@ -1,9 +1,6 @@
-"""Small fixture builders shared by the #1367 guardrail tests (G7, G8, G9).
+"""Small fixture builders shared by the guardrail tests.
 
-Everything here writes with ``pyarrow.parquet`` directly, so a fixture's shape
-(a malformed ``geo`` block, a sidecar key, a ``geo`` key appended after the
-writer opened) is exactly what the test says it is and owes nothing to the gpio
-write path under test.
+They write with ``pyarrow.parquet`` directly, so a fixture owes nothing to the gpio write path.
 """
 
 from __future__ import annotations
@@ -15,7 +12,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-#: Sidecar file-level keys a rewrite is expected to carry through (#690, #1015).
+#: Sidecar file-level keys a rewrite is expected to carry through.
 SIDECAR_KEYS = {
     b"collection": b'{"id": "defrag-1367", "stac_version": "1.0.0"}',
     b"fiboa": b'{"fiboa_version": "0.2.0"}',
@@ -88,10 +85,9 @@ def points_table(n: int = 40, with_bbox: bool = False) -> pa.Table:
 
 
 def grid_points_table(n: int, with_bbox: bool = True) -> pa.Table:
-    """``n`` distinct points on a deterministic grid over West Africa, lon/lat.
+    """``n`` distinct lon/lat points on a deterministic grid over West Africa.
 
-    Enough rows (pass more than ``DEFAULT_ROW_GROUP_ROWS``) make the row-group
-    policy observable: one group for everything and the facade's 49,152 differ.
+    Pass more than ``DEFAULT_ROW_GROUP_ROWS`` to make the row-group policy observable.
     """
     side = int(n**0.5) + 1
     xs = [-10.0 + (i % side) * (20.0 / side) for i in range(n)]

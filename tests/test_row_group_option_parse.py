@@ -1,10 +1,4 @@
-"""``--row-group-size-mb`` is parsed once, before any core call (HANDOFFS row 78).
-
-``process simplify``, ``polygonize`` and ``contour`` handed the option's raw
-string to the core, which compared it with a number and raised ``TypeError``.
-Every command with ``@row_group_options`` parses through
-``decorators.parse_row_group_options``; these run the real CLI.
-"""
+"""``--row-group-size-mb`` is parsed once, before any core call, on the real CLI."""
 
 from __future__ import annotations
 

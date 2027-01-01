@@ -1,8 +1,5 @@
-"""``--timeout`` is one declaration across the service extracts (#1367 G13).
-
-``extract arcgis`` took a positive float and ``extract carto`` an int from 1 to
-3600; both are seconds handed to an HTTP client that takes a float. Each keeps
-its own default (a per-service budget).
+"""``--timeout`` is one declaration, in float seconds, across the service extracts.
+Each service keeps its own default.
 """
 
 from __future__ import annotations

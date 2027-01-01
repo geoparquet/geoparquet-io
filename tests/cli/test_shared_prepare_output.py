@@ -1,10 +1,4 @@
-"""Unit tests for :func:`geoparquet_io.cli._shared.prepare_output`.
-
-``prepare_output`` is the extracted form of a prologue that ran verbatim at the
-top of nine write commands. These tests pin the two checks it performs and the
-exception type each one surfaces. Its third step, the row-group parse, moved to
-``pack_write_options`` (#761), which runs before the command body.
-"""
+"""Pin the two checks in ``prepare_output`` and the exception type each one surfaces."""
 
 from __future__ import annotations
 

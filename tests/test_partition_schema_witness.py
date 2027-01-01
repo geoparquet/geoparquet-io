@@ -1,25 +1,6 @@
-"""A partition write keeps what only the input's Parquet schema says (#1233, #1234).
+"""A partition write keeps the CRS and spherical edges that only the input's schema states.
 
-Every partition file is rewritten from a staging file DuckDB wrote with
-``GEOPARQUET_VERSION 'NONE'``. Two facts about a native-geo-only input (a Parquet
-``GEOMETRY``/``GEOGRAPHY`` logical type and no ``geo`` key) live nowhere but that
-logical type:
-
-* **the CRS.** At 2.0 DuckDB carries it through the native type, but a 1.x
-  output has only the ``geo`` block to put it in -- and the write had no witness
-  to read it from, so the block came out with no ``crs`` key, which GeoParquet
-  reads as ``OGC:CRS84``: an EPSG:5070 dataset labelled lon/lat (#1233).
-* **a GEOGRAPHY's spherical edges.** DuckDB reads a ``GEOGRAPHY`` as a planar
-  ``GEOMETRY``, so the staging file has already lost them; only the input
-  can say so, and nothing asked it (#1234).
-
-The index-adding drivers never showed either: their scratch ``add <index>``
-write carries a ``geo`` block with both (#993). ``partition string`` hands the
-write the user's own metadata, and for this input class that has no ``geo`` key.
-The fix is the witness every other rewrite already has: ``finalize_partition_file``
-passes the file whose rows the partition holds as ``input_file`` (#1005).
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1005
+``finalize_partition_file`` passes the input as ``input_file``, since the staging file lost both.
 """
 
 from __future__ import annotations
@@ -102,11 +83,7 @@ VERSIONS = [
 
 @pytest.mark.parametrize("version_args", VERSIONS)
 def test_partition_string_keeps_a_native_only_crs(version_args, projected_conus, tmp_path):
-    """Every part file names EPSG:5070 in its ``geo`` block, and survives ``check spec``.
-
-    ``check spec`` is the second oracle: an absent ``crs`` reads as CRS84, and
-    Albers metres are far outside CRS84's coordinate range.
-    """
+    """Every part file names EPSG:5070 in its ``geo`` block, and survives ``check spec``."""
     parts = _partition_string(projected_conus, tmp_path / "parts", *version_args)
 
     assert [geo_block_crs_id(part) for part in parts] == [EPSG_5070] * len(parts)
@@ -117,8 +94,7 @@ def test_partition_string_keeps_a_native_only_crs(version_args, projected_conus,
 def test_partition_string_keeps_a_geography_spherical(version_args, spherical_geography, tmp_path):
     """The ``geo`` block still says ``spherical``, at every output version.
 
-    Only the ``geo`` block is asserted: a 2.0 output's Parquet logical type
-    comes back planar on every write path, which is #999 and not this.
+    The Parquet logical type is not asserted here.
     """
     parts = _partition_string(spherical_geography, tmp_path / "parts", *version_args)
 
@@ -128,8 +104,7 @@ def test_partition_string_keeps_a_geography_spherical(version_args, spherical_ge
 def test_partition_string_keeps_a_geography_secondary_spherical(spherical_secondary, tmp_path):
     """A secondary's edges come from the same witness as the primary's.
 
-    The output query's ``DESCRIBE`` -- what partition had in its place -- sees a
-    GEOGRAPHY as a planar GEOMETRY, so it named the column and dropped its edges.
+    ``DESCRIBE`` on the output query sees a GEOGRAPHY as a planar GEOMETRY.
     """
     parts = _partition_string(
         spherical_secondary, tmp_path / "parts", "--geoparquet-version", "1.1"
@@ -140,14 +115,7 @@ def test_partition_string_keeps_a_geography_secondary_spherical(spherical_second
 
 
 def test_every_partition_write_options_names_its_witness():
-    """Every ``PartitionWriteOptions`` construction passes ``input_file``.
-
-    The version alone was guarded (``test_write_facade_version_owner``), and a
-    write with the version but no witness is how a 1.1 partition came to drop a
-    CRS the input stated only in its schema. An invariant with an exempt
-    construction site is a comment, so this checks every site there is,
-    including ones added later (#1005).
-    """
+    """Every ``PartitionWriteOptions`` construction passes ``input_file``."""
     import geoparquet_io
 
     sites = []

@@ -1,9 +1,6 @@
-"""CLI and Python API must resolve "auto" GeoParquet version identically (todo 043).
+"""CLI and Python API resolve the "auto" GeoParquet version identically.
 
-Before the fix, ``gpio.read(pgo_file).write(out)`` emitted geo metadata claiming
-``version: 1.1.0, encoding: WKB`` while the column kept the native GEOMETRY
-logical type — an internally inconsistent hybrid — and diverged from the CLI,
-which upgrades native-geo-only inputs to 2.0.
+A native-geo-only input is upgraded to 2.0, not written as 1.1.0/WKB over a native column.
 """
 
 import pytest

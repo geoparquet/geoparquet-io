@@ -133,9 +133,8 @@ class TestDryRunCommands:
 
         assert result.exit_code == 0
         assert "DRY RUN MODE" in result.output
-        # Should use bbox column for spatial join optimization. Identifiers are
-        # quoted by build_spatial_join_condition, so the input bbox struct field
-        # renders as `"bbox".xmin` (regression guard for the #460 pre-filter).
+        # The spatial join uses the bbox column; build_spatial_join_condition quotes its
+        # identifiers.
         assert '"bbox".xmin' in result.output
         assert "Using bbox columns for optimized spatial join" in result.output
         # Should show spatial join query
@@ -144,9 +143,7 @@ class TestDryRunCommands:
     def test_dry_run_with_native_geometry_input(self, fields_v2_file):
         """Native-geometry (GeoParquet 2.0) input uses no bbox pre-filter.
 
-        Regression for the #461 review: native inputs null the input bbox column,
-        so the ON clause is a bare ST_Intersects (native Parquet stats handle the
-        pre-filter) rather than a bbox-overlap predicate.
+        The ON clause is a bare ST_Intersects; native Parquet stats handle the pre-filter.
         """
         runner = CliRunner()
         result = runner.invoke(
@@ -161,27 +158,14 @@ class TestDryRunCommands:
         assert "Bbox columns: none (input)" in result.output
         # No bbox pre-filter in the JOIN ON clause (only ST_Intersects)
         assert "ON ST_Intersects" in result.output
-        # #538: native geometry is the fast SPATIAL_JOIN path, not a degraded
-        # fallback — the misleading "no bbox optimization" note must be gone.
+        # Native geometry is the fast SPATIAL_JOIN path, so it gets no "no bbox optimization" note.
         assert "Using native geometry with DuckDB SPATIAL_JOIN" in result.output
         assert "no bbox optimization" not in result.output
 
     def test_dry_run_with_reprojected_bbox_input(self, austria_bbox_covering_file):
-        """Reprojected (non-CRS84) input + admin-with-bbox keeps the bbox pre-filter.
+        """Reprojected input against an admin dataset with a bbox keeps the bbox pre-filter.
 
-        Regression for #538/#540: the input is EPSG:31287 and the admin dataset
-        (GAUL) has a bbox column, so admin_divisions reprojects the *admin* side into
-        the input CRS (ST_Transform on the admin geometry) and keeps the cheap
-        bbox-overlap pre-filter on both sides — the input geometry is left untouched
-        (#525). build_spatial_join_condition therefore emits the bbox pre-filter
-        ANDed in front of ST_Intersects, so the status line must report the bbox
-        optimization, not "no bbox optimization".
-
-        This guards against the f2 mismatch: keying the reported strategy on
-        ``source_crs`` alone (ignoring admin_bbox_col) would misreport this join as
-        SPATIAL_JOIN_NO_BBOX while the emitted SQL still runs the bbox pre-filter.
-        The reported strategy and the join read the same predicate,
-        ``admin_datasets.admin_input_reprojected``, so they cannot disagree.
+        The admin side is reprojected, and the reported strategy matches the emitted SQL.
         """
         runner = CliRunner()
         result = runner.invoke(
@@ -208,12 +192,9 @@ class TestDryRunCommands:
 
 
 class TestPerLevelJoinsDryRun:
-    """Dry-run of the per-level-source join path (Overture) with no network.
+    """Dry-run of the per-level-source join path (Overture), off the network.
 
-    ``add admin-divisions`` only chains one join per level for datasets with
-    per-level sources, which the CLI dry-run tests above never exercise. A
-    dataset pinned to a local ``source_path`` keeps ``get_source_for_level``
-    off the network, and ``dry_run=True`` only prints the chained per-level SQL.
+    A local ``source_path`` pins the dataset, and ``dry_run=True`` only prints the SQL.
     """
 
     def test_dry_run_prints_chained_per_level_queries(
@@ -249,7 +230,6 @@ class TestPerLevelJoinsDryRun:
         assert "-- Step 1: Add" in caplog.text
         assert "-- Step 2: Add" in caplog.text
         assert "FROM _gpio_admin_step_0" in caplog.text
-        # The per-level admin source is interpolated via sql_path with the
-        # dataset's read options (#802).
+        # The per-level admin source is interpolated via sql_path with the dataset's read options.
         assert sql_path(buildings_test_file) in caplog.text
         assert "hive_partitioning=1" in caplog.text

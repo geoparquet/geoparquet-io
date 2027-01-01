@@ -58,11 +58,7 @@ class TestGetOvertureDivisionsUrl:
 
 
 class TestFetchLatestRelease:
-    """The latest release comes from Overture's STAC catalog.
-
-    Overture froze ``releases.json`` at 2026-07-22.0 and deleted that release
-    from S3, so reading it resolves a path that no longer exists.
-    """
+    """The latest release comes from Overture's STAC catalog; ``releases.json`` is stale."""
 
     def test_reads_latest_from_stac_catalog(self, monkeypatch):
         from tests.http_transport import FakeTransport, json_reply, reply

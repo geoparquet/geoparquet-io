@@ -1,9 +1,4 @@
-"""Unit tests for Z/M geometry_types handling (gpio #583).
-
-The spec mandates dimension suffixes ("Point Z", "LineString ZM", ...) and
-says geometry_types "is expected to be strictly correct". gpio must accept
-suffixed names as valid and detect dimensionality when scanning data.
-"""
+"""Dimension-suffixed geometry_types ("Point Z") are valid and found in the data."""
 
 import pytest
 

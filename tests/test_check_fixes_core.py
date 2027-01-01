@@ -1,11 +1,5 @@
 """Tests for core/check_fixes.py module.
-
-Every test that produces a file also runs
-:func:`tests.fix_output_oracle.assert_fix_output_is_sound` over it (WP-1 of
-#1018): ``gpio check spec`` clean, the rows preserved, the CRS read from the
-``geo`` block and the Parquet logical type separately, and the covering resolved
-against the real schema. The per-fix assertion only proves the fix did its one
-advertised job; the oracle proves it did not break the file doing it.
+Every produced file also goes through :func:`tests.fix_output_oracle.assert_fix_output_is_sound`.
 """
 
 import os
@@ -129,11 +123,7 @@ class TestFixBboxMetadata:
     """Tests for fix_bbox_metadata function."""
 
     def test_adds_bbox_metadata(self, places_v11_file, temp_output_dir):
-        """Test adding bbox metadata to file with bbox column.
-
-        Uses the 1.1 places fixture: covering is a 1.1-only key, so adding it to
-        the 1.0 original is now refused outright (gpio #686).
-        """
+        """Adds bbox metadata to a 1.1 file with a bbox column; covering is a 1.1-only key."""
         test_file = os.path.join(temp_output_dir, "test.parquet")
         shutil.copy2(places_v11_file, test_file)
 
@@ -159,7 +149,7 @@ class TestFixBboxMetadata:
             covering=True,
             known_spec_failures=PLACES_V11_FIXTURE_BASELINE,
         )
-        # Copied, not moved: the caller's input is still where it was (#1036).
+        # Copied, not moved: the caller's input is still where it was.
         assert os.path.exists(places_v11_file)
 
     def test_with_verbose(self, places_v11_file, temp_output_dir):
@@ -216,11 +206,7 @@ class TestFixRowGroups:
 
 
 class TestFixBboxRemoval:
-    """Tests for fix_bbox_removal function.
-
-    A removal is a repair, so it keeps the input's own version (the facade's
-    preserve policy): the 1.0 places fixture stays 1.0 (#1367 T2b audit).
-    """
+    """fix_bbox_removal is a repair, so it keeps the input's own version: a 1.0 file stays 1.0."""
 
     def test_removes_bbox_column(self, places_test_file, temp_output_dir):
         """Test removing bbox column from file."""
@@ -265,21 +251,18 @@ class TestFixBboxRemoval:
 
 
 class TestFixBboxRemovalSqlInjection:
-    """The bbox column name reaches the ``EXCLUDE`` rewrite from the file's own
-    schema (``_detect_bbox_column_from_table``), so it is attacker-controlled.
-    A bare interpolation let a crafted column name inject arbitrary SQL into the
-    projection of ``gpio check --fix`` (#918)."""
+    """A crafted bbox column name cannot inject SQL into the ``EXCLUDE`` rewrite.
+    The name comes from the file's own schema, so it is attacker-controlled.
+    """
 
-    # A struct column NAME (pyarrow allows any name) that breaks out of the
-    # ``SELECT * EXCLUDE (<name>) FROM ...`` template: it closes the EXCLUDE
-    # list, appends an attacker-chosen projection column, and opens a final
-    # scalar subquery that the template's own trailing ``)`` closes.
+    # A struct column NAME that closes ``SELECT * EXCLUDE (<name>)``, appends its own projection
+    # column, and opens a scalar subquery that the template's trailing ``)`` closes.
     _PAYLOAD = "filler) , (SELECT 42) AS pwn, (SELECT 1 LIMIT 0"
 
     def _write_malicious_file(self, path, places_test_file):
-        """A GeoParquet file whose bbox struct column is named with an injection
-        payload, plus a benign ``filler`` column the payload references so the
-        injected SQL is valid on the vulnerable code path."""
+        """A GeoParquet file whose bbox struct column is named with an injection payload.
+        The ``filler`` column makes the injected SQL valid on a vulnerable code path.
+        """
         places = pq.read_table(places_test_file)
         n = places.num_rows
         struct_arr = pa.StructArray.from_arrays(
@@ -389,11 +372,7 @@ class TestFixSpatialOrdering:
     """Tests for fix_spatial_ordering function."""
 
     def test_fix_spatial_ordering_with_existing_temp_file(self, places_test_file, temp_output_dir):
-        """Test that fix_spatial_ordering works even when output file exists.
-
-        This tests the bug fix for issue #278 where sequential fixes in `check --fix`
-        would fail with "Output file already exists" when a temp file path was reused.
-        """
+        """fix_spatial_ordering works even when the output file already exists."""
         output_file = os.path.join(temp_output_dir, "fixed.parquet")
 
         # Create the output file to simulate it already existing
@@ -410,12 +389,8 @@ class TestFixSpatialOrdering:
         assert_places_output_is_sound(output_file, version="1.1", covering=True)
 
     def test_inplace_fix_reorders_the_input(self, places_test_file, temp_output_dir):
-        """#941: input == output is routed through a temp file, not refused.
-
-        ``hilbert_order`` reads the whole input while writing, so it refuses an
-        output that resolves to its own input. Every other ``fix_*`` already
-        routes an in-place rewrite through a temp file; this one used to hand
-        the path straight through and die with "Cannot overwrite input file".
+        """input == output is routed through a temp file, not refused.
+        ``hilbert_order`` reads the whole input while writing, so it refuses to write onto it.
         """
         target = os.path.join(temp_output_dir, "inplace_spatial.parquet")
         table = pq.read_table(places_test_file)
@@ -455,12 +430,7 @@ class TestFixSpatialOrdering:
 
     def test_temp_output_is_written_beside_the_target(self, places_test_file, temp_output_dir):
         """The rewrite stages next to the target, not in ``$TMPDIR``.
-
-        ``$TMPDIR`` is routinely on another filesystem (a Linux ``/tmp`` tmpfs,
-        a container, an NFS home, an external volume). Staging there makes a
-        multi-GB in-place fix exhaust a tmpfs the destination would have
-        accommodated, and turns the move back into a copy+unlink -- which is
-        also what makes it non-atomic.
+        ``$TMPDIR`` is often another filesystem, where the final move is a non-atomic copy.
         """
         target = os.path.join(temp_output_dir, "beside.parquet")
         shutil.copy2(places_test_file, target)
@@ -484,13 +454,7 @@ class TestFixSpatialOrdering:
     def test_an_aliased_output_path_is_still_an_in_place_fix(
         self, places_test_file, temp_output_dir
     ):
-        """``./a.parquet`` and ``a.parquet`` name one file, so route through a temp.
-
-        ``handle_output_overwrite`` compares ``Path.resolve()``, so it sees the
-        two spellings as the same file and refuses the write. Comparing the raw
-        strings here missed that and reproduced the original #941 failure for
-        any ``./`` prefix, relative-vs-absolute mix or symlink alias.
-        """
+        """``./a.parquet`` and ``a.parquet`` name one file, so the fix is routed through a temp."""
         target = os.path.join(temp_output_dir, "aliased.parquet")
         shutil.copy2(places_test_file, target)
         alias = os.path.join(temp_output_dir, ".", "aliased.parquet")
@@ -504,13 +468,8 @@ class TestFixSpatialOrdering:
         assert_places_output_is_sound(target, version="1.1", covering=True)
 
     def test_a_failed_move_leaves_the_original_intact(self, places_test_file, temp_output_dir):
-        """A move that fails must not take the only good copy of the data with it.
-
-        The whole destructive step is the ``os.replace()`` inside
-        ``file_utils.atomic_write``, so if it raises, the original -- never unlinked --
-        is exactly as it was. Under ``--fix --no-backup`` there is no ``.bak``
-        to fall back on, and a direct caller of this function has no ``.bak``
-        concept at all.
+        """A failed ``os.replace()`` leaves the original exactly as it was.
+        A direct caller, or ``--fix --no-backup``, has no ``.bak`` to fall back on.
         """
         target = os.path.join(temp_output_dir, "precious.parquet")
         shutil.copy2(places_test_file, target)
@@ -605,9 +564,8 @@ class TestHilbertDetectionAndWarnings:
             row_group_rows=100000,  # Standard Hilbert row group size
         )
 
-        # One large row group, under the footer check's eight: the verdict is
-        # withheld (spatial-order.md, Footer check), which is not a failure -- and not a judged
-        # pass either, so a requested fix still sorts.
+        # With one large row group the verdict is withheld: not a failure, and not a judged pass, so
+        # a requested fix still sorts.
         result = check_spatial_order(output_file, 100, 500, False, return_results=True, quiet=True)
 
         assert result["passed"] is True, "no failure found"

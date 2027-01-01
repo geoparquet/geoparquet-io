@@ -1,14 +1,6 @@
-"""The check-options object (#1436): one value says what a check looks at.
+"""``CheckOptions`` says what a check looks at, for the CLI, ``gpio.check_*`` and ``Table``.
 
-The third per-concern options object, after ``WriteOptions`` (#761, the write
-concern) and ``RemoteOptions`` (remote access). The check concern is spread
-across three doors that are meant to be one surface -- the nine ``gpio check``
-commands, ``gpio.check_*`` and ``Table.fix`` -- and each spelled the size band,
-the sample bounds and the repair selection for itself.
-
-The guarantee is construction-time, as it is for the other two: a command that
-declares a check flag receives one ``CheckOptions`` and never sees the flag, so
-it cannot accept one and forget it in its body.
+A command that declares a check flag receives the object and never sees the flag.
 """
 
 from __future__ import annotations
@@ -79,11 +71,6 @@ def _check_leaves():
     return {" ".join(path): cmd for path, cmd in walk_cli_commands(cli) if path[0] == "check"}
 
 
-# ---------------------------------------------------------------------------
-# The value itself
-# ---------------------------------------------------------------------------
-
-
 def test_the_fields_are_the_shared_check_facts():
     """The band, the sample bounds, the repair selection, and remote access."""
     assert tuple(f.name for f in dataclasses.fields(CheckOptions)) == FIELDS
@@ -117,11 +104,7 @@ def test_profile_here_is_the_use_case_band_not_a_credential():
 
 
 def test_it_does_not_carry_the_cli_only_facts():
-    """``--verbose``/``--strict`` are output policy and ``--all-files`` selects files.
-
-    Both are recorded as one-sided CLI classes in the parity registry, which is
-    the statement that they are CLI-only on purpose.
-    """
+    """``--verbose``/``--strict`` are output policy and ``--all-files`` selects files: CLI-only."""
     names = {f.name for f in dataclasses.fields(CheckOptions)}
     assert names & {"verbose", "strict", "check_all_files", "check_sample"} == set()
 
@@ -141,11 +124,6 @@ def test_merge_lets_an_asked_field_beat_the_base():
     assert base.merge(CheckOptions(limit_rows=20)) == CheckOptions(limit_rows=20, fix=True)
     assert base.merge(None) == base
     assert base.merge(CheckOptions()) == base
-
-
-# ---------------------------------------------------------------------------
-# One owner per default
-# ---------------------------------------------------------------------------
 
 
 def test_an_unset_bound_resolves_to_this_modules_default():
@@ -179,11 +157,6 @@ def test_the_click_default_is_the_owners_number(leaf, flag, default):
     """The flag's default and the resolved default are one constant, not two copies."""
     param = next(p for p in _check_leaves()[leaf].params if p.name == flag)
     assert param.default == default
-
-
-# ---------------------------------------------------------------------------
-# The CLI builds one per command (the construction-time guarantee)
-# ---------------------------------------------------------------------------
 
 
 def test_from_cli_maps_the_spec_sample_spelling():
@@ -296,11 +269,6 @@ def test_a_commands_check_flags_reach_the_runner(monkeypatch, tmp_path, building
     )
 
 
-# ---------------------------------------------------------------------------
-# The API takes the object; the old keywords keep working, with a warning
-# ---------------------------------------------------------------------------
-
-
 def test_check_options_is_a_root_export():
     assert gpio.CheckOptions is CheckOptions
     assert "CheckOptions" in gpio.__all__
@@ -408,11 +376,9 @@ def test_the_collision_names_the_keyword_the_caller_wrote():
 
 
 def test_the_deprecation_points_at_the_caller_not_at_gpios_wrapper(buildings_test_file):
-    """Both doors: a path function (wrapped by ``_one_file_only``) and a ``Table`` method.
+    """The warning names the caller for a path function and for a ``Table`` method.
 
-    A fixed ``stacklevel`` is right for only one of them -- the wrapper adds a
-    frame -- so the five path-level checks blamed ``api/check.py`` for the
-    caller's keyword.
+    A fixed ``stacklevel`` is right for only one of them: ``_one_file_only`` adds a frame.
     """
     with fresh_deprecations() as caught:
         check_api.check_spatial(buildings_test_file, limit_rows=11)
@@ -439,11 +405,6 @@ def test_check_all_forwards_the_spec_sample_size(buildings_test_file, monkeypatc
     monkeypatch.setattr(validate_core, "validate_geoparquet", capture)
     check_api.check_all(buildings_test_file, options=CheckOptions(spec_sample_size=5))
     assert seen["sample_size"] == 5
-
-
-# ---------------------------------------------------------------------------
-# CheckOptions.remote: the check is reached the way the options ask
-# ---------------------------------------------------------------------------
 
 
 @contextmanager
@@ -516,11 +477,6 @@ def test_a_keyword_left_at_its_default_is_not_asked_for():
         assert deprecations(caught) == []
     assert built is None
     assert check_api._asked(7, DEFAULT_SPATIAL_LIMIT_ROWS) == 7
-
-
-# ---------------------------------------------------------------------------
-# Table.fix: the repair selection is the same value
-# ---------------------------------------------------------------------------
 
 
 def test_table_fix_takes_the_selection_from_the_object(buildings_test_file, tmp_path):

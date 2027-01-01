@@ -44,17 +44,7 @@ class TestGlobalToCommandWiring:
 
 
 class TestGroupInvokedDirectly:
-    """A group object invoked on its own must not need its callback to have
-    primed ``ctx.obj``.
-
-    The root ``cli`` group calls ``ctx.ensure_object(dict)``, so every real CLI
-    path arrives at ``activate_remote`` with a dict. Invoking a group object
-    directly -- what tests and programmatic callers do -- skips the root, and
-    the helper then hit ``None.get(...)``: ``process`` was the group with
-    no ``ensure_object`` of its own and four activation call sites
-    (#922 item 1). Making the helper enforce its own precondition covers every
-    group, present and future, rather than the ten callbacks each remembering.
-    """
+    """A group object invoked without the root ``cli`` group works, though ``ctx.obj`` is None."""
 
     def test_activate_remote_primes_an_unset_ctx_obj(self):
         """The helper itself tolerates ``ctx.obj is None``."""

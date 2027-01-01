@@ -93,11 +93,8 @@ class TestQuoteIdentifier:
 
 
 class TestBuildSpatialJoinCondition:
-    """Tests for the spatial-join ON-clause builder.
-
-    Regression guard for PR #460: the cheap bbox-overlap pre-filter must be
-    emitted whenever both sides have a bbox column. It was silently removed in
-    #457, which made `add admin-divisions --dataset overture` hang.
+    """The spatial-join ON clause has a bbox-overlap pre-filter when both sides have a bbox column.
+    Without it `add admin-divisions --dataset overture` hangs.
     """
 
     def test_without_bbox_columns_is_plain_intersects(self):
@@ -143,13 +140,8 @@ class TestBuildSpatialJoinCondition:
         assert '"g""x"' in cond  # embedded double-quote doubled
 
     def test_no_derived_bbox_from_geometry(self):
-        """Regression guard for #538: the ON clause must never derive a bbox from
-        the geometry (ST_XMin/XMax/...) and AND it in front of ST_Intersects.
-
-        #462 proposed exactly that for native geometry; the #538 benchmark showed
-        it defeats DuckDB's SPATIAL_JOIN and forces a ~73x slower BLOCKWISE_NL_JOIN.
-        The builder must only ever use *stored* bbox covering columns as a
-        pre-filter, never compute one inline.
+        """The ON clause must never derive a bbox from the geometry, only use *stored* bbox columns.
+        A derived one defeats DuckDB's SPATIAL_JOIN and forces a far slower BLOCKWISE_NL_JOIN.
         """
         for cond in (
             build_spatial_join_condition("geometry", "geom"),
@@ -169,12 +161,7 @@ class TestBuildSpatialJoinCondition:
 
 
 class TestSpatialJoinStrategy:
-    """Tests for spatial_join_strategy() (issue #538).
-
-    The classifier keeps the user-facing status message in sync with the
-    predicate build_spatial_join_condition actually emits, so native-geometry
-    inputs are no longer misreported as a degraded "no bbox" fallback.
-    """
+    """spatial_join_strategy() matches the predicate build_spatial_join_condition actually emits."""
 
     def test_native_geometry_is_fast_path(self):
         """Native geometry -> bare ST_Intersects SPATIAL_JOIN, regardless of bbox cols."""
@@ -211,7 +198,7 @@ class TestGetDuckdbConnection:
         con.close()
 
     def test_temp_directory_is_set(self, tmp_path):
-        """An explicit temp_directory is used verbatim (OOM guard, todo 013)."""
+        """An explicit temp_directory is used verbatim (OOM guard)."""
         spill = str(tmp_path / "spill")
         con = get_duckdb_connection(load_spatial=False, load_httpfs=False, temp_directory=spill)
         try:
@@ -231,11 +218,8 @@ class TestGetDuckdbConnection:
             con.close()
 
     def test_default_temp_directory_is_private_and_off_the_cwd(self):
-        """No caller named one, so gpio picks one (see tests/test_spill_strategy.py).
-
-        DuckDB's own default is the relative path ".tmp", which puts every spill
-        under the working directory. POSIX creates a locked ownership marker
-        before the first spill; Windows retains lazy directory creation.
+        """With no temp directory named, gpio picks a private one; DuckDB's is ".tmp" in the cwd.
+        POSIX creates a locked ownership marker before the first spill; Windows creates lazily.
         """
         con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
         try:
@@ -252,16 +236,11 @@ class TestGetDuckdbConnection:
 
 
 class TestLoadCommunityExtension:
-    """Tests for community extension loading with clear errors (issue #491)."""
+    """Tests for community extension loading with clear errors."""
 
     @pytest.mark.network
     def test_unavailable_extension_raises_clear_error(self):
-        """A missing/unpublished community extension yields ExtensionUnavailableError.
-
-        DuckDB raises an opaque HTTP 404 when a community extension is not
-        published for the running DuckDB version. We translate that into an
-        actionable error rather than leaking the raw HTTP failure.
-        """
+        """An unpublished community extension yields ExtensionUnavailableError, not a raw 404."""
         con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
         try:
             with pytest.raises(ExtensionUnavailableError) as exc_info:
@@ -288,7 +267,7 @@ class TestLoadCommunityExtension:
         assert "simulated HTTP 404" in str(exc_info.value)
 
     def test_feature_name_is_carried_into_the_error(self):
-        """The caller's feature label reaches the message (#737)."""
+        """The caller's feature label reaches the message."""
 
         class _FakeConnection:
             def execute(self, sql):
@@ -301,15 +280,11 @@ class TestLoadCommunityExtension:
 
 
 class TestDuckDBVersionFloor:
-    """The dependency floor must stay above the TRY() segfault (#737)."""
+    """The dependency floor must stay above the TRY() segfault."""
 
     def test_running_duckdb_has_the_try_selection_vector_fix(self):
         """DuckDB <= 1.5.1 segfaults in TRY() over a blob under conditional execution.
-
-        That crash killed `repair_arrow_table_geometry` mid-extraction, discarding
-        everything already downloaded (#737, duckdb/duckdb-spatial#858). It is a
-        process-level SIGSEGV, so no amount of gpio-side error handling can catch
-        it -- only the version floor prevents it.
+        gpio cannot catch a SIGSEGV, so only the version floor prevents it.
         """
         version = tuple(int(part) for part in duckdb.__version__.split(".")[:3])
         assert version >= (1, 5, 6), (
@@ -317,27 +292,12 @@ class TestDuckDBVersionFloor:
             f"or in ST_Read_Meta (#1102), pyproject requires >= 1.5.6"
         )
 
-    # A behavioural probe would be better than the version string above, which is
-    # a tautology for anyone who installed per pyproject and cannot see a
-    # backport, a vendored build, or a distro DuckDB reporting 1.5.5 over 1.5.1's
-    # evaluator. One was attempted and does not exist cheaply. Measured on
-    # 1.5.0/1.5.1/1.5.2/1.5.5, all of these behave IDENTICALLY on every version:
-    #
-    #   - TRY(CAST(VARCHAR AS INTEGER)) under a CASE, vs. the unguarded cast
-    #   - the same to DECIMAL, DATE, LIST and STRUCT targets
-    #   - the same under a WHERE that forces a selection vector, at 20k rows
-    #   - TRY(ST_GeomFromWKB(...)) with NULLs filtered in one WHERE (the unsafe
-    #     shape from `_layered_invalid_count_sql`), at 20k rows
-    #
-    # The real reproduction (#737) needs ~200k WKB polygons over ~300 chunks and
-    # kills the process, so it cannot run in-process and is far too slow for the
-    # fast lane. Do not add a probe here without first checking it actually FAILS
-    # on 1.5.1 -- one that passes on both versions asserts nothing while looking
-    # like it asserts everything.
+    # No cheap behavioural probe is known: the TRY() crash needs ~200k WKB polygons and kills the
+    # process. A new probe must be seen to FAIL on DuckDB 1.5.1 before it is added.
 
 
 class TestRequireCommunityExtension:
-    """Fail-fast preflight for community extensions (#737)."""
+    """Fail-fast preflight for community extensions."""
 
     def test_raises_when_extension_cannot_be_loaded(self):
         """An unavailable extension surfaces before any work is attempted."""
@@ -517,10 +477,8 @@ class TestAmbientS3Config:
             con.close()
 
 
-# Payloads that defeat a hand-rolled quote-state walker: each hides the ';'
-# statement separator behind lexical syntax the walker does not model
-# (dollar quoting, block comment, line comment, E-string escape). Every one of
-# them parses as three statements, the second of which writes a file via COPY.
+# Payloads that hide the ';' behind syntax a hand-rolled quote walker does not model. Each
+# parses as three statements, the second of which writes a file via COPY.
 BYPASS_PAYLOADS = {
     "dollar_quote": "1=1 OR $$'$$='a'); COPY (SELECT 42 AS p) TO '/tmp/pwn.csv'; SELECT 1 WHERE (1=1",
     "block_comment": "1=1 /* ' */); COPY (SELECT 42 AS p) TO '/tmp/pwn.csv'; SELECT 1 WHERE (1=1",
@@ -629,7 +587,7 @@ class _FakeExtensionConnection:
 
 @pytest.mark.parametrize("name", ["spatial", "httpfs", "aws"])
 class TestInstallAndLoadExtension:
-    """A failed INSTALL must surface when LOAD fails, and stay quiet otherwise (issue #574)."""
+    """A failed INSTALL must surface when LOAD fails, and stay quiet otherwise."""
 
     def test_install_failure_with_working_load_is_silent(self, name, caplog):
         """The parallel-install race and a loadable cached copy must not warn."""
@@ -671,7 +629,7 @@ class TestInstallAndLoadExtension:
 
 
 class TestWrapQueryWithBlobConversion:
-    """The v1.x BLOB cast, including which secondary columns it may touch (#712)."""
+    """The v1.x BLOB cast, including which secondary columns it may touch."""
 
     @pytest.fixture
     def con(self):
@@ -802,15 +760,8 @@ class _RecordingConnection:
 
 
 class TestQueryFarmExtensionInstall:
-    """a5 for DuckDB 2.0+ installs from the Query.Farm repository (#1347).
-
-    The community registry's a5 build for DuckDB 2.0 is a stub whose init
-    refuses and points at Query.Farm, so on 2.0 ``load_community_extension``
-    installs a5 from ``https://duckdb-extensions.query.farm`` instead.
-    ``allow_extension_repositories`` is a one-way latch per database instance
-    (undecided -> allowed -> forbidden, never back), so the INSTALL runs on a
-    throwaway connection; ``LOAD a5 FROM query_farm`` on the caller's
-    connection reads the installed file and needs no setting at all.
+    """a5 for DuckDB 2.0+ installs from Query.Farm, because the community build is a stub.
+    ``allow_extension_repositories`` is a one-way latch, so INSTALL runs on a throwaway connection.
     """
 
     def _on_duckdb(self, monkeypatch, version: str) -> None:
@@ -862,15 +813,8 @@ class TestQueryFarmExtensionInstall:
         assert con.statements == ["INSTALL h3 FROM community;", "LOAD h3;"]
 
     def test_install_runs_on_a_throwaway_connection(self, monkeypatch):
-        """The one-way allow_extension_repositories latch never touches the caller.
-
-        The repository flow also must not weaken extension signing: the
-        connect() call takes no arguments (so no config such as
-        allow_unsigned_extensions sneaks in) and no statement enables
-        allow_unsigned_extensions (the Query.Farm build is signed; a 'LOAD'
-        without that flag proves it stays so). FORCE INSTALL, not INSTALL:
-        plain INSTALL short-circuits on an existing file, so only FORCE lets
-        the load-failure retry actually repair a stale or corrupt cache.
+        """The install uses a throwaway connection and never enables allow_unsigned_extensions.
+        It is FORCE INSTALL, because plain INSTALL keeps an existing stale or corrupt file.
         """
         throwaway = _RecordingConnection()
         connect_calls: list[tuple[tuple, dict]] = []
@@ -936,12 +880,7 @@ class TestQueryFarmExtensionInstall:
 
     def test_query_farm_offline_failure_names_the_query_farm_host(self, monkeypatch):
         """A cold offline start points at Query.Farm, not the community host.
-
-        With no persisted query_farm registration, DuckDB 2.0 offline fails
-        the repository-metadata fetch ("Failed to read the metadata file of
-        the extension repository ... Could not resolve hostname") -- no 404,
-        so the error takes the reachability branch, which must name the host
-        this install actually talks to.
+        DuckDB 2.0 then fails the repository-metadata fetch, with no 404 in the message.
         """
         self._on_duckdb(monkeypatch, "2.0.0")
 
@@ -964,7 +903,7 @@ class TestQueryFarmExtensionInstall:
         assert "community-extensions.duckdb.org is reachable" not in message
 
     def test_telemetry_opt_out_is_set_before_the_query_farm_load(self, monkeypatch):
-        """The Query.Farm a5 build reads the opt-out while LOAD initialises (#779)."""
+        """The Query.Farm a5 build reads the opt-out while LOAD initialises."""
         self._on_duckdb(monkeypatch, "2.0.0")
         monkeypatch.delenv("QUERY_FARM_TELEMETRY_OPT_OUT", raising=False)
         seen: list[tuple[str, str | None]] = []
@@ -981,10 +920,8 @@ class TestQueryFarmExtensionInstall:
 
 
 class TestCommunityExtensionTelemetry:
-    """The a5 community extension phones home on LOAD from a detached thread.
-
-    That thread races process teardown and segfaults (issue #779), so gpio opts
-    out before any community extension is loaded.
+    """gpio opts out of a5's load-time telemetry before any community extension is loaded.
+    Its detached thread races process teardown and segfaults.
     """
 
     def _recording_connection(self, seen):
@@ -1014,22 +951,15 @@ class TestCommunityExtensionTelemetry:
 
 class TestNoCommunityExtensionBypass:
     """Every community-extension load must go through load_community_extension.
-
-    The a5 extension's load-time telemetry is opted out of inside that helper
-    (issue #779), so a raw ``INSTALL ... FROM community`` / ``LOAD`` pair brings
-    the segfault back on whatever path skipped it. Three call sites did exactly
-    that -- ``process aggregate a5``, ``process overview`` and the ``--auto``
-    resolution probe -- which is how the first fix for #779 missed them.
+    A raw INSTALL/LOAD skips the telemetry opt-out, and a5's telemetry thread can segfault.
     """
 
-    # bigquery is not a Query Farm extension and carries no telemetry; its
-    # FORCE INSTALL also has to stay a FORCE INSTALL, which the helper does not
-    # express.
+    # bigquery is not a Query Farm extension and carries no telemetry; it also needs a FORCE
+    # INSTALL, which the helper does not express.
     ALLOWED = {"duckdb_utils.py", "exceptions.py", "extract_bigquery.py"}
 
-    #: A direct install/load from either registry bypasses the telemetry
-    #: opt-out: "FROM community" (the community registry) and "FROM
-    #: query_farm" (the Query.Farm repository a5 uses on DuckDB 2.0+, #1347).
+    #: A direct install/load from either registry (community, or the Query.Farm repository a5 uses
+    #: on DuckDB 2.0+) bypasses the telemetry opt-out.
     BYPASS_PATTERNS = ("FROM community", "FROM query_farm")
 
     def test_no_module_installs_a_community_extension_directly(self):

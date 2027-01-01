@@ -1,35 +1,5 @@
-"""A merged file is the one that gets bbox-read again and again (#1151).
-
-``gpio extract "staged/*.parquet" merged.parquet`` concatenates many spatially
-compact inputs -- per-country or per-UTM-zone files -- into the single file
-every later windowed read opens. Whether that file carries *per-row-group*
-spatial statistics decides whether those reads prune or rescan: a 90 GB merge
-with none of them made twelve downstream shard jobs read 12,764 of 12,764 row
-groups apiece.
-
-Two things are pinned here.
-
-The first is that ``--geoparquet-version 2.0`` on the merge itself is a real
-substitute for the second whole-file pass the reporting pipeline was paying
-for (``extract`` then ``convert geoparquet --geoparquet-version 2.0``, ~30
-minutes and a second full write of 108 GB). The one-pass output has to reach
-the same discriminating state as the two-pass one -- 2.0, native geometry
-logical type, native per-row-group geo statistics that actually bound their own
-rows -- or the substitution is not sound. Row-group *boundaries* legitimately
-differ between the two (the merge writes what it reads, the convert rewrites),
-so the comparison is on those properties, not on bytes.
-
-The second is that a merge that will *not* be prunable says so. ``sort
-hilbert`` already tells a user sorting to 1.1 that the sort buys no pushdown
-and names ``--geoparquet-version 2.0``; #1151 asks the merge path to advertise
-the same way, since a merge is the write that benefits most. The advice is
-scoped to the case that is actually unprunable -- more than one input, no
-native geo statistics, and no bbox covering column left in the output -- so a
-single-file extract and an already-prunable merge stay quiet.
-
-The default is deliberately unchanged: a merge of 1.x inputs still writes 1.1.
-Silently promoting it to 2.0 would hand a caller a file older readers cannot
-open, which is not a change ``extract`` gets to make on its own.
+"""A merge at 2.0 carries per-row-group geo stats, and an unprunable merge advises 2.0.
+The default stays 1.1 for 1.x inputs, because older readers cannot open a 2.0 file.
 """
 
 from __future__ import annotations
@@ -46,10 +16,8 @@ from geoparquet_io.core.duckdb_metadata import get_per_row_group_native_geo_stat
 from geoparquet_io.core.extract import extract
 from geoparquet_io.core.write_funnels import write_geoparquet_table
 
-# Three spatially disjoint clusters, one per input file, standing in for the
-# per-country inputs of the report. Disjoint is the point: it is what makes the
-# merged row groups prunable, and what lets a bbox over one cluster prove that
-# the other two can be skipped.
+# Three spatially disjoint clusters, one per input file, so the merged row groups are prunable
+# and a bbox over one cluster can skip the other two.
 CLUSTERS = [(0.0, 0.0), (20.0, 20.0), (-40.0, 10.0)]
 ROWS_PER_CLUSTER = 200
 
@@ -73,12 +41,7 @@ def _cluster_table(x0, y0, *, with_bbox_column):
 
 
 def _write_inputs(directory, version, *, with_bbox_column):
-    """Write one GeoParquet file per cluster, at ``version``.
-
-    ``with_bbox_column`` mirrors the two shapes a staging step produces: the
-    reporting pipeline stages "all columns except bbox", while a conventional
-    1.1 writer adds the covering struct.
-    """
+    """Write one GeoParquet file per cluster, at ``version``, with or without a bbox covering."""
     directory.mkdir(parents=True, exist_ok=True)
     for index, (x0, y0) in enumerate(CLUSTERS):
         write_geoparquet_table(
@@ -108,7 +71,7 @@ def merge_inputs_with_bbox(tmp_path):
 
 
 class TestOnePassMergeReplacesTheSecondConvertPass:
-    """#1151: the merge itself can produce the 2.0 file, in one write."""
+    """The merge itself can produce the 2.0 file, in one write."""
 
     def test_merge_to_2_0_carries_native_per_row_group_geo_statistics(
         self, merge_inputs_no_bbox, tmp_path
@@ -165,9 +128,8 @@ class TestOnePassMergeReplacesTheSecondConvertPass:
         two_schema = pq.ParquetFile(two_pass).schema_arrow
         assert one_schema.names == two_schema.names
 
-        # Both must carry native geo statistics, and both must describe the same
-        # data overall. Row-group boundaries differ by construction, so the
-        # comparison is over the union of each file's per-row-group bounds.
+        # Row-group boundaries differ by construction, so compare the union of each file's
+        # per-row-group bounds.
         def union(path):
             per_rg = get_per_row_group_native_geo_stats(path, "geometry")
             assert per_rg, f"{path} carries no native per-row-group geo statistics"
@@ -182,7 +144,7 @@ class TestOnePassMergeReplacesTheSecondConvertPass:
 
 
 class TestAnUnprunableMergeSaysSo:
-    """#1151: advertise 2.0 on the merge, the way ``sort hilbert`` does."""
+    """Advertise 2.0 on the merge, the way ``sort hilbert`` does."""
 
     ADVICE = "--geoparquet-version 2.0"
 
@@ -225,12 +187,7 @@ class TestAnUnprunableMergeSaysSo:
         assert self.ADVICE in caplog.text
 
     def test_a_merge_with_no_geometry_at_all_is_not_advised(self, tmp_path):
-        """2.0 is a verified no-op for plain Parquet, so advising it misleads.
-
-        Merging non-spatial files writes no ``geo`` key, and there is nothing
-        for ``geo_bbox`` statistics to describe. The advice used to fire anyway,
-        sending the reader after a flag that cannot help them.
-        """
+        """A merge of non-spatial files is not advised to use 2.0, a no-op for plain Parquet."""
         src = tmp_path / "plain"
         src.mkdir()
         for name in ("part0", "part1"):
@@ -245,7 +202,7 @@ class TestAnUnprunableMergeSaysSo:
     def test_a_merge_that_excludes_its_geometry_is_not_advised(
         self, merge_inputs_with_bbox, tmp_path
     ):
-        """Dropping the geometry leaves a plain Parquet output (#1163)."""
+        """Dropping the geometry leaves a plain Parquet output."""
         merged = str(tmp_path / "merged.parquet")
         with caplog_warnings() as caplog:
             extract(merge_inputs_with_bbox, merged, exclude_cols="geometry,bbox")
@@ -260,11 +217,7 @@ class TestAnUnprunableMergeSaysSo:
         assert self.ADVICE not in caplog.text
 
     def test_a_glob_matching_one_file_is_not_advised(self, tmp_path, merge_inputs_no_bbox):
-        """A glob that resolves to a single file is no more a merge than a path.
-
-        This is the case a "does it look like a partition path?" test alone
-        cannot tell from a real merge -- only counting the matches can.
-        """
+        """A glob that resolves to a single file is no more a merge than a path."""
         one_match = merge_inputs_no_bbox.replace("part*.parquet", "part0*.parquet")
         merged = str(tmp_path / "one_match.parquet")
         with caplog_warnings() as caplog:

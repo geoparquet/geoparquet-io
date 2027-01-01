@@ -1,11 +1,5 @@
-"""Convert must not collide its computed bbox column with an input column (#1079).
-
-A 1.x input can carry a *non-struct* column named ``bbox`` (say a string tile
-id). ``check_bbox_structure`` rightly reports no bbox column, so convert
-computes one — but aliasing it ``AS bbox`` next to ``SELECT *`` makes DuckDB
-rename the computed struct to ``bbox_1`` while the covering still pointed at
-the string column. Convert must pick a free name up front and declare the
-covering over the column it actually wrote.
+"""Convert picks a free name when an input column named ``bbox`` is not a bbox struct.
+Otherwise DuckDB renames the computed struct and the covering points at the wrong column.
 """
 
 import json

@@ -1,10 +1,6 @@
 """Compound CRS handling when ``--force-2d`` drops Z (``gpio convert geoparquet``).
 
-The Estonian Topographic Database shapefiles declare "EST97 + EVRF2007 height"
-(EPSG:3301 + EPSG:5621). After ``--force-2d`` the output still carried the
-CompoundCRS, which has no authority id of its own, so the transform helper
-returned None and ``gpio pmtiles create`` handed metre coordinates to Tippecanoe
-as lon/lat: every tile collapsed at the pole, silently.
+A CompoundCRS has no authority id, so the output must carry its horizontal component instead.
 """
 
 from __future__ import annotations
@@ -120,9 +116,7 @@ WGS84_PLUS_EGM2008 = {
 def test_a_compound_crs_is_not_its_horizontal_component_elsewhere():
     """Only the transform helpers may look through a CompoundCRS.
 
-    ``is_default_crs`` decides whether ``apply_output_crs`` deletes the ``crs``
-    key, the inspect display names the CRS, and the GDAL export picks an SRS:
-    all three must keep telling "WGS 84 + EGM2008 height" apart from EPSG:4326.
+    ``is_default_crs`` must still tell "WGS 84 + EGM2008 height" apart from EPSG:4326.
     """
     from geoparquet_io.core.crs_utils import _extract_crs_identifier, crs_equal, is_default_crs
     from geoparquet_io.core.inspect_utils import _format_crs_for_display

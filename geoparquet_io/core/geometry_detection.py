@@ -1,9 +1,4 @@
-"""
-Geometry column detection for GeoParquet files.
-
-This module provides functions to detect geometry columns in Parquet files
-by examining GeoParquet metadata and column names.
-"""
+"""Geometry column detection for GeoParquet files."""
 
 from __future__ import annotations
 
@@ -33,17 +28,12 @@ from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.optional_deps import load_module
 from geoparquet_io.core.remote import needs_httpfs
 
-#: The name gpio gives a geometry column it builds itself (a CSV's WKT or
-#: lat/lon, an ``ST_Read`` source): an output name, never a guess at an
-#: input's column -- that is ``primary_geometry_column``'s question.
+#: The name gpio gives a geometry column it builds itself: an output name, never a guess
+#: at an input's column.
 BUILT_GEOMETRY_COLUMN = "geometry"
 
-#: The one list of column names that mean "the geometry" for every source, in
-#: priority order. ``geo``/``geography`` are not on it: a ``geo`` column is as
-#: often a country code, and only a source whose own type is called GEOGRAPHY
-#: (BigQuery) can take the name as a geometry; such a source passes
-#: :data:`GEOGRAPHY_SOURCE_NAMES` as ``primary_geometry_column(extra_names=...)``,
-#: tried after these.
+#: Column names that mean "the geometry", in priority order. ``geo`` is excluded because it
+#: is often a country code; BigQuery passes :data:`GEOGRAPHY_SOURCE_NAMES` instead.
 STANDARD_GEOMETRY_NAMES = ["geometry", "geom", "wkb_geometry", "shape", "the_geom"]
 
 #: The extra candidates for a source whose geometry type is GEOGRAPHY
@@ -52,10 +42,9 @@ GEOGRAPHY_SOURCE_NAMES = ("geo", "geography")
 
 
 def _name_match(column_names, extra_names=()) -> str | None:
-    """Step 3 of the rule: the first standard geometry name present, case-insensitive.
+    """The first standard geometry name present, case-insensitive, in the schema's spelling.
 
-    :data:`STANDARD_GEOMETRY_NAMES` in their priority, then ``extra_names``;
-    the answer is the schema's own spelling.
+    Tries :data:`STANDARD_GEOMETRY_NAMES` in priority order, then ``extra_names``.
     """
     names = list(column_names)
     for std_name in (*STANDARD_GEOMETRY_NAMES, *extra_names):
@@ -100,11 +89,7 @@ def _summarize_geo_metadata(geo_meta) -> str:
 
 
 class GeometryColumnNotFoundError(GeometryError):
-    """The one error for "this source has no geometry column".
-
-    :func:`primary_geometry_column` answers ``None`` rather than guessing; a
-    caller that cannot go on without a column raises this.
-    """
+    """The one error for "this source has no geometry column"."""
 
     def __init__(self, source=None):
         where = f" in {source}" if source is not None else ""
@@ -118,9 +103,10 @@ class GeometryColumnNotFoundError(GeometryError):
 
 
 def _block_primary(block, source: str | None) -> str | None:
-    """The primary column a ``geo`` block names: ``primary_column``, or the
-    legacy list form's ``{"name": ..., "primary": true}`` entry. A non-string
-    name is ignored with a warning (#887), never handed on."""
+    """The primary column a ``geo`` block names, in either the current or legacy list form.
+
+    A non-string name is ignored with a warning.
+    """
     if isinstance(block, dict):
         return carried_column_name(block.get("primary_column"), source=source)
     if isinstance(block, list):
@@ -181,11 +167,7 @@ def _is_geoarrow_field(field) -> bool:
 def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool]] | None:
     """``[(name, is_geometry_typed)]`` for a Parquet file's columns, None when unreadable.
 
-    The file's described columns, so a file answers as its ``describe_query``
-    does (a native ``location`` column with no ``geo`` key is the primary).
-    DuckDB's ``read_parquet`` first; when it refuses the file (a ``geo`` block
-    it will not open, #982) the footer's root columns and their logical types,
-    so a malformed block still reaches the schema rule.
+    Falls back to the footer schema when DuckDB refuses the file over a malformed ``geo`` block.
     """
     own = con is None
     try:
@@ -263,48 +245,9 @@ def primary_geometry_column(
     con=None,
     verbose: bool = False,
 ) -> str | None:
-    """The primary geometry column of ``source``, or ``None`` when it has none.
+    """The primary geometry column of a file, Arrow table, schema or typed columns, or ``None``.
 
-    The one resolver (#1367 concept 7). ``source`` is any of:
-
-    - a RAW Parquet path or URL (``str`` / ``os.PathLike``): the block is the
-      footer's ``geo`` key as the file holds it, the schema the file's
-      described columns and their types (both read on ``con`` when given);
-    - a ``pa.Table`` or ``pa.Schema``: the block is its sanitized carried
-      ``geo``, the schema its fields (a GeoArrow extension field is typed);
-    - an iterable of ``(name, type)`` pairs (a ``describe_query`` result, or
-      Parquet logical types): no block unless ``geo`` is given. Bare names are
-      accepted but carry no types: a caller holding a table, schema, path or
-      query hands the owner that instead (#1367);
-    - ``None`` with ``geo``: the block alone, for a reader with no schema
-      (a carried metadata dict): its primary, else its first declared column.
-
-    ``geo`` is a block the caller already holds; it replaces the source's own.
-    ``extra_names`` are a source's own candidate names, tried after the
-    standard ones (BigQuery's ``geo``/``geography``); never a second list.
-
-    ``preferred`` is a stored input identity used when the output schema still
-    has it; a projection that dropped it falls through to the normal rule.
-    Unlike ``resolve_geometry_column(named=...)``, it is a hint, not an explicit
-    user request whose absence is an error.
-
-    The rule, one for every source and every caller:
-
-    1. the block's primary (``primary_column``, or the legacy list form's
-       primary entry; a non-string one is ignored with a warning, #887), if
-       the schema has it -- exactly, else case-insensitively, answered in the
-       schema's spelling. A block describes the data it was written with; a
-       column a projection or query dropped is not an answer;
-    2. else the first column the block declares that the schema has;
-    3. else the first standard geometry name (:data:`STANDARD_GEOMETRY_NAMES`,
-       in that priority, then ``extra_names``; case-insensitive);
-    4. else the first column typed as native geometry;
-    5. else ``None``. Never the literal ``"geometry"``: a caller that needs a
-       column raises :class:`GeometryColumnNotFoundError` on ``None`` (see
-       :func:`require_geometry_column`).
-
-    Only when the schema cannot be read at all does the block's primary stand
-    on its own.
+    Tries the ``geo`` block, a standard name, then a native type. ``preferred`` is only a hint.
     """
     geo, label, columns = _source_schema(source, geo, con, verbose)
     primary = _block_primary(geo, label)
@@ -325,8 +268,7 @@ def primary_geometry_column(
 def require_geometry_column(column: str | None, source=None) -> str:
     """``column``, or :class:`GeometryColumnNotFoundError` naming ``source`` when it is None.
 
-    The one hard failure for a caller that cannot go on without a geometry
-    column; it takes :func:`primary_geometry_column`'s *answer*, never a source.
+    Takes :func:`primary_geometry_column`'s *answer*, never a source.
     """
     if column is None:
         raise GeometryColumnNotFoundError(source)
@@ -369,18 +311,9 @@ def resolve_geometry_column(
     con=None,
     verbose: bool = False,
 ) -> str | None:
-    """The geometry column a command runs on: the one front door (#1367).
+    """The geometry column a command runs on; raises if there is none, unless not ``required``.
 
-    ``source`` is any source :func:`primary_geometry_column` takes (a RAW
-    path, an Arrow table or schema, ``(name, type)`` pairs). ``named`` is the
-    caller's explicit column: it is the answer when ``source`` has it, else an
-    :class:`InvalidParameterError` -- never silently swapped for another. With
-    no ``named``, the resolver's answer, or :class:`GeometryColumnNotFoundError`.
-    Only a *block's* primary falls through to the schema. ``where`` names the
-    source in the error (default: the path, for a file). ``required=False`` is
-    for a path that runs without a geometry column (an attribute table, the
-    aggregate bbox and point-column modes): no column is then ``None``, but a
-    named one that is missing still raises.
+    A ``named`` column that ``source`` lacks always raises, and is never swapped for another.
     """
     if named is None:
         found = primary_geometry_column(source, geo=geo, con=con, verbose=verbose)
@@ -408,24 +341,7 @@ def _label_of(source) -> str | None:
 def native_geometry_types_from_query(con, query: str, verbose: bool = False) -> dict[str, str]:
     """``{column: logical type string}`` for every geometry column the query emits.
 
-    The output query's own ``DESCRIBE`` already names them and the CRS each one
-    carries -- ``GEOMETRY``, ``GEOMETRY('EPSG:3857')`` -- so it answers "which
-    geometry columns does this write emit, and in which CRS" with **no input-file
-    witness at all**. That is what lets ``partition`` staging, whose per-partition
-    write passes none, describe a secondary native geometry column (#1175).
-
-    Rendered in the ``GeometryType(crs=EPSG:3857)`` spelling
-    :func:`~geoparquet_io.core.duckdb_metadata.parse_geometry_logical_type` reads,
-    so one derivation (``derive_secondary_geometry_info``) serves both this and an
-    input's own footer. The CRS arrives as a bare authority reference rather than
-    the inline PROJJSON a logical type carries, which is why a caller that *has* a
-    witness prefers it.
-
-    DuckDB has no ``GEOGRAPHY`` type, so this source can never report ``edges``;
-    those travel separately, through ``write_funnels.apply_nonplanar_edges``.
-
-    Best-effort: a ``DESCRIBE`` that fails answers ``{}`` rather than failing the
-    write.
+    Returns ``{}`` if ``DESCRIBE`` fails. Never reports ``edges``: DuckDB has no ``GEOGRAPHY``.
     """
 
     try:
@@ -464,18 +380,12 @@ def _detect_geometry_from_query(
     return primary_geometry_column(described, geo=original_metadata, verbose=verbose)
 
 
-# =============================================================================
-# How a geometry column is read (#624, #1082)
-# =============================================================================
-
 # A GeoArrow coordinate struct, bare (a point) or wrapped in one list level per
 # nesting step, so `STRUCT(x DOUBLE, y DOUBLE)[][]` is a polygon's rings.
 _GEOARROW_STRUCT_TYPE = re.compile(r"^STRUCT\((.*)\)((?:\[\])*)$", re.IGNORECASE | re.DOTALL)
 
-# List depth of a GeoArrow column -> an encoding whose coordinate path it
-# exposes. Depth alone cannot tell linestring from multipoint, nor polygon from
-# multilinestring, but both twins share a coordinate path, which is all a reader
-# of coordinates needs.
+# List depth of a GeoArrow column -> an encoding with the same coordinate path. Depth cannot
+# tell linestring from multipoint, nor polygon from multilinestring, but the path matches.
 _GEOARROW_ENCODING_BY_DEPTH = {0: "point", 1: "linestring", 2: "polygon", 3: "multipolygon"}
 
 _READABLE_KINDS = frozenset({"native", "wkb", "geoarrow"})
@@ -508,24 +418,9 @@ def _read_kind(duckdb_type: str | None) -> str:
 
 @dataclass(frozen=True)
 class GeometryRead:
-    """The one answer to "how does SQL read this geometry column?".
+    """How SQL reads one geometry column: ``native``, ``wkb``, ``geoarrow`` or unreadable.
 
-    Every check that reads geometry needs the same facts, and each used to
-    guess them from ``"GEOMETRY" in col_type`` (#624). The expression that
-    yields a GEOMETRY, the predicate for "this row holds a value" and, when the
-    column cannot be read at all, a sentence saying why. ``kind`` is one of
-    ``native`` (a GEOMETRY column), ``wkb`` (a BLOB of WKB), ``geoarrow`` (a
-    coordinate struct), ``missing`` or ``unsupported``.
-
-    A zero-length BLOB is not WKB (#1082), and neither are bytes that do not
-    parse (#1064). ``expr`` maps both to NULL and ``present_sql`` excludes them,
-    so a check reads the other rows instead of dying on them. Only an encoding
-    check goes looking for them, through ``empty_sql`` and ``unparsable_sql``.
-
-    ``flat`` says the column reaches SQL as flat vectors, as a registered
-    non-dictionary Arrow column does. The ``list_extract`` guard against
-    dictionary vectors (see ``parseable_sql``) copies every value, which over
-    a whole geometry column is a second copy of it, so a flat read skips it.
+    ``expr`` maps zero-length and unparsable WKB to NULL. ``flat`` means no dictionary vectors.
     """
 
     column: str
@@ -561,17 +456,14 @@ class GeometryRead:
     def expr(self) -> str:
         """SQL for the value as GEOMETRY (NULL for a NULL or zero-length value).
 
-        For a GeoArrow column this is a representative point, the centre of the
-        value's coordinate extent, which is what a distance-based reader needs.
+        For a GeoArrow column this is only a representative point; see ``shape_expr``.
         """
         if self.kind == "wkb" and self.flat:
             q = self.quoted
             return f"(CASE WHEN octet_length({q}) > 0 THEN TRY({geom_from_wkb_sql(q)}) END)"
         if self.kind == "wkb":
-            # CASE, not a WHERE conjunct, so no evaluation order can hand a bad
-            # value to ST_GeomFromWKB. The THEN branch reads a flat vector as
-            # well. On a dictionary vector DuckDB evaluates a bare call over the
-            # whole dictionary, ignoring the CASE, and raises on its bad entry.
+            # CASE, not WHERE, so ST_GeomFromWKB never gets a bad value. The list_extract is
+            # needed: on a dictionary vector DuckDB evaluates a bare call despite the CASE.
             flat = f"list_extract([{self.quoted}], 1)"
             return f"(CASE WHEN {self.parseable_sql} THEN {geom_from_wkb_sql(flat)} END)"
         if self.kind == "geoarrow":
@@ -582,10 +474,7 @@ class GeometryRead:
     def shape_expr(self) -> str:
         """SQL for the whole value as GEOMETRY, never a representative point.
 
-        ``expr`` for a native or WKB column. Any other column is handed over
-        bare, so a function that needs a real shape (a bbox, a sort key, a
-        validity check) fails on it as it always did rather than reading the
-        GeoArrow centre point ``expr`` gives.
+        A GeoArrow column is passed bare, so a function that needs a real shape fails on it.
         """
         return self.expr if self.kind in ("native", "wkb") else self.quoted
 
@@ -596,14 +485,9 @@ class GeometryRead:
 
     @property
     def parseable_sql(self) -> str:
-        """Predicate for a value SQL can read as a geometry.
+        """Predicate for a value SQL can read as geometry; ``TRY(ST_GeomFromWKB(''))`` is not NULL.
 
-        For WKB, non-empty bytes that ``ST_GeomFromWKB`` parses. The length test
-        comes first because ``TRY(ST_GeomFromWKB(''))`` is not NULL, it is a
-        value every later function rejects. ``list_extract([v], 1)`` hands
-        ``TRY`` a flat vector. On a dictionary-encoded column, pyarrow's
-        default, one failing row otherwise nulls every row of the vector
-        (measured on DuckDB 1.5.6, see tests/test_validate_malformed_wkb.py).
+        ``list_extract`` keeps one failing row from nulling a whole dictionary vector.
         """
         if self.kind != "wkb":
             return "TRUE"
@@ -659,8 +543,7 @@ class GeometryRead:
 class GeometryPresence:
     """Row counts for a geometry column, and how many hold no readable value.
 
-    The ``first_*_row`` fields are 0-based row indexes in the file, so a user
-    can find the value.
+    The ``first_*_row`` fields are 0-based row indexes in the file.
     """
 
     total: int
@@ -680,19 +563,9 @@ def _find_described_type(described, column: str) -> str | None:
 def resolve_geometry_read(
     con, raw_url: str, column: str, *, relation: bool = False
 ) -> GeometryRead:
-    """How ``column`` of the Parquet file at RAW ``raw_url`` is read on ``con``.
+    """How ``column`` of RAW ``raw_url`` (or SQL, with ``relation``) is read on ``con``.
 
-    The one producer of a geometry read expression (#1367 concept 7): every
-    path that has to turn a column into GEOMETRY asks here and uses the
-    answer's ``shape_expr`` / ``expr``, never ``"GEOMETRY" in col_type``.
-
-    With ``relation=True``, ``raw_url`` is instead SQL usable in a ``FROM``
-    clause -- a registered relation's name, ``read_parquet(...)``, a
-    parenthesized subquery -- and the column's type is read off it.
-
-    The answer depends on the connection. With GeoParquet conversion on, DuckDB
-    presents a WKB column as GEOMETRY and decodes it lazily, so a caller that
-    must see the stored bytes calls ``disable_geoparquet_conversion`` first.
+    To see the stored WKB bytes, call ``disable_geoparquet_conversion`` on ``con`` first.
     """
     source = raw_url if relation else f"read_parquet({sql_path(raw_url)})"
     described = describe_query(con, f"SELECT * FROM {source}")
@@ -719,14 +592,7 @@ def _query_with_native_geometry(con, query: str, columns, *, native_output: bool
 def create_geometry_view(con, relation: str, column: str, view: str | None = None) -> str:
     """The relation to read ``column`` from as GEOMETRY: ``relation`` or a new view.
 
-    The one view builder (#1367 concept 7). A registered Arrow table, an IPC
-    stream or a file with no ``geo`` key reaches DuckDB with its WKB column as
-    ``BLOB``; this decodes it in place -- ``CREATE OR REPLACE TEMP VIEW view AS
-    SELECT * REPLACE (ST_GeomFromWKB(column) AS column) FROM relation`` -- so
-    every column keeps its position. A column that is not WKB (already native,
-    a GeoArrow struct, absent) needs no view and ``relation`` comes back
-    unchanged. ``view`` defaults to a fresh name. Malformed WKB raises when
-    the view is read, as every copy of this did.
+    Only a WKB column needs a view. Malformed WKB raises when the view is read.
     """
     read = resolve_geometry_read(con, relation, column, relation=True)
     if read.kind != "wkb":
@@ -743,17 +609,9 @@ def create_geometry_view(con, relation: str, column: str, view: str | None = Non
 def register_geometry_column(
     con, name: str, table, column: str, *, row_index: str | None = None
 ) -> GeometryRead:
-    """Register only ``column`` of the Arrow ``table`` on ``con`` as ``name``.
+    """Register only ``column`` of the Arrow ``table`` as ``name``; return how SQL reads it.
 
-    The one way a table-centric helper hands geometry to DuckDB (#1268): the
-    other columns never cross, so nothing but the geometry is scanned and the
-    caller's table is never rebuilt from a DuckDB result. Registration is
-    zero-copy. With ``row_index``, an int64 column of that name numbering the
-    rows from 0 is registered beside it, for a caller that wants positions
-    back. A dictionary-typed column is decoded first, so the reader can use
-    the flat-vector WKB parse (see ``GeometryRead.flat``).
-
-    Returns how SQL reads the registered column.
+    With ``row_index``, an int64 column of that name numbers the rows from 0.
     """
     np = load_module("numpy")
     import pyarrow as pa

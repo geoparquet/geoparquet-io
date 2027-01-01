@@ -1,17 +1,6 @@
-"""The CLI and the Table API read a free-form native CRS string the same way (#1264).
+"""The CLI and the Table API read a free-form native CRS string the same way.
 
-DuckDB ``ST_SetCRS`` writes any string into the native GEOMETRY type. The Table
-API reads such a string through the GeoArrow field, where pyproj turns it into
-PROJJSON. The CLI reads the same string from the Parquet schema. Both must land
-on the same coordinates, so a file that works in one works in the other.
-
-Every string is resolved by the one owner, ``crs_utils.transform_source_crs``
-(``test_the_owner_resolves_every_string``), and every string is read through
-the CLI and the Table API on ``convert reproject`` and compared
-(``test_convert_reproject_cli_matches_the_table_api``). The other transform
-paths read the native CRS through that same owner (the G1 ``crs`` arm in
-``tests/test_owner_guards.py`` fails a second reader), so each is run once, on
-the projected string (#1402).
+DuckDB ``ST_SetCRS`` writes any string into the native GEOMETRY type.
 """
 
 from __future__ import annotations

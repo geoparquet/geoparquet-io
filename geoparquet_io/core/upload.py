@@ -35,19 +35,8 @@ from geoparquet_io.core.sizing import bytes_to_mb
 
 
 def _try_infer_region_from_bucket(bucket: str) -> str | None:
-    """Try to infer AWS region from bucket name.
-
-    Some S3-compatible services include region in bucket name, e.g.:
-    - us-west-2.opendata.source.coop -> us-west-2
-    - eu-central-1.example.com -> eu-central-1
-
-    This is a best-effort heuristic and should not be relied upon.
-
-    Args:
-        bucket: S3 bucket name
-
-    Returns:
-        Region string if detected, None otherwise
+    """Try to infer AWS region from a bucket name such as us-west-2.opendata.source.coop.
+    Best-effort heuristic; None if not detected.
     """
     # Pattern matches AWS region format at start of bucket name
     region_pattern = r"^(us|eu|ap|sa|ca|me|af)-(north|south|east|west|central|northeast|southeast|northwest|southwest)-\d"
@@ -106,17 +95,8 @@ def _missing_credentials_hint() -> str:
 
 
 def _check_s3_credentials(profile: str | None = None) -> tuple[bool, str]:
-    """Check if S3 credentials are available.
-
-    Resolution goes through botocore's chain (see
-    :mod:`geoparquet_io.core.aws_credentials`), so an SSO or assume-role user
-    passes this gate rather than being told to write static keys (#865).
-
-    Args:
-        profile: AWS profile name to check (optional)
-
-    Returns:
-        Tuple of (credentials_found, hint_message)
+    """Check if S3 credentials are available; returns (credentials_found, hint_message).
+    Resolves through botocore's chain, so SSO and assume-role users pass.
     """
     if resolve_aws_credentials(profile):
         return True, ""
@@ -124,11 +104,7 @@ def _check_s3_credentials(profile: str | None = None) -> tuple[bool, str]:
 
 
 def _check_gcs_credentials() -> tuple[bool, str]:
-    """Check if GCS credentials are available.
-
-    Returns:
-        Tuple of (credentials_found, hint_message)
-    """
+    """Check if GCS credentials are available; returns (credentials_found, hint_message)."""
     # Check for application default credentials or service account key
     gcloud_creds = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
     if gcloud_creds and os.path.exists(gcloud_creds):
@@ -149,10 +125,8 @@ def _check_gcs_credentials() -> tuple[bool, str]:
     return False, "\n".join(hints)
 
 
-# Every credential-bearing environment variable obstore's AzureStore reads
-# (see obstore's AzureConfig): the aliases are equivalent, so any one of them
-# is enough for the pre-upload gate. AZURE_USE_AZURE_CLI is checked separately
-# because it is a boolean opt-in, not a secret.
+# Every credential variable obstore's AzureStore reads; any one is enough. AZURE_USE_AZURE_CLI
+# is checked separately because it is a boolean opt-in, not a secret.
 _AZURE_CREDENTIAL_ENV_VARS = (
     "AZURE_STORAGE_ACCOUNT_KEY",
     "AZURE_STORAGE_ACCESS_KEY",
@@ -166,17 +140,8 @@ _AZURE_CREDENTIAL_ENV_VARS = (
 
 
 def _check_azure_credentials() -> tuple[bool, str]:
-    """Check if Azure credentials are available.
-
-    The gate must accept everything obstore itself would authenticate with,
-    or it blocks uploads that would have succeeded: obstore honours several
-    aliases for each credential (``AZURE_STORAGE_ACCESS_KEY`` for
-    ``AZURE_STORAGE_ACCOUNT_KEY``, ``AZURE_STORAGE_SAS_KEY`` for
-    ``AZURE_STORAGE_SAS_TOKEN``, ...) plus the ``AZURE_USE_AZURE_CLI=true``
-    opt-in for ``az login`` sessions.
-
-    Returns:
-        Tuple of (credentials_found, hint_message)
+    """Check if Azure credentials are available; returns (credentials_found, hint_message).
+    Must accept everything obstore authenticates with, or it blocks uploads that would succeed.
     """
     if any(os.environ.get(name) for name in _AZURE_CREDENTIAL_ENV_VARS):
         return True, ""
@@ -202,15 +167,7 @@ def _check_azure_credentials() -> tuple[bool, str]:
 
 
 def check_credentials(destination: str, profile: str | None = None) -> tuple[bool, str]:
-    """Check if credentials are available for the destination.
-
-    Args:
-        destination: Object store URL (s3://, gs://, az://)
-        profile: AWS profile name (for S3 only)
-
-    Returns:
-        Tuple of (credentials_ok, hint_message)
-    """
+    """Check credentials for an s3://, gs:// or az:// URL; returns (credentials_ok, hint)."""
     if is_s3_url(destination):
         return _check_s3_credentials(profile)
     elif is_gcs_url(destination):
@@ -271,25 +228,7 @@ AZURE_URL_FORM = "az://<account>/<container>/<path>"
 
 def _split_azure_url(url: str) -> tuple[str, str, str]:
     """Split ``az://<account>/<container>[/<path>]`` into (account, container, path).
-
-    gpio's Azure URLs name the storage account first and the container second.
-    obstore's own ``az://`` convention is container-first, with the account taken
-    from the environment, so a gpio URL can never be handed to
-    ``obs.store.from_url``: with no account in the environment it refuses to build
-    ("Account must be specified"), with ``AZURE_STORAGE_ACCOUNT_NAME`` set it
-    panics inside Rust, and were it to build at all it would read the account
-    segment as the container and write to the wrong place (#864). Splitting the
-    URL here, and building the store from the parts, is what makes the account in
-    the URL authoritative.
-
-    Args:
-        url: An ``az://`` URL
-
-    Returns:
-        Tuple of (account, container, path within the container)
-
-    Raises:
-        InvalidParameterError: If the URL names no account or no container
+    Never hand a gpio Azure URL to ``obs.store.from_url``: obstore reads it container-first.
     """
     parts = url.partition("://")[2].split("/", 2)
     account = parts[0]
@@ -301,14 +240,7 @@ def _split_azure_url(url: str) -> tuple[str, str, str]:
 
 def _build_azure_store(url: str) -> AzureStore:
     """Build an AzureStore for an ``az://<account>/<container>[/<path>]`` URL.
-
-    Only the account and container are pinned from the URL. Credentials still come
-    from the environment exactly as they did through ``obs.store.from_url``: every
-    obstore constructor reads the same ``AZURE_STORAGE_*`` variables
-    (``AZURE_STORAGE_ACCOUNT_KEY``/``AZURE_STORAGE_ACCESS_KEY``,
-    ``AZURE_STORAGE_SAS_TOKEN``/``AZURE_STORAGE_SAS_KEY``, the client-credential
-    ones, ``AZURE_USE_AZURE_CLI``). The account in the URL simply overrides
-    ``AZURE_STORAGE_ACCOUNT_NAME``.
+    The URL's account overrides the environment's; credentials still come from the environment.
     """
     account, container, prefix = _split_azure_url(url)
     prefix_kwarg = {"prefix": prefix} if prefix else {}
@@ -324,25 +256,8 @@ def _setup_store_and_kwargs(
     s3_region: str | None = None,
     s3_use_ssl: bool = True,
 ):
-    """
-    Setup object store and upload kwargs.
-
-    Args:
-        bucket_url: The object store bucket URL (e.g., s3://bucket)
-        profile: AWS profile name (loads credentials from ~/.aws/credentials)
-        chunk_concurrency: Max concurrent chunks per file
-        chunk_size: Chunk size in bytes for multipart uploads
-        s3_endpoint: Custom S3-compatible endpoint (e.g., "minio.example.com:9000")
-        s3_region: S3 region (auto-detected from env var or profile config)
-        s3_use_ssl: Whether to use HTTPS for S3 endpoint (default: True)
-
-    Note: For S3, credentials come from botocore's standard chain (see
-    :mod:`geoparquet_io.core.aws_credentials`), the same chain DuckDB reads use
-    via ``PROVIDER credential_chain``: environment variables, the shared
-    credentials file, ``--aws-profile``, SSO, assume-role, ``credential_process``
-    and instance metadata. Naming a profile makes that profile win over
-    environment keys, as it always has. When the chain finds nothing, no
-    credential kwargs are passed and obstore resolves for itself.
+    """Set up the object store and upload kwargs; ``chunk_size`` is in bytes.
+    A named profile wins over env keys. With no S3 credentials found, obstore resolves its own.
     """
     if is_s3_url(bucket_url):
         bucket = bucket_url.partition("://")[2].split("/")[0]
@@ -375,8 +290,7 @@ def _setup_store_and_kwargs(
 
         store = S3Store(bucket, **store_kwargs)
     elif is_account_first_azure_url(bucket_url):
-        # Azure is built explicitly: obstore reads az:// as container-first, so
-        # from_url() cannot serve gpio's account-first URLs (#864).
+        # obstore reads az:// as container-first, so from_url() cannot serve account-first URLs.
         store = _build_azure_store(bucket_url)
     else:
         # Other stores (GCS, HTTP)
@@ -404,11 +318,7 @@ def _upload_file_sync(store, source: Path, target_key: str, **kwargs) -> None:
 
 
 class _UploadNotAttempted(Exception):
-    """Marker for a file ``--fail-fast`` stopped before it was ever tried.
-
-    It rides in the error slot of a result tuple so a not-attempted file is
-    neither a success nor a failure when the summary is counted (#1019).
-    """
+    """Marker for a file ``--fail-fast`` stopped before it was tried: not success, not failure."""
 
 
 def _upload_one_file(
@@ -421,13 +331,7 @@ def _upload_one_file(
     **kwargs,
 ) -> tuple[Path, Exception | None]:
     """Upload a single file and return result tuple for parallel processing.
-
-    ``stop_requested`` is set only when ``--fail-fast`` is in force. Checking it
-    here is what makes the stop reliable: cancelling the queued futures from the
-    consumer loop races a worker that is already pulling the next file off the
-    queue, and loses often enough that the same failing run cancelled six files
-    on one machine and none on another. The first failure sets the flag before
-    it returns, so every file a worker picks up afterwards stops here instead.
+    Checks ``stop_requested`` here because cancelling queued futures races the workers.
     """
     if stop_requested is not None and stop_requested.is_set():
         return file_path, _UploadNotAttempted()
@@ -448,10 +352,8 @@ def _upload_one_file(
         success(f"{file_path.name} ({speed_mbps:.2f} MB/s)")
         return file_path, None
     except Exception as e:
-        # Signal before logging, not after: a worker that has just finished its
-        # own file is free to pick up the next one while this thread is still
-        # inside error(), and everything it picks up in that window gets past
-        # the guard above and is attempted after the run was meant to stop.
+        # Signal before logging: a worker could pick up the next file while this thread is still
+        # inside error().
         if stop_requested is not None and stop_on_error:
             stop_requested.set()
         error(f"{file_path.name}: {e}")
@@ -468,21 +370,8 @@ def _upload_directory_sync(
     fail_fast: bool,
     **kwargs,
 ) -> None:
-    """Upload all files in a directory with parallel uploads using threads.
-
-    Args:
-        store: obstore ObjectStore instance
-        source: Source directory path
-        destination: Object store URL the files are going to, named in the error
-            raised when some of them do not get there
-        prefix: S3/GCS/Azure prefix for uploaded files
-        files: List of files to upload
-        max_files: Max number of concurrent file uploads (must be >= 1)
-        fail_fast: Stop on first error if True
-        **kwargs: Additional arguments passed to obs.put
-
-    Raises:
-        RemoteAccessError: If any file failed or was never attempted
+    """Upload all files in a directory in parallel threads.
+    Raises RemoteAccessError if any file failed or was never attempted.
     """
     # Ensure max_files is at least 1 to avoid ThreadPoolExecutor ValueError
     max_files = max(1, max_files)
@@ -491,7 +380,7 @@ def _upload_directory_sync(
     total_size_mb = bytes_to_mb(total_size)
     progress(f"Found {len(files)} file(s) to upload ({total_size_mb:.2f} MB total)")
 
-    # Always present: a fail-fast error sets it, and so does Ctrl-C (#1031).
+    # Always present: a fail-fast error sets it, and so does Ctrl-C.
     stop_requested = threading.Event()
     results: list[tuple[Path, Exception | None]] = []
     cancelled: list[Path] = []
@@ -521,9 +410,8 @@ def _upload_directory_sync(
                     cancelled = _drain_remaining_uploads(futures, pending, results)
                     break
         except KeyboardInterrupt:
-            # `with ThreadPoolExecutor` would otherwise wait for every queued
-            # file. In-flight uploads finish (their bytes cannot be recalled);
-            # nothing new starts. The summary still prints, then Ctrl-C goes on.
+            # `with ThreadPoolExecutor` would otherwise wait for every queued file. In-flight
+            # uploads finish, nothing new starts, the summary prints, then Ctrl-C goes on.
             stop_requested.set()
             cancelled = _drain_remaining_uploads(futures, pending, results)
             interrupted = True
@@ -541,13 +429,7 @@ def _drain_remaining_uploads(
     results: list[tuple[Path, Exception | None]],
 ) -> list[Path]:
     """End a ``--fail-fast`` run and return the files no worker ever saw.
-
-    ``Future.cancel()`` only takes a file still queued. An upload already in
-    flight cannot be called back -- its bytes are on their way -- so it is
-    waited on and appended to ``results``, and counted by whether it actually
-    reached the store. What comes back from here is only what was cancelled
-    outright, which the summary reports as not attempted rather than as
-    uploaded (#1019).
+    An upload in flight cannot be cancelled, so it is waited on and appended to ``results``.
     """
     for future in pending:
         future.cancel()
@@ -562,11 +444,7 @@ def _classify_upload_results(
     cancelled: list[Path],
 ) -> tuple[int, int, int]:
     """Split what happened into (uploaded, failed, not attempted).
-
-    A file is counted as uploaded only if it returned without an exception.
-    Files stopped by ``--fail-fast`` -- cancelled while queued, or turned back
-    at the start of their worker -- are their own category, because calling
-    them either uploaded or failed misreports the state of the bucket.
+    Files stopped by ``--fail-fast`` are neither uploaded nor failed.
     """
     uploaded = failed = 0
     not_attempted = len(cancelled)
@@ -608,8 +486,7 @@ def _upload_single_file(
     try:
         _upload_file_sync(store, source, target_key, **kwargs)
     except Exception as e:
-        # The directory path reports the same failure as an `Error:` line; a
-        # bare obstore RuntimeError would escape as a traceback (#1031).
+        # Report as the directory path does; a bare obstore RuntimeError would escape.
         raise RemoteAccessError(destination, f"upload of {source.name} failed: {e}") from e
 
 
@@ -629,11 +506,7 @@ def _upload_directory(
     s3_region: str | None = None,
     s3_use_ssl: bool = True,
 ) -> None:
-    """Upload a directory of files.
-
-    Raises:
-        RemoteAccessError: If any file failed or was never attempted
-    """
+    """Upload a directory; raises RemoteAccessError if any file failed or was never attempted."""
     if pattern == "*.parquet":
         from geoparquet_io.core.file_utils import get_all_parquet_files
 
@@ -673,14 +546,7 @@ def _upload_directory(
 def _with_active_s3_config(
     profile: str | None, s3_region: str | None, s3_use_ssl: bool
 ) -> tuple[str | None, str | None, str | None, bool]:
-    """The upload's S3 settings when its caller named no endpoint (HANDOFFS row 43).
-
-    The ``--s3-endpoint``/``--s3-region``/``--s3-no-ssl``/``--aws-profile`` a
-    command runs under (``duckdb_utils.s3_config_scope``) configured its reads
-    but not its upload, so a MinIO or loopback destination was written to AWS.
-    One rule now, the one ``file_utils``' copy already follows: what the caller
-    passes wins, and what it leaves unset comes from the active config.
-    """
+    """The upload's S3 settings: what the caller passes wins, the rest from the active config."""
     from geoparquet_io.core.duckdb_utils import get_active_s3_config
 
     active = get_active_s3_config()
@@ -707,46 +573,7 @@ def upload(
     remote: RemoteOptions | None = None,
 ) -> None:
     """Upload file(s) to remote object storage using obstore.
-
-    Args:
-        source: Local file or directory path
-        destination: Object store URL (e.g., s3://bucket/prefix/)
-        profile: **Deprecated** (#1436), removed in the next minor release: use
-            ``remote=RemoteOptions(profile=...)``.
-        pattern: Optional glob pattern for filtering files (e.g., "*.parquet")
-        max_files: Max number of files to upload in parallel (for directories)
-        chunk_concurrency: Max concurrent chunks per file (passed to obstore)
-        chunk_size: Chunk size in bytes for multipart uploads (optional)
-        fail_fast: If True, stop on first error; otherwise continue and report at end
-        dry_run: If True, show what would be uploaded without actually uploading
-        s3_endpoint: **Deprecated** (#1436): use
-            ``remote=RemoteOptions(s3_endpoint=...)``.
-        s3_region: **Deprecated** (#1436): use ``remote=RemoteOptions(s3_region=...)``.
-        s3_use_ssl: **Deprecated** (#1436): use
-            ``remote=RemoteOptions(s3_use_ssl=...)``.
-        remote: How the destination's object store is reached, as one
-            :class:`~geoparquet_io.core.remote.RemoteOptions` -- the value
-            ``gpio publish upload`` builds from its flags.
-
-    Raises:
-        RemoteAccessError: If a directory upload left any file out of the
-            destination -- failed, or never attempted because ``fail_fast``
-            stopped the run. The summary printed first says how many of each.
-
-    Examples:
-        # Single file
-        upload(Path("data.parquet"), "s3://bucket/data.parquet",
-               remote=RemoteOptions(profile="source-coop"))
-
-        # Directory (only parquet)
-        upload(Path("output/"), "s3://bucket/dataset/", pattern="*.parquet")
-
-        # Custom S3 endpoint (MinIO, Rook/Ceph, source.coop)
-        upload(
-            Path("data.parquet"),
-            "s3://bucket/data.parquet",
-            remote=RemoteOptions(s3_endpoint="minio.example.com:9000", s3_use_ssl=False),
-        )
+    Raises RemoteAccessError if any file is left out. The loose S3 keywords are deprecated.
     """
     asked = remote_options_from_keywords(
         "upload",
@@ -810,10 +637,7 @@ def _build_target_key(file_path: Path, source: Path, prefix: str) -> str:
 
 def _print_upload_summary(counts: tuple[int, int, int], total_files: int) -> None:
     """Print summary of upload results.
-
-    The uploaded count is counted from the files that actually returned without
-    an exception, never derived as ``total_files - errors``: deriving it
-    reported every file ``--fail-fast`` stopped as uploaded (#1019).
+    Never derive the uploaded count as ``total_files - errors``: that counts unattempted files.
     """
     uploaded, failed, not_attempted = counts
 
@@ -823,12 +647,8 @@ def _print_upload_summary(counts: tuple[int, int, int], total_files: int) -> Non
         print(f"✗ {failed} file(s) failed")
     if not_attempted:
         print(f"⊘ {not_attempted} file(s) not attempted (stopped on first error)")
-    # The summary is the one thing here on stdout; everything else -- the
-    # per-file errors, and the `Error:` line the raise below becomes -- goes to
-    # stderr. Redirected to a log (`> log 2>&1`, the CI case this exists for),
-    # stdout is block-buffered and the summary would land *after* the error
-    # that tells the reader to look at it. Flush so the order on disk is the
-    # order it happened.
+    # Flush: errors go to stderr, and with stdout redirected to a log the block-buffered summary
+    # would land after them.
     sys.stdout.flush()
 
 
@@ -837,16 +657,7 @@ def _raise_if_upload_incomplete(
     counts: tuple[int, int, int],
     total_files: int,
 ) -> None:
-    """Fail the run when any file did not reach the store.
-
-    Without this a directory upload printed its errors and still exited 0, so
-    ``gpio publish upload … && echo ok`` printed ``ok`` over a bucket missing
-    data (#1019). Partial and total failure raise alike: a caller branching on
-    ``$?`` needs "the dataset is not all there", and the summary above says how
-    much of it is there. Giving them separate exit codes would invent a
-    convention gpio does not have -- 1 is a failure and 2 is Click's usage
-    error, and nothing else is in use.
-    """
+    """Fail the run when any file did not reach the store; partial and total failure raise alike."""
     _uploaded, failed, not_attempted = counts
     if not failed and not not_attempted:
         return
@@ -858,16 +669,7 @@ def _raise_if_upload_incomplete(
 
 
 def _get_target_key(source: Path, prefix: str, is_dir_destination: bool) -> str:
-    """Determine the target key for a single file upload.
-
-    Args:
-        source: Source file path
-        prefix: Prefix extracted from destination URL
-        is_dir_destination: True if destination ends with '/'
-
-    Returns:
-        Target key for the object store
-    """
+    """Determine the target key for a single file upload."""
     if is_dir_destination:
         # Destination is a directory, append filename
         return f"{prefix.rstrip('/')}/{source.name}".strip("/")
@@ -877,26 +679,8 @@ def _get_target_key(source: Path, prefix: str, is_dir_destination: bool) -> str:
 
 
 def parse_object_store_url(url: str) -> tuple[str, str]:
-    """Parse object store URL into (bucket_url, prefix).
-
-    The bucket_url is what obstore needs to create a store.
-    The prefix is the path within that bucket.
-
-    Examples:
-        s3://bucket/prefix/path -> (s3://bucket, prefix/path)
-        gs://bucket/path -> (gs://bucket, path)
-        az://account/container/path -> (az://account/container, path)
-
-    Args:
-        url: Full object store URL
-
-    Returns:
-        Tuple of (bucket_url, prefix)
-
-    Raises:
-        InvalidParameterError: If URL scheme is not supported, or an Azure URL
-            is malformed or uses a spelling gpio cannot parse account-first
-            (``abfs://``, ``abfss://``, ``azure://``)
+    """Parse ``s3://bucket/prefix`` or ``az://account/container/path`` into (bucket_url, prefix).
+    Raises InvalidParameterError for other schemes, ``abfs[s]://`` and ``azure://`` included.
     """
     if is_s3_url(url) or is_gcs_url(url):
         # s3a:// and gcs:// are the same stores under their one spelling
@@ -915,9 +699,8 @@ def parse_object_store_url(url: str) -> tuple[str, str]:
         return url, ""
 
     elif is_azure_url(url):
-        # These spellings put the account and container in a different order
-        # (or in a host name), so parsing them account-first would target the
-        # wrong place. Name the supported form instead of guessing.
+        # These spellings order the account and container differently, so parsing them account-first
+        # would target the wrong place.
         raise InvalidParameterError(
             "url",
             f"cannot parse '{url}': gpio addresses Azure Blob Storage as "

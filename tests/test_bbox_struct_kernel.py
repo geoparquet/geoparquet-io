@@ -1,10 +1,6 @@
-"""One bbox-struct kernel, one degenerate-geometry rule (#1367 concept 4).
+"""``bbox_struct_array`` (Arrow) and ``bbox_struct_sql`` (DuckDB) share one degenerate rule.
 
-``bbox_struct_array`` (Arrow) and ``bbox_struct_sql`` (DuckDB) are the only
-per-row bbox builders, and they say the stats owner's rule: a NULL, EMPTY or
-NaN geometry is a NULL struct; a located geometry with an infinite coordinate
-raises the degenerate-geometry error (#1165) instead of writing a box no
-reader can use.
+NULL, EMPTY or NaN geometry is a NULL struct; an infinite coordinate raises.
 """
 
 from __future__ import annotations
@@ -81,11 +77,9 @@ def _query_stats_of(con, values):
 
 
 def test_sql_stats_say_the_struct_rule_for_a_nan_envelope(con):
-    """A NaN envelope is no location on the stats path too (audit 2, finding D).
+    """A NaN envelope is no location on the stats path too.
 
-    DuckDB orders NaN last and calls ``NaN <= NaN`` true, so without the
-    struct rule's NaN guard a NaN box counted as located and then failed the
-    finite check.
+    DuckDB orders NaN last and calls ``NaN <= NaN`` true, so the SQL needs an explicit NaN guard.
     """
     from geoparquet_io.core.geo_metadata import QuerySource, geometry_stats_of
 

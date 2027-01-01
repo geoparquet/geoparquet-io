@@ -1,15 +1,4 @@
-"""
-DuckDB-based Parquet metadata extraction.
-
-This module provides functions to read Parquet metadata using DuckDB's
-built-in parquet functions instead of fsspec/PyArrow. This simplifies
-remote file access (S3, HTTP, etc.) by leveraging DuckDB's httpfs extension.
-
-Performance Optimization (Issue #232):
-For LOCAL files, we use PyArrow for metadata reads which is ~300x faster
-than DuckDB (0.1ms vs 44ms). DuckDB is still used for remote files (S3, HTTP)
-where PyArrow would require fsspec configuration.
-"""
+"""DuckDB-based Parquet metadata extraction."""
 
 import json
 import re
@@ -52,10 +41,6 @@ from geoparquet_io.core.geoarrow_compat import srid_crs_as_text
 from geoparquet_io.core.parquet_schema import root_schema_columns, root_schema_index
 from geoparquet_io.core.remote import is_remote_url, is_s3_url, needs_httpfs
 
-# =============================================================================
-# PyArrow Fast Path for Local Files (Issue #232 Performance Fix)
-# =============================================================================
-
 
 def _is_local_file(path: str) -> bool:
     """Check if path is a local file (not remote URL)."""
@@ -83,8 +68,7 @@ def _pyarrow_get_kv_metadata(parquet_file: str) -> dict[bytes, bytes]:
     """
     try:
         # Closed on exit, not left to the collector: an in-place `check --fix`
-        # renames over this file next, and Windows refuses while a reader holds
-        # it (#1032).
+        # renames over this file next, and Windows refuses while a reader holds it.
         with pq.ParquetFile(parquet_file) as pf:
             metadata = pf.metadata.metadata
         return dict(metadata) if metadata else {}
@@ -110,10 +94,8 @@ def _pyarrow_get_file_metadata(parquet_file: str) -> dict:
 
 
 def _pyarrow_get_schema_info(parquet_file: str) -> list[dict] | None:
-    """Get schema info using PyArrow (fast path for local files).
-
-    Returns list of dicts matching DuckDB's parquet_schema() format,
-    or None if PyArrow cannot handle the file (e.g., unsupported CRS format).
+    """Get schema info using PyArrow, in DuckDB's parquet_schema() format.
+    Returns None if PyArrow cannot handle the file (e.g., unsupported CRS format).
     """
     try:
         with pq.ParquetFile(parquet_file) as pf:
@@ -121,14 +103,8 @@ def _pyarrow_get_schema_info(parquet_file: str) -> list[dict] | None:
             parquet_schema = pf.schema  # Physical Parquet schema
         result = []
 
-        # Build a map from TOP-LEVEL column name to Parquet physical schema for
-        # logical type lookup. `parquet_schema.column(i)` walks *leaves*, whose
-        # `name` is the leaf's own, so a `GEOMETRY` leaf nested in a struct
-        # (`meta.label`) was keyed as "label" and overwrote the real top-level
-        # column of that name -- which is how a VARCHAR column came to be
-        # reported with a Geometry logical type, and read back as a secondary
-        # geometry column by anything deriving geometry columns from this listing
-        # (#1175). A leaf whose `path` is its `name` is top-level by definition.
+        # `parquet_schema.column(i)` walks *leaves*, so a leaf nested in a struct (`meta.label`) has
+        # the name "label". Keep only leaves whose `path` is their `name`: those are top-level.
         parquet_col_map = {}
         for i in range(len(parquet_schema)):
             col = parquet_schema.column(i)
@@ -137,11 +113,8 @@ def _pyarrow_get_schema_info(parquet_file: str) -> list[dict] | None:
 
         # Get schema info with proper type mapping
         for field in schema:
-            # Prefer the Parquet physical schema's native GEOMETRY/GEOGRAPHY
-            # logical type: it is stable, while the Arrow-level view of the
-            # same column flips to a geoarrow extension type (dropping the
-            # Geometry/Geography distinction) once geoarrow.pyarrow has been
-            # imported anywhere in the process.
+            # Prefer the Parquet schema's native logical type. The Arrow view flips to a geoarrow
+            # type, losing Geometry/Geography, once geoarrow.pyarrow is imported anywhere.
             logical_type = None
             if field.name in parquet_col_map:
                 parquet_col = parquet_col_map[field.name]
@@ -160,25 +133,16 @@ def _pyarrow_get_schema_info(parquet_file: str) -> list[dict] | None:
             if logical_type is None:
                 logical_type = _get_pyarrow_logical_type(field)
 
-            # Report the storage type for extension fields: whether pyarrow
-            # sees geoarrow.wkb here depends on process-global extension
-            # registration (importing geoarrow.pyarrow anywhere flips it), and
-            # schema info must not vary with import order.
+            # Report the storage type for extension fields: whether pyarrow sees geoarrow.wkb
+            # depends on whether geoarrow.pyarrow was imported, and schema info must not.
             field_type = field.type
             # BaseExtensionType also covers C++-defined extensions (e.g.
             # pyarrow's built-in ones), which pa.ExtensionType would miss.
             if isinstance(field_type, pa.BaseExtensionType):
                 field_type = field_type.storage_type
 
-            # Only field-bearing types are iterable, so a list/map column
-            # renders as a single row with no children while a struct renders
-            # its fields. ``num_children`` therefore has to count the rows this
-            # listing actually goes on to emit, not the type's fields --
-            # consumers read the listing as a depth-first tree and skip a
-            # subtree by that count, so a column claiming children it never
-            # emits swallows the next root column (issue #931). Nested struct
-            # children are emitted with ``num_children: 0`` for the same
-            # reason: their own fields are not rendered either.
+            # ``num_children`` must count the rows this listing emits, not the type's fields:
+            # consumers skip a subtree by it. List, map and nested struct columns report 0.
             children = list(field.type) if hasattr(field.type, "__iter__") else []
 
             col_info = {
@@ -226,9 +190,7 @@ def _pyarrow_get_schema_info(parquet_file: str) -> list[dict] | None:
 
 def _format_geometry_type_crs(crs) -> str:
     """Render a CRS into DuckDB's ``GeometryType(crs=...)`` logical-type string.
-
-    A string stays verbatim (a reference such as ``projjson:key_name``,
-    ``srid:5070`` or a bare ``EPSG:32633``); PROJJSON is inlined as JSON.
+    A string stays verbatim; PROJJSON is inlined as JSON.
     """
     if isinstance(crs, str):
         return f"GeometryType(crs={crs})"
@@ -236,30 +198,16 @@ def _format_geometry_type_crs(crs) -> str:
 
 
 def _get_pyarrow_logical_type(field) -> str | None:
-    """Extract logical type string from PyArrow field, including geo types.
-
-    Returns DuckDB-compatible logical type string like:
-    - GeometryType(crs=projjson:key_name)
-    - GeometryType(crs=srid:5070)
-    - GeometryType(crs=EPSG:32633)  (bare authority code)
-    - GeometryType(crs={...})  (inline PROJJSON)
-    - GeometryType()  (no CRS)
-
-    Handles two scenarios:
-    1. geoarrow-pyarrow imported: CRS is in field.type.crs attribute
-    2. geoarrow-pyarrow not imported: CRS is in field.metadata['ARROW:extension:metadata']
+    """Extract a DuckDB-style logical type string from a PyArrow field, or None.
+    The CRS is on ``field.type.crs`` or in ``field.metadata``, depending on geoarrow-pyarrow.
     """
 
     # Check for extension type registered with PyArrow
     if hasattr(field.type, "extension_name"):
         ext_name = field.type.extension_name
         if ext_name in _GEOARROW_EXTENSION_NAMES:
-            # Case 1: geoarrow-pyarrow is imported - CRS is in field.type.crs
-            # This takes priority because geoarrow-pyarrow consumes the metadata.
-            # `geoarrow_crs_to_projjson` is the one reader for that attribute
-            # (issue #863): it tries to_json_dict() then to_json(), passes plain
-            # dicts/strings/bytes through, and warns instead of raising or
-            # silently dropping a CRS it cannot read.
+            # Case 1: geoarrow-pyarrow is imported, so the CRS is in field.type.crs. This takes
+            # priority because geoarrow-pyarrow consumes the metadata.
             resolved = geoarrow_crs_to_projjson(getattr(field.type, "crs", None))
             if resolved is not None:
                 return _format_geometry_type_crs(resolved)
@@ -306,30 +254,11 @@ def _get_pyarrow_logical_type(field) -> str | None:
     return None
 
 
-# =============================================================================
-# DuckDB Connection Management
-# =============================================================================
-
-
 def _get_connection_for_file(
     parquet_file: str, existing_con=None, load_spatial: bool | None = None
 ):
-    """Get or create DuckDB connection appropriate for file location.
-
-    Args:
-        parquet_file: Path or URL to the parquet file
-        existing_con: Existing connection to reuse
-        load_spatial: Whether to load spatial extension. Set to False for
-                     metadata-only operations to save ~100ms. The default
-                     (None) is the factory's auto mode, resolved by
-                     :func:`get_duckdb_connection` itself: spatial only when
-                     DuckDB's core lacks the GEOMETRY type (#1353); every
-                     caller that leaves it unset runs nothing beyond
-                     ``parquet_metadata()``/``parquet_schema()``/``DESCRIBE``,
-                     which DuckDB >= 2.0 covers without spatial.
-
-    Returns:
-        Tuple of (connection, should_close)
+    """Return (connection, should_close) for the file, reusing ``existing_con`` if given.
+    ``load_spatial=None`` loads spatial only when DuckDB's core lacks the GEOMETRY type.
     """
     from geoparquet_io.core.duckdb_utils import (
         get_duckdb_connection,
@@ -348,15 +277,8 @@ def _get_connection_for_file(
 
 
 def _metadata_path(parquet_file: str) -> str:
-    """Resolve the RAW path DuckDB should read for a metadata query.
-
-    For partitioned datasets (directories or glob patterns), returns
-    path to the first file for metadata operations that require a single file.
-
-    The result is **RAW**, not escaped: every caller hands it to
-    :func:`~geoparquet_io.core.duckdb_utils.sql_path`, which quotes and escapes
-    it in one step at the SQL boundary. Escaping here as well would double the
-    doubling (#802).
+    """Resolve the RAW path to read for a metadata query; escape it at the SQL boundary.
+    A directory or glob resolves to its first file.
     """
 
     # For partitions, use first file for metadata operations
@@ -369,16 +291,8 @@ def _metadata_path(parquet_file: str) -> str:
 
 
 def get_kv_metadata(parquet_file: str, con=None) -> dict[bytes, bytes]:
-    """
-    Extract key-value metadata using parquet_kv_metadata().
-
-    Returns dict like {b'geo': b'{"version": "1.1.0", ...}'}
-
-    For local files, uses PyArrow for ~300x faster reads.
-    For remote files (S3, HTTP), uses DuckDB with httpfs.
-
-    Raises:
-        GeoParquetError: If file is not a valid Parquet file or cannot be read.
+    """Extract key-value metadata, like {b'geo': b'{"version": "1.1.0", ...}'}.
+    Raises GeoParquetError if the file is not valid Parquet or cannot be read.
     """
     # Fast path: use PyArrow for local files (no existing connection required)
     resolved_path = _resolve_local_path(parquet_file)
@@ -395,18 +309,8 @@ def get_kv_metadata(parquet_file: str, con=None) -> dict[bytes, bytes]:
 
 
 def count_kv_key(parquet_file: str, key: str, con=None) -> int:
-    """How many file-level key/value entries the footer carries under ``key``.
-
-    The Parquet footer is a list, not a map, so a key can repeat. Every dict
-    this module returns collapses the repeats to one value, which is why a
-    footer with two ``geo`` entries looked fine to ``gpio check spec`` (#1229).
-    Read through DuckDB, local files included, since pyarrow's
-    ``FileMetaData.metadata`` is a dict too. DuckDB refuses a footer whose
-    ``geo`` value it cannot parse; ``parquet_footer.read_footer_kv`` reads a
-    local footer without that limit.
-
-    Raises:
-        GeoParquetError: If file is not a valid Parquet file or cannot be read.
+    """How many footer key/value entries ``key`` has; the footer is a list, so a key can repeat.
+    Raises GeoParquetError on an unreadable file. DuckDB also refuses an unparsable ``geo`` value.
     """
     wanted = key.encode("utf-8")
     return sum(1 for key_bytes, _ in _read_kv_entries(parquet_file, con) if key_bytes == wanted)
@@ -449,14 +353,7 @@ def _read_kv_entries(parquet_file: str, con=None) -> list[tuple[bytes | None, by
 
 
 def get_file_metadata(parquet_file: str, con=None) -> dict:
-    """
-    Get file-level metadata (num_rows, num_row_groups).
-
-    Uses parquet_file_metadata() for fast access.
-
-    For local files, uses PyArrow for ~300x faster reads.
-    For remote files (S3, HTTP), uses DuckDB with httpfs.
-    """
+    """Get file-level metadata (num_rows, num_row_groups)."""
     # Fast path: use PyArrow for local files
     resolved_path = _resolve_local_path(parquet_file)
     if _is_local_file(resolved_path) and con is None:
@@ -481,14 +378,7 @@ def get_file_metadata(parquet_file: str, con=None) -> dict:
 
 
 def get_schema_info(parquet_file: str, con=None) -> list[dict]:
-    """
-    Get schema column info using parquet_schema().
-
-    Returns list of dicts with 'name', 'type', 'logical_type', etc.
-
-    For local files, uses PyArrow for ~300x faster reads.
-    For remote files (S3, HTTP), uses DuckDB with httpfs.
-    """
+    """Get schema column info as dicts with 'name', 'type', 'logical_type', etc."""
     # Fast path: use PyArrow for local files
     resolved_path = _resolve_local_path(parquet_file)
     if _is_local_file(resolved_path) and con is None:
@@ -522,14 +412,8 @@ def get_column_names(parquet_file: str, con=None) -> list[str]:
 
 
 def get_usable_columns(parquet_file: str, con=None) -> list[dict]:
-    """
-    Get user-facing columns as DuckDB exposes them.
-
-    Describes ``SELECT * FROM read_parquet()``, which returns the actual
-    columns users can query. This handles quirky Parquet files that wrap
-    all data in a struct (e.g., a 'schema' struct containing all fields).
-
-    Returns list of dicts with 'name' and 'type' keys.
+    """Get the columns ``SELECT * FROM read_parquet()`` exposes, as 'name' and 'type' dicts.
+    Differs from the physical schema for files that wrap all data in a struct.
     """
     metadata_path = _metadata_path(parquet_file)
     connection, should_close = _get_connection_for_file(parquet_file, con)
@@ -547,19 +431,8 @@ def get_usable_columns(parquet_file: str, con=None) -> list[dict]:
 def get_usable_column_names(
     parquet_file: str, con=None, *, read_expr: str | None = None
 ) -> list[str]:
-    """The column names a query over the input can name (#963).
-
-    The one answer to "can the SQL I am about to write name this column?". The
-    physical schema (:func:`get_column_names`) cannot say yes to a hive
-    partition column, which ``read_parquet`` synthesizes from the directory
-    names and no file carries.
-
-    By default this is :func:`get_usable_columns`: the first file's
-    ``SELECT * FROM read_parquet()``, which exposes a hive column because DuckDB
-    detects ``key=value`` directories from that file's path. A caller that reads
-    more than that -- the union of every file under ``--allow-schema-diff``, an
-    explicit ``hive_partitioning`` -- passes the read expression it will use as
-    ``read_expr``, and the names are those of ``SELECT * FROM <read_expr>``.
+    """The column names a query over the input can name, hive partition columns included.
+    Pass ``read_expr`` when the query reads more than the first file with default options.
     """
     if read_expr is None:
         return [col["name"] for col in get_usable_columns(parquet_file, con)]
@@ -582,10 +455,7 @@ def get_row_group_metadata(parquet_file: str, con=None) -> list[dict]:
 
 def _materialize_row_group_metadata(parquet_file: str, con, table_name: str) -> None:
     """Read one footer into a TEMP table owned by the caller's cursor.
-
-    Pass ``table_name`` as ``metadata_table`` to the row-group readers to
-    derive several views without fetching the footer again. Closing the
-    cursor discards the snapshot; another call reads the current file.
+    Pass ``table_name`` as ``metadata_table`` to the row-group readers to reuse the snapshot.
     """
     con.execute(
         f"CREATE TEMP TABLE {quote_identifier(table_name)} AS SELECT * FROM "
@@ -602,13 +472,7 @@ def _parquet_metadata_rows(
     metadata_table: str | None = None,
 ) -> list[dict]:
     """Rows of one query over the file's ``parquet_metadata()``, as dicts.
-
-    The one reader behind the per-row-group footer views here
-    (:func:`get_row_group_metadata`, :func:`get_compression_stats`,
-    :func:`get_row_group_sizes`): ``select`` names the table function as
-    ``{source}``; ``load_spatial`` is what differed between them (the raw view
-    keeps the connection factory's auto mode, the aggregates skip spatial). The connection is the caller's ``con`` or one
-    opened for the file and closed here.
+    ``select`` names the table function as ``{source}``; a None ``con`` opens and closes one.
     """
     metadata_path = _metadata_path(parquet_file)
     connection, should_close = _get_connection_for_file(
@@ -620,8 +484,7 @@ def _parquet_metadata_rows(
             if metadata_table is not None
             else f"parquet_metadata({sql_path(metadata_path)})"
         )
-        # A constant query names the table function as ``{source}``; a query that
-        # interpolates a column name is a callable taking it, so no brace in the
+        # A query that interpolates a column name must be a callable, so no brace in the
         # name can reach ``str.format``.
         query = select(source) if callable(select) else select.format(source=source)
         # The result's own description: a wrapped connection (validate's
@@ -635,22 +498,8 @@ def _parquet_metadata_rows(
 
 
 def get_compression_stats(parquet_file: str, con=None) -> list[dict]:
-    """Get per-column compression statistics from Parquet metadata.
-
-    Queries parquet_metadata() and aggregates compressed/uncompressed sizes
-    per column across all row groups.
-
-    Args:
-        parquet_file: Path or URL to the parquet file
-        con: Optional existing DuckDB connection
-
-    Returns:
-        List of dicts ordered by compressed_bytes descending, each with:
-        - column_name: Column path in schema
-        - compression: Compression codec name
-        - compressed_bytes: Total compressed size in bytes
-        - uncompressed_bytes: Total uncompressed size in bytes
-        - ratio: Compression ratio (uncompressed / compressed), rounded to 2 decimals
+    """Get compressed and uncompressed bytes per column, largest compressed first.
+    ``ratio`` is uncompressed / compressed.
     """
     return _parquet_metadata_rows(
         parquet_file,
@@ -680,19 +529,14 @@ def get_row_count(parquet_file: str, con=None) -> int:
     return metadata.get("num_rows", 0)
 
 
-#: The prefixed CRS forms, which have the same ``a:b`` shape as a bare
-#: ``<authority>:<code>`` and must therefore be matched *before* it. ``srid:`` is
-#: an SRID (``srid:0`` meaning "unknown"), not an authority named "srid", and
-#: ``projjson:`` names a file-metadata key, not a CRS code.
+#: The prefixed CRS forms share the ``a:b`` shape of ``<authority>:<code>``, so match them
+#: *before* it: ``srid:`` is an SRID and ``projjson:`` names a file-metadata key.
 _PREFIXED_CRS_FORMS = ("projjson:", "srid:")
 
 
 def resolve_authority_code_crs(crs_value: Any) -> Any:
-    """Resolve a bare ``<authority>:<code>`` CRS to PROJJSON, via the CRS owner.
-
-    Anything else -- another CRS form, the prefixed ``srid:`` / ``projjson:``
-    forms, an unknown authority, a code the PROJ database does not carry -- is
-    returned unchanged, so callers can keep treating the value as opaque.
+    """Resolve a bare ``<authority>:<code>`` CRS to PROJJSON.
+    Anything else, or a code PROJ does not carry, is returned unchanged.
     """
     if not isinstance(crs_value, str):
         return crs_value
@@ -705,40 +549,18 @@ def resolve_authority_code_crs(crs_value: Any) -> Any:
         return crs_value
 
 
-#: The DuckDB spellings of "this geo logical type declares no CRS at all".
-#:
-#: DuckDB renders a CRS-less type as ``crs=`` and a null one as ``crs=<null>``.
-#: These two are the *only* values that may become None here: the Parquet spec
-#: defines "no CRS" as OGC:CRS84, so anything else mapped to None would become a
-#: CRS84 claim the file never made (#866).
+#: DuckDB's spellings of "this geo type declares no CRS". Only these may become None, which
+#: means OGC:CRS84: any other value would become a claim the file never made.
 _NO_CRS_TOKENS = frozenset({"", "<null>"})
 
-#: DuckDB's own parameter after ``crs=`` on a ``GEOGRAPHY`` logical type.
-#:
-#: The Parquet ``crs`` field is free-form and may itself contain commas (WKT
-#: does), so the value ends here rather than at the first comma.
+#: DuckDB's own parameter after ``crs=`` on a ``GEOGRAPHY`` logical type. The ``crs`` value
+#: may contain commas (WKT does), so it ends here rather than at the first comma.
 _ALGORITHM_PARAM = ", algorithm="
 
 
 def _parse_crs_property(params: str) -> Any:
-    """The ``crs=`` property of a geo logical type's parameters, or None if it has none.
-
-    Returns the property as the value it means:
-
-    - ``crs=`` / ``crs=<null>`` -- the type declares no CRS: None
-    - ``crs={...}`` -- inline PROJJSON: the parsed dict
-    - anything else -- the literal string, for :func:`resolve_crs_reference` to
-      resolve. That covers the spec's named forms (``srid:XXXX``,
-      ``projjson:key``, a bare authority code like ``EPSG:32633``) *and* the
-      free-form values the Parquet spec also permits (``4326``, ``WGS 84``,
-      raw WKT). An unresolvable value stays a string all the way through, so
-      the CRS checks compare it as-is and fail closed.
-
-    Returning None for "declares no CRS" is what keeps the ``crs`` key out of
-    :func:`parse_geometry_logical_type`'s result; callers read that absence as
-    the Parquet spec's OGC:CRS84 default, so no *unrecognized* value may reach
-    it -- that would turn a CRS the file names into a CRS84 claim it never made
-    (#814, #866).
+    """The ``crs=`` property as a dict (inline PROJJSON), a literal string, or None if undeclared.
+    None reads as OGC:CRS84, so an unrecognized value must stay a string and fail closed.
     """
     crs_start = params.find("crs=")
     if crs_start == -1:
@@ -758,10 +580,8 @@ def _parse_crs_property(params: str) -> Any:
                     end_pos = i + 1
                     break
         if end_pos == 0:
-            # Unbalanced braces: malformed, but still a CRS the type *declares*.
-            # Carry the raw value through as a string so it fails closed
-            # downstream, exactly like unparsable-JSON below -- mapping it to
-            # None would read as the OGC:CRS84 default (#866).
+            # Unbalanced braces: malformed, but still a CRS the type *declares*. Keep the raw string
+            # so it fails closed downstream; None would read as the OGC:CRS84 default.
             return crs_value
         crs_json_str = crs_value[:end_pos]
         try:
@@ -776,30 +596,8 @@ def _parse_crs_property(params: str) -> Any:
 
 
 def parse_geometry_logical_type(logical_type: str) -> dict | None:
-    """
-    Parse a Geometry/Geography logical type string from a Parquet schema.
-
-    Handles strings like:
-    - GeometryType(crs={"$schema": "...", "id": {"authority": "EPSG", "code": 4326}})
-    - GeographyType(algorithm=spherical)
-    - GeometryType(crs=<null>)
-    - GeometryType(crs=EPSG:32633)
-
-    The two readers spell the same type differently -- DuckDB's
-    ``parquet_schema()`` renders ``GeometryType(...)``, PyArrow's
-    ``ParquetLogicalType`` renders ``Geometry(...)`` -- so the ``Type`` suffix is
-    optional. Rejecting PyArrow's spelling made the CRS invisible to the callers
-    that read the schema through PyArrow (#785).
-
-    Returns dict with keys: geo_type, geometry_type, coordinate_dimension, crs, algorithm
-
-    The ``crs`` key tells three states apart, and callers must keep them apart:
-    *absent* means the type declares no CRS (the Parquet spec's OGC:CRS84
-    default), a dict is resolved inline PROJJSON, and a **string** is a CRS the
-    type does name but this function does not resolve -- a reference form for
-    :func:`resolve_crs_reference`, or a free-form value (``4326``, ``WGS 84``,
-    WKT) that nothing can resolve. A string is never the default: reading one as
-    CRS84 invents a claim the file never made (#866).
+    """Parse a Geometry/Geography logical type, in DuckDB's or PyArrow's spelling, or None.
+    No ``crs`` key means OGC:CRS84; a **string** is an unresolved CRS, never the default.
     """
     if not logical_type:
         return None
@@ -819,7 +617,7 @@ def parse_geometry_logical_type(logical_type: str) -> dict | None:
     if crs is not None:
         result["crs"] = crs
 
-    # Parse algorithm for Geography (the owner's reader, #1272).
+    # Parse algorithm for Geography.
     algorithm = logical_type_algorithm(params)
     if algorithm:
         result["algorithm"] = algorithm
@@ -871,12 +669,7 @@ def parse_geometry_logical_type(logical_type: str) -> dict | None:
 
 def native_geo_type(logical_type: object) -> str | None:
     """``"GEOMETRY"``, ``"GEOGRAPHY"`` or None for a column's Parquet logical type.
-
-    The one answer to "is this column natively GEOMETRY or GEOGRAPHY?" (#1367).
-    Takes the logical type as either reader renders it: DuckDB's
-    ``parquet_schema()`` (``GeometryType(...)``/``GeographyType(...)``, the
-    ``logical_type`` of a :func:`get_schema_info` row) or PyArrow's
-    ``ColumnSchema.logical_type`` (``Geometry(...)``/``Geography(...)``).
+    Accepts DuckDB's ``GeometryType(...)`` and PyArrow's ``Geometry(...)`` spellings.
     """
     text = str(logical_type or "")
     if text.startswith("Geometry"):
@@ -899,27 +692,7 @@ def is_geometry_column(logical_type: str) -> bool:
 
 
 def resolve_crs_reference(parquet_file: str, crs_value: Any) -> Any:
-    """
-    Resolve a CRS value, looking up references from file metadata if needed.
-
-    The Parquet geo spec allows CRS to be specified as:
-    - Inline PROJJSON (dict)
-    - Reference to metadata field: "projjson:key_name"
-    - SRID reference: "srid:XXXX" (interpreted as EPSG:XXXX)
-    - Bare authority code: "EPSG:32633"
-
-    Args:
-        parquet_file: Path to the parquet file
-        crs_value: The CRS value from parse_geometry_logical_type, either:
-            - A dict (already resolved PROJJSON)
-            - A string like "projjson:key_name" (reference to metadata field)
-            - A string like "srid:5070" (interpreted as EPSG:5070)
-            - A string like "EPSG:32633" (a bare authority code)
-            - None
-
-    Returns:
-        Resolved CRS as dict (PROJJSON) or None if not found/applicable
-    """
+    """Resolve a CRS value ("projjson:key", "srid:5070", "EPSG:32633" or a dict) to PROJJSON."""
     if crs_value is None:
         return None
 
@@ -944,9 +717,8 @@ def resolve_crs_reference(parquet_file: str, crs_value: Any) -> Any:
                         projjson_str = file_metadata[key_bytes].decode("utf-8")
                         return json.loads(projjson_str)
             finally:
-                # Callers resolve a CRS on the way to rewriting the file in
-                # place; a lingering read handle makes os.replace fail on
-                # Windows.
+                # Callers rewrite the file in place next; a lingering read handle
+                # makes os.replace fail on Windows.
                 pf.close()
         except Exception:
             pass  # Fall through to return the reference string
@@ -995,13 +767,7 @@ _NESTED_TYPE_PREFIXES = ("struct", "list", "large_list", "fixed_size_list")
 
 def detect_native_geometry_columns(parquet_file: str, con=None) -> dict[str, str]:
     """The subset of ``detect_geometry_columns`` stored as Parquet GEOMETRY/GEOGRAPHY.
-
-    The local schema reader also reports a GeoArrow extension column
-    (``geoarrow.point`` and its kin) as ``GeometryType()``, which is right for
-    "which columns are geometry" but wrong for "does this file use the native
-    Parquet geo types". Those types annotate a BYTE_ARRAY, so a struct or list
-    column carrying a GeoArrow extension name is never one, and a file whose
-    only geometry is such a column is not ``parquet_geo_only`` (#624).
+    Drops GeoArrow struct and list columns: native types only annotate a BYTE_ARRAY.
     """
     geo_columns = detect_geometry_columns(parquet_file, con)
     if not geo_columns:
@@ -1041,11 +807,8 @@ def get_per_row_group_bbox_stats(
     metadata_table: str | None = None,
     geometry_column: str | None = None,
 ) -> list[dict]:
-    """
-    Get bbox statistics per row group.
-
-    Returns row_group_id and bounds. With geometry_column, include compressed
-    geometry_bytes and retain unknown bounds for conservative scan costing.
+    """Get row_group_id and bbox bounds per row group.
+    With geometry_column, adds compressed geometry_bytes and keeps groups with unknown bounds.
     """
     geometry_bytes = (
         ", SUM(total_compressed_size) FILTER "
@@ -1135,17 +898,7 @@ def get_row_group_stats_summary(parquet_file: str, con=None) -> dict:
 def get_row_group_sizes(
     parquet_file: str, con=None, *, metadata_table: str | None = None
 ) -> list[dict]:
-    """Per-row-group row counts and compressed byte sizes.
-
-    The physical cost of touching each row group: what a reader downloads
-    (every column chunk's compressed bytes) and how many rows it gets back.
-    The bbox preview (:mod:`geoparquet_io.core.preview`) prices its selected
-    groups with this.
-
-    Returns:
-        One dict per row group, ordered by row_group_id, with ``row_group_id``,
-        ``num_rows`` and ``compressed_bytes`` (summed over all column chunks).
-    """
+    """Per-row-group ``row_group_id``, ``num_rows`` and ``compressed_bytes``, in id order."""
     # parquet_metadata() only: no spatial extension, which is most of a connection's cost.
     rows = _parquet_metadata_rows(
         parquet_file,
@@ -1173,20 +926,7 @@ def get_row_group_sizes(
 
 
 def get_bloom_filter_info(parquet_file: str, con=None) -> list[dict]:
-    """
-    Get bloom filter information for all columns in a parquet file.
-
-    Queries parquet_metadata() for bloom_filter_offset and bloom_filter_length
-    to determine which columns have bloom filters and their coverage.
-
-    Returns list of dicts sorted by bloom filter presence (filtered columns first),
-    each containing:
-        - column_name: Name of the column
-        - row_groups: Total number of row groups
-        - row_groups_with_bloom_filter: Number of row groups with a bloom filter
-        - bloom_filter_coverage_pct: Percentage of row groups with bloom filters
-        - total_bloom_filter_bytes: Total size of bloom filter data in bytes
-    """
+    """Get bloom filter coverage and total bytes per column, filtered columns first."""
     return _parquet_metadata_rows(
         parquet_file,
         con,
@@ -1215,15 +955,8 @@ def get_row_group_bbox_stats(
     con=None,
     metadata_table: str | None = None,
 ) -> tuple[list[dict], Literal["native", "bbox_struct"] | None]:
-    """Per-row-group bboxes and where they came from, or ``([], None)`` (#1367 concept 17).
-
-    The one reader of a file's per-row-group spatial statistics: native Parquet
-    geo statistics first, then a bbox covering column's chunk statistics.
-    ``bbox_column`` resolves the covering column, called only when the native
-    rung is empty (the resolution lives above this module, in
-    ``bbox_structure``). ``native`` replaces the native rung for a caller that
-    reads one named column; by default it is the file's primary geometry
-    (:func:`get_per_row_group_native_geo_stats`).
+    """Per-row-group bboxes and where they came from, or ``([], None)``.
+    Native geo statistics first; ``bbox_column`` is only called when they are empty.
     """
     stats = (
         native()
@@ -1247,24 +980,8 @@ def get_row_group_bbox_stats(
 def get_native_geo_stats_by_row_group(
     parquet_file: str, geometry_column: str, con=None, *, metadata_table: str | None = None
 ) -> list[dict] | None:
-    """Native Parquet geospatial statistics for one column, per column chunk.
-
-    Args:
-        parquet_file: Path or URL to the parquet file
-        geometry_column: Name of the geometry column
-        con: Optional existing DuckDB connection to reuse
-
-    Returns:
-        None if the file carries no column of that name, otherwise one dict per
-        column chunk carrying statistics, ordered by row group: row_group_id,
-        xmin/ymin/xmax/ymax, zmin/zmax (None when absent) and geometry_types
-        (raw type codes, named by ``geo_metadata.geometry_type_name``).
-
-    Raises:
-        Whatever DuckDB raises when the file itself cannot be read. ``None``
-        means "no such column" and nothing else, so a caller can report an
-        unreachable or corrupt file as the failure it is instead of diagnosing
-        it as a missing geometry column.
+    """Native Parquet geospatial statistics for one column, one dict per column chunk.
+    ``None`` means "no such column" and nothing else; an unreadable file raises.
     """
     # path_in_schema is compared against a string LITERAL, not an
     # identifier, so the guard is sql_literal, not quote_identifier.
@@ -1308,20 +1025,8 @@ def get_native_geo_stats_by_row_group(
 def get_aggregated_native_geo_stats(
     parquet_file: str, geometry_column: str, con=None, *, geographic: bool | None = None
 ) -> dict:
-    """
-    Get aggregated native Parquet GeospatialStatistics across all row groups.
-
-    Returns overall bbox and combined geometry types for the entire file.
-
-    Args:
-        parquet_file: Path to the parquet file
-        geometry_column: Name of the geometry column
-        con: Optional existing DuckDB connection
-        geographic: Whether the column's CRS is geographic, when the caller has
-            already read it; None reads it (``crs_utils.column_is_geographic``)
-
-    Returns:
-        dict with 'bbox' (list of 4+ floats) and 'geometry_types' (list of strings)
+    """Get the overall 'bbox' and 'geometry_types' from a file's native Parquet geo statistics.
+    ``geographic`` says whether the CRS is geographic; None reads it from the file.
     """
     try:
         chunks = get_native_geo_stats_by_row_group(parquet_file, geometry_column, con)
@@ -1336,16 +1041,7 @@ def get_aggregated_native_geo_stats(
 
 def aggregate_native_geo_stats(chunks: list[dict], *, geographic: bool) -> dict:
     """Per-column-chunk statistics as one ``{'bbox', 'geometry_types'}`` dict.
-
-    A reader over ``geo_metadata.row_group_geometry_stats``, the one fold: X
-    merged on the circle when ``geographic`` (a chunk may wrap the
-    antimeridian), plainly for a projected CRS, Z over the chunks
-    that carry it, the bbox in the spec's interleaved layout, and spec type
-    names only (code 0 and unknown values dropped). A key is absent when
-    nothing supplies it.
-
-    Args:
-        chunks: Output of :func:`get_native_geo_stats_by_row_group`
+    X merges on the circle when ``geographic``. A key is absent when nothing supplies it.
     """
     folded = row_group_geometry_stats(chunks, geographic=geographic)
     stats: dict = {}
@@ -1373,24 +1069,8 @@ def get_per_row_group_native_geo_stats(
     strict: bool = False,
     metadata_table: str | None = None,
 ) -> list[dict]:
-    """
-    Get per-row-group native Parquet geo_bbox statistics.
-
-    Works with GeoParquet 2.0 / parquet-geo-only files that store geo_bbox
-    in native Parquet column statistics (no separate bbox column needed).
-
-    Args:
-        parquet_file: Path to the parquet file
-        geometry_column: Name of the geometry column (auto-detected if None)
-        con: Optional existing DuckDB connection
-        strict: For a caller that named ``geometry_column`` itself (the preview's
-            explicit column): a column the file does not have raises
-            ``InvalidParameterError`` and a file that cannot be read raises,
-            instead of both reading as "no statistics". Ignored when the column
-            is auto-detected.
-
-    Returns:
-        List of dicts with row_group_id, xmin, ymin, xmax, ymax (empty if no stats)
+    """Get per-row-group native geo_bbox statistics, empty if there are none.
+    ``strict`` raises for a missing named column or an unreadable file; ignored if auto-detected.
     """
     if not geometry_column:
         from geoparquet_io.core.geometry_detection import primary_geometry_column

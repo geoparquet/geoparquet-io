@@ -10,10 +10,9 @@ from geoparquet_io.core.process.aggregate.options import AggregateOptions
 
 
 def _write_points_geoparquet(path, rows):
-    """rows: list of (lon, lat, crop, area). Writes a tiny GeoParquet of points.
+    """Write a tiny GeoParquet of points; rows: list of (lon, lat, crop, area).
 
-    Writes a real GEOMETRY-typed column (as DuckDB 1.5 produces and reads back for
-    GeoParquet), matching what the tool sees on real input files.
+    The column is a real GEOMETRY, not a WKB blob, as on real input files.
     """
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy = true")

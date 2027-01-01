@@ -1,9 +1,5 @@
-"""Every benchmark/inspect --json report goes through json_output.dumps_json (#1367, concept 19).
-
-The reports built their JSON with bare ``json.dumps``: a NaN statistic came out
-as the bare token ``NaN`` (not JSON), a date or Decimal in a result's details
-raised, and ``gpio benchmark report --format json`` read ``__dict__`` off a
-slots dataclass and crashed on every input.
+"""Every benchmark/inspect --json report goes through json_output.dumps_json.
+NaN, dates and Decimals must come out as valid JSON.
 """
 
 from __future__ import annotations

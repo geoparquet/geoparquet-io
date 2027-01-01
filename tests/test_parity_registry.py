@@ -1,10 +1,5 @@
-"""The one census of CLI/API parity, read from `tests/parity_registry.py` (#1088).
-
-Every CLI leaf is checked on three axes -- an API twin, a functional twin (an
-`ops.*` or root `gpio.*` function), and a call-parity case -- and every
-parameter one side has and the other lacks is either explained by a derived
-class or recorded with a reason (#903). Each check is a set equality, so an
-exemption that stops being needed fails as loudly as a new gap.
+"""The census of CLI/API parity, read from `tests/parity_registry.py`.
+Each check is a set equality, so a stale exemption fails as loudly as a new gap.
 """
 
 from __future__ import annotations
@@ -62,14 +57,8 @@ def test_every_leaf_is_covered_or_exempt_on_every_axis():
 
 
 def test_table_and_ops_twins_share_one_name():
-    """#1436 decision 4, point 1: a `Table` method and its `ops` function carry one name.
-
-    Strict, and not an allowlist of pairs: for every leaf whose API has both legs,
-    the names they resolve under must be the same set, and a name only one leg
-    has must be a `TWIN_NAMES` entry carrying its reason. A twin collapsed to one
-    canonical name therefore needs no entry at all, a new mismatch fails until it
-    is either collapsed or reasoned, and an entry whose name stops resolving
-    fails in the census above.
+    """A `Table` method and its `ops` function carry one name.
+    A name only one leg has must be a `TWIN_NAMES` entry carrying its reason.
     """
     problems = []
     for leaf in sorted(reg.cli_leaves()):
@@ -85,10 +74,7 @@ def test_table_and_ops_twins_share_one_name():
 
 def test_deprecated_aliases_are_recorded():
     """Every alias the API marks is in `DEPRECATED_ALIASES`, and nothing else is.
-
-    The resolver skips an alias, so an unrecorded one would quietly remove a name
-    from the census. Set equality both ways: an alias removed on schedule has to
-    lose its entry, and its canonical name must still be a live callable.
+    The resolver skips an alias, so an unrecorded one would leave the census unseen.
     """
     live = reg.live_deprecated_aliases()
     assert set(live) == set(reg.DEPRECATED_ALIASES), (
@@ -125,7 +111,7 @@ def _group_problems(leaves: set[str], cases: set[str], exempt: dict, recorded: d
 
 
 def test_every_command_group_has_a_call_case_or_a_recorded_reason():
-    """The WP-7 invariant (#1018): no command group goes entirely uncompared."""
+    """No command group goes entirely uncompared."""
     problems = _group_problems(
         reg.cli_leaves(), set(CASES_BY_ID), reg.EXEMPT, reg.GROUPS_WITHOUT_A_CALL_CASE
     )
@@ -133,7 +119,7 @@ def test_every_command_group_has_a_call_case_or_a_recorded_reason():
 
 
 def test_root_exported_path_functions_are_twins():
-    """#1065: these three twins live at the package root, not on `ops` or `Table`."""
+    """These three twins live at the package root, not on `ops` or `Table`."""
     expected = {
         "inspect layers": geoparquet_io.list_layers,
         "check stac": geoparquet_io.validate_stac,
@@ -182,14 +168,14 @@ def _diff_message(side: str, actual: set, recorded: set) -> str:
 
 
 def test_no_unrecorded_cli_only_parameter():
-    """#903: a CLI option no twin accepts is a class member or a recorded reason."""
+    """A CLI option no twin accepts is a class member or a recorded reason."""
     actual = reg.one_sided("cli")
     recorded = {key for key in reg.ONE_SIDED if key[1] == "cli"}
     assert actual == recorded, _diff_message("CLI", actual, recorded)
 
 
 def test_no_unrecorded_api_only_parameter():
-    """#903, the other way: a twin keyword no CLI option spells."""
+    """A twin keyword no CLI option spells is a class member or a recorded reason."""
     actual = reg.one_sided("api")
     recorded = {key for key in reg.ONE_SIDED if key[1] == "api"}
     assert actual == recorded, _diff_message("API", actual, recorded)

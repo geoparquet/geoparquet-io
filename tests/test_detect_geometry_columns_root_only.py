@@ -1,9 +1,5 @@
-"""``detect_geometry_columns`` answers for root columns, not nested fields (audit pass 6).
-
-DuckDB (GEOPARQUET_VERSION 'V2') writes a struct child with a GEOMETRY logical
-type; ``parquet_schema()`` lists it, so a flat walk reported the child ("g") as a
-geometry column beside the real one. The listing's depth-first shape is what the
-remote path (and any call that passes a connection) reads.
+"""``detect_geometry_columns`` answers for root columns, not nested fields.
+DuckDB writes a struct child with a GEOMETRY type, and ``parquet_schema()`` lists it too.
 """
 
 import duckdb

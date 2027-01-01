@@ -1,35 +1,5 @@
-"""A native secondary geometry column is described on EVERY write path (#1175).
-
-#1000 was fixed by #1170 for one path only: a **local single-file** rewrite that
-passes an ``input_file`` witness. Everything else still left a secondary native
-``GEOMETRY``/``GEOGRAPHY`` column out of ``geo.columns`` -- which GeoParquet 2.0
-requires for every geometry column in the file, and whose absence makes a 1.1
-output's secondary a native type inside a file whose version forbids it.
-
-The five paths, one class each:
-
-* **remote, glob and directory inputs** -- the derivation read the input with
-  ``pq.ParquetFile``, so ``https://``, ``s3://``, ``dir/*.parquet`` and hive
-  directories derived nothing. It now reads through ``get_schema_info`` /
-  ``sanitized_carried_geo_of_file``, the pair ``collect_nonplanar_edges`` already asks the
-  same question of, which resolve all four spellings.
-* **the 2.0 fast path** -- ``_fast_path_geo_decision`` writes the
-  input's own block verbatim, so a 2.0 input whose block omits a native
-  secondary kept it undescribed through ``sort``/``extract``.
-* **``gpio convert``** -- it passes a ``geometry_info`` built from the ``geo``
-  block alone, which for a native-geo-only input names no secondary at all. A
-  caller-supplied ``geometry_info`` is now *merged* with the derived one rather
-  than suppressing it; the caller's own entries still win.
-* **``partition`` staging** -- it passes no ``input_file``. The output query's
-  own ``DESCRIBE`` names every ``GEOMETRY`` column it emits and the CRS each one
-  carries (``GEOMETRY('EPSG:3857')``), so no witness is needed.
-* **the Table API** (``gpio.read(f).write(out)``) -- the table entry points
-  derive nothing; the secondaries now come off the table's own schema.
-
-Remote spellings: ``https://`` and ``s3://`` are covered *by construction* --
-they go through the same ``get_schema_info``/``sanitized_carried_geo_of_file`` pair as the
-glob and directory cases, which these tests do exercise -- not by a test, since
-the suite does not reach the network.
+"""A native secondary geometry column is described in ``geo.columns`` on EVERY write path.
+Remote URLs share the reader of the glob and directory cases, and are not tested here.
 """
 
 import json
@@ -99,11 +69,6 @@ def native_pair_dataset(tmp_path_factory, native_pair):
     return flat, hive
 
 
-# ---------------------------------------------------------------------------
-# Remote, glob and directory inputs
-# ---------------------------------------------------------------------------
-
-
 class TestMultiFileAndRemoteInputs:
     def test_a_glob_derives_the_secondary_with_its_own_crs(self, native_pair_dataset):
         flat, _ = native_pair_dataset
@@ -137,13 +102,7 @@ class TestMultiFileAndRemoteInputs:
         assert isinstance(columns["centroid"]["geometry_types"], list)
 
     def test_a_nested_geometry_leaf_does_not_shadow_a_top_level_column(self, tmp_path):
-        """``meta.label`` (GEOMETRY) must not lend its logical type to ``label`` (VARCHAR).
-
-        ``get_schema_info``'s pyarrow fast path keyed its logical-type lookup by
-        a *leaf* name, so the nested leaf overwrote the top-level column of the
-        same name -- which would make the derivation treat a string column as a
-        native secondary.
-        """
+        """``meta.label`` (GEOMETRY) must not lend its logical type to ``label`` (VARCHAR)."""
         import geoarrow.pyarrow as ga
 
         from geoparquet_io.core.duckdb_metadata import get_schema_info
@@ -180,21 +139,11 @@ class TestMultiFileAndRemoteInputs:
         assert info is None or "label" not in info["secondary"]
 
 
-# ---------------------------------------------------------------------------
-# `partition` staging: rows from a staging file, witness from the input (#1005)
-# ---------------------------------------------------------------------------
-
-
 class TestPartitionStaging:
     def test_a_1_1_partition_describes_and_converts_the_native_secondary(
         self, native_pair, tmp_path
     ):
-        """A 1.1 partition describes the native secondary and converts it to WKB.
-
-        Before: every partition held ``centroid`` as a native Parquet GEOMETRY
-        inside a file declaring 1.1 -- which ``check spec`` rejects -- and left it
-        out of ``geo.columns`` entirely.
-        """
+        """A 1.1 partition describes the native secondary and converts it to WKB."""
         from tests.native_geo_probes import logical_geo_types
 
         output = tmp_path / "parts"
@@ -239,21 +188,11 @@ class TestPartitionStaging:
         assert types["geometry"] == "GeometryType(crs=EPSG:5070)"
 
 
-# ---------------------------------------------------------------------------
-# `gpio convert`: a caller-supplied geometry_info no longer suppresses the rest
-# ---------------------------------------------------------------------------
-
-
 class TestConvert:
     def test_convert_to_1_1_describes_and_converts_the_native_secondary(
         self, native_pair, tmp_path
     ):
-        """``convert`` named its secondaries from the ``geo`` block, which here is absent.
-
-        Before: ``centroid`` stayed a native Parquet GEOMETRY inside a file
-        declaring 1.1, undescribed, while ``extract`` of the same input was
-        already correct.
-        """
+        """``convert`` to 1.1 describes the secondary and writes it as WKB, with no input block."""
         from tests.native_geo_probes import logical_geo_types
 
         output = tmp_path / "out.parquet"
@@ -296,17 +235,9 @@ class TestConvert:
         assert merged["metadata"]["extra"] == {"geometry_types": []}
 
 
-# ---------------------------------------------------------------------------
-# The 2.0 fast path: the carried block is written verbatim
-# ---------------------------------------------------------------------------
-
-
 def _v2_block_omitting_the_secondary(source, path):
     """A 2.0 file whose ``geo`` block describes ``geometry`` only, plus an ``epoch``.
-
-    The ``epoch`` is what makes the block worth carrying at all: without a key
-    DuckDB would not generate itself, ``_fast_path_geo_decision`` hands
-    the write back to DuckDB's own (complete) block and there is nothing to fix.
+    Without a key like ``epoch``, DuckDB writes its own complete block instead.
     """
     table = pq.read_table(str(source))
     geo = {
@@ -341,10 +272,8 @@ class TestTheTwoPointZeroFastPath:
         assert geo["columns"]["centroid"]["crs"]["id"] == EPSG_3857
 
     def test_a_fast_path_with_no_block_to_carry_derives_nothing(self, native_pair, tmp_path):
-        """The derivation can re-read the input's footer -- an HTTP round trip for a
-        remote input -- so it is not asked when DuckDB writes its own block, whose
-        answer would only be discarded. DuckDB's V2 block describes every geometry
-        column in the file by itself.
+        """The input's footer is not re-read when DuckDB writes its own block.
+        That read is an HTTP round trip for a remote input, and its answer would be discarded.
         """
         from unittest import mock
 
@@ -373,11 +302,6 @@ class TestTheTwoPointZeroFastPath:
 
         assert derive.call_count == 0
         assert "centroid" in _geo(output)["columns"]
-
-
-# ---------------------------------------------------------------------------
-# The Table API: no query, no input file -- the table's own schema
-# ---------------------------------------------------------------------------
 
 
 class TestTheTableApi:
@@ -422,13 +346,7 @@ class TestTheTableApi:
     def test_a_declared_plain_wkb_secondary_survives_a_table_write(
         self, declared_wkb_pair, tmp_path, version, strategy
     ):
-        """A secondary the carried ``geo`` key declares is a geometry column too.
-
-        It arrives as plain WKB bytes with no GeoArrow extension name, so a
-        schema-only witness skipped it: every strategy dropped it from
-        ``geo.columns``, and ``in-memory`` at 2.0 retyped it native while leaving
-        it undescribed, which ``check spec`` fails.
-        """
+        """A plain-WKB secondary that only the ``geo`` key declares is described after a write."""
         import geoparquet_io as gpio
         from tests.native_geo_probes import logical_geo_types, spec_problems
 
@@ -483,12 +401,8 @@ def declared_wkb_pair(tmp_path_factory):
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 @pytest.mark.parametrize("strategy", ["in-memory", "streaming"])
 def test_a_spherical_secondary_keeps_its_edges_through_a_table_write(tmp_path, version, strategy):
-    """The table's schema carries a GeoArrow ``edge_type`` as well as a CRS.
-
-    Reading only the CRS turned a spherical secondary into a planar one with no
-    warning: ``edges`` was left off the entry, and at 2.0 the native type came out
-    a planar GEOMETRY. (duckdb-kv and disk-rewrite refuse non-planar edges outright,
-    a separate limitation.)
+    """A spherical secondary keeps ``edges`` from the GeoArrow ``edge_type`` in the table's schema.
+    duckdb-kv and disk-rewrite refuse non-planar edges outright.
     """
     import geoarrow.pyarrow as ga
 
@@ -523,13 +437,8 @@ def test_a_spherical_secondary_keeps_its_edges_through_a_table_write(tmp_path, v
 
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 def test_a_fresh_process_table_write_describes_the_native_secondary(tmp_path, version):
-    """``gpio.read`` has to see the native secondary without help from the process.
-
-    Plain pyarrow reads a native Parquet GEOMETRY column as bare ``binary`` unless
-    ``geoarrow.pyarrow`` has registered its extension types -- a process-global
-    side effect this suite's own fixtures trigger, so only a subprocess can see
-    the difference. The input is DuckDB-written, so no Arrow schema in the file
-    carries the extension name either.
+    """``gpio.read`` sees the native secondary in a process that never imported geoarrow.
+    Registration is process-global, so only a subprocess can show the difference.
     """
     import subprocess
     import sys
@@ -569,11 +478,7 @@ def test_a_fresh_process_table_write_describes_the_native_secondary(tmp_path, ve
 
 
 def test_describe_reads_a_crs_whose_text_holds_an_apostrophe():
-    """DuckDB renders an embedded ``'`` as ``''`` inside ``GEOMETRY('...')``.
-
-    The pattern stopped at the first quote, so the column was skipped and a
-    partition of it was left undescribed -- a native type inside a 1.1 file.
-    """
+    """DuckDB renders an embedded ``'`` as ``''`` inside ``GEOMETRY('...')``."""
     from pyproj import CRS
 
     from geoparquet_io.core.duckdb_metadata import parse_geometry_logical_type

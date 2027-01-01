@@ -1,4 +1,4 @@
-"""Tests for pure-Python curved-WKB linearization (issue #643, tier 3)."""
+"""Tests for pure-Python curved-WKB linearization."""
 
 import math
 import struct
@@ -127,10 +127,9 @@ class TestStroking:
 
 class TestClosedCircle:
     def test_three_point_circle_full_sweep(self):
-        """CIRCULARSTRING(0 0, 2 0, 0 0): the compact full-circle encoding.
+        """CIRCULARSTRING(0 0, 2 0, 0 0) is the compact full-circle encoding.
 
-        The circumcenter determinant is identically zero when p2 == p0, so
-        without the dedicated branch this collapsed to a zero-area line.
+        The circumcenter determinant is zero when p2 == p0, so it needs its own branch.
         """
         src = _wkb(8, _points((0, 0), (2, 0), (0, 0)))
         out, changed = _stroke(src)
@@ -335,7 +334,7 @@ class TestContainsCurved:
 
 class TestConvertIntegration:
     def test_convert_linearizes_curved_gpkg(self, tmp_path):
-        """The curved fixture that used to be a hard error now converts (#643)."""
+        """A curved GeoPackage converts."""
         import duckdb
 
         import geoparquet_io as gpio
@@ -384,7 +383,7 @@ class TestConvertIntegration:
 
 class TestConvertParameters:
     def test_opt_out_raises_actionable_error(self):
-        """linearize_curves=False keeps the strict behavior (#646's error)."""
+        """linearize_curves=False raises the actionable error instead."""
         import geoparquet_io as gpio
         from geoparquet_io.core.duckdb_metadata import GeoParquetError
 
@@ -427,7 +426,7 @@ class TestStReadExpr:
 
 class TestCliConvert:
     def test_cli_convert_linearizes_by_default(self, tmp_path):
-        """`gpio convert` on curved input now works end to end (review on #647)."""
+        """`gpio convert` linearizes curved input by default, end to end."""
         import duckdb
         from click.testing import CliRunner
 
@@ -440,7 +439,7 @@ class TestCliConvert:
 
         con = duckdb.connect()
         con.execute("INSTALL spatial; LOAD spatial;")
-        # The CLI path preserves the source's geometry column name (#328).
+        # The CLI path preserves the source's geometry column name.
         area = fetch_one(con.execute(f"SELECT ST_Area(geom) FROM '{out}'"))[0]
         assert area == pytest.approx(math.pi, rel=0.005)
 
@@ -517,12 +516,7 @@ class TestProjectedCurvedGpkg:
         assert "25830" in json.dumps(detected_crs)
 
     def test_written_geoparquet_keeps_the_projected_crs(self, tmp_path):
-        """The whole chain: curved + projected in, EPSG:25830 in the output.
-
-        The read-level half is pinned above; this pins the property review asked
-        for on #644 — that a source taking the linearize path still writes its
-        real CRS rather than defaulting to OGC:CRS84.
-        """
+        """A curved, projected source that is linearized writes EPSG:25830, not CRS84."""
         import geoparquet_io as gpio
         from tests.test_crs_write_paths import extract_epsg_code, get_metadata_crs
 
@@ -537,13 +531,7 @@ class TestProjectedCurvedGpkg:
 
 
 class TestEmptyCurves:
-    """Empty curved geometries must linearize, not abort the file (#647 review).
-
-    A single CIRCULARSTRING EMPTY used to raise LinearizeError, which surfaced
-    as #646's "linearize the source first" error and failed the whole
-    conversion — while `ogr2ogr -nlt CONVERT_TO_LINEAR`, the remedy that error
-    recommends, converts the same file without complaint.
-    """
+    """Empty curved geometries linearize instead of aborting the file."""
 
     def test_empty_circularstring_becomes_empty_linestring(self):
         out, changed = _stroke(_wkb(8, struct.pack("<I", 0)))
@@ -571,7 +559,7 @@ class TestEmptyCurves:
         assert child_code == 2  # LINESTRING (empty)
 
     def test_gpkg_with_empty_curve_row_converts(self, tmp_path):
-        """End-to-end: the empty row no longer takes the whole file down."""
+        """End-to-end: a file with an empty curve row converts."""
         import shutil
         import sqlite3
 
@@ -600,13 +588,7 @@ class TestEmptyCurves:
 
 
 class TestCliCurveParityWithoutPrescan:
-    """`gpio convert` must not fall back to DuckDB's bare error (#647 review).
-
-    The GPKG pre-scan only fires for local files named *.gpkg, so sources it
-    cannot scan (FileGDB, remote GeoPackages) used to surface
-    "Invalid Input Error: Unsupported geometry type in WKB" from the CLI even
-    though the API path linearized them.
-    """
+    """`gpio convert` linearizes sources the *.gpkg pre-scan cannot see, like FileGDB."""
 
     def _unscannable_copy(self, tmp_path):
         import shutil
@@ -616,10 +598,10 @@ class TestCliCurveParityWithoutPrescan:
         return target
 
     def _surface_copy(self, tmp_path):
-        """The curved fixture with its one WKB type code flipped to
-        PolyhedralSurface (15): DuckDB raises the same "Unsupported geometry
-        type in WKB" for it, but the linearized read cannot stroke a surface,
-        so the retry fails too. Not *.gpkg, so no pre-scan sees it first."""
+        """The curved fixture with its one WKB type code flipped to PolyhedralSurface (15).
+
+        DuckDB raises the same error for it, but the linearized retry fails too.
+        """
         import sqlite3
 
         target = self._unscannable_copy(tmp_path).with_name("surface.db")
@@ -657,9 +639,10 @@ class TestCliCurveParityWithoutPrescan:
         assert self._area(out) == pytest.approx(math.pi, rel=0.005)
 
     def test_cli_linearizes_under_skip_hilbert_too(self, tmp_path):
-        """--skip-hilbert removes the bounds pass that used to catch curves, so
-        the write is where they first show up. gpio linearizes the source and
-        writes again instead of failing (#985)."""
+        """With --skip-hilbert, curves first show up in the write.
+
+        gpio then linearizes the source and writes again.
+        """
         from click.testing import CliRunner
 
         from geoparquet_io.cli.main import cli
@@ -674,7 +657,7 @@ class TestCliCurveParityWithoutPrescan:
         assert self._area(out) == pytest.approx(math.pi, rel=0.005)
 
     def test_cli_skip_hilbert_linearizes_a_filegdb(self, tmp_path):
-        """The real shape of #985: a FileGDB, which has no pre-scan."""
+        """A FileGDB, which has no pre-scan, linearizes under --skip-hilbert."""
         from click.testing import CliRunner
 
         from geoparquet_io.cli.main import cli
@@ -685,9 +668,7 @@ class TestCliCurveParityWithoutPrescan:
         assert self._area(out) == pytest.approx(math.pi, rel=0.005)
 
     def test_cli_retry_overwrites_a_pre_existing_output(self, tmp_path):
-        """The retry converts on top of whatever sits at the output path, the
-        way a single-attempt convert does: COPY overwrites it, nothing unlinks
-        it first."""
+        """The retry overwrites an existing output through COPY; nothing unlinks it first."""
         from click.testing import CliRunner
 
         from geoparquet_io.cli.main import cli
@@ -708,10 +689,7 @@ class TestCliCurveParityWithoutPrescan:
         assert self._area(out) == pytest.approx(math.pi, rel=0.005)
 
     def test_cli_failed_retry_leaves_a_pre_existing_output_alone(self, tmp_path):
-        """A surface type trips the same DuckDB error as a curve, so the retry
-        runs and fails. The user's file at the output path must survive that,
-        as it does on a single-attempt failure: the first attempt never reached
-        its COPY, so there is no partial output to clean up."""
+        """When the retry fails too, the user's file at the output path survives."""
         from click.testing import CliRunner
 
         from geoparquet_io.cli.main import cli
@@ -761,11 +739,9 @@ class TestCliCurveParityWithoutPrescan:
 
 
 class TestArcCounting:
-    """The warning must not claim arcs were stroked when none were (#647 review).
+    """The warning reports rewritten types and stroked arcs separately.
 
-    A curved *type* with no arcs in it — an empty CIRCULARSTRING, a MULTISURFACE
-    of plain polygons — is still rewritten to a linear type, but nothing is
-    sampled, so the two numbers are reported separately.
+    A curved type with no arcs in it is rewritten, but nothing is sampled.
     """
 
     def test_stats_report_arcs_stroked(self):
@@ -808,13 +784,7 @@ class TestArcCounting:
 
 
 class TestStreamingLinearizedRead:
-    """The linearized read must not hold the whole file in Python (#647 review).
-
-    It used to materialize the entire keep_wkb read, then a Python list of every
-    blob, then a rebuilt Arrow column — so curved input was the one path that
-    could not convert a file larger than memory, and ``pa.binary()`` also
-    capped the geometry column at 2 GB of blobs.
-    """
+    """The linearized read streams, so curved input larger than memory converts."""
 
     def _curved_batch(self, wkb_type=pa.large_binary(), rows=2):
         ring = _wkb(8, _points((0, 0), (2, 0), (0, 0)))  # full-circle CIRCULARSTRING
@@ -840,12 +810,9 @@ class TestStreamingLinearizedRead:
         return read
 
     def test_real_read_is_split_into_batches(self, monkeypatch):
-        """The reader must be opened with a bounded batch size.
+        """The reader is opened with the configured batch size.
 
-        DuckDB's ``.arrow()`` defaults to 1,000,000 rows per batch, so an
-        unbounded reader hands back all but the largest files in one piece and
-        the generator streams nothing. Reading a real multi-row source with the
-        batch size lowered pins that the configured value is actually used.
+        DuckDB's ``.arrow()`` defaults to 1,000,000 rows per batch, too many to stream.
         """
         import geoparquet_io.core.convert as convert_mod
         from geoparquet_io.core.convert import _LinearizedRead

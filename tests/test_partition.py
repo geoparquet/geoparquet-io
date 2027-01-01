@@ -1,17 +1,6 @@
-"""
-Tests for partition commands.
+"""Partition commands conserve rows and put every row in the partition its key names.
 
-Partition tests read the outputs back and assert two things about every
-partitioning run: row-count conservation (partition rows sum to the input's
-row count) and partition-key correctness (every row landed in the partition
-its key says it belongs to).
-
-Pinned fixture facts these tests rely on:
-
-- ``places_test.parquet``: 766 rows; the first character of ``fsq_place_id``
-  splits it into exactly three partitions: '4' (201 rows), '5' (523),
-  '6' (42).
-- ``buildings_test.parquet``: 42 rows.
+``places_test.parquet`` splits by first ``fsq_place_id`` character into '4', '5' and '6'.
 """
 
 import os
@@ -391,9 +380,8 @@ class TestPartitionH3Operations:
         ]
         assert len(hive_dirs) > 0
 
-        # Row conservation and key correctness across all Hive partitions:
-        # the h3_cell column is kept by default for Hive, and every row's
-        # cell must match its directory's key.
+        # The h3_cell column is kept by default for Hive, and every row's cell must match its
+        # directory's key.
         total = 0
         for d in hive_dirs:
             key = d.split("=", 1)[1]

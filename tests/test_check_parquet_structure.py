@@ -1,9 +1,4 @@
-"""Tests for core/check_parquet_structure.py module.
-
-Fixtures used in this module:
-    - places_test_file: Provided by conftest.py
-    - buildings_test_file: Provided by conftest.py
-"""
+"""Tests for core/check_parquet_structure.py module."""
 
 from geoparquet_io.core.check_parquet_structure import (
     GENERAL_ROW_COUNT_RANGE,
@@ -170,33 +165,19 @@ class TestAssessRowCount:
 
 
 class TestRowCountBands:
-    """The two row-count bands must not contradict each other (#795).
-
-    ``gpio check`` carries a wide pass/fail band and a narrower band it
-    *advises* for spatial pruning. Both are legitimate, but every place that
-    quotes either one has to quote the same numbers.
-    """
+    """The pass/fail band and the narrower advised spatial band must not contradict each other."""
 
     def test_general_band_accepts_mainstream_writer_defaults(self):
         """The pass/fail band must not fail files at a writer's own default.
-
-        gpio's general write default lands at 100,352 rows (100,000 rounded up
-        to a multiple of 2,048), DuckDB writes 122,880, and ``gpio sort``
-        writes 49,152 (51,200 before #961). A verdict band that fails those is
-        reporting on the ecosystem, not on the file.
+        gpio's default lands at 100,352 rows, DuckDB's at 122,880 and ``gpio sort``'s at 49,152.
         """
         for rows in (49_152, 51_200, 100_352, 122_880):
             status, _message, _color = assess_row_count(rows)
             assert status == "optimal", f"{rows:,} rows per group should not fail the check"
 
     def test_the_sort_default_is_the_top_of_the_spatial_band_the_writer_can_reach(self):
-        """``gpio sort``'s default is the top of the band ``check`` advises...
-
-        ...expressed in the units the writer can actually emit. DuckDB writes
-        row groups in whole 2,048-row vectors, so the band's literal top of
-        50,000 is not a layout any file can have: a request for it lands at
-        51,200, outside the band (#961). The default is therefore the largest
-        whole vector at or below the top, and it must sit inside the band.
+        """``gpio sort``'s default is the largest whole 2,048-row vector at or below the band's top.
+        DuckDB writes whole vectors, so a request for the literal 50,000 lands outside the band.
         """
         from geoparquet_io.core.parquet_writer import (
             DEFAULT_ROW_GROUP_ROWS,
@@ -233,11 +214,7 @@ class TestRowCountBands:
         assert scored(high + 1) is False
 
     def test_optimal_above_the_spatial_band_names_the_spatial_band(self):
-        """A verdict of "optimal" must say what it is optimal *for*.
-
-        Otherwise ``check row-group`` prints "Row count per group is optimal"
-        for a 150,000-row group and, in the next breath, advises 10,000-50,000.
-        """
+        """A verdict of "optimal" above the spatial band must say what it is optimal *for*."""
         status, message, color = assess_row_count(150_000)
         assert status == "optimal"
         assert color == "green"
@@ -275,11 +252,8 @@ class TestRowCountBands:
         spatial_low, spatial_high = SPATIAL_ROW_COUNT_RANGE
         assert f"{general_low:,}-{general_high:,} rows per group (general use)" in printed
         assert f"{spatial_low:,}-{spatial_high:,} rows per group" in printed
-        # The line must name the number gpio actually writes. Quoting the band's
-        # top instead was true only while the two coincided, and it stopped
-        # being true the moment the default moved off it (#961). It no longer
-        # says "gpio sort" either: the write facade applies the same default to
-        # every command, so naming one of them would under-claim (#981).
+        # The line must name the number gpio actually writes, not the band's top, and must not name
+        # one command, because the write facade applies the default to all of them.
         assert f"gpio writes {DEFAULT_ROW_GROUP_ROWS:,} by default" in printed
 
 
@@ -439,10 +413,7 @@ class TestCheckMetadataAndBbox:
 
 class TestCheckAllReadsTheGeoBlockOnce:
     """``check all`` asks the file for its ``geo`` block once, not per check.
-
-    Two of its five checks want the same block and each used to read it again.
-    On a remote file every read is a request, and under ``--fix`` the reads are
-    repeated per file in a glob.
+    On a remote file every read is a request.
     """
 
     def test_the_block_is_read_once(self, places_test_file, monkeypatch):

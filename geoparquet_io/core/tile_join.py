@@ -1,10 +1,4 @@
-"""tile-join: merging PMTiles archives.
-
-Two callers need this and neither can import the other: ``pmtiles_pyramid``
-merges per-band archives, and ``pmtiles`` merges the per-chunk archives of a
-chunked ``pmtiles create`` (#1116). ``pmtiles_pyramid`` already imports
-``pmtiles``, so the shared helpers live here rather than in either.
-"""
+"""tile-join: merging PMTiles archives."""
 
 from __future__ import annotations
 
@@ -43,10 +37,7 @@ def _build_tile_join_command(
 ) -> list[str]:
     """argv for merging archives (never joined through a shell).
 
-    No scratch control here on purpose: tile-join accepts neither ``-t`` nor
-    ``--temporary-directory`` and exits 101 on either (#1115). Callers steer
-    tippecanoe's scratch and their own intermediates; tile-join's spill stays
-    where upstream puts it.
+    tile-join has no scratch-directory flag: it exits 101 on ``-t`` or ``--temporary-directory``.
     """
     cmd = ["tile-join", "-o", output_path, "-pk"]
     if force:

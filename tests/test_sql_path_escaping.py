@@ -1,34 +1,5 @@
-"""Regression tests: a file path is escaped for SQL exactly once.
-
-``file_utils.safe_file_url()`` (since deleted, #1367) escaped a path for SQL
-(``'`` -> ``''``) *and* validated that the raw path exists.
-Every public ``duckdb_metadata`` getter used to escape its own ``parquet_file``
-argument through it.
-
-Callers that passed their already-escaped ``safe_url`` into those getters
-therefore escaped twice: the getter re-escaped ``o''brien`` to ``o''''brien``,
-and ``safe_file_url``'s existence check then failed on the *escaped* string,
-raising ``FileNotFoundGeoParquetError`` for a file that is plainly there.
-
-The contract is now: every ``duckdb_metadata`` getter takes a RAW path and
-escapes it exactly once, at the SQL boundary, through ``sql_path`` (#802).
-
-Issue #718 found three more paths of the same family:
-
-* ``convert geoparquet`` handed its already-escaped ``input_url`` to
-  ``crs_utils.crs_of``, which escapes its own argument
-  (double escape -> ``FileNotFoundGeoParquetError``);
-* ``add geometry-metrics --vecorel`` reached
-  ``constants.ensure_vecorel_columns``, which pre-escaped a path before handing
-  it to ``get_column_names`` -- which escapes it again, then hands it to
-  pyarrow;
-* ``add admin-divisions`` / ``add country-codes`` interpolated the RAW,
-  *unescaped* ``output_parquet`` CLI argument straight into ``FROM '{...}'``,
-  producing a ``ParserException`` *after* the output file had been written.
-
-The structural fix is :func:`geoparquet_io.core.duckdb_utils.sql_path`, which
-turns a RAW path into a complete, quoted SQL literal so call sites stop writing
-the quotes -- and the escape -- by hand.
+"""A file path is escaped for SQL exactly once, at the SQL boundary, through ``sql_path``.
+Every ``duckdb_metadata`` getter takes a RAW path.
 """
 
 from __future__ import annotations
@@ -184,11 +155,7 @@ class TestCliCommandsOnApostrophePath:
         assert "bbox" in pq.read_schema(out).names
 
     def test_add_kdtree_succeeds(self, apostrophe_file, tmp_path):
-        """Not just ``--dry-run``: the migrated SQL has to actually execute.
-
-        Both the input and the output path contain the apostrophe, so a missed
-        escape on either side fails here (#802).
-        """
+        """Not just ``--dry-run``: the SQL has to execute, with an apostrophe in both paths."""
         out = str(tmp_path / "o'brien" / "kdtree.parquet")
         runner = CliRunner()
         result = runner.invoke(add, ["kdtree", apostrophe_file, out, "--partitions", "4"])
@@ -236,10 +203,7 @@ class TestSqlPath:
 
     def test_accepts_a_pathlib_path(self, apostrophe_file):
         """Callers hold ``Path`` objects as often as strings.
-
-        ``_escape_sql_string`` calls ``str.replace``, which on a ``Path`` is the
-        completely unrelated *filesystem rename*, so a ``Path`` argument used to
-        raise ``TypeError`` (or, worse, move a file) instead of being escaped.
+        ``Path.replace`` renames a file, so an unconverted ``Path`` must not reach ``str.replace``.
         """
         assert sql_path(Path(apostrophe_file)) == sql_path(apostrophe_file)
         p = Path("/tmp") / "it's_data.parquet"
@@ -248,15 +212,13 @@ class TestSqlPath:
 
     def test_takes_a_raw_path_not_an_escaped_one(self, apostrophe_file):
         """The contract is RAW in.
-
-        No heuristic guard is possible -- ``a''b.parquet`` is a legal filename --
-        so the guarantee is structural: ``sql_path`` is the only escape.
+        No heuristic guard is possible, because ``a''b.parquet`` is a legal filename.
         """
         assert sql_path(apostrophe_file) == f"'{_escape_sql_string(apostrophe_file)}'"
 
 
 class TestApostropheInInputPath:
-    """Commands that double-escaped an already-safe input URL (issue #718)."""
+    """Commands accept an input path with an apostrophe."""
 
     def test_convert_geoparquet_succeeds(self, apostrophe_file, tmp_path):
         """Was: ``Error: Conversion failed: File not found: .../o''brien/q.parquet``."""
@@ -269,12 +231,7 @@ class TestApostropheInInputPath:
         assert pq.read_metadata(out).num_rows == 10
 
     def test_convert_reproject_succeeds(self, apostrophe_file, tmp_path):
-        """Was: ``Error: Cannot read file: .../o''brien/q.parquet``.
-
-        ``reproject._detect_source_crs`` / ``_get_bbox_column_name`` were handed
-        the escaped URL, and both delegate to helpers that escape their own
-        argument.
-        """
+        """``convert reproject`` reads a path with an apostrophe."""
         out = str(tmp_path / "reprojected.parquet")
         runner = CliRunner()
         result = runner.invoke(
@@ -286,11 +243,7 @@ class TestApostropheInInputPath:
         assert pq.read_metadata(out).num_rows == 10
 
     def test_add_bbox_metadata_succeeds(self, apostrophe_file_with_bbox):
-        """Was: ``Error: Cannot read schema: .../q_bbox''.parquet``.
-
-        ``add bbox-metadata`` rewrites in place, so the apostrophe is in the one
-        path it touches.
-        """
+        """``add bbox-metadata`` rewrites a path with an apostrophe in place."""
         runner = CliRunner()
         result = runner.invoke(add, ["bbox-metadata", apostrophe_file_with_bbox])
 
@@ -316,12 +269,8 @@ class TestApostropheInInputPath:
         ],
     )
     def test_convert_geoparquet_from_gpkg_with_apostrophe(self, tmp_path, fixture, extra_args):
-        """Was: ``Error: No CRS found in input file: .../o''brien.gpkg``.
-
-        A GeoPackage takes the *spatial* branch of the CRS detection, which
-        double-escaped the path: ``detect_crs_from_spatial_file`` escapes its own
-        argument, so ST_Read looked for ``o''brien.gpkg`` and found nothing --
-        and the empty result was reported as a missing CRS, not a missing file.
+        """GeoPackage takes the *spatial* branch of the CRS detection, which escapes its argument.
+        Escaped twice, the missing file would be reported as a missing CRS.
         """
         source = TEST_DATA_DIR / fixture
         gpkg = tmp_path / "o'brien.gpkg"
@@ -336,11 +285,7 @@ class TestApostropheInInputPath:
         assert pq.read_metadata(out).num_rows > 0
 
     def test_get_row_group_geo_stats_takes_a_raw_path(self, tmp_path):
-        """Was: ``FileNotFoundGeoParquetError`` on ``.../o''brien.parquet``.
-
-        The public API escaped the path itself and then handed the escaped
-        string to getters that escape their own argument.
-        """
+        """The public API takes a raw path with an apostrophe."""
         from geoparquet_io.api import ops
 
         source = TEST_DATA_DIR / "fields_pgo_crs84_bbox_snappy.parquet"
@@ -354,7 +299,7 @@ class TestApostropheInInputPath:
 
 
 class TestApostropheInOutputPath:
-    """Commands that mangled or failed to escape the output path (issue #718)."""
+    """Commands accept an output path with an apostrophe."""
 
     def test_add_geometry_metrics_succeeds(self, apostrophe_file, tmp_path):
         """Was: ``Error: Cannot read schema: .../o'brien/out''_gm.parquet``."""
@@ -367,10 +312,8 @@ class TestApostropheInOutputPath:
         assert "metrics:area" in pq.read_schema(out).names
 
     def test_get_result_stats_quotes_the_output_path(self, tmp_path):
-        """Was: ``ParserException: syntax error at or near "."`` on ``FROM 'adm'_out.parquet'``.
-
-        Exercised directly: the CLI path needs a downloaded admin dataset, but
-        the unescaped interpolation is entirely local to this helper.
+        """The stats helper quotes its output path.
+        Exercised directly, because the CLI path needs a downloaded admin dataset.
         """
         from geoparquet_io.core.add.admin_divisions import _get_result_stats
 
@@ -419,25 +362,15 @@ class TestApostropheInOutputPath:
 
 
 class TestSqlPathLiteralRatchet:
-    """The pre-commit check that stops hand-written ``FROM '{path}'``.
-
-    It began as a ratchet -- 118 correct-but-hand-written sites across 34 files,
-    each file's count recorded so only an increase failed. #802 migrated all of
-    them, so the baseline is empty and the check is now a flat ban, counting
-    real call sites only, never prose.
-    """
+    """The pre-commit check bans hand-written ``FROM '{path}'`` call sites, and ignores prose."""
 
     @staticmethod
     def _checker():
         return REPO_ROOT / "scripts" / "check_sql_path_literals.py"
 
     def test_baseline_is_empty(self):
-        """Nothing is exempt any more, and nothing may be re-exempted quietly.
-
-        ``--update`` rewrites the baseline from whatever the tree currently
-        contains, so a new hand-written literal can be made to "pass" by
-        recording it. An empty baseline is the whole guarantee: adding a line
-        back has to break this test and be argued for in review.
+        """The baseline is empty, so nothing is exempt.
+        ``--update`` would record a new literal and make it pass; this test is what stops that.
         """
         entries = [
             line
@@ -499,14 +432,7 @@ class TestSqlPathLiteralRatchet:
         assert module.count_in(probe) == 0
 
     def test_docstring_prose_cannot_pay_for_a_new_violation(self, tmp_path):
-        """End-to-end: the ratchet must not be satisfiable by rewording prose.
-
-        Counting docstring lines made each file's baseline a *budget* that
-        documentation could free up: shorten the docstring that mentions
-        ``FROM '{path}'``, spend the slot on a real interpolation, and the
-        per-file count is unchanged -- so the checker passes a genuine new
-        violation. Only real call sites are counted now.
-        """
+        """Rewording a docstring must not free up a slot for a real interpolation."""
         checker = tmp_path / "scripts" / "check_sql_path_literals.py"
         checker.parent.mkdir()
         checker.write_text(self._checker().read_text(encoding="utf-8"), encoding="utf-8")
@@ -557,19 +483,12 @@ class TestSqlPathLiteralRatchet:
 
 
 class TestDisplayedPathsAreNotEscaped:
-    """Issue #802 part 1: a message shows the path the user typed.
-
-    The escape belongs to the SQL string, not to the human reading the log. A
-    dry-run header that prints ``o''brien/data.parquet`` for a file called
-    ``o'brien/data.parquet`` is confusing to read and wrong to copy-paste.
-    """
+    """A message shows the path the user typed, not its SQL escape."""
 
     @staticmethod
     def _assert_shows_raw(text, path):
         """No ``--`` prose line may carry an escaped path.
-
-        The SQL these runs echo is another matter: there ``o''brien`` is the
-        correct literal.
+        In the echoed SQL, ``o''brien`` is the correct literal.
         """
         prose = [line for line in text.splitlines() if line.strip().startswith("--")]
         assert prose, text
@@ -578,7 +497,7 @@ class TestDisplayedPathsAreNotEscaped:
         assert str(path) in text, text
 
     def test_add_computed_column_dry_run_header(self, apostrophe_file, tmp_path, caplog):
-        """``common.add_computed_column`` sanitized the *escaped* URL (#802)."""
+        """The ``add_computed_column`` dry-run header shows the raw path."""
         from geoparquet_io.core.common import add_computed_column
 
         out = str(tmp_path / "o'brien" / "computed.parquet")
@@ -641,12 +560,7 @@ class TestDisplayedPathsAreNotEscaped:
 
 
 class TestEscapedValuesDoNotCrossFunctionBoundaries:
-    """Issue #802 part 2: a function hands back a RAW path.
-
-    None of these is a bug today -- every consumer happens to be SQL -- but the
-    escaped value outliving the function that escaped it is exactly the shape
-    that produced #718's crashes: the next consumer added has to know.
-    """
+    """A function hands back a RAW path, so the next consumer cannot escape it twice."""
 
     def test_get_input_file_info_returns_a_raw_path(self, apostrophe_file):
         from geoparquet_io.core.partition.admin_hierarchical import _get_input_file_info
@@ -656,8 +570,9 @@ class TestEscapedValuesDoNotCrossFunctionBoundaries:
         assert input_path == apostrophe_file
 
     def test_admin_join_chain_escapes_the_raw_path_and_keeps_its_tables_bare(self, apostrophe_file):
-        """The chain's relation alternates between the input path and a temp
-        table, so the RAW path is what reaches the SQL boundary, once (#802)."""
+        """The chain's relation alternates between the input path and a temp table.
+        The RAW path is what reaches the SQL boundary, once.
+        """
         from geoparquet_io.core.admin_datasets import OvertureAdminDataset, run_admin_join
 
         steps = []
@@ -685,11 +600,8 @@ class TestEscapedValuesDoNotCrossFunctionBoundaries:
 
 
 class TestBboxMetadataFallbackPath:
-    """The ``add bbox-metadata`` fallback rewrite reads a RAW path (#718).
-
-    It reads the input through ``sql_path`` and hands the same RAW path to the
-    funnel as its witness, so an apostrophe in a directory name must reach
-    neither a SQL parser unescaped nor a filesystem call escaped.
+    """The ``add bbox-metadata`` fallback rewrite reads a RAW path.
+    The same path goes to SQL and to the filesystem, so it is escaped only for SQL.
     """
 
     def test_apostrophe_in_the_directory(self, tmp_path, monkeypatch):
@@ -730,12 +642,8 @@ class TestBboxMetadataFallbackPath:
 
 
 class TestAggregateByAdminSource:
-    """``_get_admin_ref`` interpolates a per-level admin source path.
-
-    That path is either the user's ``--dataset-source`` or a cache file under
-    the user's home directory, so an apostrophe in *either* -- a home directory
-    called ``/Users/o'brien`` is enough -- crashed ``process aggregate admin``
-    with a ``ParserException``.
+    """``_get_admin_ref`` escapes a per-level admin source path.
+    That is ``--dataset-source`` or a cache file, so a home directory can hold the apostrophe.
     """
 
     def test_per_level_source_is_escaped(self, apostrophe_file):

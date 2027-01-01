@@ -1,9 +1,4 @@
-"""
-Tests for partition output bounds.
-
-These tests verify that partition files have correct bounds metadata
-that matches their actual data, not the input file's bounds.
-"""
+"""Each partition file's bounds metadata matches its own data, not the input file's bounds."""
 
 import json
 import os

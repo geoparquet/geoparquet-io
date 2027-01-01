@@ -13,20 +13,7 @@ from geoparquet_io.core.remote import is_remote_url
 
 class NoBackupConfirmation:
     """The one ``--no-backup`` prompt a whole ``--fix`` run gets.
-
-    The confirmation used to live inside each per-file fix, so a glob matching
-    N files asked N times: a non-interactive run aborted on the first and left
-    the rest unexamined, and an interactive one could be answered "y" for
-    ``a.parquet`` and "n" for ``b.parquet``, ending half-done with no backups
-    of what it had already overwritten (#1041).
-
-    It is asked *lazily* -- on the first file that is actually about to be
-    rewritten in place -- so a run that finds nothing to fix, or one writing to
-    ``--fix-output``, is never prompted at all. That is the behaviour the
-    single-file case already had, and it is why the count below is the number
-    of files matched rather than the number that will turn out to need work:
-    the prompt has to come before the first rewrite, which is before gpio knows
-    how many of the rest will need one.
+    It is asked on the first file about to be rewritten in place, so its count is files matched.
     """
 
     def __init__(self, no_backup: bool, file_count: int = 1):
@@ -51,13 +38,8 @@ class NoBackupConfirmation:
 
 
 def validate_remote_file_modification(parquet_file, fix_output, overwrite):
-    """Check where a fix writes against the one overwrite policy
-    (``handle_output_overwrite``) before anything is rewritten.
-
-    A ``--fix-output`` that is another file is an output like any other: an
-    existing one is refused without --overwrite. An in-place fix of a remote
-    file is refused without --overwrite, with a warning that it has no backup.
-    Returns whether *parquet_file* is remote.
+    """Refuse an existing output without --overwrite; return whether *parquet_file* is remote.
+    An in-place fix of a remote file also needs --overwrite, and has no backup.
     """
     if fix_output and not is_same_file_path(fix_output, parquet_file):
         handle_output_overwrite(fix_output, overwrite, parquet_file)
@@ -86,13 +68,8 @@ def _free_backup_path(parquet_file: str) -> str:
 def create_backup_if_needed(
     parquet_file, output_path, no_backup, is_remote, verbose, quiet: bool = False
 ):
-    """Back up a local input an in-place fix is about to rewrite: the one backup rule.
-
-    The backup takes the first free name of ``<file>.bak``, ``<file>.bak.1``,
-    ``<file>.bak.2``, ...: a second in-place fix used to copy the once-fixed
-    file over the ``.bak`` holding the original (#1076 item 1), so the
-    original was gone after two fixes. Returns the backup's path, or ``None``
-    when no backup is taken (``--no-backup``, another output, a remote file).
+    """Back up a local input an in-place fix is about to rewrite; return the path, or ``None``.
+    Takes the first free ``.bak``, ``.bak.1``, ... so a second fix keeps the original's backup.
     """
     if (
         not no_backup
@@ -179,9 +156,7 @@ def verify_fixes(
 
 def handle_fix_error(e, no_backup, output_path, parquet_file, backup_path):
     """Put a failed in-place fix back the way it was, and remove the ``.bak``.
-
-    The failure itself is reported by the caller (the runner names the file
-    and the error once); this only undoes the backup step.
+    The caller reports the failure itself.
     """
     if (
         not no_backup
@@ -205,33 +180,19 @@ def handle_fix_common(
     confirmation: NoBackupConfirmation,
     quiet: bool = False,
 ):
-    """Handle common fix logic: backup, output path, and fix application.
-
-    Args:
-        parquet_file: Input file path
-        fix_output: Custom output path or None
-        fix_func: Function to call for fixing (takes input_path, output_path, verbose, profile)
-        verbose: Print verbose output
-        overwrite: Whether to allow overwriting remote files
-        profile: AWS profile name for S3 operations
-        confirmation: the run's :class:`NoBackupConfirmation`, shared across
-            every file a multi-file ``--fix`` touches; it also carries the
-            ``--no-backup`` flag.
-        quiet: a multi-file run -- no per-file "Created backup" line.
-
-    Returns:
-        tuple: (output_path, backup_path or None)
+    """Back up, prompt and apply one fix; return ``(output_path, backup_path or None)``.
+    Share one *confirmation* across the run; ``quiet`` drops the per-file backup line.
     """
     no_backup = confirmation.no_backup
     validate_remote_file_modification(parquet_file, fix_output, overwrite)
 
     output_path = fix_output or parquet_file
 
-    # Confirm overwrite without backup for local files -- once per run (#1041).
+    # Confirm overwrite without backup for local files -- once per run.
     confirmation.ensure(parquet_file, output_path)
 
-    # `--fix-output ./same.parquet` is an in-place fix: create_backup_if_needed
-    # compares resolved paths, so it gets the .bak and the confirmation (#959).
+    # `--fix-output ./same.parquet` is an in-place fix: create_backup_if_needed compares resolved
+    # paths.
     created_backup = create_backup_if_needed(
         parquet_file,
         output_path,
@@ -241,9 +202,8 @@ def handle_fix_common(
         quiet=quiet,
     )
 
-    # A fix that fails leaves no orphan .bak beside an unrewritten file: the
-    # staged rewrite never landed, so the backup is put back and removed.
-    # Ctrl-C (a BaseException) is undone the same way, so it leaves no .bak.
+    # A failed fix, Ctrl-C (a BaseException) included, puts the backup back and removes it, so
+    # no orphan .bak is left.
     try:
         fix_func(parquet_file, output_path, verbose, profile)
     except BaseException as e:
@@ -268,40 +228,15 @@ def apply_check_all_fixes(
     confirmation: NoBackupConfirmation,
     quiet: bool = False,
 ):
-    """Apply all fixes for check_all command.
-
-    Extracts the fix logic from check_all to reduce complexity.
-
-    Args:
-        file_path: Path to the file to fix
-        all_results: Combined results from all checks
-        fix_output: Custom output path or None
-        overwrite: Allow overwriting remote files
-        verbose: Print verbose output
-        profile: AWS profile for S3
-        check_structure_impl: Function to run structure checks
-        check_spatial_impl: Function to run spatial checks
-        random_sample_size: Sample size for spatial check
-        limit_rows: Row limit for spatial check
-        confirmation: the run's :class:`NoBackupConfirmation`, which also
-            carries the ``--no-backup`` flag; see :func:`handle_fix_common`.
-        quiet: a multi-file run -- the per-file banners are replaced by the
-            runner's progress line and end-of-run summary.
-
-    Returns:
-        ``(output_path, backup_path or None)`` for a file this call rewrote, or
-        ``None`` when the file needed no fixes. The caller records the pair in
-        the run's summary, so a multi-file ``check all --fix`` names every file
-        it touched (#1041).
+    """Apply every fix ``check all`` found; return ``(output_path, backup_path or None)``.
+    Returns ``None`` when the file needed no fixes.
     """
     from geoparquet_io.core.check_fixes import _batch_sort_wanted, apply_all_fixes
 
     no_backup = confirmation.no_backup
 
-    # Check if any fixes are needed. Spatial asks the batch gate too: a
-    # withheld verdict keeps its fix available for an explicit `check spatial
-    # --fix`, but `check all --fix` does not rewrite a file over it unless the
-    # measured efficiency sits under the bar (#774).
+    # A withheld spatial verdict still offers its fix to `check spatial --fix`, but `check all
+    # --fix` applies it only when the measured efficiency is under the bar.
     def _fix_wanted(key: str, result: object) -> bool:
         if not isinstance(result, dict) or not result.get("fix_available", False):
             return False
@@ -325,14 +260,12 @@ def apply_check_all_fixes(
     # Handle remote files
     is_remote = validate_remote_file_modification(file_path, fix_output, overwrite)
 
-    # Determine output path. An aliased --fix-output (`./in.parquet` for
-    # `in.parquet`) is an in-place fix and gets the backup and the prompt;
-    # comparing the raw strings here is what let `check all` overwrite an
-    # input with neither (#1036, the #959 shape).
+    # An aliased --fix-output (`./in.parquet` for `in.parquet`) is an in-place fix: comparing raw
+    # strings here would overwrite the input with no backup or prompt.
     output_path = fix_output or file_path
     fixing_in_place = is_same_file_path(output_path, file_path)
 
-    # Confirm overwrite without backup for local files -- once per run (#1041).
+    # Confirm overwrite without backup for local files -- once per run.
     confirmation.ensure(file_path, output_path)
 
     # Create backup if needed (only for local files)

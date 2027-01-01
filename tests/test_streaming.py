@@ -1,9 +1,4 @@
-"""
-Tests for Arrow IPC streaming utilities.
-
-Tests the low-level streaming primitives in core/streaming.py
-and the high-level abstractions in core/stream_io.py.
-"""
+"""Tests for the Arrow IPC streaming utilities in core/streaming.py and core/stream_io.py."""
 
 from __future__ import annotations
 
@@ -348,8 +343,7 @@ class TestStreamIO:
 
         query = "SELECT * FROM data"
         result = _wrap_query_with_wkb_conversion(query, "geometry")
-        # The geometry column is an identifier and is quoted at every raw SQL
-        # interpolation (see CLAUDE.md's DuckDB patterns; enforced since #662).
+        # The geometry column is an identifier, so it is quoted at every raw SQL interpolation.
         assert 'ST_AsWKB("geometry")' in result
         assert "REPLACE" in result
 
@@ -967,7 +961,7 @@ class TestStreamIO:
         assert not output_file.exists()
 
     def test_str_order_streaming_adds_bbox(self, tmp_path, monkeypatch, caplog):
-        """A requested bbox survives stdin dispatch (#776)."""
+        """A requested bbox survives stdin dispatch."""
         import pyarrow.parquet as pq
 
         from geoparquet_io.core.str_order import str_order
@@ -1175,7 +1169,7 @@ class TestStreamIO:
 
 
 class TestVersionExtraction:
-    """The stream path's version witnesses, asked of the owner (#1367 concept 1)."""
+    """The stream path's version witnesses, asked of the owner."""
 
     @pytest.mark.parametrize(
         ("declared", "expected"), [("1.1.0", "1.1"), ("1.0.0", "1.1"), ("2.0.0", "2.0")]
@@ -1202,7 +1196,7 @@ class TestVersionExtraction:
         assert carried_geoparquet_version(metadata) is None
 
     def test_a_geoarrow_table_with_no_geo_key_writes_2_0(self, tmp_path, monkeypatch):
-        """No metadata, but geoarrow types: native data, so 2.0 (approved change 10)."""
+        """No metadata, but geoarrow types: native data, so 2.0."""
         import geoarrow.pyarrow as ga
 
         from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version
@@ -1264,11 +1258,7 @@ class TestVersionExtraction:
 
 
 def _wkb_polygon(npts: int) -> bytes:
-    """Build a little-endian WKB Polygon with one ring of ``npts`` vertices.
-
-    Each vertex is 16 bytes, so the WKB size scales ~linearly with ``npts`` —
-    used to manufacture large geometry payloads in tests (issue #511).
-    """
+    """Build a little-endian WKB Polygon with one ring of ``npts`` vertices, 16 bytes each."""
     import struct
 
     hdr = struct.pack("<BII", 1, 3, 1) + struct.pack("<I", npts)
@@ -1333,7 +1323,7 @@ def test_stream_geometry_conversion_and_byte_budget(carrier, monkeypatch):
 
 
 class TestWkbByteRebatching:
-    """Tests for the 32-bit WKB offset-overflow guard (issue #511)."""
+    """Tests for the 32-bit WKB offset-overflow guard."""
 
     def test_data_nbytes_sums_value_lengths(self):
         """_wkb_chunk_data_nbytes counts value bytes, not offset/validity bytes."""
@@ -1387,7 +1377,7 @@ class TestWkbByteRebatching:
 
 
 class TestApplyGeoArrowExtensionType:
-    """Tests for apply_geoarrow_extension_type, including the #511 overflow fix."""
+    """Tests for apply_geoarrow_extension_type, including offset overflow."""
 
     def _wkb_table(self, n: int = 6, npts: int = 64):
         """Build a table whose geometry column is large_binary WKB polygons."""
@@ -1414,10 +1404,9 @@ class TestApplyGeoArrowExtensionType:
         assert apply_geoarrow_extension_type(table, "geometry") is table
 
     def _zero_chunk_table(self, geom_type=pa.large_binary()):
-        """A zero-row table whose geometry column holds zero chunks.
+        """A zero-row table whose geometry column holds zero chunks, not one empty chunk.
 
-        This is exactly what ``con.execute(...).arrow().read_all()`` returns for
-        a DuckDB result with no rows -- not one empty chunk, but none at all.
+        DuckDB's Arrow export returns this shape for a result with no rows.
         """
         table = pa.table(
             {
@@ -1431,9 +1420,7 @@ class TestApplyGeoArrowExtensionType:
     def test_zero_chunk_column_converts_without_aborting(self):
         """A zero-row (zero-chunk) geometry column yields a typed empty column.
 
-        Regression guard for #804: geoarrow rebuilt a ChunkedArray from an empty
-        chunk list with no type, which aborted the interpreter (SIGABRT) instead
-        of raising. Streaming an empty spatial filter must be ordinary.
+        geoarrow aborts the interpreter (SIGABRT) when it rebuilds an untyped empty chunk list.
         """
         table = self._zero_chunk_table()
 
@@ -1469,8 +1456,7 @@ class TestApplyGeoArrowExtensionType:
     def test_rebatches_when_chunk_exceeds_limit(self, monkeypatch):
         """A chunk above the byte budget is split before conversion and survives.
 
-        Drives the #511 overflow path with a tiny budget so it runs without the
-        ~2.2 GB of RAM the real-size reproduction requires.
+        A tiny budget drives the path without the ~2.2 GB of RAM a real-size chunk needs.
         """
         import geoparquet_io.core.streaming as streaming
 
@@ -1500,12 +1486,7 @@ class TestApplyGeoArrowExtensionType:
         assert geom_type.crs is not None
 
     def test_conversion_failure_raises_clear_error(self, monkeypatch):
-        """A geoarrow failure surfaces as StreamingError, not a silent passthrough.
-
-        Regression guard for the masked "No data received on stdin" bug: a
-        forced conversion failure must raise with the true cause rather than
-        returning un-converted geometry (issue #511).
-        """
+        """A geoarrow failure surfaces as StreamingError with its cause."""
         import geoarrow.pyarrow as ga
 
         def _boom(_arr):
@@ -1522,9 +1503,7 @@ class TestApplyGeoArrowExtensionType:
     def test_real_overflow_succeeds(self):
         """End-to-end: a >2 GB large_binary WKB batch converts without overflow.
 
-        Reproduces issue #511 at real scale: ga.as_wkb alone raises
-        GeoArrowCException on this input, but apply_geoarrow_extension_type
-        re-chunks it first and succeeds. Needs ~2.2 GB RAM, hence ``slow``.
+        ga.as_wkb alone raises GeoArrowCException on it. Needs ~2.2 GB RAM, hence ``slow``.
         """
         blob = _wkb_polygon(65536)  # ~1 MB each
         int32_max = 2_147_483_647
@@ -1539,13 +1518,9 @@ class TestApplyGeoArrowExtensionType:
 
 
 class TestReadStdinToTempFile:
-    """The stdin -> temp Parquet bridge used by the partition commands (#722).
+    """The stdin to temp Parquet bridge fills in a missing ``geometry_types``.
 
-    DuckDB refuses to read a Parquet file whose ``geo`` metadata declares a
-    geometry column without ``geometry_types`` (required by GeoParquet 1.1).
-    gpio's own producers now carry it, but a stream can come from anywhere, so
-    the bridge fills the gap in the temp file it owns rather than writing a file
-    nothing downstream can open.
+    DuckDB refuses a file whose ``geo`` metadata omits it, and a stream can come from anywhere.
     """
 
     def _point_table(self, geo: dict) -> pa.Table:
@@ -1665,26 +1640,22 @@ class _OpaqueCrs:
 class _ExplodingCrs:
     """A geoarrow-shaped ``Crs`` whose PROJJSON accessor fails.
 
-    Real ``StringCrs.to_json_dict()`` calls pyproj, which raises for an
-    identifier PROJ does not know.
+    ``StringCrs.to_json_dict()`` raises like this for an identifier PROJ does not know.
     """
 
     def to_json_dict(self):
         raise ValueError("crs not found: EPSG:999999")
 
 
-# PyArrow may rebuild an extension type from its serialized form while a table
-# is assembled, so the payload cannot live on the instance. Keyed by the token
-# the type serializes, it survives any number of round-trips.
+# PyArrow may rebuild an extension type from its serialized form, so the payload cannot live on
+# the instance; it is keyed by the token the type serializes.
 _CRS_PAYLOADS: dict[bytes, object] = {}
 
 
 class _CrsCarrierType(pa.ExtensionType):
     """An Arrow extension type exposing an arbitrary value as ``.crs``.
 
-    Lets a test hand ``crs_of`` exactly one CRS carrier shape
-    with no dependence on import order or on what geoarrow chooses to wrap the
-    value in -- the process state that made issue #816 intermittent.
+    It hands ``crs_of`` one carrier shape, whatever the import order.
     """
 
     def __init__(self, token: bytes):
@@ -1713,10 +1684,9 @@ def _table_with_crs_carrier(crs) -> pa.Table:
 
 
 def _geoarrow_typed_table(crs, nrows: int = 1) -> pa.Table:
-    """A table whose geometry column carries a *resolved* geoarrow type.
+    """A table whose geometry column carries a resolved geoarrow type.
 
-    Importing ``geoarrow.pyarrow`` registers the extension types, which is the
-    process state issue #816 depends on.
+    Importing ``geoarrow.pyarrow`` registers the extension types process-wide.
     """
     import geoarrow.pyarrow  # noqa: F401  -- registers the extension types
 
@@ -1730,14 +1700,9 @@ def _geoarrow_typed_table(crs, nrows: int = 1) -> pa.Table:
 
 
 class TestExtractCrsFromGeoArrowType:
-    """`crs_of` must read a geoarrow CRS object, not stringify it.
+    """`crs_of` reads a geoarrow CRS object instead of stringifying it.
 
-    Regression guard for issue #816. Once ``geoarrow.pyarrow`` is imported
-    anywhere in the process, PyArrow resolves ``geoarrow.wkb`` fields into real
-    extension types whose ``.crs`` is a ``geoarrow.types.crs.Crs`` object. The
-    old ``if hasattr(crs, "__str__"): return str(crs)`` catch-all matched every
-    Python object, so the CRS came back as the repr ``"ProjJsonCrs(OGC:CRS84)"``
-    and the writer split it into authority ``PROJJSONCRS(OGC`` / code ``CRS84)``.
+    With ``geoarrow.pyarrow`` imported, a ``geoarrow.wkb`` field's ``.crs`` is a ``Crs`` object.
     """
 
     def test_projjson_crs_object_returns_projjson_dict(self):
@@ -1771,11 +1736,9 @@ class TestExtractCrsFromGeoArrowType:
         assert pyproj.CRS(crs).to_authority() == ("OGC", "CRS84")
 
     def test_unregistered_extension_shape_falls_back_to_geo_metadata(self):
-        """The other shape -- ``ARROW:extension:name`` in field metadata with no
-        resolved extension type -- must keep reading the CRS out of ``geo``.
+        """With only ``ARROW:extension:name`` in field metadata, the CRS is read out of ``geo``.
 
-        This is what PyArrow produces for a geoarrow field when the extension
-        type is not registered, and it is the path most sessions take.
+        PyArrow produces this shape when the extension type is not registered.
         """
         geo = {
             "version": "1.1.0",
@@ -1811,8 +1774,7 @@ class TestExtractCrsFromGeoArrowType:
     def test_unknown_crs_object_is_rejected_not_stringified(self, caplog):
         """An unrecognised CRS object yields None, never its repr.
 
-        The old catch-all would have returned ``"Opaque(EPSG:9999)"``, which the
-        writer then split on ``:`` into a fabricated authority/code pair.
+        The writer would split a repr on ``:`` into a fabricated authority/code pair.
         """
         table = _table_with_crs_carrier(_OpaqueCrs())
 
@@ -1825,12 +1787,7 @@ class TestExtractCrsFromGeoArrowType:
 
 
 class TestCrsCarrierShapes:
-    """Every shape ``geom_type.crs`` can take, driven directly (#816).
-
-    These call ``crs_of`` with one carrier shape each, with no
-    dependence on whether ``geoarrow.pyarrow`` happened to be imported first --
-    so each branch is exercised deterministically on every run.
-    """
+    """Every shape ``geom_type.crs`` can take, driven directly, whatever has been imported."""
 
     def test_real_projjson_crs_object(self):
         """A ``geoarrow.types.crs.ProjJsonCrs`` resolves to its PROJJSON."""
@@ -1922,7 +1879,7 @@ class TestCrsCarrierShapes:
 
 
 class TestGeoArrowCrsSurvivesWrite:
-    """End-to-end: a geoarrow-typed table writes a CRS the validator accepts (#816)."""
+    """End-to-end: a geoarrow-typed table writes a CRS the validator accepts."""
 
     def _write_and_validate(self, tmp_path, crs):
         import pyarrow.parquet as pq

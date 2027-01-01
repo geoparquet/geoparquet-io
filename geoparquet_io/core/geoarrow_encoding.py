@@ -1,12 +1,4 @@
-"""GeoArrow field introspection, and WKB-to-native conversion for 1.1-geoarrow output.
-
-Pure pyarrow/geoarrow utilities (no DuckDB, no Click). The conversion half is
-used by the arrow-streaming write strategy to emit nested-coordinate GeoArrow
-encoding; the introspection half (``arrow_extension_name``,
-``is_geoarrow_extension_field``, ``is_wkb_extension_field``) is the single
-definition of "is this field GeoArrow?" -- and of the narrower "is it WKB
-bytes?" -- shared by the write strategies, the metadata paths and streaming.
-"""
+"""GeoArrow field introspection, and WKB-to-native conversion for 1.1-geoarrow output."""
 
 from __future__ import annotations
 
@@ -21,24 +13,8 @@ if TYPE_CHECKING:
 
 
 def arrow_extension_name(field: pa.Field) -> str | None:
-    """Extension name of a field, whether PyArrow resolved it or left it as metadata.
-
-    ``geoarrow.pyarrow`` registers its extension types process-globally on
-    import, so the same column arrives either as a resolved extension type
-    (registered) or as plain storage carrying ``ARROW:extension:name`` in the
-    field metadata (not registered). Some producers -- DuckDB's Arrow export,
-    and gpio's own ``add`` operations -- hand back the metadata-only shape even
-    when the type is registered.
-
-    Both shapes are the same column, and DuckDB honours the field metadata on
-    ``register()``, so any decision keyed on "is this geoarrow?" has to read
-    both (#688, #727, #792).
-
-    Args:
-        field: PyArrow field to inspect
-
-    Returns:
-        The extension name, or None when the field declares none.
+    """Extension name of a field, from its resolved type or its field metadata, or None.
+    Always read both: the shape depends on whether ``geoarrow.pyarrow`` has been imported.
     """
     name = getattr(field.type, "extension_name", None)
     if name is not None:
@@ -47,25 +23,14 @@ def arrow_extension_name(field: pa.Field) -> str | None:
     return raw.decode("utf-8") if raw else None
 
 
-# Extension names that mean "this column holds WKB bytes", as opposed to a
-# native nested GeoArrow geometry (``geoarrow.point`` over ``struct<x, y>``) or a
-# text one (``geoarrow.wkt`` over ``string``). Only these carry bytes that a
-# plain-``binary`` field can hold unchanged.
+# Extension names that mean "this column holds WKB bytes". Only these carry bytes that
+# a plain-``binary`` field can hold unchanged.
 WKB_EXTENSION_NAMES = frozenset({"geoarrow.wkb", "ogc.wkb"})
 
 
 def is_geoarrow_extension_field(field: pa.Field) -> bool:
-    """True when a field declares a GeoArrow extension type, in either carrier shape.
-
-    Takes a *field* rather than a type on purpose: shape (2) puts the marker on
-    the field's metadata, which a bare ``pa.DataType`` cannot see. Keying off
-    the resolved type alone made the answer depend on whether anything in the
-    process had imported ``geoarrow.pyarrow`` (#792).
-
-    Deliberately broad -- *any* ``geoarrow.*`` name. This answers "is there
-    native geo in this table?", which is what version detection needs. It is the
-    wrong question for anything that then rewrites the column: use
-    ``is_wkb_extension_field`` there.
+    """True when a field declares any ``geoarrow.*`` extension type, resolved or in metadata.
+    Before rewriting a column, ask ``is_wkb_extension_field`` instead.
     """
     name = arrow_extension_name(field)
     return name is not None and name.startswith("geoarrow.")
@@ -73,24 +38,13 @@ def is_geoarrow_extension_field(field: pa.Field) -> bool:
 
 def native_wkb_type(crs: dict | str | None, edges: str | None = None):
     """The ``geoarrow.wkb`` type a 2.0 / parquet-geo-only geometry column is written as.
-
-    PyArrow writes this extension type as a native Parquet GEOMETRY logical
-    type, which 2.0 requires for every column in ``geo["columns"]`` and which is
-    a parquet-geo-only column's *only* geometry identity (#706, #764).
-
-    The CRS belongs in the type at these versions, and is taken from what the
-    ``geo`` block declares for that column, so the two can never disagree
-    (``v2_crs_consistency``). A default CRS is signalled by carrying none, the
-    same way the metadata signals it by omitting the key.
-
-    One definition, shared by every strategy that builds the type: the streaming
-    writer's output schema and the disk-rewrite writer's.
+    ``crs`` must be what the ``geo`` block declares for the column; a default CRS carries none.
     """
     import geoarrow.pyarrow as ga
 
     geoarrow_type = ga.wkb()
     if is_unknown_type_crs(crs):
-        # An unknown CRS is `srid:0` in the type; bare would mean OGC:CRS84 (#1276).
+        # An unknown CRS is `srid:0` in the type; bare would mean OGC:CRS84.
         geoarrow_type = geoarrow_type.with_crs(PARQUET_UNKNOWN_CRS)
     elif crs and not is_default_crs(crs):
         geoarrow_type = geoarrow_type.with_crs(crs)
@@ -102,17 +56,8 @@ def native_wkb_type(crs: dict | str | None, edges: str | None = None):
 
 
 def is_wkb_extension_field(field: pa.Field) -> bool:
-    """True when a field declares a WKB extension type, in either carrier shape.
-
-    The narrow counterpart of ``is_geoarrow_extension_field``, and the right gate
-    for every path that rewrites the column to plain ``binary``. A GeoArrow name
-    alone does not mean WKB bytes, and casting on the broad predicate is
-    destructive in two different ways:
-
-    * ``geoarrow.point`` over ``struct<x, y>`` cannot be cast to binary at all --
-      PyArrow raises ``ArrowNotImplementedError`` mid-write;
-    * ``geoarrow.wkt`` over ``string`` casts happily, and leaves WKT *text* in a
-      binary column whose ``geo`` block still says ``encoding: WKT``.
+    """True when a field declares a WKB extension type; the gate for rewriting it to ``binary``.
+    Other GeoArrow types fail that cast, or leave WKT text in a binary column.
     """
     return arrow_extension_name(field) in WKB_EXTENSION_NAMES
 
@@ -135,20 +80,8 @@ _NATIVE_DIM_CODES = {1, 2, 3, 4}  # XY, XYZ, XYM, XYZM
 
 
 def _resolve_dimension(dimensions: set[int] | None):
-    """Resolve a set of geoarrow dimension codes to a single target dimension.
-
-    Native GeoArrow types carry one fixed coordinate layout, so a column must use
-    a single dimension. This avoids silently coercing Z/M ordinates away.
-
-    Args:
-        dimensions: geoarrow dimension codes present in the data (Dimensions.value),
-            or None/empty when the dimensionality is unknown.
-
-    Returns:
-        (dimension_enum, ok). ``ok`` is False when the data cannot be represented
-        by one native type (mixed dimensions, or an unknown/unspecified code) so the
-        caller must fall back to WKB. ``dimension_enum`` is None for plain XY (keep
-        the factory default) or a ``geoarrow.types.Dimensions`` member otherwise.
+    """Resolve geoarrow dimension codes to ``(dimension_enum, ok)``; None means plain XY.
+    ``ok`` is False for mixed or unknown dimensions, and the caller must fall back to WKB.
     """
     if not dimensions:
         return None, True  # unknown -> keep default 2D layout
@@ -169,18 +102,8 @@ def determine_geoarrow_target_type(
     geometry_types: list[str],
     input_crs: dict | None = None,
 ):
-    """Determine the single GeoArrow target type for a dataset.
-
-    Args:
-        geometry_types: GeoParquet geometry_types strings, e.g. ["Polygon", "MultiPolygon Z"],
-            as the stats owner measures them. Their dimension suffixes select a
-            Z/M-aware native type so 3D/measured coordinates are not dropped; when
-            they mix dimensions, the result falls back to WKB.
-        input_crs: PROJJSON dict to attach to the type (skipped when default CRS).
-
-    Returns:
-        (geoarrow_type, encoding_name). geoarrow_type is None and encoding_name
-        is "WKB" when the set is empty or cannot be unified into one native type.
+    """Return (geoarrow_type, encoding_name) for a dataset, or (None, "WKB") if types do not unify.
+    The dimension suffixes in ``geometry_types`` matter: dropping them loses Z/M.
     """
     import geoarrow.pyarrow as ga
 

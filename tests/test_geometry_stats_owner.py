@@ -1,24 +1,6 @@
-"""One geometry-stats and bounds owner, one degenerate-geometry policy (#1367 concept 5).
+"""One geometry-stats and bounds owner: Arrow, DuckDB and file sources give the same answer.
 
-``geo_metadata.geometry_stats_of`` / ``bounds_of`` / ``geometry_types_of`` take
-one source union -- an Arrow table, a DuckDB query, or a Parquet file path --
-and every source answers the same question the same way:
-
-* NULL and EMPTY geometries contribute no bbox, but every non-NULL geometry
-  contributes its declared type, including EMPTY shapes.
-* An empty or all-degenerate input yields ``bbox=None``: never
-  ``[0, 0, 0, 0]``, never an inverted ``[inf, inf, -inf, -inf]``, never a raise.
-  Only empty or all-NULL input yields ``types=[]``.
-* A located geometry with an infinite coordinate is not measurable: every
-  source raises one ``GeometryError`` naming it (#1165), so no write path
-  can put ``Infinity`` into a ``geo`` bbox (#236).
-* ``antimeridian=True`` reports a dataset astride the antimeridian in the
-  RFC 7946 wrap form (``xmin > xmax``), on every source.
-* ``geometry_types`` is sorted, whichever source computed it.
-
-The table below runs every case through the Arrow path, the DuckDB path and
-the file path and asserts they agree with each other and with the expected
-answer.
+All-degenerate input has ``bbox=None``; an infinite coordinate raises ``GeometryError``.
 """
 
 from __future__ import annotations
@@ -164,7 +146,7 @@ def test_every_source_gives_the_same_antimeridian_bounds(case, tmp_path):
     ids=["point-inf-x", "line-inf-x", "point-neg-inf-y"],
 )
 def test_an_infinite_coordinate_is_one_clear_error_on_every_source(geometry, tmp_path):
-    """#1165: the stats pass named neither the value nor the column; #236: never Infinity."""
+    """The error names the value and the column, on every source."""
     for label, run in _all_sources(tmp_path, [_pt(1.0, 1.0), geometry, None]):
         for fn in (geometry_stats_of, bounds_of):
             with pytest.raises(GeometryError, match=r"'geometry'.*non-finite") as caught:

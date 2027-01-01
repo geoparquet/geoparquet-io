@@ -1,15 +1,4 @@
-"""Non-planar edges survive the table write paths (#1269, #1253).
-
-The DuckDB-query funnel restores a GEOGRAPHY's edges after every write (#999).
-The Arrow-table funnel (``write_geoparquet_table``) and the Python API's
-``Table.write`` did not. A native GEOGRAPHY table lost its edges, a 2.0 output
-of a declared ``edges: spherical`` block came out a planar GEOMETRY (which
-``check spec`` warns about), and ``Table.write`` of a native GEOGRAPHY table
-raised DuckDB's "Can't import non-planar edges".
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1269
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1253
-"""
+"""Non-planar edges survive ``write_geoparquet_table`` and ``Table.write``."""
 
 from __future__ import annotations
 
@@ -166,7 +155,7 @@ class TestSchemaEdges:
     @pytest.mark.parametrize(
         ("block_edges", "type_edges", "expected"),
         [
-            # The geo block wins when it and the GeoArrow type disagree (#1288).
+            # The geo block wins when it and the GeoArrow type disagree.
             ("spherical", gt.EdgeType.PLANAR, "spherical"),
             ("planar", gt.EdgeType.SPHERICAL, None),
             ("vincenty", gt.EdgeType.SPHERICAL, "vincenty"),
@@ -191,7 +180,7 @@ class TestSchemaEdges:
         assert nonplanar_edges_of_arrow_table(table, "geometry") == expected
 
     def test_one_copy_of_the_edges_detection(self):
-        """The repair gate has no edges reader of its own (#1280, #1288)."""
+        """The repair gate has no edges reader of its own."""
         import inspect
 
         from geoparquet_io.core import geometry_repair
@@ -259,9 +248,8 @@ class TestArrowFunnel:
             geoparquet_version="2.0",
             edges="spherical",
         )
-        # `edges=` also declares counterclockwise orientation (the BigQuery
-        # contract), which these CONUS cells do not follow. Only the edges
-        # carriers are under test here.
+        # `edges=` also declares counterclockwise orientation, which these CONUS cells do not
+        # follow; only the edges carriers are under test.
         _assert_spherical(out, "2.0", failures=False)
 
     def test_metadata_carrier_at_1_1(self, rows, tmp_path):
@@ -323,7 +311,7 @@ class TestSimplify:
         ],
     )
     def test_declared_block_wins_over_the_type(self, rows, block_edges, type_edges, expected):
-        """Simplify reads the edges by the same rule as the write funnel (#1288)."""
+        """Simplify reads the edges by the same rule as the write funnel."""
         from geoparquet_io.core.process.simplify import simplify_table
 
         table = _typed_table(rows, type_edges, block_edges)
@@ -394,11 +382,9 @@ def _arrow_edges(path, column="geometry") -> str | None:
 
 
 class TestArrowSchemaAgrees:
-    """A GeoArrow column's ``ARROW:schema`` names the edges the ``geo`` block does.
+    """A GeoArrow column's ``ARROW:schema`` names the same edges as the ``geo`` block.
 
-    A 1.x output has no GEOGRAPHY type to retype, so the footer patch only fixed
-    ``geo`` and left the embedded Arrow schema saying planar. A GeoArrow-aware
-    reader then saw two answers for the same column.
+    Otherwise a GeoArrow-aware reader sees two answers for one column.
     """
 
     @pytest.mark.parametrize("strategy", ["duckdb-kv", "in-memory", "streaming", "disk-rewrite"])

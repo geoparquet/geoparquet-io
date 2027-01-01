@@ -1,18 +1,5 @@
-"""Vulture whitelist (tests): the dead-code baseline for guard G4 of #1367.
-
-vulture runs at ``min_confidence = 60`` (the ``vulture-tests`` commit/push hook), over the test tree
-alone. At 80 it reported only
-unused imports and arguments, so a function with no caller passed.
-
-Each line is a finding on the tree it was generated from, tagged
-``dynamic: <how it is used>`` (a name used only by a framework, a decorator,
-reflection or the public API). Reasons for the
-baseline as a whole are in ``scripts/owner_exemptions.toml`` (``[G4]``);
-``tests/test_owner_guards.py`` pins the entry count and fails on an entry whose
-name no longer occurs in its file's AST. Delete a line with the code it names.
-Never add a line to make a new finding go away.
-
-This module is never imported; vulture only parses it.
+"""Vulture whitelist (tests): the dead-code baseline, one finding per line.
+Tag each line ``dynamic: <how it is used>``; never add one to silence a new finding.
 """
 
 style  # unused variable (tests/docs_examples/collector.py:173) -- dynamic: parameter of a stub that mirrors the real signature
@@ -52,15 +39,10 @@ _.iter_bytes  # unused method (tests/test_wfs.py:3546) -- dynamic: method of a s
 _.reportinfo  # unused method (tests/docs_examples/collector.py:178) -- dynamic: pytest hook / collector protocol method
 _.no_psutil  # unused method (tests/test_copy_memory_limit.py:393) -- dynamic: pytest fixture, requested by name
 spec_order_v1_1  # unused function (tests/test_covering_bbox_field_order.py:110) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:251) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:320) -- dynamic: pytest fixture, requested by name
 _._query  # unused method (tests/test_duckdb_utils.py:678) -- dynamic: method of a stub, called by the code under test
 noisy  # unused function (tests/test_cli_error_boundary.py:371) -- dynamic: Click command, registered by its decorator
 no_pytz  # unused function (tests/test_convert_geojson_timestamps.py:25) -- dynamic: pytest fixture, requested by name
 _fresh_warnings  # unused function (tests/test_covering_bbox_field_order.py:135) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:105) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:155) -- dynamic: pytest fixture, requested by name
-_._import_module  # unused method (tests/test_doc_sync.py:193) -- dynamic: pytest fixture, requested by name
 no_pytz  # unused function (tests/test_timestamptz_without_pytz.py:31) -- dynamic: pytest fixture, requested by name
 _._no_ambient_credentials  # unused method (tests/test_upload.py:347) -- dynamic: pytest fixture, requested by name
 mock_geojson_page_1  # unused function (tests/test_wfs.py:495) -- dynamic: pytest fixture, requested by name

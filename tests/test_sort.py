@@ -400,11 +400,9 @@ def _geo_bbox(parquet_path) -> list[float] | None:
 
 @pytest.fixture
 def places_parts_dir(places_test_file, tmp_path):
-    """A directory of three GeoParquet files split out of places.parquet.
+    """A directory of three GeoParquet files split out of places.parquet, and their union bbox.
 
-    Each part declares its OWN extent in geo metadata, so a first-file ``bbox``
-    carried onto the merged output is distinguishable from one recomputed over
-    everything written. Returns ``(directory, union_bbox)``.
+    Each part declares its own extent, so a carried first-file ``bbox`` shows.
     """
     table = pq.read_table(places_test_file)
     table = table.take(pc.sort_indices(pc.struct_field(table["bbox"], "xmin")))
@@ -433,12 +431,9 @@ def places_parts_dir(places_test_file, tmp_path):
 
 
 class TestSortPartitionInput:
-    """``sort column`` and ``sort quadkey`` accept a directory of files (#817).
+    """``sort column`` and ``sort quadkey`` accept a directory of files.
 
-    Both already read a quoted glob, but a bare directory reached DuckDB as
-    ``FROM '<dir>'`` and died with a Catalog Error. ``sort hilbert`` and
-    ``sort str`` reject every multi-file input with a consolidation hint, and
-    keep doing so.
+    ``sort hilbert`` and ``sort str`` reject every multi-file input with a consolidation hint.
     """
 
     @pytest.mark.parametrize("version_args", [[], ["--geoparquet-version=2.0"]])
@@ -456,7 +451,7 @@ class TestSortPartitionInput:
         assert out.num_rows == 766
         names = out.column("name").to_pylist()
         assert names == sorted(names)
-        # The merged output's extent, not the first part's (#793's carry guard).
+        # The merged output's extent, not the first part's.
         assert _geo_bbox(temp_output_file) == pytest.approx(union_bbox)
 
     @pytest.mark.parametrize("version_args", [[], ["--geoparquet-version=2.0"]])
@@ -488,12 +483,7 @@ class TestSortPartitionInput:
     def test_sort_quadkey_directory_temp_name_has_no_glob_character(
         self, places_parts_dir, temp_output_file
     ):
-        """The auto-add scratch file must be a name every OS can create.
-
-        It used to end in ``os.path.basename(input_parquet)``; for a glob
-        input that is a literal ``*.parquet``, and ``*`` is not a legal
-        filename character on Windows.
-        """
+        """The auto-add scratch file's name must hold no ``*``, which Windows forbids."""
         parts_dir, _ = places_parts_dir
         from geoparquet_io.core.index_ops import ensure_index_column, get_index_spec
 
@@ -528,10 +518,7 @@ class TestSortPartitionInput:
 def mismatched_schema_dir(places_test_file, tmp_path):
     """A directory of two files whose geometry columns are named differently.
 
-    ``a.parquet`` keeps the column as ``geometry``; ``b.parquet`` renames it to
-    ``geom`` (in the schema and in its geo metadata). DuckDB refuses to read
-    the pair as one glob, and the sort commands must turn that refusal into a
-    user-facing error, not a raw ``InvalidInputException`` traceback.
+    DuckDB refuses to read the pair as one glob.
     """
     table = pq.read_table(places_test_file)
     half = table.num_rows // 2
@@ -553,12 +540,9 @@ def mismatched_schema_dir(places_test_file, tmp_path):
 
 
 class TestSortPartitionSchemaMismatch:
-    """Mismatched schemas across a directory's files fail cleanly (#817 follow-up).
+    """Mismatched schemas across a directory's files fail cleanly.
 
-    Reachable only through the multi-file input this branch added: a single
-    file can never disagree with itself. The message points at the explicit
-    reconciliation (``gpio extract ... --allow-schema-diff``) instead of
-    quietly union-by-naming, which would NULL-fill a renamed geometry column.
+    The message points at ``--allow-schema-diff``, since union-by-name would NULL-fill a column.
     """
 
     def test_sort_column_cli_reports_mismatch_cleanly(
@@ -629,11 +613,9 @@ class TestSortPartitionSchemaMismatch:
 
 @pytest.fixture
 def schema_diff_parts_dir(places_test_file, tmp_path):
-    """Two parquet files where the second carries a column the first lacks.
+    """Two files, only the second with a ``note`` column; returns ``(directory, total_rows)``.
 
-    DuckDB's multi-file reader defaults to the first file's schema, so ``note``
-    is dropped without a word unless the read asks for ``union_by_name``.
-    Returns ``(directory, total_rows)``.
+    DuckDB's multi-file reader drops ``note`` silently unless the read asks for ``union_by_name``.
     """
     table = pq.read_table(places_test_file).slice(0, 200)
     parts_dir = tmp_path / "schema_diff_parts"
@@ -649,9 +631,10 @@ def schema_diff_parts_dir(places_test_file, tmp_path):
 
 @pytest.fixture
 def schema_diff_quadkey_parts_dir(places_test_file, tmp_path):
-    """Like ``schema_diff_parts_dir``, but both files already carry a
-    ``quadkey`` column, so ``sort quadkey`` skips the auto-add step and reads
-    the directory glob directly. Returns ``(directory, total_rows)``."""
+    """Like ``schema_diff_parts_dir``, but both files already carry a ``quadkey`` column.
+
+    ``sort quadkey`` then skips the auto-add step and reads the directory glob directly.
+    """
     table = pq.read_table(places_test_file).slice(0, 200)
     table = table.append_column("quadkey", pa.array([f"{i:03d}" for i in range(200)]))
     parts_dir = tmp_path / "schema_diff_quadkey_parts"
@@ -666,12 +649,9 @@ def schema_diff_quadkey_parts_dir(places_test_file, tmp_path):
 
 
 class TestSortAllowSchemaDiff:
-    """``sort column``/``sort quadkey`` take ``--allow-schema-diff`` (#867).
+    """``sort column`` and ``sort quadkey`` take ``--allow-schema-diff``.
 
-    Without it a column only some files carry vanishes from the merged output,
-    exactly as DuckDB's glob reader defaults. ``extract`` has spelled the
-    opt-in ``--allow-schema-diff`` since it learned to read directories, so the
-    sorts reuse that flag rather than inventing a second name for it.
+    Without it, a column only some files carry is missing from the merged output.
     """
 
     def test_sort_column_drops_the_extra_column_by_default(
@@ -757,9 +737,10 @@ class TestSortAllowSchemaDiff:
     def test_sort_quadkey_remove_column_allow_schema_diff_keeps_the_extra_column(
         self, schema_diff_quadkey_parts_dir, temp_output_file
     ):
-        """``--remove-quadkey-column`` builds an explicit SELECT list, which
-        must describe the union the read returns, not the first file's schema
-        -- or the very column the flag protects is silently dropped."""
+        """``--remove-quadkey-column``'s explicit SELECT list covers the union the read returns.
+
+        A list built from the first file's schema would drop the column the flag protects.
+        """
         parts_dir, total = schema_diff_quadkey_parts_dir
         result = CliRunner().invoke(
             sort,
@@ -795,12 +776,9 @@ class TestSortAllowSchemaDiff:
 
 
 class TestSortSelfReadGuard:
-    """An output written inside the input dataset is refused (#867).
+    """An output written inside the input dataset is refused before anything is written.
 
-    The directory input #852 added is re-globbed on every run, so an output
-    left inside it becomes part of the input: the next run reads its own
-    previous output back and the row count grows. Both sorts refuse before
-    writing anything.
+    The directory is globbed on every run, so the next run would read its own output back.
     """
 
     def test_sort_column_refuses_an_output_inside_the_input_directory(self, places_parts_dir):
@@ -851,7 +829,7 @@ class TestSortSelfReadGuard:
 
 
 class TestSortEmptyDirectory:
-    """An empty directory says so, instead of blaming the reader (#867)."""
+    """An empty directory says so, instead of blaming the reader."""
 
     def test_sort_column_reports_no_parquet_files(self, tmp_path, temp_output_file):
         empty = tmp_path / "empty"
@@ -889,8 +867,7 @@ class TestSortQuadkeyHiveInput:
         assert set(out.column("country").to_pylist()) == {"US", "CA"}
 
     def test_a_failing_connection_does_not_mask_itself(self, places_parts_dir, temp_output_file):
-        """``con.close()`` in the ``finally`` used to raise UnboundLocalError
-        when the constructor itself threw, hiding the real failure."""
+        """A constructor that throws surfaces its own error, not an UnboundLocalError."""
         parts_dir, _ = places_parts_dir
         boom = RuntimeError("no connection for you")
         with mock.patch.object(sort_common, "get_duckdb_connection", side_effect=boom):

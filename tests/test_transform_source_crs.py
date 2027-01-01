@@ -1,15 +1,5 @@
-"""``transform_source_crs`` is the one owner of "the source CRS of a transform" (#1264).
-
-Before it, four helpers turned a file's CRS into an ``ST_Transform`` source and
-disagreed. The authority-code-only helper read a projected PROJJSON with no
-``id`` as lon/lat (#1258), the stream reader understood EPSG only (#1261) and
-the table readers ignored the GeoArrow field (#1262). These tests pin the
-contract every transform path now shares.
-
-- ``None`` only for coordinates already in lon/lat.
-- ``"AUTH:CODE"`` when the id resolves in pyproj.
-- pyproj's canonical PROJJSON when there is no usable id but the body parses.
-- :class:`UnresolvableCRSError` otherwise, never a silent "assume lon/lat".
+"""``transform_source_crs`` returns ``None`` only for lon/lat, else a resolvable code or PROJJSON.
+Anything else raises :class:`UnresolvableCRSError`, never a silent "assume lon/lat".
 """
 
 from __future__ import annotations
@@ -89,10 +79,8 @@ class TestLonLatInputNeedsNoTransform:
 
     @pytest.mark.parametrize("crs", ["", {}], ids=repr)
     def test_empty_value_is_unknown_not_default(self, crs):
-        """An empty CRS names nothing, so it is unknown, like ``null`` (#1267).
-
-        There is nothing to transform from, so the result is still ``None``, but
-        it is not the default and a warning says so.
+        """An empty CRS names nothing, so it is unknown, like ``null``.
+        The result is still ``None``, but a warning says it is not the default.
         """
         assert not is_default_crs(crs)
         assert transform_source_crs(crs) is None
@@ -137,7 +125,7 @@ class TestAuthorityCodes:
 
 
 class TestUncodedBodies:
-    """The #1258 case: a projected body with no id is reprojected, not read as lon/lat."""
+    """A projected body with no id is reprojected, not read as lon/lat."""
 
     def test_uncoded_projected_returns_canonical_projjson(self, tm_body):
         src = transform_source_crs(tm_body)
@@ -314,7 +302,7 @@ class TestSinks:
 
 
 class TestAuthorityCodeForComparison:
-    """``crs_authority_code`` (the old ``crs_string_for_transform``) stays code-only (#1014)."""
+    """``crs_authority_code`` returns codes only."""
 
     def test_uncoded_body_has_no_code(self, tm_body):
         assert crs_authority_code(tm_body) is None
@@ -354,11 +342,8 @@ class TestLabel:
 
 
 class TestFreeFormStrings:
-    """A free-form string resolves the way the GeoArrow field reader reads it.
-
-    pyproj parses it. Lon/lat WGS 84 (a compound CRS by its horizontal part)
-    needs no transform, a code PROJ is certain of comes back as that code, and
-    anything else as pyproj's own PROJJSON. The raw string never comes back.
+    """A free-form string resolves through pyproj, and the raw string never comes back.
+    Lon/lat WGS 84 needs no transform; otherwise a certain code, or pyproj's own PROJJSON.
     """
 
     @pytest.mark.parametrize(
@@ -456,9 +441,9 @@ class TestProjInitFilesAreNeverRead:
         assert not [text for text in parsed if "init" in text]
 
     def test_a_disagreement_probe_does_not_read_an_init_file(self, init_file, parsed):
-        """The #1014 one-sided branch loads both values from the file's own
-        metadata; an unreadable side stays silent (a warning fails open). Read,
-        the sentinel's UTM 31N disagrees with EPSG:3857."""
+        """A side that names an init file is unreadable, so the probe stays silent.
+        If it were read, the sentinel's UTM 31N would disagree with EPSG:3857.
+        """
         from geoparquet_io.core.crs_utils import _crs_sources_disagree
 
         epsg_3857 = CRS.from_epsg(3857).to_json_dict()
@@ -467,10 +452,9 @@ class TestProjInitFilesAreNeverRead:
 
     @pytest.mark.parametrize("encoded", [False, True], ids=["dict", "json_text"])
     def test_a_proj_dict_naming_an_init_file_is_never_read(self, init_file, parsed, encoded):
-        """pyproj turns a dict with an ``init`` (or ``proj``) member, or JSON text
-        decoding to one, into a PROJ string, so ``init=`` hides from a text search.
-        Read, the sentinel is UTM 31N: it loads, equals UTM 31N, and disagrees with
-        EPSG:3857."""
+        """A dict with an ``init`` or ``proj`` member, or JSON text decoding to one, is never read.
+        pyproj turns it into a PROJ string, so ``init=`` hides from a text search.
+        """
         from geoparquet_io.core.crs_utils import (
             _crs_sources_disagree,
             crs_equal,

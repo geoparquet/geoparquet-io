@@ -1,4 +1,4 @@
-"""``gpio pmtiles create --chunks`` (#1116): split, tile per chunk, join, resume."""
+"""``gpio pmtiles create --chunks``: split, tile per chunk, join, resume."""
 
 import json
 import os
@@ -126,9 +126,7 @@ class TestLevelledInputMarker:
 
 @pytest.fixture
 def fake_tools(monkeypatch, tmp_path):
-    """Everything below the orchestrator is faked: the split writes one chunk
-    file per requested cell name, tiling writes bytes, tile-join writes its
-    ``-o``. ``calls`` records what ran."""
+    """Fake the split, the tiling and tile-join, each writing files; ``calls`` records them."""
     calls = {"split": [], "tiles": [], "joins": []}
     cells = ["chunk_0_0", "chunk_0_1"]
 
@@ -493,16 +491,16 @@ class TestEndToEnd:
     def test_chunked_equals_single_pass_and_resumes_after_a_failed_join(
         self, tmp_path, monkeypatch, caplog
     ):
-        """Chunking is an optimisation, not a change in output: every source
-        feature survives exactly once. A failed join keeps the parts and the
-        re-run tiles nothing."""
+        """Every source feature survives chunking exactly once.
+        A failed join keeps the parts, and the re-run tiles nothing.
+        """
         import logging
 
         from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
         whole = tmp_path / "whole.pmtiles"
         chunked = tmp_path / "chunked.pmtiles"
-        create_pmtiles_from_geoparquet(BUILDINGS, str(whole), max_zoom=12)
+        create_pmtiles_from_geoparquet(BUILDINGS, str(whole), max_zoom=12, backend="tippecanoe")
         whole_ids = _feature_ids(whole)
         assert whole_ids
 
@@ -511,14 +509,18 @@ class TestEndToEnd:
             pc, "_run_tile_join", lambda cmd, v: (_ for _ in ()).throw(RuntimeError("boom"))
         )
         with pytest.raises(RuntimeError, match="boom"):
-            create_pmtiles_from_geoparquet(BUILDINGS, str(chunked), max_zoom=12, chunks="2x2")
+            create_pmtiles_from_geoparquet(
+                BUILDINGS, str(chunked), max_zoom=12, chunks="2x2", backend="tippecanoe"
+            )
         assert not chunked.exists()
         parts = sorted(Path(f"{chunked}.parts").glob("chunk_*.pmtiles"))
         assert parts and not any(p.name.endswith(".building.pmtiles") for p in parts)
 
         monkeypatch.setattr(pc, "_run_tile_join", real_join)
         with caplog.at_level(logging.DEBUG):
-            create_pmtiles_from_geoparquet(BUILDINGS, str(chunked), max_zoom=12, chunks="2x2")
+            create_pmtiles_from_geoparquet(
+                BUILDINGS, str(chunked), max_zoom=12, chunks="2x2", backend="tippecanoe"
+            )
 
         assert caplog.text.count("reusing") == len(parts)
         assert "tiling" not in caplog.text.replace("Tiling", "")
@@ -526,13 +528,14 @@ class TestEndToEnd:
         assert _feature_ids(chunked) == whole_ids
 
     def test_float32_bbox_covering_loses_no_edge_feature(self, tmp_path):
-        """GDAL writes float32 bbox coverings; the footer bounds then exclude
-        the extreme centroids, which used to fall outside every cell."""
+        """Extreme centroids stay in a cell even when a float32 bbox covering rounds them out."""
         from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
 
         src = tmp_path / "pts.parquet"
         xs = [0.1, 0.3, 0.5, 0.7, 0.9]
         _write_points(src, xs, xs, bbox_float32=True)
         out = tmp_path / "out.pmtiles"
-        create_pmtiles_from_geoparquet(str(src), str(out), max_zoom=6, chunks="2x2")
+        create_pmtiles_from_geoparquet(
+            str(src), str(out), max_zoom=6, chunks="2x2", backend="tippecanoe"
+        )
         assert _feature_ids(out) == {"0", "1", "2", "3", "4"}

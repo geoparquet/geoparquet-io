@@ -7,15 +7,7 @@ from pathlib import Path
 
 
 def save_profile_data(profiler: cProfile.Profile, output_path: Path) -> None:
-    """
-    Save cProfile profiler data to file.
-
-    Creates parent directories if they don't exist.
-
-    Args:
-        profiler: cProfile.Profile object with collected data
-        output_path: Path where .prof file should be written
-    """
+    """Save cProfile data to a .prof file, creating parent directories."""
     # Ensure parent directory exists
     output_path.parent.mkdir(parents=True, exist_ok=True)
 

@@ -69,6 +69,7 @@ nav = [
   ] },
   { "Troubleshooting" = "troubleshooting.md" },
   { "Contributing" = "contributing.md" },
+  { "Development" = "development.md" },
   { "Changelog" = "CHANGELOG.md" },
 ]
 

@@ -1,10 +1,6 @@
-"""A lon/lat CRS spelled as a plain string still needs no transform (#1264).
+"""A lon/lat CRS spelled as a plain string (``WGS84``, ``+proj=longlat ...``) needs no transform.
 
-DuckDB's ``ST_SetCRS`` writes whatever string it is given into the native
-GEOMETRY logical type, so a file with no ``geo`` block can carry ``WGS84`` or
-``+proj=longlat +datum=WGS84 +no_defs``. Both are lon/lat. Every transform
-path accepted them before the one resolver, and must keep doing so instead of
-refusing them as an unknown CRS.
+DuckDB's ``ST_SetCRS`` writes such strings into the native GEOMETRY type.
 """
 
 from __future__ import annotations

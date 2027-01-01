@@ -1,17 +1,5 @@
-"""The remote-access options object (#1436): one value carries how a store is reached.
-
-``WriteOptions`` (#761) made the write concern one value, built once per CLI
-command by the shared decorators, and accepted whole by the Python API. This is
-the same pattern for the second concern: the AWS profile, the S3 endpoint, the
-region and the SSL flag, which ``gpio.read_partition``, ``gpio.convert``, every
-writer and ``gpio publish upload`` all take.
-
-Before this, each command took ``aws_profile`` (and sometimes the ``s3_*``
-trio) by name, forwarded them by name into ``_activate_s3``, and read the
-resolved values back out of a dict -- four chances for a credential to be
-accepted at one door and dropped on the way to the store (#627, #663). The
-guarantee here is construction-time: a command that declares a remote flag
-receives one ``RemoteOptions`` and passes it on whole.
+"""One ``RemoteOptions`` value carries how a store is reached: profile, endpoint, region, SSL.
+A command that declares a remote flag receives one and passes it on whole.
 """
 
 from __future__ import annotations
@@ -46,10 +34,7 @@ def places(places_test_file):
 @contextmanager
 def fresh_deprecations():
     """Record warnings with an empty "warned once" ledger, then put it back.
-
-    The warning fires once per process, so a test that asserts on it has to
-    start from a clean ledger -- and a test that asserts on its *absence* has
-    to, too, or it passes only because an earlier test warned first.
+    The warning fires once per process, so earlier tests could hide it.
     """
     from geoparquet_io.core import deprecation as remote_module
 
@@ -67,11 +52,6 @@ def fresh_deprecations():
 def deprecations(caught):
     """The ``DeprecationWarning`` messages among *caught*, sorted."""
     return sorted(str(w.message) for w in caught if w.category is DeprecationWarning)
-
-
-# ---------------------------------------------------------------------------
-# The value itself
-# ---------------------------------------------------------------------------
 
 
 def test_the_fields_are_the_remote_access_facts():
@@ -113,11 +93,6 @@ def test_pick_leaves_an_absent_field_at_its_default():
     assert RemoteOptions.pick({"s3_region": "eu-west-1"}) == RemoteOptions(s3_region="eu-west-1")
 
 
-# ---------------------------------------------------------------------------
-# from_cli: the CLI spellings, and the flags that are not credentials
-# ---------------------------------------------------------------------------
-
-
 def test_from_cli_maps_the_cli_spellings():
     built = RemoteOptions.from_cli(
         aws_profile="prod",
@@ -135,9 +110,7 @@ def test_from_cli_maps_the_cli_spellings():
 
 def test_from_cli_reads_an_unset_no_ssl_flag_as_not_asked():
     """``--s3-no-ssl`` absent is ``False``, which must not *ask* for SSL.
-
-    Asking would make a command's unset flag beat the root group's
-    ``--s3-no-ssl``, silently putting the endpoint back on HTTPS.
+    Asking would make an unset flag beat the root group's ``--s3-no-ssl``.
     """
     assert RemoteOptions.from_cli(s3_no_ssl=False) == RemoteOptions()
     assert RemoteOptions.from_cli(s3_no_ssl=False).asked() == frozenset()
@@ -145,9 +118,7 @@ def test_from_cli_reads_an_unset_no_ssl_flag_as_not_asked():
 
 def test_from_cli_never_reads_a_profile_that_is_not_a_credential():
     """``check --profile`` is a row-group band and ``benchmark --profile`` is profiling.
-
-    Reading either here would hand the AWS credential chain a profile named
-    ``"balanced"``.
+    Neither may reach the AWS credential chain as a profile name.
     """
     assert RemoteOptions.from_cli(profile="balanced", threads=4) == RemoteOptions()
 
@@ -160,11 +131,6 @@ def test_check_row_group_really_does_spell_profile_that_way():
     assert "aws_profile" not in names
 
 
-# ---------------------------------------------------------------------------
-# merge: the root group's flags are the base, a command's own win
-# ---------------------------------------------------------------------------
-
-
 def test_merge_lets_an_asked_field_beat_the_base():
     root = RemoteOptions(profile="root", s3_region="us-east-1")
     command = RemoteOptions(profile="command")
@@ -175,11 +141,6 @@ def test_merge_with_nothing_asked_changes_nothing():
     root = RemoteOptions(profile="root", s3_use_ssl=False)
     assert root.merge(RemoteOptions()) == root
     assert root.merge(None) == root
-
-
-# ---------------------------------------------------------------------------
-# resolved / activate: the one bridge to the ambient S3 config
-# ---------------------------------------------------------------------------
 
 
 def test_resolved_falls_back_to_the_aws_environment(monkeypatch):
@@ -220,15 +181,10 @@ def test_activate_makes_it_the_ambient_s3_config(monkeypatch):
 
 
 def test_activate_writes_nothing_to_the_environment():
-    """The profile travels in the ambient config, never ``os.environ`` (#1055)."""
+    """The profile travels in the ambient config, never ``os.environ``."""
     before = os.environ.get("AWS_PROFILE")
     with RemoteOptions(profile="prod").activate():
         assert os.environ.get("AWS_PROFILE") == before
-
-
-# ---------------------------------------------------------------------------
-# The CLI builds one RemoteOptions per command (the construction-time guarantee)
-# ---------------------------------------------------------------------------
 
 
 def test_the_packer_hands_over_one_remote_and_keeps_the_rest():
@@ -246,9 +202,7 @@ def test_the_packer_hands_over_one_remote_and_keeps_the_rest():
 
 def test_the_packer_takes_every_remote_flag():
     """``REMOTE_OPTION_PARAMS`` must list every flag the decorators declare.
-
-    A flag the packer does not know stays in ``**kwargs`` and reaches the
-    command body under its raw name -- the "accepted and then dropped" shape.
+    A flag the packer does not know reaches the command body under its raw name.
     """
     declared: set[str] = set()
     for decorate in (decorators.aws_profile_option, decorators.s3_endpoint_options):
@@ -257,12 +211,7 @@ def test_the_packer_takes_every_remote_flag():
 
 
 def test_no_leaf_takes_a_raw_remote_flag_by_name():
-    """Every command that declares a remote flag receives ``remote`` instead.
-
-    This is the guarantee the object exists for: a credential cannot be
-    declared as a flag and then forgotten in the command body, because the body
-    never sees the flag.
-    """
+    """Every command that declares a remote flag receives ``remote`` instead."""
     offenders = []
     for leaf, command in walk_cli_commands(cli):  # leaf is a path tuple
         names = {p.name for p in command.params}
@@ -335,11 +284,6 @@ def test_a_commands_remote_flags_reach_the_store(monkeypatch, tmp_path):
     )
 
 
-# ---------------------------------------------------------------------------
-# profile leaves WriteOptions, behind a deprecation (#1436, decision 2)
-# ---------------------------------------------------------------------------
-
-
 def test_write_options_carries_a_remote_and_defaults_it_to_nothing_asked():
     assert WriteOptions().remote == RemoteOptions()
     assert not WriteOptions().remote
@@ -388,11 +332,6 @@ def test_a_remote_option_is_not_a_geoparquet_only_option(places, tmp_path):
     """A credential applies to every output format, so ``.csv`` must not refuse it."""
     places.write(tmp_path / "out.csv", remote=RemoteOptions(profile="prod"))
     assert (tmp_path / "out.csv").exists()
-
-
-# ---------------------------------------------------------------------------
-# The API takes the object; the old keywords keep working, with a warning
-# ---------------------------------------------------------------------------
 
 
 def test_remote_options_is_a_root_export():
@@ -488,11 +427,6 @@ def test_the_new_spelling_alone_never_warns():
     assert built == RemoteOptions(profile="p")
 
 
-# ---------------------------------------------------------------------------
-# The whole object reaches the store, not just its profile
-# ---------------------------------------------------------------------------
-
-
 #: An ask no single keyword can carry: every field set, and an endpoint that is
 #: not AWS. Dropping any of it sends the object to the wrong store.
 MINIO = RemoteOptions(
@@ -546,19 +480,9 @@ def test_the_remote_field_admits_the_none_a_caller_forwards():
     assert WriteOptions(remote=None).remote_access() == RemoteOptions()
 
 
-# ---------------------------------------------------------------------------
-# A deprecated keyword is named, and blamed, the way the caller wrote it
-# ---------------------------------------------------------------------------
-
-
 def test_the_deprecation_points_at_the_caller_not_at_the_generated_init(places, tmp_path):
-    """Both doors: ``WriteOptions(profile=)`` is one frame deeper than ``Table.write``.
-
-    ``WriteOptions(profile='p')`` reaches the warning through
-    ``__init__ -> __post_init__ -> remote_options_from_keywords``, while
-    ``Table.write(profile='p')`` calls the helper itself. A fixed
-    ``stacklevel`` is right for only one of them, and the dataclass path blamed
-    the generated ``__init__`` for the caller's keyword.
+    """The warning blames the caller's line for both ``WriteOptions(profile=)`` and ``Table.write``.
+    The dataclass door is one frame deeper, so a fixed ``stacklevel`` is right for only one.
     """
     with fresh_deprecations() as caught:
         WriteOptions(profile="prod")

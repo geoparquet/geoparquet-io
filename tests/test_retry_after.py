@@ -1,4 +1,4 @@
-"""The one ``Retry-After`` parser shared by the ArcGIS, WFS and Carto retry loops (#1052)."""
+"""The one ``Retry-After`` parser shared by the ArcGIS, WFS and Carto retry loops."""
 
 from __future__ import annotations
 

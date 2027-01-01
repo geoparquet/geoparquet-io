@@ -11,12 +11,7 @@ class TestConnectionPooling:
     """Tests for HTTP connection pooling optimization."""
 
     def test_http_client_is_reused_across_requests(self):
-        """
-        Test that HTTP client is reused across multiple requests.
-
-        This is a performance optimization to avoid creating new TCP/TLS
-        connections for every request.
-        """
+        """The HTTP client is reused across requests."""
         from geoparquet_io.core.http_retry import make_request_with_retry as _make_request
         from geoparquet_io.core.http_retry import reset_http_client
 
@@ -41,12 +36,7 @@ class TestConnectionPooling:
             assert mock_get_client.call_count == 3
 
     def test_http_client_has_connection_pooling_enabled(self):
-        """
-        Test that HTTP client has connection pooling properly configured.
-
-        Connection pooling allows reusing TCP connections across requests,
-        which saves ~100-200ms per request on TLS handshake.
-        """
+        """The HTTP client has connection pooling configured."""
         from geoparquet_io.core.http_retry import get_shared_http_client, reset_http_client
 
         # Reset to ensure clean state
@@ -64,12 +54,7 @@ class TestConnectionPooling:
         assert client.follow_redirects is True
 
     def test_http_client_is_singleton(self):
-        """
-        Test that get_shared_http_client returns the same instance.
-
-        This ensures connection pooling works across the entire module,
-        not just within a single function.
-        """
+        """get_shared_http_client returns the same instance."""
         from geoparquet_io.core.http_retry import get_shared_http_client
 
         client1 = get_shared_http_client()
@@ -94,12 +79,7 @@ class TestConnectionPooling:
         assert client1 is not client2
 
     def test_http_client_has_http2_disabled(self):
-        """
-        Test that HTTP/2 is DISABLED for ArcGIS compatibility.
-
-        HTTP/2 causes RemoteProtocolError with ArcGIS servers after sustained use.
-        Connection pooling and gzip compression still provide performance benefits.
-        """
+        """HTTP/2 is disabled: it causes RemoteProtocolError with ArcGIS in long runs."""
         from geoparquet_io.core.http_retry import get_shared_http_client, reset_http_client
 
         # Reset to ensure clean state
@@ -116,12 +96,7 @@ class TestGzipCompression:
     """Tests for gzip compression optimization."""
 
     def test_make_request_sends_accept_encoding_header(self):
-        """
-        Test that requests include Accept-Encoding header for compression.
-
-        This allows the server to send gzip-compressed responses, which
-        reduces bandwidth by 60-80% for typical GeoJSON responses.
-        """
+        """Requests include an Accept-Encoding header, so the server can compress its responses."""
         from geoparquet_io.core.http_retry import make_request_with_retry as _make_request
 
         mock_client = MagicMock()
@@ -144,12 +119,7 @@ class TestGzipCompression:
             assert "gzip" in call_kwargs["headers"]["Accept-Encoding"]
 
     def test_fetch_features_page_uses_compression(self):
-        """
-        Test that feature fetching requests support compression.
-
-        This is the most bandwidth-intensive operation, so compression
-        here provides the biggest benefit.
-        """
+        """Feature page requests support compression."""
         from geoparquet_io.core.arcgis import fetch_features_page
 
         mock_response = {

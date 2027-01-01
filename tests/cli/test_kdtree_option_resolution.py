@@ -1,10 +1,4 @@
-"""Unit tests for :func:`geoparquet_io.cli.decorators.resolve_kdtree_options`.
-
-``gpio add kdtree`` and ``gpio partition kdtree`` accept the same four sampling
-and partition-count options and resolved them with their own copy of the same
-~20 lines, in two different files. These tests pin the resolution so the two
-commands cannot drift.
-"""
+"""Tests for ``resolve_kdtree_options``, shared by ``gpio add kdtree`` and ``partition kdtree``."""
 
 from __future__ import annotations
 
@@ -83,9 +77,8 @@ class TestSampling:
 
     @pytest.mark.parametrize("approx", [25_000, 100_000])
     def test_exact_with_a_typed_approx_is_rejected_whatever_its_value(self, approx):
-        # `--exact --approx 100000` used to pass silently because the conflict
-        # was detected by comparing --approx against its default (#951). Only
-        # the source matters now; the value is irrelevant.
+        # Only the parameter source decides the conflict; an --approx equal to its default still
+        # counts.
         with pytest.raises(click.UsageError) as excinfo:
             resolve_kdtree_options(8, None, approx, True, ParameterSource.COMMANDLINE)
         assert str(excinfo.value) == "--approx and --exact are mutually exclusive"
@@ -96,10 +89,8 @@ class TestSampling:
         ids=["environment", "default_map", "unknown"],
     )
     def test_exact_with_any_non_default_source_is_rejected(self, source):
-        # Fail-closed policy: anything but DEFAULT counts as a supplied
-        # --approx, including an unknown source (None). Neither command can
-        # produce these today (no envvar=, default_map or ctx.invoke callers);
-        # this pins the choice so a future caller gets it deliberately.
+        # Fail closed: any source but DEFAULT, including an unknown one (None), counts as a
+        # supplied --approx.
         with pytest.raises(click.UsageError) as excinfo:
             resolve_kdtree_options(8, None, 100_000, True, source)
         assert str(excinfo.value) == "--approx and --exact are mutually exclusive"

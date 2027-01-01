@@ -1,14 +1,4 @@
-"""Unit tests for verified code-review fixes (todos 036, 038, 039, 042).
-
-Covers:
-- 036: crs_equal must not report equality for arbitrary id-less PROJJSON pairs
-- 038: validator must not crash on malformed metadata (numeric crs.id authority,
-       valid-JSON non-object geo values)
-- 039: non-planar edges declared on a planar GEOMETRY column must be flagged
-       in 2.0 (WARNING — see TestEdgesOnPlanarGeometry for the adjudication)
-- 042: epoch check must distinguish explicit-null CRS, and never silently PASS
-       when the CRS datum cannot be resolved
-"""
+"""Validator edge cases: id-less CRSs, malformed metadata, planar edges and epochs."""
 
 import json
 import struct
@@ -148,14 +138,9 @@ def _edges_meta(edges=None) -> ColumnMeta:
 
 
 class TestEdgesOnPlanarGeometry:
-    """039: non-planar edges claims on a planar GEOMETRY column must be flagged in 2.0.
+    """Non-planar edges on a planar GEOMETRY column are a WARNING in 2.0, not a failure.
 
-    Flagged as WARNING, not FAILED: the official 2.0.0 metadata schema permits
-    any edges value regardless of logical type, the geoparquet-testing corpus
-    ships data/edges/edges-{vincenty,thomas,andoyer,karney}.parquet as valid
-    files with planar GEOMETRY logical types, and gpio's own convert emits this
-    shape when demoting GEOGRAPHY (#588). The review's concern — the claim was
-    never surfaced at all — is met by the warning.
+    The official 2.0.0 metadata schema permits any edges value, whatever the logical type.
     """
 
     @pytest.mark.parametrize("edges", ["vincenty", "spherical", "thomas", "andoyer", "karney"])
@@ -209,11 +194,6 @@ class TestEpochCrsHandling:
             parse_column_meta("geometry", {"epoch": 2020.0, "crs": crs}), "geometry"
         )
         assert check.status == CheckStatus.WARNING, check.message
-
-
-# =============================================================================
-# P3 polish batch (todos 046/047)
-# =============================================================================
 
 
 class TestVacuousBboxPass:
@@ -378,10 +358,8 @@ class TestProjjsonTypeMember:
 class TestGeomTypeNormalization:
     """046-V10: unmapped base types must not get their Z/M suffix doubled."""
 
-    # The data-side type names now come from the stats owner (#1367 concept 5).
-
     def test_unmapped_base_is_dropped_not_echoed(self):
-        # One reader, one rule: a name that is no spec type is no type (#1367).
+        # A name that is no spec type is no type.
         from geoparquet_io.core.geo_metadata import geometry_type_name
 
         assert geometry_type_name("TRIANGLE Z") is None

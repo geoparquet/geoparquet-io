@@ -1,9 +1,6 @@
-"""IPC must carry the geometry model before the next command decides to repair.
+"""IPC carries the geometry model, so the next command can decide whether to repair.
 
-Each hop is a real ``gpio`` process, so nothing but the stream can carry the
-model across. The edge rules themselves are ``core/edges.py``'s
-(tests/test_edges_owner.py); a family here keeps one cell per branch of them
-that the stream reaches.
+Each hop is a real ``gpio`` process, so nothing but the stream can carry it.
 """
 
 from __future__ import annotations

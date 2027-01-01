@@ -393,7 +393,7 @@ class TestBenchmarkSuiteCLI:
 
 
 class TestGeopandasEngines:
-    """One geopandas harness, the engine a parameter (#1367 G3 pair)."""
+    """One geopandas harness, the engine a parameter."""
 
     def test_each_registry_entry_runs_its_own_engine(self):
         from geoparquet_io.core.benchmark import BENCHMARK_FUNCTIONS, benchmark_geopandas

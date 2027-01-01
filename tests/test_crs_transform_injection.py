@@ -1,26 +1,6 @@
-"""File-controlled CRS strings must never reach transform SQL unescaped.
+"""File-controlled CRS strings never reach transform SQL unescaped.
 
-#866/#870 made the Parquet geo logical-type parser carry *arbitrary* free-form
-``crs`` strings through (so validation can fail closed on them, instead of
-misreading them as the OGC:CRS84 default). Before that, only quote-free
-``<authority>:<code>`` strings could come out of the parser, and the raw
-``'{source_crs}'`` interpolations in the ST_Transform sinks were safe by
-accident. Two layers now enforce what used to be incidental:
-
-1. :func:`transform_source_crs` -- the one resolver every ST_Transform source
-   funnels through (#1264) -- only ever returns the strict
-   ``<authority>:<code>`` shape or PROJJSON that pyproj wrote itself, and
-   raises for anything else. A free-form value stays available for
-   validation, but never becomes a transform argument.
-2. The ST_Transform sinks (``core/reproject.py``, ``core/geojson_stream.py``)
-   escape whatever they interpolate via ``_escape_sql_string``, because the
-   reproject path may legitimately pass a PROJJSON *string* to ST_Transform.
-
-The probe values below were verified against the unfixed branch: a file whose
-geo type declares ``crs=EPSG:'||(SELECT '4326')||'`` reprojected successfully
-(the injected subquery evaluated to ``EPSG:4326``), and ``X:1'||(SELECT
-'pwned')||'`` failed with "Could not create projection: X:1PWNED" -- i.e. the
-attacker-controlled SQL executed inside the query.
+:func:`transform_source_crs` rejects free-form values, and the ST_Transform sinks escape theirs.
 """
 
 import json
@@ -42,7 +22,7 @@ from geoparquet_io.core.geojson_stream import _build_feature_query
 from geoparquet_io.core.reproject import reproject_impl, reproject_table
 from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 
-#: Values verified to execute as SQL on the unfixed branch (see module docstring).
+#: Values that execute as SQL when a transform interpolates them unescaped.
 INJECTION_CRS_VALUES = [
     "EPSG:'||(SELECT '4326')||'",
     "X:1'||(SELECT 'pwned')||'",
@@ -55,9 +35,8 @@ FREEFORM_CRS_VALUES = [
     "not a coordinate reference system",
 ]
 
-#: Free-form values pyproj reads as a CRS that is not lon/lat WGS 84. They
-#: resolve the way the GeoArrow field reader does, to a code PROJ is sure of
-#: or to pyproj's own PROJJSON, and the raw string never reaches SQL.
+#: Free-form values pyproj reads as a CRS that is not lon/lat WGS 84. They resolve to a code or to
+#: pyproj's own PROJJSON, and the raw string never reaches SQL.
 PARSED_FREEFORM_CRS_VALUES = [
     "+proj=tmerc +lat_0=36",
     "NAD83",
@@ -65,9 +44,8 @@ PARSED_FREEFORM_CRS_VALUES = [
     "Tokyo",
 ]
 
-#: Free-form values that pyproj reads as lon/lat WGS 84. They need no transform,
-#: so they resolve to ``None`` and never reach SQL (DuckDB ``ST_SetCRS`` writes
-#: such strings into the native GEOMETRY type).
+#: Free-form values pyproj reads as lon/lat WGS 84. They need no transform, so they resolve to
+#: ``None`` and never reach SQL.
 LONLAT_FREEFORM_CRS_VALUES = [
     "4326",
     "WGS 84",
@@ -79,10 +57,7 @@ LONLAT_FREEFORM_CRS_VALUES = [
 def _write_geo_type_crs_file(tmp_path, name: str, parquet_crs: str, metadata_crs) -> str:
     """Write a real file whose Parquet geo type carries ``parquet_crs`` verbatim.
 
-    geoarrow-pyarrow writes the CRS string onto the GEOMETRY logical type
-    unchanged, which is exactly how a hostile or merely free-form value arrives
-    in the wild. ``metadata_crs="ABSENT"`` omits the geo-metadata ``crs`` key so
-    detection falls through to the Parquet geo type.
+    ``metadata_crs="ABSENT"`` omits the geo ``crs`` key, so detection falls to the geo type.
     """
     import geoarrow.pyarrow as ga
     import shapely
@@ -98,11 +73,6 @@ def _write_geo_type_crs_file(tmp_path, name: str, parquet_crs: str, metadata_crs
     out = tmp_path / name
     pq.write_table(table, out)
     return str(out)
-
-
-# =============================================================================
-# Layer 1: the transform choke point only returns the authority-code shape
-# =============================================================================
 
 
 class TestTransformSourceRejectsFreeform:
@@ -157,11 +127,6 @@ class TestTransformSourceRejectsFreeform:
         assert transform_source_crs(crs) == "EPSG:5070"
 
 
-# =============================================================================
-# Layer 2: the ST_Transform sinks escape what they interpolate
-# =============================================================================
-
-
 class TestGeojsonFeatureQueryEscapesSourceCrs:
     def test_a_quote_bearing_source_crs_is_escaped_in_the_query(self):
         injected = INJECTION_CRS_VALUES[0]
@@ -173,12 +138,9 @@ class TestGeojsonFeatureQueryEscapesSourceCrs:
 
 
 class TestReprojectInjectionIsInert:
-    """End to end: the injected SQL must not execute -- reproject must FAIL.
+    """The injected SQL must not execute, so reproject must fail.
 
-    On the unfixed branch the first probe file reprojects *successfully*
-    because ``(SELECT '4326')`` runs inside the query and evaluates to a valid
-    CRS. A clean failure whose message carries the un-evaluated literal is the
-    proof the value arrived as data, not SQL.
+    A message that carries the un-evaluated literal proves the value arrived as data, not SQL.
     """
 
     def test_file_reproject_of_an_injected_geo_type_crs_fails_cleanly(self, tmp_path):
@@ -204,9 +166,8 @@ class TestReprojectInjectionIsInert:
         table = table.replace_schema_metadata({b"geo": json.dumps(geo).encode("utf-8")})
         with pytest.raises(Exception) as excinfo:
             reproject_table(table, target_crs="EPSG:4326")
-        # On the unfixed branch this concatenates to "X:1PWNED" -- the injected
-        # SQL executed. Fixed, the quoted subquery survives as an inert literal
-        # (the identifier path upper-cases the carried string, hence lower()).
+        # "X:1PWNED" would mean the injected SQL executed. The identifier path upper-cases the
+        # carried string, hence lower().
         assert "X:1PWNED" not in str(excinfo.value)
         assert "'||(select 'pwned')||'" in str(excinfo.value).lower()
 
@@ -223,9 +184,7 @@ class TestReprojectInjectionIsInert:
         assert Path(out).exists()
 
 
-# =============================================================================
-# S3: an unbalanced-brace PROJJSON crs must fail closed, not read as CRS84
-# =============================================================================
+# An unbalanced-brace PROJJSON crs must fail closed, not read as CRS84.
 
 
 class TestUnbalancedProjjsonFailsClosed:

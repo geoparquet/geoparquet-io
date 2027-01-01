@@ -1,9 +1,4 @@
-"""
-Shared constants for geoparquet-io.
-
-This module defines constants that are shared across multiple modules to ensure
-consistency and make it easy to change values in one place.
-"""
+"""Shared constants for geoparquet-io."""
 
 from geoparquet_io.core.column_selection import has_column
 from geoparquet_io.core.common import add_computed_column
@@ -39,25 +34,9 @@ def build_collection_metadata(
     existing_metadata: dict | None = None,
     collection_id: str = "default",
 ) -> dict[str, str]:
-    """Build Parquet KV metadata with Vecorel collection schemas.
+    """Build the Vecorel ``collection`` key, merging schema URLs with the input file's own.
 
-    Merges the given schema URLs with any existing collection metadata
-    from the input file, deduplicating entries. Always includes the
-    Vecorel core schema URL.
-
-    The output follows the Vecorel GeoParquet encoding: the ``collection``
-    Parquet metadata key holds a JSON object with at least ``schemas``
-    (mapping collection IDs to lists of schema URLs) and ``collection``
-    (the collection identifier string).
-
-    Args:
-        schema_urls: Extension schema URLs to include.
-        existing_metadata: Raw Parquet KV metadata dict from the input file.
-        collection_id: Collection identifier (default: "default").
-
-    Returns:
-        Dict with a "collection" key containing JSON-encoded metadata,
-        ready to pass as extra_kv_metadata to write_parquet_with_metadata().
+    Always includes the core schema URL. Pass the result as ``extra_kv_metadata``.
     """
     import json
 
@@ -106,15 +85,9 @@ def ensure_vecorel_columns(
     compression: str | None = None,
     compression_level: int | None = None,
 ) -> None:
-    """Ensure a Parquet file has Vecorel-required columns with correct schema.
+    """Rewrite a file in place with Vecorel's id column, required columns and ms timestamps.
 
-    - Adds a row-number 'id' column if one doesn't exist.
-    - Sets required columns to non-nullable in the Parquet schema.
-    - Converts UTC timestamps to millisecond precision.
-
-    Rewrites the file in place. ``compression`` and ``compression_level`` are
-    the caller's already-resolved write settings; left unset, the rewrites
-    keep the file's codec and that codec's global default level.
+    An unset ``compression`` keeps the file's codec, at that codec's default level.
     """
     # Add id column if missing, staged beside the file (file_utils.atomic_write)
     if not has_column(get_usable_column_names(parquet_file), "id"):
@@ -130,10 +103,8 @@ def ensure_vecorel_columns(
                 compression_level=compression_level,
             )
 
-    # Fix schema: nullability + timestamp precision
-    # Only mark columns non-nullable if they actually exist in the file.
-    # RAW path: get_column_names escapes its own argument, and pre-escaping here
-    # sent `out''_gm.parquet` on to pyarrow (issue #718).
+    # Only mark columns non-nullable if they exist in the file. RAW path:
+    # get_column_names escapes its own argument.
     columns = get_column_names(parquet_file)
     non_nullable = [c for c in VECOREL_NON_NULLABLE if c in columns]
     _fix_vecorel_schema(parquet_file, non_nullable, compression_level=compression_level)
@@ -142,33 +113,9 @@ def ensure_vecorel_columns(
 def _fix_vecorel_schema(
     parquet_file: str, non_nullable_columns: list[str], compression_level: int | None = None
 ) -> None:
-    """Fix Parquet schema for Vecorel compliance.
+    """Set columns non-nullable and UTC timestamps to milliseconds, one row group at a time.
 
-    - Sets specified columns to non-nullable
-    - Converts timestamp columns with tz=UTC from microseconds to milliseconds
-      (Vecorel spec requires TIMESTAMP_MS)
-
-    Preserves all existing Parquet metadata, compression, and row group structure.
-    Processes one row group at a time to avoid loading the entire file into memory.
-
-    This is a pyarrow read/write of the whole file, so it has to preserve the
-    things pyarrow does not carry by default. A Parquet ``GEOMETRY``/``GEOGRAPHY``
-    logical type is one: plain pyarrow reads such a column as ``binary`` and
-    writes it back as ``binary``, dropping the logical type **and the CRS stored
-    inside it**, which for a native-geo-only file is the only place the CRS
-    lives. Importing ``geoarrow.pyarrow`` registers the extension types that make
-    pyarrow materialise those columns as ``geoarrow.wkb`` instead, so the read ->
-    cast -> write below round-trips the type, the CRS and a GEOGRAPHY's edge type
-    unchanged.
-
-    That import is a process-wide registration, which is why it has to happen
-    *here* rather than be relied on: before #993 this function's behaviour
-    depended on whether something else in the process had already imported it.
-    Measured on ``gpio add geometry-metrics`` over a native-geo-only EPSG:5070
-    input, the same code scored ``0 failed`` under pytest (whose fixtures import
-    ``geoarrow.pyarrow`` to write their files) and ``4 failed`` from a fresh CLI
-    process. ``tests/test_add_preserves_native_geo.py`` runs that command in a
-    subprocess for exactly that reason.
+    Must import ``geoarrow.pyarrow``: without it pyarrow drops native geo types and their CRS.
     """
     import geoarrow.pyarrow  # noqa: F401  -- registers the extension types; see above
     import pyarrow as pa
@@ -225,16 +172,14 @@ def _fix_vecorel_schema(
     from geoparquet_io.core.compression import codec_from_footer
     from geoparquet_io.core.write_funnels import open_parquet_writer
 
-    # Keep the file's codec, read from the first row group's first column.
-    # Parquet records no level, so the caller's level or the codec's own
-    # default resolves through the owner -- omitted, pyarrow fills ZSTD level 1.
+    # Keep the file's codec. Parquet records no level, so resolve one through the owner:
+    # if omitted, pyarrow uses ZSTD level 1.
     codec = codec_from_footer(pf.metadata.row_group(0).column(0).compression, compression_level)
 
     try:
         with atomic_write(parquet_file) as staged:
-            # The funnel's writer keeps the geometry out of the dictionary
-            # (#1122); the geo block and the geoarrow extension types name the
-            # geometry columns.
+            # The funnel's writer keeps the geometry out of the dictionary. The geo block and the
+            # geoarrow extension types name the geometry columns.
             with open_parquet_writer(staged, new_schema, codec.pyarrow_kwargs()) as writer:
                 for rg_idx in range(pf.metadata.num_row_groups):
                     rg_table = pf.read_row_group(rg_idx)

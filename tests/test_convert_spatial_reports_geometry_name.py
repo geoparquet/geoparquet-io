@@ -1,16 +1,4 @@
-"""The spatial read reports the geometry column it actually emitted (#1176).
-
-Both spatial SQL builders in ``core/convert.py`` -- the normal read and the
-linearized retry -- hard-code ``ST_AsWKB(...) AS geometry``, but the non-tabular
-branch of ``read_spatial_to_arrow`` returned the *requested*
-``geometry_column``. A caller asking for ``geom`` on a GeoPackage got the name
-``geom`` back for a table whose column is ``geometry``, so geometry repair was
-silently skipped (the repair helper returns the table unchanged when the column
-is absent) and the ``Table`` handed back failed ``.write()`` with
-``InvalidParameterError``.
-
-The parameter is a request; the returned name is what the read could use.
-"""
+"""The spatial read reports the geometry column it emitted, not the one requested."""
 
 import json
 

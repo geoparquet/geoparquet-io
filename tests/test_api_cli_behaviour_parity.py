@@ -1,13 +1,5 @@
 """Run `gpio <cmd>` and its API twin over the same file; the answers must match.
-
-The default-parity and call-parity modules compare declared options and the
-values handed to core. This one compares *answers*: two front ends that agree
-on every option can still read different bytes (#1060) or resolve a fact two
-ways (#1061). A known divergence is pinned with `xfail(strict=True)` and an
-issue number, with the CLI side asserted unconditionally.
-
-Where a written file's CRS is asserted, the `geo` JSON and the Parquet logical
-type are read separately (#997).
+A known divergence is pinned with `xfail(strict=True)`.
 """
 
 from __future__ import annotations
@@ -39,7 +31,7 @@ def _cli_json(*args) -> dict:
 
 
 def _row_group_layout(path) -> list[int]:
-    """Rows per row group, the layout two front ends must agree on (#971)."""
+    """Rows per row group, the layout two front ends must agree on."""
     parquet_file = pq.ParquetFile(str(path))
     return [parquet_file.metadata.row_group(i).num_rows for i in range(parquet_file.num_row_groups)]
 
@@ -48,12 +40,6 @@ def _geometry_codec(path) -> str:
     parquet_file = pq.ParquetFile(str(path))
     index = parquet_file.schema_arrow.get_field_index("geometry")
     return parquet_file.metadata.row_group(0).column(index).compression
-
-
-# ==========================================================================
-# inspect: the CLI goes through core.inspect, Table.head/stats/metadata are
-# inline, so only a behavioural comparison can catch drift.
-# ==========================================================================
 
 
 class TestInspectGroupAgreesWithTable:
@@ -108,11 +94,6 @@ class TestInspectGroupAgreesWithTable:
         )
 
 
-# ==========================================================================
-# check: both front ends must judge the bytes they were handed.
-# ==========================================================================
-
-
 class TestCheckGroupAgreesWithTable:
     def test_check_bbox_agrees_on_a_file_with_a_covering(self, places_with_covering_file):
         output = _cli("check", "bbox", places_with_covering_file)
@@ -150,7 +131,7 @@ class TestCheckGroupAgreesWithTable:
 
 
 class TestCheckGroupReadsTheFileItWasGiven:
-    """Both front ends judge the bytes they were handed (#1060, #1061)."""
+    """Both front ends judge the bytes they were handed."""
 
     def test_cli_check_row_group_sees_the_files_layout(self, unsorted_test_file):
         layout = _row_group_layout(unsorted_test_file)
@@ -179,7 +160,7 @@ class TestCheckGroupReadsTheFileItWasGiven:
         assert gpio.read(unsorted_test_file).check_spatial().passed() is False
 
     def test_cli_check_optimization_scores_the_file(self, unsorted_test_file):
-        """Not a literal: geo bbox statistics read differently on Windows (#770)."""
+        """Not a literal: geo bbox statistics read differently on Windows."""
         from geoparquet_io.core.check_optimization import check_optimization
 
         expected = check_optimization(
@@ -196,7 +177,7 @@ class TestCheckGroupReadsTheFileItWasGiven:
         )
         api = gpio.read(unsorted_test_file).check_optimization().to_dict()
         # Per factor: these three are about how the file is written, which a
-        # re-write replaces; the aggregate could coincide by platform (#770).
+        # re-write replaces; the aggregate could coincide by platform.
         for factor in ("compression", "row_group_size", "spatial_sorting"):
             assert api["checks"][factor]["passed"] == expected["checks"][factor]["passed"], factor
 
@@ -229,10 +210,6 @@ class TestApiOnlyChecks:
         detailed = {entry["column_name"] for entry in result["bloom_filter_details"]}
         assert detailed == set(result["columns_without_bloom_filters"])
 
-
-# ==========================================================================
-# add geometry-metrics: CLI vs ops vs Table
-# ==========================================================================
 
 GEOMETRY_METRIC_COLUMNS = ["metrics:area", "metrics:perimeter"]
 
@@ -276,11 +253,6 @@ class TestAddGeometryMetricsParity:
         assert logical_crs_id(out) == logical_crs_id(buildings_test_file)
 
 
-# ==========================================================================
-# benchmark explain: CLI vs ops
-# ==========================================================================
-
-
 class TestExplainAnalyzeParity:
     def test_ops_returns_the_plan_the_cli_renders(self, places_test_file):
         cli_plan = _cli_json("benchmark", "explain", places_test_file, "--format", "json")
@@ -299,10 +271,6 @@ class TestExplainAnalyzeParity:
 
         assert counted["raw_plan"] and counted["raw_plan"] != default["raw_plan"]
 
-
-# ==========================================================================
-# publish stac: CLI vs gpio.generate_stac
-# ==========================================================================
 
 STAC_BUCKET = "s3://example-bucket/data/"
 

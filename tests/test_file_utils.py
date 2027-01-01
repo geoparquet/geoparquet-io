@@ -1,9 +1,4 @@
-"""
-Tests for geoparquet_io.core.file_utils module.
-
-Tests file path utilities including glob pattern detection, partition path handling,
-SQL escaping, and cache key generation.
-"""
+"""Tests for file path utilities: globs, partition paths, SQL escaping, cache keys and copies."""
 
 import functools
 import http.server
@@ -35,10 +30,6 @@ from geoparquet_io.core.file_utils import (
     validate_parquet_extension,
 )
 
-# =============================================================================
-# Tests for has_glob_pattern()
-# =============================================================================
-
 
 class TestHasGlobPattern:
     """Test glob pattern detection."""
@@ -68,11 +59,6 @@ class TestHasGlobPattern:
     def test_empty_string(self):
         """Empty string returns False."""
         assert has_glob_pattern("") is False
-
-
-# =============================================================================
-# Tests for is_partition_path()
-# =============================================================================
 
 
 class TestIsPartitionPath:
@@ -138,11 +124,6 @@ class TestIsPartitionPath:
         assert is_partition_path(url) is False
 
 
-# =============================================================================
-# Tests for resolve_partition_path()
-# =============================================================================
-
-
 class TestResolvePartitionPath:
     """Test partition path resolution."""
 
@@ -181,11 +162,6 @@ class TestResolvePartitionPath:
         glob_path = "/data/**/*.parquet"
         resolved, options = resolve_partition_path(glob_path)
         assert resolved == glob_path
-
-
-# =============================================================================
-# Tests for get_first_parquet_file()
-# =============================================================================
 
 
 class TestGetFirstParquetFile:
@@ -245,11 +221,6 @@ class TestGetFirstParquetFile:
         assert result == str(test_file)
 
 
-# =============================================================================
-# Tests for get_all_parquet_files()
-# =============================================================================
-
-
 class TestGetAllParquetFiles:
     """Test getting all parquet files from partition."""
 
@@ -285,11 +256,6 @@ class TestGetAllParquetFiles:
         assert result == []
 
 
-# =============================================================================
-# Tests for validate_output_path()
-# =============================================================================
-
-
 class TestValidateOutputPath:
     """Test output path validation."""
 
@@ -311,11 +277,6 @@ class TestValidateOutputPath:
     def test_current_directory(self):
         """Output in current directory is valid."""
         validate_output_path("output.parquet")
-
-
-# =============================================================================
-# Tests for validate_parquet_extension()
-# =============================================================================
 
 
 class TestValidateParquetExtension:
@@ -347,19 +308,10 @@ class TestValidateParquetExtension:
         validate_parquet_extension("output.Parquet")
 
 
-# =============================================================================
-# Tests for is_same_file_path()
-# =============================================================================
-
-
 class TestIsSameFilePath:
     """Two spellings of one file compare equal; everything else does not.
 
-    Every caller that decides "am I about to write back over my own input?" has
-    to reach the same verdict. When ``handle_fix_common`` compared raw strings
-    and ``handle_output_overwrite`` compared ``resolve()``, an aliased
-    ``--fix-output`` took the "different file" branch in one and the "same file"
-    branch in the other -- no backup, then a refusal (#959).
+    Every caller that asks "am I writing over my own input?" must reach the same verdict.
     """
 
     def test_identical_strings(self, tmp_path):
@@ -381,12 +333,8 @@ class TestIsSameFilePath:
         try:
             relative = os.path.relpath(str(target))
         except ValueError:
-            # Windows only: os.path.relpath raises "path is on mount 'C:',
-            # start on mount 'D:'" when tmp_path and the CWD are on different
-            # drives, which is how GitHub's windows runners are laid out. A
-            # relative spelling can only name the same file when it is
-            # reachable from the CWD, so there is nothing to assert here --
-            # and chdir is not available to make one.
+            # On Windows, os.path.relpath raises across drives, so there is no relative spelling to
+            # test.
             pytest.skip("tmp_path is on a different drive than the CWD")
         assert relative != str(target)
         assert is_same_file_path(relative, str(target)) is True
@@ -407,11 +355,9 @@ class TestIsSameFilePath:
         assert is_same_file_path(str(link), str(target)) is True
 
     def test_case_alias_on_a_case_insensitive_filesystem(self, tmp_path):
-        """``--fix-output IN.parquet`` for ``in.parquet`` on macOS or Windows.
+        """``--fix-output IN.parquet`` for ``in.parquet`` is the same file on macOS or Windows.
 
-        ``Path.resolve()`` does not fold case on macOS, so the string-and-resolve
-        comparison saw two files, took the not-in-place branch, made no
-        backup, and then wrote over the input's inode anyway.
+        ``Path.resolve()`` does not fold case on macOS.
         """
         target = tmp_path / "in.parquet"
         target.write_bytes(b"")
@@ -452,11 +398,6 @@ class TestIsSameFilePath:
         assert is_same_file_path(str(tmp_path / "a.parquet"), str(tmp_path / "b.parquet")) is False
 
 
-# =============================================================================
-# Tests for handle_output_overwrite()
-# =============================================================================
-
-
 class TestHandleOutputOverwrite:
     """Test output overwrite handling."""
 
@@ -494,11 +435,6 @@ class TestHandleOutputOverwrite:
         handle_output_overwrite(None, overwrite=False)
 
 
-# =============================================================================
-# Tests for guard_output_not_read_as_input()
-# =============================================================================
-
-
 @pytest.fixture
 def parts_dir(tmp_path):
     """A directory holding two parquet files, plus a sibling output directory."""
@@ -511,13 +447,9 @@ def parts_dir(tmp_path):
 
 
 class TestGuardOutputNotReadAsInput:
-    """An output written into the input dataset is refused (#867).
+    """An output written into the input dataset is refused before anything is created.
 
-    A directory or glob input is re-globbed on every run, so an output written
-    inside it joins the dataset: the next run reads its own previous output
-    back and duplicates every row it holds. Nothing downstream can notice --
-    the read succeeds and the counts merely grow -- so the write is refused up
-    front, before anything is created.
+    The next run would read its own previous output back and duplicate every row.
     """
 
     def test_output_inside_input_directory_raises(self, parts_dir):
@@ -601,11 +533,6 @@ class TestGuardOutputNotReadAsInput:
         assert target.exists(), "a refused write must not delete anything"
 
 
-# =============================================================================
-# Tests for copy_file()
-# =============================================================================
-
-
 class _RecordingHandler(http.server.SimpleHTTPRequestHandler):
     """Static file handler that records every raw request target it is given."""
 
@@ -621,11 +548,7 @@ class _RecordingHandler(http.server.SimpleHTTPRequestHandler):
 
 @pytest.fixture
 def recording_http_server(tmp_path):
-    """Serve a directory over loopback HTTP, recording the raw paths requested.
-
-    Yields ``(base_url, served_dir, seen_paths)``. No outside network is
-    touched, so this is not a ``network`` test.
-    """
+    """Serve a directory over loopback HTTP; yields ``(base_url, served_dir, seen_paths)``."""
     served = tmp_path / "served"
     served.mkdir()
 
@@ -644,7 +567,7 @@ def recording_http_server(tmp_path):
 
 
 class TestCopyFile:
-    """Test byte-for-byte copying, local and remote (#798 diff-cover gap)."""
+    """Test byte-for-byte copying, local and remote."""
 
     def test_local_copy_verbose_logs_debug_message(self, tmp_path, caplog, monkeypatch):
         """verbose=True logs the 'Copying ... to ...' debug line before copying."""
@@ -677,12 +600,7 @@ class TestCopyFile:
         assert dest.stat().st_mtime_ns // 1_000_000_000 > pinned // 1_000_000_000
 
     def test_s3_copy_builds_the_store_from_gpio_s_configured_endpoint(self):
-        """The ambient S3 config (--s3-endpoint/--s3-region/--aws-profile) reaches the store.
-
-        A copy that built its own client from ambient credentials would target AWS
-        even when the user pointed gpio at MinIO, while the recompute path on the
-        same command line honoured the setting (#810).
-        """
+        """The ambient S3 config (--s3-endpoint/--s3-region/--aws-profile) reaches the store."""
         from unittest.mock import patch
 
         from geoparquet_io.core.duckdb_utils import s3_config_scope
@@ -731,20 +649,16 @@ class TestCopyFile:
         assert [call.args[0] for call in mock_from_url.call_args_list] == ["gs://bucket"]
 
     def test_azure_urls_resolve_to_an_azure_store(self, monkeypatch):
-        """az:// copies build a real AzureStore from the URL's own account (#864).
+        """az:// copies build an AzureStore from the URL's own account.
 
-        ``obs.store.from_url('az://account/container')`` could never serve this:
-        without env config it demands an account, with it the account segment is
-        misread as the container. The store is built explicitly instead, and this
-        test constructs the real thing -- no network, no credentials needed.
+        ``obs.store.from_url`` cannot: it misreads the account segment as the container.
         """
         from obstore.store import AzureStore
 
         from geoparquet_io.core.file_utils import resolve_object_store
 
-        # Same breadth as TestAzureStoreConstruction.AZURE_ENV_VARS: a malformed
-        # credential variable in the ambient environment (CI included) must not
-        # be able to fail AzureStore construction.
+        # A malformed credential variable in the ambient environment must not fail AzureStore
+        # construction.
         for name in (
             "AZURE_STORAGE_ACCOUNT_NAME",
             "AZURE_STORAGE_ACCOUNT_KEY",
@@ -773,13 +687,7 @@ class TestCopyFile:
     )
     @pytest.mark.parametrize("side", ["source", "dest"])
     def test_other_azure_url_forms_are_refused_by_name(self, url, side):
-        """Only the ``az://<account>/<container>`` form is served; the rest say so.
-
-        ``abfs[s]://`` and ``azure://`` carry the account and container in a
-        different order (or in a host name), so they cannot be parsed as gpio's
-        account-first form. Name the supported spelling instead of guessing, and
-        build no store at all.
-        """
+        """Only ``az://<account>/<container>`` is served; other Azure forms are refused by name."""
         from unittest.mock import patch
 
         from geoparquet_io.core.file_utils import copy_file
@@ -798,11 +706,9 @@ class TestCopyFile:
     def test_http_source_copy_requests_path_and_query_verbatim(
         self, recording_http_server, tmp_path
     ):
-        """An http(s) source is fetched with a plain GET of the URL exactly as given.
+        """An http(s) source is fetched with a plain GET of the URL as given, path and query.
 
-        The object-store route keyed on ``urlsplit(url).path`` discarded the query
-        string, so a presigned URL was requested without its signature. The copy
-        must send path *and* query, untouched.
+        A presigned URL would otherwise lose its signature.
         """
         from geoparquet_io.core.file_utils import copy_file
 
@@ -819,11 +725,7 @@ class TestCopyFile:
     def test_http_source_copy_does_not_double_encode_percent_escapes(
         self, recording_http_server, tmp_path
     ):
-        """A ``%20`` in the source URL reaches the server as ``%20``, not ``%2520``.
-
-        Same contract as #825/#845 for reads: the URL the user pasted already is
-        the percent-encoded form, so the copy encodes nothing.
-        """
+        """A ``%20`` in the source URL reaches the server as ``%20``, not ``%2520``."""
         from geoparquet_io.core.file_utils import copy_file
 
         base_url, served, seen = recording_http_server
@@ -849,7 +751,7 @@ class TestCopyFile:
         assert not dest.exists()
 
     def test_unsupported_scheme_fails_before_any_store_is_built(self):
-        """A scheme with no store dies by name up front, and lists the ones that work (#810)."""
+        """A scheme with no store fails by name up front, and lists the ones that work."""
         from geoparquet_io.core.file_utils import _check_copyable_scheme
 
         with pytest.raises(GeoParquetError) as exc:
@@ -934,10 +836,7 @@ class TestCopyFile:
     def test_mid_stream_failure_does_not_commit_the_destination_object(self, monkeypatch):
         """A copy that dies mid-stream must not commit a truncated object.
 
-        Closing the obstore writer *commits* whatever was buffered, so a
-        ``finally: close()`` turned a torn connection into a truncated object at
-        the destination key. On failure the writer is dropped un-committed and
-        the destination stays absent.
+        Closing the obstore writer commits whatever was buffered, so it is dropped un-committed.
         """
         import obstore
         from obstore.store import MemoryStore
@@ -1050,13 +949,7 @@ class _FailingMidStreamReader:
 
 
 class TestAzureReadsAreRefusedByName:
-    """Azure-scheme inputs are refused at the read boundary, not deep in DuckDB.
-
-    gpio never loads DuckDB's azure extension, so an ``az://`` input dies inside
-    the metadata probe with a misleading "not a valid GeoParquet file" unless the
-    read boundary names the actual limitation first: Azure is a write destination
-    only.
-    """
+    """Azure-scheme inputs are refused at the read boundary: Azure is a write destination only."""
 
     @pytest.mark.parametrize(
         "url",
@@ -1073,11 +966,6 @@ class TestAzureReadsAreRefusedByName:
 
         with pytest.raises(InvalidParameterError, match="write destination"):
             resolve_file_url(url)
-
-
-# =============================================================================
-# Tests for _get_file_cache_key()
-# =============================================================================
 
 
 class TestGetFileCacheKey:
@@ -1149,11 +1037,6 @@ class TestGetFileCacheKey:
         # Path should be same, mtime should differ
         assert key1[0] == key2[0]
         assert key1[1] != key2[1]
-
-
-# =============================================================================
-# Integration Tests
-# =============================================================================
 
 
 class TestFileUtilsIntegration:
@@ -1298,14 +1181,7 @@ class TestReplacingOutputDirRestoreFailure:
     def test_a_failed_restore_keeps_the_previous_tree_and_says_where(
         self, tmp_path, monkeypatch, caplog
     ):
-        """If the rename back fails, the staged tree is kept, not swept up after it.
-
-        The cleanup used to run in a ``finally``, so a restore that raised
-        (a lock on the path, a permission change mid-run) was followed by
-        deleting the staging directory -- which at that moment held the only
-        copy of the output. Now the stage is only removed once the tree has
-        left it.
-        """
+        """If the rename back fails, the staged tree is kept, because it holds the only copy."""
         output = tmp_path / "table"
         output.mkdir()
         (output / "old.json").write_text("old", encoding="utf-8")

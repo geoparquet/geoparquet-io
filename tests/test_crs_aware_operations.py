@@ -1,16 +1,6 @@
-"""CRS-awareness of spatial operations (issue #525).
+"""Grid keying and admin joins reproject projected input to OGC:CRS84 first.
 
-Several spatial operations assumed the input was OGC:CRS84 (lon/lat degrees):
-
-- Grid keying (``add a5``/``h3``/``s2``/``quadkey`` and the ``partition``
-  equivalents that build on them) fed projected metres straight into
-  ``*_lonlat_to_cell``, producing silently-wrong cells.
-- Admin joins (``add admin-divisions``, ``partition admin``) ran
-  ``ST_Intersects`` between a projected input and CRS84 admin boundaries, which
-  DuckDB 1.5 refuses with a CRS-mismatch error.
-
-These tests exercise the shared reprojection on the projected (EPSG:5070) test
-fixtures, which are the same fields as the CRS84 fixture in a different CRS.
+The EPSG:5070 fixtures are the same fields as the CRS84 fixture.
 """
 
 from __future__ import annotations
@@ -52,11 +42,6 @@ def _agreement(a: list, b: list) -> float:
     return sum(1 for x, y in zip(a, b, strict=True) if x == y) / len(a)
 
 
-# --------------------------------------------------------------------------- #
-# Shared helper
-# --------------------------------------------------------------------------- #
-
-
 class TestCrsTransformSqlExpr:
     """Unit tests for the shared ``transform_geom_sql`` helper."""
 
@@ -85,10 +70,6 @@ class TestCrsTransformSqlExpr:
         expr = transform_geom_sql('"g"', "EPSG:5070", target_crs="EPSG:3857")
         assert expr == "ST_Transform(\"g\", 'EPSG:5070', 'EPSG:3857')"
 
-
-# --------------------------------------------------------------------------- #
-# Class B — grid keying must reproject projected input before keying
-# --------------------------------------------------------------------------- #
 
 _GRID_FILE_CASES = [
     ("a5", add_a5_column, "a5_cell", {"a5_resolution": 12}),
@@ -126,12 +107,7 @@ def test_grid_keying_reprojects_projected_file(
 
 
 def test_grid_keying_is_load_bearing(fields_5070_file, tmp_path):
-    """The reprojection genuinely changes the cells for a projected input.
-
-    Compares the CRS-aware output against the pre-fix behaviour — feeding the
-    raw projected centroid (metres) straight into ``a5_lonlat_to_cell`` as if it
-    were lon/lat — and asserts none of the cells agree.
-    """
+    """The reprojection changes every cell, compared with keying raw projected metres as lon/lat."""
     out = str(tmp_path / "aware.parquet")
     add_a5_column(fields_5070_file, out, a5_resolution=12)
     aware_cells = _column(out, "a5_cell")
@@ -154,10 +130,6 @@ def test_grid_keying_is_load_bearing(fields_5070_file, tmp_path):
 
     assert _agreement(aware_cells, blind_cells) == 0.0
 
-
-# --------------------------------------------------------------------------- #
-# Grid keying — table (Python API) path
-# --------------------------------------------------------------------------- #
 
 _GRID_TABLE_CASES = [
     ("a5", add_a5_table, "a5_cell", {"resolution": 12}),
@@ -207,17 +179,12 @@ def test_grid_keying_table_reprojects(name, fn, col, kwargs, fields_geom_type_on
 
 
 def test_quadkey_no_longer_errors_on_projected_input(fields_5070_file, tmp_path):
-    """Quadkey used to raise on a projected CRS; it now reprojects instead."""
+    """Quadkey reprojects a projected CRS instead of raising."""
     out = str(tmp_path / "qk.parquet")
     add_quadkey_column(fields_5070_file, out, resolution=12)
     cells = _column(out, "quadkey")
     assert len(cells) == 100
     assert all(isinstance(c, str) and len(c) == 12 for c in cells)
-
-
-# --------------------------------------------------------------------------- #
-# Class A — admin joins must reproject input to the admin (CRS84) before join
-# --------------------------------------------------------------------------- #
 
 
 class TestSpatialJoinConditionCrs:
@@ -266,8 +233,7 @@ def test_admin_divisions_reprojects_projected_input(
 ):
     """``add admin-divisions`` joins a projected input against CRS84 boundaries.
 
-    Without reprojection DuckDB 1.5 raises a CRS-mismatch Binder error; with it
-    every feature falls inside the covering admin polygon.
+    Without reprojection DuckDB 1.5 raises a CRS-mismatch Binder error.
     """
     out = str(tmp_path / "enriched.parquet")
     add_admin_divisions_multi(
@@ -286,12 +252,9 @@ def test_admin_divisions_reprojects_projected_input(
 def test_partition_admin_reprojects_projected_input_single_source(
     fields_5070_file, local_admin_dataset, tmp_path, monkeypatch
 ):
-    """``partition admin`` joins a projected input against CRS84 boundaries.
+    """``partition admin`` joins a projected input against CRS84 boundaries in a single-source join.
 
-    Exercises the single-source join (one ``run_admin_join`` step):
-    without reprojecting the projected (EPSG:5070) input to the admin CRS the
-    join raises a CRS-mismatch error; with it every feature falls inside the
-    covering ``XX`` polygon and lands in a single partition.
+    Every feature falls inside the covering ``XX`` polygon and lands in one partition.
     """
     from geoparquet_io.core.admin_datasets import CurrentAdminDataset
     from geoparquet_io.core.partition.admin_hierarchical import (
@@ -325,14 +288,9 @@ def test_partition_admin_reprojects_projected_input_single_source(
 def test_partition_admin_reprojects_projected_input_per_level(
     fields_5070_file, tmp_path, monkeypatch
 ):
-    """``partition admin`` reprojects a projected input on the per-level path.
+    """``partition admin`` reprojects a projected input for each join of the per-level chain.
 
-    Exercises the chained temp-table enrichment path
-    (``run_admin_join``'s per-level chain) used by Overture-shaped datasets:
-    each level's join must see the input reprojected to the admin (CRS84) CRS.
-    The fields fixture lies within lon 16-20 / lat 45-49 (in CRS84), split here
-    into two regions; every feature must be attributed to the covering country
-    and one of the two regions.
+    Every feature gets the covering country and one of the two regions.
     """
     import duckdb
 

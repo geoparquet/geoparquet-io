@@ -49,9 +49,8 @@ from geoparquet_io.core.stream_io import write_output
 from geoparquet_io.core.streaming import is_stdin, should_stream_output
 from geoparquet_io.core.write_funnels import read_stdin_to_temp_file, write_parquet_with_metadata
 
-#: Rows per partition that `gpio add kdtree` / `gpio partition kdtree` aim for
-#: when neither `--partitions` nor `--auto` is given, and the default the Python
-#: API's ``target_rows`` carries so `auto=True` reproduces the CLI exactly.
+#: Rows per partition when neither `--partitions` nor `--auto` is given. The Python API's
+#: ``target_rows`` shares it, so `auto=True` matches the CLI.
 DEFAULT_KDTREE_TARGET_ROWS = 120000
 
 #: Wording shared by every KD-tree front door, so the same mistake reads the same
@@ -71,21 +70,7 @@ def _file_size_mb(path: str) -> float:
 def require_iterations_or_auto(
     iterations: int | None, auto_target_rows: int | tuple | None
 ) -> None:
-    """Refuse to guess a tree size, the way the CLI refuses to guess a resolution.
-
-    An unset ``iterations`` used to mean "512 partitions" in the Python API and
-    "size it from the row count" on the command line, so the same file through
-    the two front doors came out partitioned differently (#813). Neither is
-    guessed now: name one or the other.
-
-    Args:
-        iterations: Explicit number of recursive splits, or None
-        auto_target_rows: Auto-mode target (``N`` rows, or a ``(mode, value)``
-            pair), or None
-
-    Raises:
-        InvalidParameterError: If both were given, or neither was
-    """
+    """Raise InvalidParameterError unless exactly one of the two is given; never guess a size."""
     if iterations is not None and auto_target_rows is not None:
         raise InvalidParameterError("auto", ITERATIONS_CONFLICT)
     if iterations is None and auto_target_rows is None:
@@ -99,29 +84,8 @@ def resolve_auto_iterations(
     verbose: bool = False,
     announce: bool = True,
 ) -> int:
-    """Size a KD-tree from a row (or MB) target, and say what was picked.
-
-    One implementation for every caller: the file command, the partition command
-    and the in-memory table function all have to land on the same iteration count
-    for the same data, which is the whole point of #813.
-
-    Args:
-        total_count: Rows in the input
-        auto_target_rows: ``N`` rows, or a ``(mode, value)`` pair where mode is
-            ``"rows"`` or ``"mb"``
-        file_size_mb: Size of the input on disk, used by the ``"mb"`` mode and by
-            the per-partition estimate in the message
-        verbose: Whether the caller is in verbose mode
-        announce: Whether to report the choice to the user
-
-    Returns:
-        The number of recursive splits to run (partitions are ``2 ** result``)
-
-    Raises:
-        InvalidParameterError: If the target is not positive (a zero target
-            would push the search to its 20-iteration ceiling -- 2^20 partitions
-            from any input), or an ``"mb"`` target was given for an input whose
-            size is unknown (``file_size_mb <= 0``)
+    """Return the splits (``2 ** result`` partitions) for ``N`` rows or a ``(mode, value)`` pair.
+    Raises InvalidParameterError on a non-positive target, or "mb" with an unknown file size.
     """
     if isinstance(auto_target_rows, tuple):
         mode, value = auto_target_rows
@@ -185,12 +149,8 @@ def _find_optimal_iterations(total_rows, target_rows, verbose=False):
 
 
 def _centroid_sql(con, input_path, geom_col) -> str:
-    """``ST_Centroid`` of ``geom_col`` in ``input_path``, whatever type DuckDB reads it as.
-
-    A GeoParquet column reads back as native ``GEOMETRY``, but a WKB column
-    written without a ``geo`` key (an in-memory table spilled to a scratch file
-    by ``add_kdtree_table``) reads back as ``BLOB``, and ``ST_Centroid(BLOB)``
-    does not bind (#1222). ``input_path`` is RAW, escaped here by ``sql_path``.
+    """``ST_Centroid`` of ``geom_col`` in the RAW ``input_path``.
+    A WKB column without a ``geo`` key reads as BLOB, which ``ST_Centroid`` does not bind.
     """
     read = resolve_geometry_read(con, sql_path(input_path), geom_col, relation=True)
     return representative_point_sql(read.shape_expr, PLANAR)
@@ -199,19 +159,8 @@ def _centroid_sql(con, input_path, geom_col) -> str:
 def _build_sampling_query(
     input_path, geom_col, kdtree_column_name, iterations, sample_size, con, verbose=False
 ):
-    """
-    Build a sampling-based KD-tree query that computes boundaries on a sample,
-    then applies them to the full dataset using iterative CTEs.
-
-    ``input_path`` is a RAW path: ``sql_path`` escapes it at each point of
-    interpolation, so it is never escaped twice (#802). ``kdtree_column_name``
-    is likewise RAW — it comes straight from ``--kdtree-name`` — so the alias is
-    wrapped in ``quote_identifier`` at the one place it reaches SQL (#924).
-
-    Strategy:
-    1. Sample the data and compute KD-tree to get split boundaries
-    2. Build a series of CTEs that iteratively compute partition IDs
-    3. Each CTE checks boundaries and appends '0' or '1' to partition ID
+    """Build a query that computes KD-tree splits on a sample, then applies them with CTEs.
+    ``input_path`` and ``kdtree_column_name`` are RAW: they are escaped here, exactly once.
     """
     centroid = _centroid_sql(con, input_path, geom_col)
     # Phase 1: Compute boundaries from sample
@@ -264,9 +213,8 @@ def _build_sampling_query(
     # Execute to get boundaries
     boundaries_result = con.execute(boundaries_query).fetchall()
 
-    # Build boundaries dictionary: {(iteration, partition_id): split_value}
-    # The partition_id here is the NEW partition after the split
-    # To get parent, we strip the last character
+    # {(iteration, partition_id): split_value}. partition_id is the NEW partition after the split;
+    # strip its last character to get the parent.
     boundaries = {}
     for iteration, partition_id, split_value in boundaries_result:
         parent_partition = partition_id[:-1] if len(partition_id) > 0 else ""
@@ -359,38 +307,12 @@ def add_kdtree_table(
     geometry_column: str | None = None,
     auto_target_rows: int | tuple | None = None,
 ) -> pa.Table:
-    """
-    Add a KD-tree cell ID column to an Arrow Table.
-
-    This is the table-centric version for the Python API. Like the file command
-    it will not guess a tree size: pass ``iterations``, or pass
-    ``auto_target_rows`` to size the tree from the row count.
-
-    Args:
-        table: Input PyArrow Table
-        kdtree_column_name: Name for the KD-tree column (default: 'kdtree_cell')
-        iterations: Number of recursive splits (1-20). Determines partition count: 2^iterations.
-            Required unless ``auto_target_rows`` is given.
-        sample_size: Number of points to sample for computing boundaries
-        geometry_column: Geometry column name (auto-detected if None)
-        auto_target_rows: Auto-size the tree to this many rows per partition,
-            as ``N`` or a ``(mode, value)`` pair. Mutually exclusive with
-            ``iterations``.
-
-    Returns:
-        New table with KD-tree column added
-
-    Raises:
-        InvalidParameterError: If both ``iterations`` and ``auto_target_rows``
-            were given, or neither was; if ``iterations`` is outside 1-20; or
-            if ``auto_target_rows`` names a non-positive target. (Not a
-            ``ValueError``: every parameter fault in this module raises the
-            same framework-agnostic type.)
+    """Add a KD-tree cell ID column to an Arrow Table.
+    Takes exactly one of iterations (1-20) and auto_target_rows, else InvalidParameterError.
     """
     require_iterations_or_auto(iterations, auto_target_rows)
 
-    # Validate before any work is spent on the call: serializing the table to a
-    # temp file used to happen first, so an invalid call paid a full write.
+    # Validate before the table is serialized to a temp file.
     if iterations is not None and not 1 <= iterations <= 20:
         raise InvalidParameterError("iterations", f"must be between 1 and 20, got {iterations}")
 
@@ -400,15 +322,14 @@ def add_kdtree_table(
     # Write table to a scratch copy for processing (kdtree needs file access)
     with scratch_file() as temp_path:
         # DuckDB reads a GEOGRAPHY column back as planar GEOMETRY, so the temp
-        # copy is the planar view and the result gets the input's edges back (#1253).
+        # copy is the planar view and the result gets the input's edges back.
         warn_planar_math("add_kdtree", table, geom_col)
         view, registered = planar_view(table, "kdtree_input")
         pq.write_table(view, temp_path)
 
         if iterations is None:
-            # The temp copy's size stands in for the input's: an in-memory table
-            # has no file, and the figure only feeds the report and the "mb" target.
-            # The resolver only ever returns 1-20, so no range check is needed here.
+            # An in-memory table has no file, so the temp copy's size stands in for the input's.
+            # The resolver only returns 1-20, so no range check is needed here.
             iterations = resolve_auto_iterations(
                 table.num_rows,
                 auto_target_rows,
@@ -455,41 +376,8 @@ def add_kdtree_column(
     *,
     report: bool = True,
 ) -> None:
-    """
-    Add a KD-tree cell ID column to a GeoParquet file.
-
-    Supports Arrow IPC streaming:
-    - Input "-" reads from stdin
-    - Output "-" or None (with piped stdout) streams to stdout
-
-    Creates balanced spatial partitions using recursive splits alternating
-    between X and Y dimensions at medians.
-
-    By default, uses approximate computation: computes partition boundaries
-    on a sample, then applies to full dataset in a single pass.
-
-    Performance Note: Approximate mode is O(n), exact mode is O(n × iterations).
-
-    Args:
-        input_parquet: Path to the input parquet file (local, remote URL, or "-" for stdin)
-        output_parquet: Path to output file, "-" for stdout, or None for auto-detect
-        kdtree_column_name: Name for the KD-tree column (default: 'kdtree_cell')
-        iterations: Number of recursive splits (1-20). Determines partition count: 2^iterations.
-                   Required unless auto_target_rows is given, in which case it is
-                   auto-computed from the row count.
-        dry_run: Whether to print SQL commands without executing them
-        verbose: Whether to print verbose output
-        compression: Compression type (ZSTD, GZIP, BROTLI, LZ4, SNAPPY, UNCOMPRESSED)
-        compression_level: Compression level (varies by format)
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        force: Force operation even on large datasets (not recommended)
-        sample_size: Number of points to sample for computing boundaries. None for exact mode (default: 100000)
-        auto_target_rows: If set, auto-compute iterations to target this many rows per partition
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write (1.0, 1.1, 2.0, parquet-geo-only)
-        memory_limit: DuckDB memory limit for the write (e.g., '2GB', '512MB')
-        report: Report completion; nested repairs report after final publication.
+    """Add a KD-tree cell ID column (2^iterations partitions) to a file or an Arrow IPC stream.
+    Splits come from a sample unless `sample_size` is None (exact, O(n x iterations)).
     """
     configure_verbose(verbose)
 
@@ -514,16 +402,12 @@ def add_kdtree_column(
         )
         return
 
-    # File-based mode
-    # Check if output file exists and handle overwrite (fixes issue #278)
     handle_output_overwrite(output_parquet, overwrite, input_parquet)
 
     # Check for partition input (not supported)
     require_single_file(input_parquet, "add kdtree")
 
-    # Get total row count for auto mode or validation.
-    # RAW path: shown to the user in the dry-run header below, and escaped at
-    # each SQL boundary by sql_path (#802).
+    # RAW path: shown to the user in the dry-run header, and escaped at each SQL boundary.
     input_path = resolve_file_url(input_parquet, verbose)
 
     con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(input_parquet))
@@ -553,9 +437,7 @@ def add_kdtree_column(
 
     # Note: With approximate mode (default), large datasets are handled efficiently in O(n)
 
-    # KD-tree requires a full table scan with recursive CTE - can't be done as a simple column expression
-    # We need to use a different approach than add_computed_column
-    # Build a query that selects all original columns plus the KD-tree partition ID
+    # KD-tree needs a full table scan with a recursive CTE, so add_computed_column cannot do it.
 
     # Reconnect for actual processing
     input_path = resolve_file_url(input_parquet, verbose)
@@ -669,9 +551,8 @@ def add_kdtree_column(
         original_metadata=metadata,
         custom_metadata=kdtree_metadata,
         verbose=verbose,
-        # The rows this write reads are the input's, so auto mode resolves the
-        # output version from the input file rather than from a `geo` key a
-        # native-geo-only input does not have (#993).
+        # The rows are the input's, so auto mode resolves the output version from the input
+        # file: a native-geo-only input has no `geo` key to read it from.
         input_file=input_parquet,
         **write.funnel_kwargs(),
     )
@@ -719,9 +600,8 @@ def _add_kdtree_streaming(
             )
 
             if iterations is None:
-                # Auto mode: size the tree from the row count, as the file path
-                # does. The byte size is only used for the report here -- a
-                # streaming input may be a URL with no size to stat.
+                # The byte size only feeds the report: a streaming input may be a URL
+                # with no size to stat.
                 total_count = fetch_one(
                     con.execute(f"SELECT COUNT(*) FROM {sql_path(working_path)}")
                 )[0]

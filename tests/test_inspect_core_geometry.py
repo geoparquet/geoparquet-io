@@ -1,10 +1,6 @@
-"""`gpio inspect` head/tail/meta skip the spatial extension on DuckDB >= 2.0 (#1353).
+"""`gpio inspect` head/tail/meta skip the spatial extension on DuckDB >= 2.0.
 
-DuckDB 2.0's core ships the GEOMETRY type and the serialize/deserialize
-functions the preview and metadata paths use (ST_AsText, ST_GeomFromWKB, ...),
-so those read-only paths open their connections without installing or loading
-spatial: faster start-up, and no failure on hosts that cannot download
-extensions. On DuckDB 1.5 nothing changes: spatial is loaded exactly as before.
+Its core has the GEOMETRY functions they need; on DuckDB 1.5 spatial is loaded.
 """
 
 import struct
@@ -24,9 +20,8 @@ CORE_GEOMETRY = duckdb_capabilities().core_geometry
 # Standard ISO WKB point (x=1, y=2).
 WKB_POINT = b"\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?\x00\x00\x00\x00\x00\x00\x00@"
 
-# A spatial-1.x *internal*-format POLYGON blob (type byte 0x02 first, not a WKB
-# byte-order byte): header (type, properties, hash, padding), body (type,
-# ring count, ring length + pad, vertex doubles).
+# A spatial-1.x internal-format POLYGON blob: its first byte is the type tag 0x02, not a WKB
+# byte-order byte.
 SPATIAL_1X_INTERNAL_POLYGON = (
     struct.pack("<BBHI", 2, 0, 0, 0)
     + struct.pack("<II", 2, 1)
@@ -194,11 +189,9 @@ def test_preview_query_with_spatial_reraises():
 @pytest.mark.usefixtures("spatial_unavailable")
 @pytest.mark.fresh_duckdb
 def test_preview_fallback_surfaces_the_querys_own_error_when_load_fails():
-    """Air-gapped host + a file that genuinely needs a non-core function.
+    """When the retry cannot load spatial, the original missing-function CatalogException surfaces.
 
-    The user's problem is the missing function, so the original
-    CatalogException must surface -- not a "cannot download extension spatial"
-    error from the retry's load. The failed load rides along as __context__.
+    The failed load rides along as __context__.
     """
     con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
     try:
@@ -219,9 +212,7 @@ def test_preview_fallback_surfaces_the_querys_own_error_when_load_fails():
 def test_preview_fallback_ignores_non_catalog_errors(extension_loads):
     """Only a missing-function CatalogException means "this needs spatial".
 
-    Any other duckdb.Error (a syntax error here; an interrupt or an IO/OOM
-    failure in the field) must propagate as itself, without an INSTALL/LOAD
-    attempt and without re-running the whole scan.
+    Any other duckdb.Error propagates with no load attempt and no second scan.
     """
     con = get_duckdb_connection(load_spatial=False, load_httpfs=False)
     try:
@@ -257,9 +248,6 @@ def test_wkb_preview_renders_iso_wkb_without_spatial(extension_loads):
 def test_wkb_preview_internal_format_blob_falls_back_everywhere():
     """A spatial-1.x 0x02 internal blob never renders, with or without spatial.
 
-    The BLOB -> GEOMETRY cast reads WKB only (DuckDB 1.5 with spatial:
-    "Unimplemented type for cast"; 2.0 with or without spatial: "Unsupported
-    geometry type in WKB"), so the type-tag fallback is the pinned behavior on
-    every lane -- skipping spatial (#1353) changed nothing here.
+    The BLOB -> GEOMETRY cast reads WKB only, so the preview falls back to the type tag.
     """
     assert wkb_to_wkt_preview(SPATIAL_1X_INTERNAL_POLYGON) == "<GEOMETRY>"

@@ -1,19 +1,5 @@
-"""Guard clauses and cache management in ``gpio add`` / ``gpio partition``.
-
-These are the branches the CLI takes *before* (or instead of) calling into
-``core/``: the argument guards that turn a bad invocation into a readable
-message, the ``StreamingError`` -> ``ClickException`` translations that keep a
-streaming failure from surfacing as a traceback, the ``--vecorel`` overrides
-that quietly rewrite ``--dataset``/``--levels``, and the ``--clear-cache``
-prompt on ``gpio add admin-divisions``.
-
-Everything here is offline. The ``core/`` entry points that would fetch remote
-boundaries or open DuckDB are patched on their defining module, and the admin
-cache directory is redirected into ``tmp_path``, so no real cache is touched.
-
-Patching follows the repo convention of ``importlib.import_module`` plus
-``patch.object``: dotted string targets under ``geoparquet_io.cli.*`` resolve to
-the Click group rather than the module on Python 3.10.
+"""Offline tests of guard clauses and cache management in ``gpio add`` / ``gpio partition``.
+Patch modules, not dotted ``geoparquet_io.cli.*`` strings: Python 3.10 finds the Click group.
 """
 
 import importlib
@@ -36,12 +22,7 @@ ONE_MB = 10**6
 
 @pytest.fixture
 def admin_cache_dir(tmp_path):
-    """Redirect the admin-dataset cache into ``tmp_path`` for the whole test.
-
-    ``clear_cache()`` reaches ``get_cache_dir()`` through the module namespace,
-    so patching that one name covers both the CLI's sizing pass and the actual
-    deletion.
-    """
+    """Redirect the admin-dataset cache into ``tmp_path`` for the whole test."""
     path = tmp_path / "admin-cache"
     with patch.object(admin_datasets, "get_cache_dir", return_value=path):
         yield path
@@ -162,12 +143,7 @@ class TestAddAdminDivisionsClearCache:
     def test_leftover_spill_directories_are_priced_and_deleted(
         self, admin_cache_dir, places_test_file, tmp_path, dead_pid
     ):
-        """An interrupted admin run leaves a spill directory *in the cache dir*.
-
-        It is the worst orphan gpio can leave -- multi-GB, in ``$HOME``, where
-        no OS tmp-reaper will ever touch it -- and globbing ``*.parquet`` made
-        ``--clear-cache`` report it as nothing and delete nothing.
-        """
+        """``--clear-cache`` sizes and deletes the spill directory of an interrupted run."""
         admin_cache_dir.mkdir(parents=True)
         gaul = _write_mb(admin_cache_dir / "gaul.parquet")
         orphan = admin_cache_dir / f"gpio-spill-{dead_pid}-abcdef123456"
@@ -393,8 +369,7 @@ class TestAddKdtreeGuards:
         impl.assert_not_called()
 
     def test_exact_with_the_default_approx_typed_is_rejected(self, places_test_file, tmp_path):
-        # --approx 100000 equals the default; typing it alongside --exact is
-        # still a contradiction (#951), which the old value comparison missed.
+        # --approx 100000 equals the default; typing it alongside --exact is still a contradiction.
         runner = CliRunner()
         with patch.object(cli_add, "add_kdtree_column_impl") as impl:
             result = runner.invoke(
@@ -568,8 +543,7 @@ class TestPartitionKdtreeGuards:
         impl.assert_not_called()
 
     def test_exact_with_the_default_approx_typed_is_rejected(self, places_test_file, tmp_path):
-        # Same contradiction with --approx equal to its default (#951): the
-        # source, not the value, is what counts.
+        # --approx equal to its default is still a contradiction: the source, not the value, counts.
         runner = CliRunner()
         with patch.object(cli_partition, "partition_by_kdtree_impl") as impl:
             result = runner.invoke(

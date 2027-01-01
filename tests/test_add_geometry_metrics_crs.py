@@ -1,13 +1,5 @@
-"""``add geometry-metrics`` measures projected input instead of writing NaN (#1193).
-
-``ST_Area_Spheroid`` / ``ST_Perimeter_Spheroid`` read their input as lon/lat
-degrees. A projected input (EPSG:3857, UTM) handed them metres and the command
-reported success over a column of NaN. The primary geometry's CRS is now read
-with the same resolver every other command uses, and a non-default CRS is
-transformed to OGC:CRS84 before measuring.
-
-The reference shape is a 1 x 1 degree square at the equator: 12,308,778,361 m²
-and 443,770.9 m of perimeter on the WGS84 spheroid.
+"""``add geometry-metrics`` transforms projected input to OGC:CRS84 before measuring.
+Reference: a 1 x 1 degree square at the equator is 12,308,778,361 m² with a 443,770.9 m perimeter.
 """
 
 from __future__ import annotations

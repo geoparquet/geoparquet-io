@@ -1,19 +1,6 @@
-"""
-Tests for check commands.
+"""Check commands reach specific verdicts on fixtures with pinned, known properties.
 
-These assert the specific verdicts gpio reaches on fixtures with pinned,
-known properties, not just exit codes:
-
-- ``places_test.parquet``: 766 rows, 1 row group, SNAPPY-compressed geometry,
-  GeoParquet 1.0.0, has a ``bbox`` column (but no covering — 1.0 cannot carry
-  one).
-- ``buildings_test.parquet``: 42 rows, 1 row group, ZSTD-compressed geometry,
-  GeoParquet 1.0.0, no bbox column.
-- ``tests/data/canonical/places.parquet`` (``places_with_covering_file``):
-  GeoParquet 1.1.0 with a proper bbox covering — the known-good contrast.
-
-If a fixture is regenerated with different properties, update these constants
-alongside it (see tests/data/canonical/README.md).
+If a fixture is regenerated with different properties, update the constants here.
 """
 
 import logging
@@ -83,16 +70,14 @@ class TestCheckCommands:
     def test_check_all_verbose(self, places_test_file, caplog):
         """--verbose adds the schema and file-type detail to check all."""
         runner = CliRunner()
-        # Depending on which handler bootstrapped first in the process, the
-        # debug lines land on Click's stdout or on the root logger pytest
-        # captures — assert on the union so the test is order-independent.
+        # The debug lines land on Click's stdout or on pytest's root logger, depending on which
+        # handler bootstrapped first, so assert on the union.
         with caplog.at_level(logging.DEBUG, logger="geoparquet_io"):
             result = runner.invoke(check, ["all", places_test_file, "--verbose"])
         assert result.exit_code == 0
         combined = result.output + caplog.text
-        # Verbose-only output: file type detection (possibly served from the
-        # process-wide cache when another test already inspected this file)
-        # and the schema listing.
+        # Verbose-only output: file type detection (possibly from the process-wide cache) and the
+        # schema listing.
         assert "File type detection" in combined
         assert "Schema fields:" in combined
         assert "fsq_place_id: string" in combined

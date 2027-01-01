@@ -33,19 +33,9 @@ def offending_single_file_only_options(
     column_label: str | None = None,
     output_label: str = "OUTPUT_FOLDER",
 ) -> list[str]:
-    """Name the arguments a directory sub-partition run cannot honour.
+    """Labels of the arguments given that a directory run cannot honour, in report order.
 
-    Args:
-        partition_type: Type of partition ("a5", "h3", "s2", "quadkey")
-        column_name: Index column name the caller asked for, if any
-        output_folder: Single output directory the caller asked for, if any
-        column_label: How to spell the column argument back at the caller
-            (defaults to the CLI option name for ``partition_type``)
-        output_label: How to spell the output argument back at the caller
-
-    Returns:
-        The labels that were supplied and cannot be honoured, in the order they
-        should be reported. Empty when there is nothing to refuse.
+    ``column_label`` and ``output_label`` spell the arguments the way the caller does.
     """
     spec = get_index_spec(partition_type)
     option, default = spec.column_option, spec.column_name
@@ -79,18 +69,7 @@ def plan_sub_partition(
 ) -> list[dict]:
     """List the files a sub-partition run would process, and where each would go.
 
-    The read-only half of :func:`sub_partition_directory`, backing ``--preview``
-    and its API twin: nothing is partitioned and nothing is removed.
-
-    Args:
-        directory: Directory containing parquet files
-        partition_type: Type of partition ("a5", "h3", "s2", "quadkey")
-        min_size_bytes: Minimum file size to process
-        recursive: Search subdirectories (default: True)
-
-    Returns:
-        One dict per candidate -- ``path``, ``size_bytes`` and the ``output_dir``
-        it would be partitioned into -- largest file first.
+    Read-only. Dicts of ``path``, ``size_bytes`` and ``output_dir``, largest file first.
     """
     candidates = []
     for file_path in find_large_files(directory, min_size_bytes, recursive=recursive):
@@ -106,15 +85,9 @@ def plan_sub_partition(
 
 
 def _assert_no_rows_lost(source_file: str, output_dir: str) -> None:
-    """Refuse to delete an original whose rows did not all reach the output.
+    """Raise RuntimeError unless every row of an original reached the output.
 
-    Partitioning drops rows whose partition value is NULL, and a NULL or empty
-    geometry yields a NULL index cell -- so "some output parquet exists" was
-    never proof the data survived. Compare row counts before ``--in-place``
-    removes the only copy.
-
-    Raises:
-        RuntimeError: If the output holds no files, or fewer rows than the source.
+    Call before deleting it: rows with a NULL partition value, such as empty geometry, are dropped.
     """
 
     output_files = get_all_parquet_files(str(output_dir))
@@ -140,17 +113,7 @@ def find_large_files(
     min_size_bytes: int,
     recursive: bool = True,
 ) -> list[str]:
-    """
-    Find parquet files in a directory that exceed the size threshold.
-
-    Args:
-        directory: Directory to search
-        min_size_bytes: Minimum file size in bytes
-        recursive: Search subdirectories (default: True)
-
-    Returns:
-        List of file paths exceeding the threshold, sorted by size descending
-    """
+    """Find parquet files in a directory that exceed the size threshold, largest first."""
     large_files = []
 
     for parquet_file in map(Path, get_all_parquet_files(str(directory), recursive=recursive)):
@@ -184,37 +147,9 @@ def sub_partition_directory(
     target_rows: int = 100000,
     max_partitions: int = 10000,
 ) -> dict:
-    """
-    Sub-partition large files in a directory.
+    """Sub-partition files over ``min_size_bytes``; returns processed, skipped and errors.
 
-    Finds all parquet files exceeding min_size_bytes and partitions them
-    using the specified spatial index type.
-
-    Args:
-        directory: Directory containing parquet files
-        partition_type: Type of partition ("a5", "h3", "s2", "quadkey")
-        min_size_bytes: Minimum file size to process
-        resolution: Resolution for A5/H3/quadkey within the index spec bounds
-        level: Level for S2 (alias for resolution)
-        partition_resolution: Quadkey only -- prefix length the partitions are
-            split on. Required alongside ``resolution`` unless ``auto``
-        use_centroid: Quadkey only -- use the geometry centroid when adding the
-            quadkey column
-        in_place: If True, delete original after successful sub-partition
-        hive: Use Hive-style partitioning
-        overwrite: Overwrite existing output directories
-        verbose: Print verbose output
-        force: Force operation even with warnings
-        skip_analysis: Skip partition analysis (default True for batch)
-        write: The write options each partition is written with (codec and level;
-            the rest of :class:`~geoparquet_io.core.parquet_writer.WriteOptions`
-            at its default)
-        auto: Auto-calculate resolution
-        target_rows: Target rows per partition for auto mode
-        max_partitions: Max partitions for auto mode
-
-    Returns:
-        dict with keys: processed, skipped, errors
+    ``partition_resolution`` (quadkey only) is required with ``resolution`` unless ``auto``.
     """
     configure_verbose(verbose)
     spec = get_index_spec(partition_type)

@@ -1,12 +1,6 @@
-"""VARIANT property columns must not crash gpio (#1352).
+"""VARIANT property columns do not crash gpio, on DuckDB 1.5 or 2.0.
 
-DuckDB 2.0 (and 1.4+) writes heterogeneous values as the Parquet VARIANT
-logical type, but DuckDB 1.5 cannot export a VARIANT column over the Arrow C
-interface: ``con.sql(...).arrow()`` raises ``OSError: Not implemented Error:
-Unsupported Arrow type VARIANT``. That broke every surface that probes a
-query's output schema through Arrow (``gpio extract``, ``gpio sort``) and the
-``gpio inspect head``/``tail`` preview. These tests pin the graceful paths on
-both DuckDB 1.5 and 2.0.
+DuckDB 1.5 cannot export a VARIANT column over the Arrow C interface and raises ``OSError``.
 """
 
 import json
@@ -69,10 +63,8 @@ class TestOutputQuerySchema:
             con.close()
         assert "id" in schema.names
         assert "geometry" in schema.names
-        # The column must stay in the schema on BOTH versions: the covering
-        # gates treat a column absent from the schema as somebody else's
-        # question and keep its covering, so dropping it on 1.5 shipped a
-        # spec-invalid covering 2.0 strips. 1.5 gets a sentinel binary field.
+        # The column must stay in the schema on both versions: the covering gates keep the covering
+        # of a column absent from the schema. 1.5 gets a sentinel binary field.
         assert "properties" in schema.names
         if not _arrow_can_export_variant():
             assert pa.types.is_binary(schema.field("properties").type)
@@ -88,12 +80,7 @@ class TestOutputQuerySchema:
             assert pa.types.is_binary(schema.field("v").type)
 
     def test_struct_field_named_variant_id_survives_fallback(self):
-        """A struct FIELD named variant_id is not a VARIANT (#1352 review).
-
-        The fallback used to substring-match the DESCRIBE type, so
-        ``STRUCT(variant_id INTEGER)`` beside a real VARIANT vanished from the
-        probe schema on 1.5. It must keep its real struct type.
-        """
+        """A struct field named variant_id is not a VARIANT, so the column keeps its struct type."""
         con = get_duckdb_connection(load_spatial=False)
         try:
             schema = query_schema(
@@ -200,7 +187,7 @@ class TestPreview:
     """inspect head/tail render VARIANT values as JSON text on every DuckDB."""
 
     def test_struct_field_named_variant_id_renders_as_struct(self, tmp_path):
-        """A struct with a field named variant_id keeps native rendering (#1352 review)."""
+        """A struct with a field named variant_id keeps native rendering."""
         path = tmp_path / "struct_variant_id.parquet"
         con = get_duckdb_connection()
         try:
@@ -258,16 +245,9 @@ class TestVariantThroughArrowSchemaProbes:
 
 
 class TestArrowExportRefusal:
-    """#1370: the strategies that export the *data* name the column and the way out.
+    """The strategies that export the data name the VARIANT column and the way out.
 
-    #1362 rescued the LIMIT-0 schema probe, so the default duckdb-kv strategy
-    round-trips a VARIANT column on both DuckDB versions (``TestExtractRoundTrip``
-    above). ``streaming`` and ``in-memory`` hand the data itself to Arrow, and on
-    1.5 that raised a bare ``OSError: Not implemented Error: Unsupported Arrow
-    type VARIANT`` -- an unhandled traceback naming neither the column nor a way
-    out. DuckDB 2.0 exports VARIANT for real, so the same writes work there;
-    these pin "nobody sees a raw OSError" on both, and the message only where
-    the export is genuinely missing.
+    No version shows a raw OSError; the message applies only where the export is missing.
     """
 
     needs_15 = pytest.mark.skipif(

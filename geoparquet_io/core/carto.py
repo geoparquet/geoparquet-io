@@ -1,8 +1,4 @@
-"""Carto SQL API to GeoParquet conversion.
-
-Extracts data from Carto SQL API endpoints using DuckDB's ST_Read
-for efficient GeoJSON parsing.
-"""
+"""Carto SQL API to GeoParquet conversion."""
 
 from __future__ import annotations
 
@@ -76,14 +72,11 @@ from geoparquet_io.core.write_funnels import write_geoparquet_table
 # Default timeout and retry settings
 CARTO_REQUEST_TIMEOUT = 120  # seconds; Carto queries run long, so this is above the shared 60s
 
-# A failed fetch is diagnosed with one extra request (see _probe_request_status).
-# Cap how long that may take so a long --timeout is not paid a second time just
-# to learn a status code.
+# Caps the extra request that diagnoses a failed fetch, so a long --timeout is not
+# paid twice.
 STATUS_PROBE_TIMEOUT = 30.0  # seconds
 
-# How much of a 4xx response body the probe reads to explain the failure. Carto
-# answers a bad query with a short JSON error; the cap keeps a body that is
-# not short from becoming a download.
+# How much of a 4xx response body the probe reads to explain the failure.
 PROBE_DETAIL_BYTES = 2048
 
 # Environment variable for API key
@@ -102,21 +95,7 @@ class CartoError(GeoParquetError):
 class _CartoStatus(NamedTuple):
     """What the transport reported about one failed fetch attempt.
 
-    Args:
-        code: The HTTP status the server answered with, or None when the
-            request never got one. That absence -- connection refused, DNS
-            failure, a timeout -- *is* the retryable class.
-        timed_out: Whether the data request timed out, known from the *clock*:
-            an attempt that ran for the whole ``--timeout`` before failing timed
-            out whatever its message says, and is not probed -- the probe would
-            re-run the query that was too heavy the first time. A probe that
-            itself times out is "no status", never this.
-        local: The failure happened on this machine -- out of memory, an
-            interrupt, a binder error -- before any response existed to
-            classify. Nothing to probe, nothing a retry would change.
-        detail: For a 4xx, the start of the server's own explanation
-            (``column "foo" does not exist``), sanitized. None otherwise.
-        retry_after: The server's ``Retry-After`` in seconds, when it sent one.
+    ``code`` None (no HTTP answer) is the retryable class; ``local`` means this machine failed.
     """
 
     code: int | None
@@ -127,16 +106,9 @@ class _CartoStatus(NamedTuple):
 
 
 def _validate_carto_url(url: str) -> str:
-    """Validate and normalize Carto SQL API URL.
+    """Return the URL normalized to end with /api/v2/sql.
 
-    Args:
-        url: Carto SQL API URL
-
-    Returns:
-        Normalized URL ending with /api/v2/sql
-
-    Raises:
-        InvalidParameterError: If URL is not a valid Carto SQL API endpoint
+    Raises InvalidParameterError if it is not a Carto SQL API endpoint.
     """
     url = url.rstrip("/")
     parsed = urlparse(url)
@@ -166,17 +138,7 @@ def _validate_carto_url(url: str) -> str:
 
 
 def _validate_table_name(table_name: str) -> str:
-    """Validate table name to prevent SQL injection.
-
-    Args:
-        table_name: Table name to validate
-
-    Returns:
-        Validated table name
-
-    Raises:
-        InvalidParameterError: If table name contains dangerous characters
-    """
+    """Return the table name; raise InvalidParameterError if it could inject SQL."""
     # Basic validation - table names should be alphanumeric with underscores
     # Allow schema-qualified names (schema.table)
     import re
@@ -198,26 +160,9 @@ def _build_carto_query(
     limit: int | None = None,
     include_geom: bool = True,
 ) -> str:
-    """Build SQL query for Carto API.
+    """Build the Carto SELECT; ``where`` must already be validated by ``validate_where_clause``.
 
-    Args:
-        table_name: Name of the table to query (will be quoted for safety)
-        columns: Columns to select (None = all)
-        where: SQL WHERE clause (user-provided, passed through)
-        bbox: Bounding box filter (minx, miny, maxx, maxy)
-        limit: Maximum rows to return
-        include_geom: When True (geometry extraction), force-include ``the_geom``
-            in an explicit column list and honor the ``bbox`` spatial filter.
-            When False (plain/tabular extraction), neither applies since the
-            table has no geometry column.
-
-    Returns:
-        SQL query string
-
-    Note:
-        The table_name is quoted using PostgreSQL identifier quoting.
-        The where clause is validated upstream in ``carto_to_table()`` via
-        ``validate_where_clause`` before it reaches this function.
+    Without ``include_geom``, ``the_geom`` is not added and ``bbox`` is ignored.
     """
     # Validate and quote table name to prevent SQL injection
     _validate_table_name(table_name)
@@ -237,9 +182,8 @@ def _build_carto_query(
     # Build WHERE clause
     conditions = []
     if where:
-        # Already validated upstream in carto_to_table() via validate_where_clause.
-        # where_condition_fragment() closes the paren on its own line so a trailing
-        # '--' in the clause cannot comment out the bbox condition or the LIMIT.
+        # where_condition_fragment() closes the paren on its own line, so a trailing '--' in
+        # the clause cannot comment out the bbox condition or the LIMIT.
         conditions.append(where_condition_fragment(where))
     if bbox and include_geom:
         conditions.append(_bbox_condition(bbox))
@@ -271,11 +215,7 @@ def _build_carto_count_query(
 ) -> str:
     """Build the COUNT(*) query for a Carto table with the same filters as the scan.
 
-    Note:
-        The where clause is validated upstream in ``carto_to_table()`` via
-        ``validate_where_clause`` before it reaches this function, and is wrapped
-        with :func:`where_condition_fragment` so a trailing ``--`` comment cannot
-        swallow the bbox condition that follows it.
+    ``where`` must already be validated by ``validate_where_clause``.
     """
     _validate_table_name(table_name)
     quoted_table = quote_identifier(table_name)
@@ -302,19 +242,7 @@ def _get_row_count(
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
 ) -> int:
-    """Get row count from Carto table with optional filters.
-
-    Args:
-        url: Carto SQL API URL
-        table_name: Table name
-        where: Optional WHERE clause
-        bbox: Optional bounding box filter
-        api_key: Optional API key for authenticated requests
-        timeout: Request timeout in seconds
-
-    Returns:
-        Number of rows matching the filter
-    """
+    """Get the number of rows in a Carto table that match the filters."""
     sql = _build_carto_count_query(table_name, where=where, bbox=bbox)
 
     full_url = f"{url}?q={quote(sql)}"
@@ -333,20 +261,7 @@ def _get_row_count(
 
 
 def _geometry_column_from_fields(fields: object) -> str | None:
-    """Return the first geometry column from a Carto ``fields`` schema block.
-
-    Carto's SQL API returns a ``fields`` object mapping each column name to a
-    descriptor whose ``type`` is ``"geometry"`` for spatial columns. This pure
-    helper inspects that mapping so callers can decide between geometry and
-    plain/tabular extraction without a second request.
-
-    Args:
-        fields: The ``fields`` value from a Carto SQL API JSON response.
-
-    Returns:
-        Name of the first column whose type is ``"geometry"``, or None if the
-        schema has no geometry column (or is malformed).
-    """
+    """The first geometry column in a Carto ``fields`` block, or None if absent or malformed."""
     if not isinstance(fields, dict):
         return None
     for col_name, descriptor in fields.items():
@@ -358,12 +273,7 @@ def _geometry_column_from_fields(fields: object) -> str | None:
 def _column_names_from_fields(fields: object) -> list[str] | None:
     """Return every column name in a Carto ``fields`` schema block, in order.
 
-    The same block :func:`_geometry_column_from_fields` reads, so checking
-    ``--include-cols`` against the table costs no extra request (#980).
-
-    Returns:
-        The column names, or None if the block is missing or malformed -- which
-        callers must read as "no schema to check against", not "no columns".
+    None means "no schema to check against", not "no columns".
     """
     if not isinstance(fields, dict):
         return None
@@ -376,13 +286,9 @@ def _carto_sql_json(
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
 ) -> dict:
-    """Run a SQL query against the Carto API and return the parsed JSON response.
+    """Run a small SQL query against the Carto API and return the parsed JSON.
 
-    Used for lightweight metadata/detection probes (schema, existence checks).
-    Bulk data is fetched via DuckDB in :func:`_fetch_with_retry` instead.
-
-    Raises:
-        CartoError: On request/parse failure or an API error payload.
+    Raises CartoError on a request or parse failure, or an API error payload.
     """
     full_url = f"{url}?q={quote(sql)}"
     debug(f"Request URL: {full_url}")
@@ -419,12 +325,9 @@ def _probe_table_schema(
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
 ) -> object:
-    """Fetch a Carto table's ``fields`` schema block with one bounded request.
+    """Fetch a Carto table's ``fields`` schema block with a ``LIMIT 0`` query.
 
-    Issues ``SELECT * FROM <table> LIMIT 0`` — schema only, no rows.
-
-    Raises:
-        CartoError: If the probe request fails.
+    Raises CartoError if the probe request fails.
     """
     _validate_table_name(table_name)
     quoted_table = quote_identifier(table_name)
@@ -439,16 +342,9 @@ def _geometry_column_has_values(
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
 ) -> bool:
-    """Probe whether a geometry column holds any non-NULL value.
+    """Probe whether a geometry column holds any non-NULL value; CartoError on failure.
 
-    Carto attaches an often entirely-NULL ``the_geom`` to managed tabular
-    tables, so the schema alone misclassifies them as spatial. A bounded
-    ``... WHERE <geom> IS NOT NULL LIMIT 1`` probe confirms real geometry
-    (returns instantly for spatial tables; ~sub-second even for large all-NULL
-    tables since Postgres stops at the first match / table statistics).
-
-    Raises:
-        CartoError: If the probe request fails.
+    Carto adds an often all-NULL ``the_geom`` to tabular tables, so the schema is not enough.
     """
     _validate_table_name(table_name)
     quoted_table = quote_identifier(table_name)
@@ -464,20 +360,9 @@ def _detect_table_shape(
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
 ) -> tuple[bool, list[str] | None]:
-    """Decide whether a Carto table should be extracted as geometry.
+    """Return ``(has_geometry, column_names)`` for a Carto table.
 
-    Two-step: (1) find a geometry-typed column in the schema; (2) confirm it
-    actually holds non-NULL geometry. Both are needed because Carto adds an
-    often-empty ``the_geom`` to managed tabular tables. If detection is
-    inconclusive (network error, etc.) we fall back to the geometry path so the
-    normal extraction and error handling apply.
-
-    Returns:
-        ``(has_geometry, column_names)``. The step-1 probe already carries the
-        whole schema, so its column names come back with the decision and
-        ``--include-cols`` can be checked against them for free (#980).
-        ``column_names`` is None when that probe failed, i.e. when there is no
-        schema to check against.
+    An inconclusive probe counts as geometry. ``column_names`` is None when there is no schema.
     """
     try:
         fields = _probe_table_schema(url, table_name, api_key, timeout)
@@ -510,20 +395,9 @@ def _probe_schema_columns(
     api_key: str | None = None,
     timeout: float = CARTO_REQUEST_TIMEOUT,
 ) -> list[str] | None:
-    """Read a table's column names for the ``--include-cols`` check, tolerating a failure.
+    """Read a table's column names for the ``--include-cols`` check.
 
-    :func:`_detect_table_shape` gets these for free from the probe it already
-    runs. ``--geometry``/``--no-geometry`` skips that probe, so this pays for the
-    one bounded ``SELECT * ... LIMIT 0`` itself -- and only for ``--include-cols``,
-    where the round-trip earns itself: that list becomes the SELECT list, so an
-    unresolved name comes back as an opaque ``ST_Read`` failure on an HTTP error
-    body *and* burns the retry budget first. ``--exclude-cols`` needs no probe at
-    all; :func:`_apply_column_exclusions` checks it against the fetched table.
-
-    Returns:
-        The column names, or None when there is no schema to check against --
-        never an extraction failure, matching how every other call site treats
-        a probe that could not answer.
+    Returns None, never an error, when the probe fails and there is no schema to check against.
     """
     try:
         return _column_names_from_fields(_probe_table_schema(url, table_name, api_key, timeout))
@@ -538,30 +412,9 @@ def _apply_column_exclusions(
     *,
     protect_geometry: bool,
 ) -> pa.Table:
-    """Drop the ``--exclude-cols`` columns from the table that was actually fetched.
+    """Drop the ``--exclude-cols`` columns from the table, where ``the_geom`` is ``geometry``.
 
-    The names are resolved against ``table.column_names`` -- the exact post-fetch
-    set, after Carto's ``the_geom`` has become ``geometry`` -- so a case mismatch
-    or a typo is an error rather than a filter that silently matches nothing
-    (#991). Resolving here rather than against the source schema also costs
-    nothing and needs nothing: no probe is involved, so the check holds under
-    ``--geometry``/``--no-geometry`` too.
-
-    Args:
-        table: The fetched table, after any rename
-        exclude_list: Column names to drop, or None
-        protect_geometry: Refuse to drop ``geometry``, which GeoParquet output
-            requires. Only the geometry path has such a column; on the tabular
-            path ``geometry`` is not a column at all, so naming it is an error
-            like any other name the table does not carry.
-
-    Returns:
-        The table without the excluded columns.
-
-    Raises:
-        InvalidParameterError: If a name is absent from the fetched table, or if
-            the exclusion would leave no columns at all -- the tabular path used
-            to write a 0-column file silently (#1176).
+    Raises InvalidParameterError for an unknown name, a protected geometry, or no columns left.
     """
     protect = BUILT_GEOMETRY_COLUMN if protect_geometry else None
     keep = exclude_columns(table.column_names, exclude_list, protect=protect)
@@ -595,23 +448,9 @@ def _probe_geometry_srids(
     timeout: float = CARTO_REQUEST_TIMEOUT,
     source_sql: str | None = None,
 ) -> list[int]:
-    """The SRIDs ``the_geom`` holds, read with one bounded query.
+    """The distinct SRIDs ``the_geom`` holds (at most two), empty with no non-NULL geometry.
 
-    Carto's GeoJSON format is ``ST_AsGeoJSON(the_geom)`` with no transform, so
-    the coordinates gpio receives are in these SRIDs (#1059).
-
-    Args:
-        source_sql: The data query that was fetched. When given, its own rows
-            are asked for up to two distinct SRIDs, since an unconstrained
-            PostGIS ``geometry`` column can mix them. That costs no more than
-            the fetch did. Without it (no rows were fetched) the table is asked
-            for its first SRID only: there are no coordinates to mislabel.
-
-    Returns:
-        The distinct SRIDs found, empty when there is no non-NULL geometry.
-
-    Raises:
-        CartoError: If the probe request fails.
+    Carto's GeoJSON is not transformed, so coordinates are in these SRIDs. CartoError on failure.
     """
     _validate_table_name(table_name)
     geom = quote_identifier(_CARTO_GEOMETRY_COLUMN)
@@ -661,13 +500,7 @@ def _resolve_table_crs(
 ) -> dict:
     """The CRS to tag the output with, from the SRID the table really stores.
 
-    Never a CRS gpio did not check: a probe that fails, rows in more than one
-    SRID, or an SRID no authority defines, is refused rather than written as
-    OGC:CRS84 (#1059, as #1045 did for ArcGIS). A column with no geometry to
-    ask has no coordinates to mislabel, so it keeps CRS84.
-
-    Raises:
-        CartoError: If the SRID cannot be read, is mixed, or does not resolve.
+    Raises CartoError if the SRID is unreadable, mixed or unknown. No geometry at all keeps CRS84.
     """
     try:
         srids = _probe_geometry_srids(url, table_name, api_key, timeout, source_sql)
@@ -717,15 +550,7 @@ def _with_geo_metadata(table: pa.Table, version: str | None, crs: dict) -> pa.Ta
 def _create_empty_geoparquet_table(
     geoparquet_version: str | None = None, crs: dict | None = None
 ) -> pa.Table:
-    """Create an empty table with proper GeoParquet metadata.
-
-    Args:
-        geoparquet_version: GeoParquet output-version key (default: "1.1")
-        crs: PROJJSON for the geometry column (default: OGC:CRS84)
-
-    Returns:
-        Empty PyArrow table with valid GeoParquet metadata
-    """
+    """Create an empty table with GeoParquet metadata; ``crs`` defaults to OGC:CRS84."""
     table = pa.table({BUILT_GEOMETRY_COLUMN: pa.array([], type=pa.binary())})
     return _with_geo_metadata(table, geoparquet_version, crs or _crs84())
 
@@ -733,22 +558,7 @@ def _create_empty_geoparquet_table(
 def _probe_request_status(full_url: str, timeout: float) -> _CartoStatus:
     """Ask the server what status this exact request gets.
 
-    ``ST_Read`` fetches through GDAL, which reports only ``IO Error: Could not
-    open GDAL dataset at: <url>`` no matter what the server said -- so the
-    status has to be asked for separately. One streamed GET reads the response
-    headers without pulling the body down.
-
-    This costs a request, but only on a failure, and the failures it has to tell
-    apart are the cheap ones: a missing table, a rejected key, a server already
-    erroring. The expensive case is a transient blip on a large query, where
-    Carto re-runs it to produce the headers; ``STATUS_PROBE_TIMEOUT`` bounds how
-    long that may take before the probe gives up and the failure stays
-    retryable.
-
-    Returns:
-        The status, or ``_CartoStatus(None, ...)`` when the request produced no
-        status. A probe that cannot answer must say so rather than guess: no
-        status means the retryable class.
+    GDAL's error hides the HTTP status. A probe with no answer returns None, the retryable class.
     """
     # The enclosing run_with_retry owns the attempt budget; do not retry the
     # probe separately or buffer a potentially huge successful response.
@@ -760,21 +570,14 @@ def _probe_request_status(full_url: str, timeout: float) -> _CartoStatus:
             follow_redirects=True,
         ) as response:
             code = response.status_code
-            # A 4xx is the one class where the body is worth a bounded read:
-            # Carto puts the reason there ("column ... does not exist"), and a
-            # bare "HTTP 400" throws away the only thing the user can act on.
+            # Carto puts the reason for a 4xx in the body, so read a bounded part of it.
             detail = _read_probe_detail(response) if 400 <= code < 500 and code != 429 else None
             return _CartoStatus(
                 code, False, detail=detail, retry_after=response_retry_after(response)
             )
     except Exception as probe_error:  # noqa: BLE001 - any failure means "no status"
-        # A probe that times out is a probe that could not answer -- no status,
-        # the retryable class. It is *not* evidence that the data request timed
-        # out: that verdict comes from the data request's own clock in
-        # `_carto_status_of`. The first version read a probe timeout as
-        # one, and Windows runners, where a SYN to a closed loopback port is
-        # dropped rather than refused, reported "Request timed out ... try
-        # --limit" for a connection that was never made.
+        # A probe that times out has no status, so it is retryable. It is *not* evidence that
+        # the data request timed out: that comes from the data request's own clock.
         debug(f"Status probe failed ({probe_error}); treating the failure as retryable")
         return _CartoStatus(None, False)
 
@@ -782,9 +585,7 @@ def _probe_request_status(full_url: str, timeout: float) -> _CartoStatus:
 def _read_probe_detail(response) -> str | None:
     """The first ``PROBE_DETAIL_BYTES`` of a 4xx body, made safe to print.
 
-    Carto's SQL API answers ``{"error": ["column \\"foo\\" does not exist"]}``;
-    the messages are unwrapped when the body is that shape, and the raw text is
-    used when it is anything else.
+    Unwraps Carto's ``{"error": [...]}`` messages, else uses the raw text.
     """
     try:
         chunk = next(response.iter_bytes(PROBE_DETAIL_BYTES), b"")
@@ -805,11 +606,7 @@ def _carto_status_of(
 ) -> _CartoStatus:
     """What a failed fetch attempt was, per ``exceptions.classify_failure``.
 
-    The type-keyed verdict is the owner's. This adds only what Carto needs on
-    top of it: an attempt that ran out the whole ``timeout`` timed out whatever
-    the exception says (and is not probed -- the probe would re-run the query
-    that was already too heavy), and the ``ST_Read`` path, whose exception
-    carries no status at all, is probed for one.
+    An attempt that used the whole ``timeout`` timed out; probing it would re-run a heavy query.
     """
     verdict = classify_failure(exc)
     if verdict.kind is FailureKind.LOCAL:
@@ -834,12 +631,7 @@ def _fatal_status_error(
 ) -> CartoError | None:
     """Build the fatal error for a classified failure, or None when it is retryable.
 
-    Fatal, and said plainly: a 4xx other than 408/429 (no amount of retrying
-    changes a missing table or a bad key -- Carto's own explanation is quoted
-    when the probe could read it); a failure that happened on this machine; and
-    a server that answered 2xx/3xx to a request gpio could not then read, which
-    means the response, not the connection, is the problem -- retrying it three
-    times and reporting "Carto returned HTTP 200" helps nobody.
+    Fatal: a 4xx other than 408/429, a local failure, or an unreadable 2xx/3xx response.
     """
     if _is_retryable(status):
         return None
@@ -887,25 +679,9 @@ def _fetch_with_retry(
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_delay: float = DEFAULT_RETRY_DELAY,
 ) -> pa.Table:
-    """Fetch data from Carto with retry logic for transient failures.
+    """Fetch from Carto, retrying transient failures; CartoError when fatal or exhausted.
 
-    Args:
-        url: Carto SQL API URL
-        table_name: Table name (for error messages)
-        sql: SQL query to execute
-        fmt: Carto response format. ``"GeoJSON"`` (default) parses geometry via
-            DuckDB ``ST_Read``; ``"csv"`` reads geometry-less tables via
-            ``read_csv_auto`` for plain/tabular extraction.
-        api_key: Optional API key
-        timeout: Request timeout in seconds
-        max_retries: Number of retry attempts
-        retry_delay: Base delay between retries (doubles per attempt)
-
-    Returns:
-        PyArrow Table from DuckDB
-
-    Raises:
-        CartoError: On fatal errors or exhausted retries
+    ``fmt="csv"`` reads geometry-less tables. ``retry_delay`` doubles per attempt.
     """
     # Construct full URL with the requested response format
     fmt_param = "GeoJSON" if fmt == "GeoJSON" else "csv"
@@ -931,16 +707,14 @@ def _fetch_with_retry(
         # otherwise repeat each native HTTP operation inside every attempt.
         conn.execute("SET http_retries = 0")
 
-        # The clock that decides "timed out" starts at the request, not at
-        # the connection: loading the spatial extension on a cold macOS
-        # runner took longer than a 2 s --timeout and read as one.
+        # Start the timeout clock at the request, not at the connection: loading the
+        # spatial extension can take longer than a short --timeout.
         started = time.monotonic()
         return conn.sql(f"SELECT * FROM {read_expr}").arrow().read_all()
 
     def classify(exc: BaseException) -> RetryVerdict:
-        # Classify on the HTTP status the transport reported -- never on the
-        # exception message, which embeds full_url and therefore the user's
-        # own table name, WHERE clause and LIMIT (#1020).
+        # Classify on the HTTP status, never on the exception message: it embeds full_url
+        # and so the user's own table name, WHERE clause and LIMIT.
         status = _carto_status_of(exc, full_url, timeout, elapsed=time.monotonic() - started)
         fatal = _fatal_status_error(status, table_name, fmt_param, exc)
         if fatal is not None:
@@ -989,48 +763,14 @@ def carto_to_table(
     repair_geometry: bool = True,
     geometry: bool | None = None,
 ) -> pa.Table:
-    """Extract data from Carto SQL API to PyArrow Table.
+    """Extract a Carto table to PyArrow: GeoParquet metadata with a geometry column, plain without.
 
-    For tables with a geometry column, DuckDB's ``ST_Read`` parses Carto's
-    GeoJSON output and the result carries GeoParquet ``geo`` metadata. For
-    geometry-less (tabular) tables, the data is fetched as CSV and returned as a
-    plain table with **no** ``geo`` metadata, mirroring gpio's file-conversion
-    behavior for non-spatial inputs.
-
-    Args:
-        url: Carto SQL API URL (e.g., https://phl.carto.com/api/v2/sql)
-        table_name: Name of the table to query
-        where: SQL WHERE clause for filtering
-        bbox: Bounding box filter as (minx, miny, maxx, maxy) in WGS84.
-            Ignored for geometry-less tables.
-        limit: Maximum number of rows to return
-        include_cols: Comma-separated column names to include
-        exclude_cols: Comma-separated column names to exclude (applied after fetch)
-        api_key: API key for authenticated requests (or set CARTO_API_KEY env var)
-        timeout: Request timeout in seconds (default: ``CARTO_REQUEST_TIMEOUT``)
-        max_retries: Number of retry attempts for transient failures (default: 3)
-        geoparquet_version: GeoParquet version for metadata (default: "1.1.0")
-        verbose: Enable verbose output
-        repair_geometry: Repair invalid geometry with ST_MakeValid (geometry
-            tables only; default: True).
-        geometry: Extraction mode. ``None`` (default) auto-detects from the
-            table schema; ``True`` forces geometry extraction (GeoParquet);
-            ``False`` forces plain/tabular extraction (no ``geo`` metadata).
-
-    Returns:
-        PyArrow Table. For geometry tables, a WKB geometry column named
-        'geometry' with GeoParquet metadata; for tabular tables, a plain table.
-
-    Raises:
-        CartoError: If the Carto API request fails
-        InvalidParameterError: If URL or table name is invalid
+    ``geometry=None`` detects the kind, True or False forces it. ``bbox`` (WGS84) needs geometry.
     """
     configure_verbose(verbose)
 
-    # Validate --where before it is interpolated into any query, and before any
-    # network probe/request is made (gpio #612 parity). This is the single
-    # choke point every carto_to_table caller (geometry and plain/tabular
-    # extraction alike) funnels through.
+    # Validate --where before it is interpolated into any query and before any network
+    # request. Every carto_to_table caller passes through here.
     if where:
         validate_where_clause(where)
     # The one bbox verdict (bbox_parse); a wrapped bbox is ORed in the SQL.
@@ -1045,9 +785,7 @@ def carto_to_table(
     if effective_api_key:
         debug("Using API key for authentication")
 
-    # Parse column lists. A blank entry is rejected here, not only by the Click
-    # callback: the Python API never goes through Click, and `` `` reached
-    # quote_identifier() through _build_carto_query as a raw ValueError (#980).
+    # Rejects a blank entry here too: the Python API never goes through the Click callback.
     include_list = split_column_list(include_cols, "--include-cols")
     exclude_list = split_column_list(exclude_cols, "--exclude-cols")
 
@@ -1059,9 +797,8 @@ def carto_to_table(
             url, table_name, effective_api_key, timeout
         )
     else:
-        # Forcing the mode skips that probe. --include-cols buys its own rather
-        # than losing the check to an unrelated flag (#991); --exclude-cols needs
-        # no schema here, since it is checked against the fetched table below.
+        # Forcing the mode skips the schema probe, so --include-cols pays for its own.
+        # --exclude-cols is checked against the fetched table below.
         has_geometry = geometry
         if include_list:
             schema_columns = _probe_schema_columns(url, table_name, effective_api_key, timeout)
@@ -1181,14 +918,12 @@ def _carto_geo_table(
         cols_to_keep = [c for c in table.column_names if c != "OGC_FID"]
         table = table.select(cols_to_keep)
 
-    # Apply column exclusions, resolved against the table just fetched -- the
-    # rename above is why that is the only set that answers exactly (#991).
+    # Resolve exclusions against the fetched table, after the geometry rename above.
     table = _apply_column_exclusions(table, exclude_list, protect_geometry=True)
 
-    # Tag the CRS the coordinates are really in (#1059).
+    # Tag the CRS the coordinates are really in.
     table = _with_geo_metadata(table, geoparquet_version, crs)
 
-    # Repair invalid geometry (issue #506). Helper preserves schema metadata.
     if table.num_rows > 0:
         table, _ = repair_arrow_table_geometry(table, BUILT_GEOMETRY_COLUMN, repair=repair_geometry)
 
@@ -1208,10 +943,9 @@ def _carto_plain_table(
     timeout: float,
     max_retries: int,
 ) -> pa.Table:
-    """Extract a geometry-less Carto table to a plain PyArrow Table.
+    """Extract a geometry-less Carto table, via CSV, to a table with no ``geo`` metadata.
 
-    Fetches via the SQL API's CSV format (no geometry required) and returns a
-    table with no GeoParquet ``geo`` metadata. ``bbox`` does not apply here.
+    ``bbox`` does not apply here.
     """
     # Get row count for progress (no spatial filter for tabular tables)
     try:
@@ -1248,9 +982,8 @@ def _carto_plain_table(
 
     debug(f"Received {table.num_rows:,} rows")
 
-    # Apply column exclusions. Nothing was renamed on this path, so the fetched
-    # columns are the source ones -- and 'geometry' is not among them, so naming
-    # it is an error here rather than something to protect.
+    # 'geometry' is not a column on this path, so naming it is an error rather than
+    # something to protect.
     table = _apply_column_exclusions(table, exclude_list, protect_geometry=False)
 
     success(f"Extracted {table.num_rows:,} rows (plain table, no geometry)")
@@ -1282,40 +1015,9 @@ def convert_carto_to_geoparquet(
     repair_geometry: bool = True,
     geometry: bool | None = None,
 ) -> None:
-    """Extract Carto table and save as optimized GeoParquet or plain Parquet.
+    """Extract a Carto table to optimized GeoParquet, or to plain Parquet when it has no geometry.
 
-    Geometry tables are written as optimized GeoParquet (Hilbert-sorted, bbox
-    column). Geometry-less (tabular) tables are written as plain Parquet with no
-    ``geo`` metadata, and Hilbert/bbox steps are skipped since they require
-    geometry.
-
-    Args:
-        url: Carto SQL API URL
-        table_name: Name of the table to query
-        output_file: Output Parquet file path
-        where: SQL WHERE clause for filtering
-        bbox: Bounding box filter as (minx, miny, maxx, maxy). Ignored for
-            geometry-less tables.
-        limit: Maximum rows to extract
-        include_cols: Comma-separated columns to include
-        exclude_cols: Comma-separated columns to exclude
-        api_key: API key for authenticated requests (or set CARTO_API_KEY env var)
-        timeout: Request timeout in seconds (default: ``CARTO_REQUEST_TIMEOUT``)
-        max_retries: Number of retry attempts (default: 3)
-        skip_hilbert: Skip Hilbert curve sorting (geometry tables only)
-        skip_bbox: Skip adding bbox column (geometry tables only)
-        compression: Compression algorithm
-        compression_level: Compression level
-        row_group_size_mb: Row group size in MB
-        row_group_rows: Row group size in rows
-        geoparquet_version: GeoParquet version
-        overwrite: Overwrite existing file
-        verbose: Enable verbose output
-        repair_geometry: Repair invalid geometry with ST_MakeValid (default: True).
-            When False, invalid geometry is preserved and a warning reports the count.
-        geometry: Extraction mode. ``None`` (default) auto-detects from the
-            table schema; ``True`` forces GeoParquet output; ``False`` forces
-            plain/tabular Parquet output.
+    With ``repair_geometry=False``, invalid geometry is kept and a warning reports the count.
     """
     configure_verbose(verbose)
 
@@ -1358,10 +1060,8 @@ def convert_carto_to_geoparquet(
         table = add_bbox_table(table, geometry_column=BUILT_GEOMETRY_COLUMN)
         debug("Bbox column added")
 
-    # Write output. For plain/tabular tables pass an empty geometry_column so
-    # write_geoparquet_table skips its name-based auto-detection (which would
-    # otherwise mistake a Carto 'the_geom' string column for geometry) and emits
-    # plain Parquet with no 'geo' metadata key.
+    # An empty geometry_column stops write_geoparquet_table's name-based detection from
+    # mistaking a tabular 'the_geom' string column for geometry.
     progress(f"Writing to {output_file}...")
     write_geoparquet_table(
         table,

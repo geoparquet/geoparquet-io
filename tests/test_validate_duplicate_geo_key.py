@@ -1,13 +1,6 @@
-"""``gpio check spec`` fails a footer that carries more than one ``geo`` entry (#1229).
+"""``gpio check spec`` fails a footer that carries more than one ``geo`` entry.
 
-DuckDB's ``COPY ... GEOPARQUET_VERSION 'V1'/'V2', KV_METADATA {geo: ...}`` writes
-the supplied ``geo`` entry and then appends its own, which is how #1225 shipped
-files with two entries that disagree. Readers resolve the duplicate differently,
-and ``get_kv_metadata()`` returns a dict, so every check before this one saw a
-single entry and the validator passed those files clean.
-
-Fixtures come straight from that DuckDB behaviour rather than from gpio's
-writers, which no longer produce the defect (#1227).
+DuckDB's COPY with a GEOPARQUET_VERSION and a ``geo`` in KV_METADATA writes both entries.
 """
 
 from __future__ import annotations

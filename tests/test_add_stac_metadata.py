@@ -1,14 +1,6 @@
-"""`gpio add stac-metadata`: the stac-geoparquet footer key.
+"""`gpio add stac-metadata` writes the stac-geoparquet 1.1.0 footer key.
 
-The stac-geoparquet specification asks a Parquet file holding STAC items to
-carry the collections those items belong to in its own footer, under the
-`stac-geoparquet` key. Nothing in gpio wrote that key before this command:
-`publish stac` generates STAC JSON *from* GeoParquet and `check stac`
-validates STAC JSON, but neither puts anything in the footer.
-
-The shape under test is the 1.1.0 one: `collections` is a **map keyed by
-collection id**, and the singular `collection` key the earlier draft allowed is
-deprecated and must not be written.
+`collections` is a map keyed by collection id; the deprecated `collection` key must not be written.
 """
 
 import json
@@ -34,8 +26,7 @@ COLLECTION = {
     "links": [],
 }
 
-# A second, distinct Collection -- used to prove a second call adds to the
-# `collections` map rather than replacing it.
+# A second, distinct Collection, to prove a second call adds to the `collections` map.
 COLLECTION_B = {
     "type": "Collection",
     "id": "SkySatCollect",
@@ -152,9 +143,8 @@ def test_running_it_twice_replaces_rather_than_duplicates(parquet, collection_fi
 def test_a_second_different_collection_is_added_not_replacing_the_first(
     parquet, collection_file, collection_b_file
 ):
-    # `collections` is a map precisely so one stac-geoparquet file can index
-    # items from several collections; a second call naming a different id
-    # must not throw the first one away.
+    # One stac-geoparquet file can index items from several collections, so a second call that
+    # names a different id must keep the first one.
     CliRunner().invoke(add, ["stac-metadata", str(parquet), "--collection", str(collection_file)])
     r = CliRunner().invoke(
         add, ["stac-metadata", str(parquet), "--collection", str(collection_b_file)]
@@ -169,9 +159,8 @@ def test_a_second_different_collection_is_added_not_replacing_the_first(
 def test_a_later_calls_declared_version_wins_over_an_earlier_ones(
     parquet, collection_file, collection_b_file
 ):
-    # `version` describes how to interpret the write being made right now, not
-    # a property of any one collection, so the most recent call's choice wins
-    # -- and the merge still happens even though the version changed.
+    # `version` describes the write being made, so the most recent call's choice wins, and the
+    # collections still merge.
     CliRunner().invoke(
         add,
         [
@@ -359,9 +348,7 @@ class TestTheCoreModule:
     def test_a_footer_it_cannot_patch_is_rewritten_with_a_warning(
         self, parquet, monkeypatch, caplog
     ):
-        """The one footer-write policy: a refusal warns and re-encodes through
-        the funnel, as ``add bbox-metadata`` does (approved change 3). It used
-        to stop here instead."""
+        """A refused footer patch warns and re-encodes, as ``add bbox-metadata`` does."""
         from geoparquet_io.core.add import stac_metadata as module
         from geoparquet_io.core.parquet_footer import FooterPatchUnsupported
 
@@ -487,7 +474,7 @@ class TestThePythonAPI:
 
 
 class TestReviewFixes:
-    """Defects found reviewing #1231: each test failed before its fix."""
+    """Edge cases of `add stac-metadata`."""
 
     def _with_existing(self, tmp_path, value):
         path = tmp_path / "carried.parquet"
@@ -561,9 +548,8 @@ class TestReviewFixes:
             add_stac_metadata(str(parquet), str(deep))
 
     def test_an_aliased_output_is_treated_as_in_place(self, parquet, collection_file):
-        # `<dir>/sub/../items.parquet` and `<dir>/items.parquet` are one file:
-        # it is an in-place patch, not an "output already exists" refusal.
-        # Built as a string -- pathlib would collapse the alias away.
+        # `<dir>/sub/../items.parquet` and `<dir>/items.parquet` are one file, so this is an
+        # in-place patch. Built as a string because pathlib would collapse the alias.
         (parquet.parent / "sub").mkdir()
         alias = f"{parquet.parent}{os.sep}sub{os.sep}..{os.sep}{parquet.name}"
         r = CliRunner().invoke(

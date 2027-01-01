@@ -1,22 +1,5 @@
-"""Spatial-order verdict is pruning-first, judged against what is achievable.
-
-Regression tests for #755. The verdict used to be gated on the fraction of
-*consecutive* row-group pairs whose bboxes overlap. On Hilbert-sorted data
-consecutive groups are spatially adjacent by construction, so their boxes touch
-and that fraction is ~1.0 for a perfectly ordered file -- it cannot distinguish
-"every row group covers the whole country" from "row groups tile the country
-perfectly but neighbours touch".
-
-The verdict now comes from the EXPECTED share of the file's bytes a query
-window skips. The window's centre falls in a row group with probability
-proportional to its rows, uniform within its box, and spans 10% of each
-dimension of that box; each group weighs its compressed bytes. That is judged
-relative to the same expectation for a full tiling of the extent into the same
-number of cells. The expectation has a closed form: deterministic, O(n^2),
-footer only, no seed. The definition is the Portolan spec's (portolan-spec#188,
-enforced by rashid#174); ``TestSharedDefinitionCrossChecks`` holds the
-cross-checks every implementation must pass, and ``TestSharedVectors`` the
-spec's normative vectors.
+"""The spatial-order verdict is the expected share of bytes a query window skips.
+Judged against a full tiling into as many cells; the definition is the Portolan spec's.
 """
 
 import json
@@ -71,9 +54,7 @@ def unsorted(n):
 
 def strips(n):
     """Vertical strips, overlapping their neighbours: middling order.
-
-    Scores well above zero at small n, so a withheld verdict below the floor
-    is not mistaken for a shuffled one.
+    Scores well above zero at small n, so a withheld verdict is not mistaken for a shuffled one.
     """
     width = 1.0 / (0.5 + 0.5 * n)
     out = []
@@ -122,12 +103,8 @@ def coastline(n_groups):
 
 
 def _sampled_skip_rate(boxes, rows, sizes, query_fraction, num_samples, seed):
-    """The quantity the spec defines, estimated the slow way.
-
-    A window is drawn by choosing a source box by rows, a centre uniform in it,
-    and a window at ``query_fraction`` of that box; the bytes of the boxes it
-    overlaps are read. Kept here, not in the module, purely to prove the closed
-    form is the same quantity (shared-definition cross-check 3).
+    """The quantity the spec defines, estimated by sampling windows, to check the closed form.
+    A window is ``query_fraction`` of a box drawn by rows, with its centre uniform in that box.
     """
     rng = random.Random(seed)  # nosec B311 - test oracle, not security
     total_bytes = sum(sizes)
@@ -212,9 +189,7 @@ class TestSharedDefinitionCrossChecks:
 
     def test_5c_zero_width_and_height_above_the_floor_is_not_judged_and_does_not_raise(self):
         """Every box at one point: both axes degenerate, reference skip 0, no verdict.
-
-        Zero area alone is not enough: a line (``line-n8`` in the shared
-        vectors) has a degenerate y axis, a normal x axis, and IS judged.
+        Zero area alone is not enough: a line has one normal axis and IS judged.
         """
         boxes = [
             {"row_group_id": i, "xmin": 5.0, "ymin": 5.0, "xmax": 5.0, "ymax": 5.0}
@@ -237,15 +212,8 @@ VECTORS = json.loads(
 
 
 class TestSharedVectors:
-    """The vectors the Portolan spec, rashid and gpio all pin (spatial-order.md test vectors).
-
-    Vendored byte-for-byte from ``specs/incubating/spatial-order/spatial-metric-vectors.json``
-    in portolan-spec (#188). Only the ``layouts`` apply here. Their ``verdict``
-    is the spec's footer check, which gpio runs: ``row-check`` means the footer
-    check gives no verdict, so gpio withholds. The ``rows`` section and its
-    verdicts belong to the spec's row check, which a conformance validator such
-    as rashid runs. gpio is a writer's tool without a row check, so it does not
-    reproduce them.
+    """gpio reproduces the ``layouts`` vectors of the Portolan spec's spatial-order test file.
+    ``row-check`` means the footer gives no verdict, so gpio withholds; it runs no row check.
     """
 
     @pytest.mark.parametrize("name", list(VECTORS["layouts"]))
@@ -323,10 +291,7 @@ class TestVerdictFunction:
 class TestClosedForm:
     def test_hit_probability_matches_the_hand_computation(self):
         """Two half-extent boxes side by side, q=0.1.
-
-        A window from the left box (width 0.05) overlaps the right box exactly
-        when its centre lies within 0.025 of the boundary: Fx = 0.025/0.5.
-        Reading the own box is certain, so the skip rate is 1 - (1 + 0.05)/2.
+        A window overlaps the other box when centred within 0.025 of the edge: Fx = 0.025/0.5.
         """
         boxes = [
             {"xmin": 0.0, "ymin": 0.0, "xmax": 0.5, "ymax": 1.0},
@@ -370,7 +335,7 @@ class TestClosedForm:
         assert _spatial_locality_metrics(boxes)["skip_rate_efficiency"] == 1.0
 
     def test_one_far_outlier_does_not_flip_the_verdict(self):
-        """The extent-relative blind spot the review found, both ways (#1099)."""
+        """One far outlier does not flip the verdict, in either direction."""
         shuffled = unsorted(20)
         shuffled[0] = {**shuffled[0], "xmax": 100.0, "ymax": 100.0}
         sorted_boxes = tiling(20, {"xmin": 0.0, "ymin": 0.0, "xmax": 10.0, "ymax": 10.0})
@@ -431,12 +396,7 @@ class TestClosedForm:
 
 
 class TestMetricScalesToLargeFooters:
-    """The blocked numpy pass keeps footers with thousands of groups fast.
-
-    The pure-Python double loop took 22 s at 2,000 row groups and ran five
-    times per check (review of #774); the whole metric set at 5,000 groups
-    now has to land in seconds even on a loaded CI runner.
-    """
+    """The blocked numpy pass keeps footers with thousands of groups fast."""
 
     def test_five_thousand_groups_score_in_seconds(self):
         import random
@@ -455,9 +415,7 @@ class TestMetricScalesToLargeFooters:
         elapsed = time.perf_counter() - start
 
         assert metrics["skip_rate_efficiency"] is not None
-        # The pure-Python loop needed ~137 s here; a loaded Windows runner
-        # under xdist measured the numpy pass at 12 s, so the bound sits
-        # between the two with real margin on both sides.
+        # Generous, so a loaded CI runner passes while a pure-Python O(n^2) loop still fails.
         assert elapsed < 30.0, f"metric took {elapsed:.1f}s at 5,000 groups"
 
 
@@ -552,10 +510,7 @@ class TestBadlyOrderedFilesStillFail:
 
 class TestVerdictIsWithheldBelowTheFloor:
     """Middling order on too few row groups: measure and report, neither pass nor fail.
-
-    ``passed`` keeps meaning "no failure found", so an untouched consumer that
-    never reads ``judged`` treats a withheld verdict as not-a-failure -- never
-    as the failure that would tell every small file to re-sort (#755 again).
+    ``passed`` stays True, so a consumer that ignores ``judged`` sees no failure.
     """
 
     @pytest.mark.parametrize("n", [3, 5, FLOOR - 1])
@@ -604,7 +559,7 @@ class TestVerdictIsWithheldBelowTheFloor:
 
 
 class TestMetricsAreAlwaysReported:
-    """A passing file must still show how good it is (#755)."""
+    """A passing file must still show how good it is."""
 
     def test_passing_file_reports_its_numbers(self):
         r = result(tiling(59))
@@ -661,13 +616,8 @@ class TestStandalonePrintPath:
 def _write_bbox_file(
     path, n_rows, n_groups, shuffle_seed=None, bbox_name="bbox", decoy=None, null_stats_group=None
 ):
-    """A 1.1 file with a bbox covering column, ``n_groups`` row groups, points on a grid walk.
-
-    ``decoy`` adds a struct column of that name BEFORE the real one, carrying
-    the boxes of a perfectly sorted file: what a stale or secondary bbox
-    column looks like to a name-suffix heuristic. ``null_stats_group`` nulls
-    the bbox cells of that physical row group, so its column chunk carries no
-    statistics.
+    """A 1.1 file with a bbox covering column and ``n_groups`` row groups, points on a grid walk.
+    ``decoy`` puts a stale bbox struct first; ``null_stats_group`` leaves that group no statistics.
     """
     import json
     import struct
@@ -772,7 +722,7 @@ class TestCliVerdicts:
 
 
 class TestCliWithheldVerdict:
-    """Below the floors the CLI prints the reason and no check mark (review of #774)."""
+    """Below the floors the CLI prints the reason and no check mark."""
 
     @pytest.fixture
     def small_file(self, tmp_path):
@@ -826,8 +776,7 @@ class TestCliWithheldVerdict:
         assert r.exit_code == 0, r.output
         assert "already spatially ordered" not in r.output
         assert "not judged" in r.output
-        # Unjudged is not known-ordered: the requested fix still sorts, so
-        # the named output exists (#1098, and the --fix-output contract).
+        # Unjudged is not known-ordered: the requested fix still sorts, so the named output exists.
         assert "Applying Hilbert spatial ordering" in r.output
         assert out.exists()
 
@@ -893,22 +842,16 @@ class TestWithheldVerdictReachesEverySurface:
 
         from geoparquet_io.api.table import Table
 
-        # `options` is the shared CheckOptions object (#1436), not a metric
-        # knob: the spec's thresholds stay module constants nothing overrides.
+        # `options` is the shared CheckOptions object, not a metric knob: nothing overrides the
+        # spec's thresholds.
         params = inspect.signature(Table.check_spatial).parameters
         assert set(params) == {"self", "sample_size", "limit_rows", "options"}
         assert not {"query_fraction", "min_efficiency", "efficiency_threshold"} & set(params)
 
 
 class TestBatchFixLeavesUnjudgedSoundFilesAlone:
-    """``check all --fix`` sorts only a judged failure.
-
-    An explicit ``check spatial --fix`` sorts on any verdict short of a judged
-    pass. The batch fix earns the rewrite with a judgment: a withheld verdict
-    is not one, and the only withheld case that still measures an efficiency
-    -- two to seven row groups -- is exactly where the spec says the boxes may
-    not judge, so acting on that number re-sorted already-sorted small files
-    on every run (review of #774).
+    """``check all --fix`` sorts only a judged failure; ``check spatial --fix`` unless it passed.
+    Two to seven row groups measure an efficiency that the spec says may not be judged.
     """
 
     def test_judged_failure_is_sorted(self):
@@ -929,10 +872,7 @@ class TestBatchFixLeavesUnjudgedSoundFilesAlone:
         assert not _batch_sort_wanted({"judged": False, "skip_rate_efficiency": 0.9})
 
     def test_a_sorted_two_group_file_is_never_resorted(self, tmp_path):
-        """The review's repro: a Hilbert-sorted two-group file measures an
-        efficiency under the bar (its grid walk scores ~0.56), and the batch
-        fix must still leave it alone -- the verdict is withheld, not failed.
-        """
+        """A Hilbert-sorted two-group file scores low, and the batch fix leaves it alone."""
         from geoparquet_io.core.check_fixes import _batch_sort_wanted
 
         path = _write_bbox_file(tmp_path / "two.parquet", 400, 2)
@@ -988,7 +928,7 @@ class TestBatchFixLeavesUnjudgedSoundFilesAlone:
 
 
 class TestFixKeepsTheFileJudgeable:
-    """``--fix`` must not turn a judgeable file into an unjudgeable one (#1098)."""
+    """``--fix`` must not turn a judgeable file into an unjudgeable one."""
 
     def test_fix_keeps_at_least_the_input_row_group_count(self, tmp_path):
         import pyarrow.parquet as pq
@@ -1004,8 +944,8 @@ class TestFixKeepsTheFileJudgeable:
         assert pq.ParquetFile(out).metadata.num_row_groups >= 10
 
     def test_the_target_is_computed_from_the_footer(self):
-        # The facade owns the rewrite size (#1098): the default applies only
-        # when it keeps the input's row-group count.
+        # The facade owns the rewrite size: the default applies only when it keeps the input's
+        # row-group count.
         from geoparquet_io.core.parquet_writer import resolve_row_group_rows_for_rewrite
 
         assert resolve_row_group_rows_for_rewrite(20_480, 10) == 2048
@@ -1020,7 +960,7 @@ class TestFixKeepsTheFileJudgeable:
 
 
 class TestSamplingFallbackSaysWhatItMeasures:
-    """No bbox column -> consecutive-feature distances, a different test (review of #774)."""
+    """No bbox column -> consecutive-feature distances, a different test."""
 
     def test_cli_names_the_method_and_recommends_a_bbox_column(self, buildings_test_file):
         r = _run(["spatial", buildings_test_file])
@@ -1073,7 +1013,7 @@ class TestFooterCheckOwnsTheVerdict:
         """A malformed bbox column must fall through, not abort the check."""
 
         def _native_first(parquet_file, *, native, bbox_column):
-            # The one row-group stats reader: native first (main's #1367 flow).
+            # The one row-group stats reader: native first.
             return native(), "native"
 
         monkeypatch.setattr(mod, "get_row_group_bbox_stats", _native_first)
@@ -1096,10 +1036,7 @@ class TestFooterCheckOwnsTheVerdict:
 
 class TestPartialStatisticsAreNotJudged:
     """Statistics that miss row groups cannot stand in for the file.
-
-    ``get_per_row_group_bbox_stats`` drops a row group whose chunk carries no
-    bbox statistics, so a judged verdict over what remains would score the
-    boxes it can see and silently ignore the rest (review: partial stats).
+    ``get_per_row_group_bbox_stats`` drops a row group whose chunk has no bbox statistics.
     """
 
     def test_a_group_without_statistics_withholds_the_verdict(self, tmp_path, monkeypatch):
@@ -1116,11 +1053,7 @@ class TestPartialStatisticsAreNotJudged:
 
     def test_pushdown_scales_missing_statistics_by_bytes(self, monkeypatch):
         """The unproven groups' byte share caps the skip rate, not their count.
-
-        Eight covered groups holding half the rows and a tenth of the file's
-        bytes can prove at most that twentieth skippable (the covered rows'
-        queries, over the covered bytes); scaling by group count would claim
-        half.
+        Half the rows over a tenth of the bytes prove at most a twentieth skippable.
         """
         boxes = tiling(8)
         weights = {
@@ -1218,7 +1151,7 @@ class TestUntouchedConsumersSeeNoFailure:
     """A withheld verdict must read as not-a-failure to code that only knows ``passed``."""
 
     def test_check_optimization_does_not_tell_a_withheld_file_to_resort(self, tmp_path):
-        """A one-group file has no verdict, so no re-sort advice (#755 downstream)."""
+        """A one-group file has no verdict, so no re-sort advice."""
         from geoparquet_io.core.check_optimization import check_optimization
 
         path = _write_bbox_file(tmp_path / "one.parquet", 400, 1, shuffle_seed=1)

@@ -1,18 +1,5 @@
-"""Guard G13 of #1367: an option name means the same thing on every command.
-
-Walks the live Click tree (``_iter_options`` from
-``tests/test_cli_column_name_guard.py``) and, for every option name declared on
-more than one command, compares what each declaration does with a value: the
-``click.ParamType`` (its class and its ``choices`` or range), the ``default``,
-the ``callback`` (by qualified name), and ``multiple`` / ``is_flag``. Two
-``--bbox`` options that parse differently are two copies of a parser that
-drift apart (``parse_bbox('nan,0,1,1')`` accepted by two commands and rejected
-by one, #1367); a shared option belongs in ``cli/decorators.py``.
-
-The option names that differ today are pinned in scripts/owner_exemptions.toml
-under ``[[G13.options]]`` with the fields that differ and the track that unifies
-them; the set must match exactly, so a new difference fails and a fixed one
-must leave the list.
+"""An option name means the same thing on every command: type, default, callback and arity.
+Known differences are pinned in scripts/owner_exemptions.toml under ``[[G13.options]]``.
 """
 
 from __future__ import annotations
@@ -229,16 +216,8 @@ def test_g12_the_walk_passes_identical_declarations_and_one_off_options():
     assert shared_option_differences(group, None) == {}
 
 
-# ---------------------------------------------------------------------------
-# G13, parse layer: a --bbox parser written inline in cli/
-# ---------------------------------------------------------------------------
-# Every --bbox declaration is the same ``str``, so the declaration walk above
-# cannot see the ticket's own evidence: three commands parse the string
-# themselves, and differed on NaN (#1367). The owner is core/bbox_parse.parse_bbox
-# (T5c). This arm finds a function in cli/ that splits a
-# string on "," and casts the parts with float() (a comprehension or map of
-# float() over ``.split(",")``, or four float() calls on its parts) and is about
-# four values (compares a length with 4, or names a bbox).
+# Finds a --bbox parser written inline in cli/: a split on "," cast with float() that is about
+# four values. The owner is core/bbox_parse.parse_bbox.
 
 
 def _splits_on_comma(node: ast.AST) -> bool:

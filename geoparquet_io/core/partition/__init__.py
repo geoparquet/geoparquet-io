@@ -1,9 +1,4 @@
-"""
-Partition subpackage for GeoParquet partitioning operations.
-
-This package provides functions for partitioning GeoParquet files
-by various spatial indexing schemes (H3, S2, A5, Quadkey, KDTree).
-"""
+"""Partition GeoParquet files by spatial index, column or admin boundary."""
 
 from geoparquet_io.core.partition.common import (
     PartitionAnalysisError,

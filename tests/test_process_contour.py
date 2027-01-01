@@ -1,8 +1,5 @@
 """Tests for gpio process contour (core/process/raster/contour.py).
-
-Level resolution and output finalization are dependency-free and run on
-every CI leg; the tests that call contourrs/rasterio skip where the
-``raster`` extra is not installed (contourrs needs Python >= 3.12).
+Tests that call contourrs/rasterio skip without the ``raster`` extra (Python >= 3.12).
 """
 
 import json
@@ -117,9 +114,8 @@ class TestCliContour:
 
         return CliRunner().invoke(cli, ["process", "contour", *args])
 
-    # The core's resolve rule is the one rule (#1367 audit): the CLI no longer
-    # restates it, and contour_file applies it before it opens the raster, so
-    # these still answer with no raster extra installed and no such file.
+    # contour_file applies the resolve rule before it opens the raster, so these answer with no
+    # raster extra installed and no such file.
     def test_levels_and_interval_are_exclusive(self, tmp_path, monkeypatch):
         import sys as _sys
 
@@ -278,9 +274,7 @@ class TestContourColumnNameValidation:
             contour_array(dem, [0.0, 1.0], min_column="geometry")
 
     def test_max_column_may_not_shadow_contourrs_value_output(self):
-        """contourrs names its band column 'value'; a max column by that name
-        would be swept up by the rename and leave two identically named
-        columns in the output."""
+        """A max column named 'value' is refused, because contourrs names its band so."""
         import numpy as np
 
         from geoparquet_io.core.process.raster.contour import contour_array

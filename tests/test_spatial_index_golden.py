@@ -1,62 +1,5 @@
-"""Golden-value characterization tests for the spatial-index families (#664, suite 3).
-
-These tests pin the *observable* cell values produced by every spatial index gpio
-supports (h3, s2, a5, quadkey, kdtree) for a small, fully explicit fixture. They
-exist so that the planned index-registry migration is verifiable: if a refactor
-changes which cell a geometry lands in, a test fails and names the index and the
-point that moved.
-
-Four contracts are pinned:
-
-1. ``add_*_table(fixture, resolution)`` produces exactly ``GOLDEN[index][res]``.
-2. ``partition_by_*`` routes rows into partitions keyed by those same values
-   (truncated to the partition resolution where the index supports one), and
-   ``sort_by_quadkey_table`` orders rows by the same expression.
-3. The *streaming* keying path (``add_*_column`` with a ``-`` destination)
-   produces those same values. Streaming is not an optimization that kicks in on
-   big inputs -- ``core/streaming.py`` dispatches purely on path shape
-   (``is_stdin`` / ``should_stream_output``, no size threshold), so a piped
-   invocation of any size exercises the streaming I/O driver.
-4. The CLI (``gpio add h3``) agrees with the core table function, as a canary for
-   CLI-to-core wiring.
-
-The shared index driver owns table, file and streaming query construction. These
-contracts keep the emitted values pinned across those I/O paths and partitioning.
-A5 has two observed build vectors (#1361), both characterized on unchanged code.
-
-The values below were generated once from current behavior -- they are a
-characterization baseline, not an independent derivation. Regenerate them by
-running this from the repository root, verbatim::
-
-    uv run python - <<'PY'
-    from geoparquet_io.core.add.a5 import add_a5_table
-    from geoparquet_io.core.add.h3 import add_h3_table
-    from geoparquet_io.core.add.kdtree import add_kdtree_table
-    from geoparquet_io.core.add.quadkey import add_quadkey_table
-    from geoparquet_io.core.add.s2 import add_s2_table
-    from tests.test_spatial_index_golden import (
-        A5_RESOLUTION,
-        H3_RESOLUTION,
-        KDTREE_ITERATIONS,
-        KDTREE_SAMPLE_SIZE,
-        QUADKEY_RESOLUTION,
-        S2_LEVEL,
-        golden_fixture,
-    )
-
-    t = golden_fixture()
-    print("h3", add_h3_table(t, resolution=H3_RESOLUTION).column("h3_cell").to_pylist())
-    print("s2", add_s2_table(t, level=S2_LEVEL).column("s2_cell").to_pylist())
-    print("a5", add_a5_table(t, resolution=A5_RESOLUTION).column("a5_cell").to_pylist())
-    print("quadkey", add_quadkey_table(t, resolution=QUADKEY_RESOLUTION).column("quadkey").to_pylist())
-    print("kdtree", add_kdtree_table(
-        t, iterations=KDTREE_ITERATIONS, sample_size=KDTREE_SAMPLE_SIZE
-    ).column("kdtree_cell").to_pylist())
-    PY
-
-A changed value is only acceptable when it is an intentional, reviewed change to
-keying behavior (or an upstream index-library change); update the literal and say
-so in the commit message.
+"""Golden cell values for every spatial index, across table, partition, streaming and CLI paths.
+A characterization baseline: change a literal only for an intended change in keying.
 """
 
 from __future__ import annotations
@@ -88,19 +31,8 @@ from geoparquet_io.core.partition.by_quadkey import partition_by_quadkey
 from geoparquet_io.core.partition.by_s2 import partition_by_s2
 from geoparquet_io.core.sort_quadkey import sort_by_quadkey_table
 
-# --------------------------------------------------------------------------- #
-# Fixture: seven fixed points + one polygon, built in-test (no data files).
-# --------------------------------------------------------------------------- #
-
-# (name, lon, lat). Chosen to cover both hemispheres in both axes, both sides of
-# the antimeridian, and a point sitting a hair off the level-12 quadkey cell
-# corner at (0, 0) -- close enough to exercise boundary rounding, far enough
-# (1e-6 deg against an 0.088 deg cell, ~7-8 orders of magnitude above double
-# rounding error at this scale) that no float noise can flip the answer.
-#
-# The antimeridian pair is deliberately symmetric: a wrap-sign error that folded
-# +179.99 onto -179.99 (or clamped either to +/-180) would collapse the two into
-# one cell, which the golden values below would catch.
+# (name, lon, lat). Covers both hemispheres, a symmetric antimeridian pair that a wrap-sign
+# error would collapse, and a point 1e-6 deg off a level-12 quadkey corner at (0, 0).
 POINTS: list[tuple[str, float, float]] = [
     ("san_francisco", -122.4194, 37.7749),  # N/W
     ("berlin", 13.4050, 52.5200),  # N/E
@@ -111,16 +43,8 @@ POINTS: list[tuple[str, float, float]] = [
     ("null_island_boundary", -0.000001, 0.000001),  # just off the (0, 0) cell corner
 ]
 
-# An axis-aligned square over Washington, DC, centred on (-77.025, 38.875).
-#
-# The 0.3 deg span is load-bearing, not decorative: it is wide enough that the
-# centroid and the SW/NE corners fall in *different* cells for every index here,
-# including the coarse ones (quadkey z12: centroid 032010032233 vs. SW
-# 032010210003 vs. NE 032010032303; s2 L10: 89b7b7 vs. 89b7ad vs. 89b7c3). So a
-# refactor that quietly switched polygon keying from centroid to a bbox corner --
-# the tempting shortcut, since a stored bbox is cheaper than ST_Centroid -- moves
-# the golden value and fails. A 0.05 deg square would have hidden that swap
-# behind identical cells.
+# A 0.3 deg square over Washington, DC. The span is load-bearing: the centroid and the corners
+# fall in different cells for every index, so keying from a bbox corner fails.
 POLYGON_NAME = "dc_square"
 POLYGON_RING: list[tuple[float, float]] = [
     (-77.175, 38.725),  # SW
@@ -146,9 +70,7 @@ def _polygon_wkb(ring: list[tuple[float, float]]) -> bytes:
 
 def golden_fixture() -> pa.Table:
     """Build the in-memory GeoParquet table the golden values were generated from.
-
-    The ``geo`` metadata deliberately omits ``crs``, which per the GeoParquet spec
-    means OGC:CRS84 -- the no-reprojection path all five indexes key against.
+    Its ``geo`` metadata omits ``crs``, which means OGC:CRS84, so nothing is reprojected.
     """
     geometries = [_point_wkb(lon, lat) for _, lon, lat in POINTS]
     geometries.append(_polygon_wkb(POLYGON_RING))
@@ -184,10 +106,6 @@ def golden_parquet(tmp_path: Path) -> str:
     return str(path)
 
 
-# --------------------------------------------------------------------------- #
-# Golden values (row order matches ROW_NAMES).
-# --------------------------------------------------------------------------- #
-
 H3_RESOLUTION = 7
 S2_LEVEL = 10
 A5_RESOLUTION = 12
@@ -195,11 +113,8 @@ QUADKEY_RESOLUTION = 12
 QUADKEY_PARTITION_RESOLUTION = 6
 KDTREE_ITERATIONS = 2
 
-# `add/kdtree.py` draws boundaries from `USING SAMPLE {n} ROWS`. A sample size far
-# above the eight-row fixture makes the sample the whole table, so the medians --
-# and therefore every cell assignment below -- are exact and reproducible rather
-# than reservoir-sampled. Verified by running the kdtree cases five times over:
-# same assignments every run.
+# `add/kdtree.py` draws boundaries from `USING SAMPLE {n} ROWS`. A sample far above the
+# eight-row fixture is the whole table, so the cell assignments are exact.
 KDTREE_SAMPLE_SIZE = 1000
 
 GOLDEN: dict[str, dict[int, list]] = {
@@ -266,9 +181,8 @@ GOLDEN: dict[str, dict[int, list]] = {
 }
 
 
-# #1361: the A5 extension bundled for the local DuckDB 1.5.6 build returns
-# this alternate full vector on the unchanged base. Pin both observed builds;
-# the index driver must keep the installed extension's cells unchanged.
+# Some A5 extension builds return this alternate full vector. The index driver must keep the
+# installed extension's cells unchanged, so both builds are pinned.
 A5_BUILD_CELLS = [
     1937277949849894912,
     7205578293611855872,
@@ -280,10 +194,8 @@ A5_BUILD_CELLS = [
     2649430875246166016,
 ]
 
-# --------------------------------------------------------------------------- #
-# Index registry: how to add, how to partition, how a cell value maps to the
-# partition key written to disk.
-# --------------------------------------------------------------------------- #
+# Index registry: how to add, how to partition, and how a cell value maps to the partition key
+# written to disk.
 
 
 def _identity_key(value) -> str:
@@ -345,9 +257,8 @@ INDEX_SPECS: dict[str, dict] = {
     },
 }
 
-# a5 keying needs the `a5` DuckDB community extension, which is downloaded on
-# first use. Every other index in this suite runs offline, so the network mark
-# goes on the a5 params only -- the fast suite must not start requiring it.
+# The `a5` DuckDB community extension is downloaded on first use, so only the a5 params carry
+# the network mark: the fast suite must not require it.
 INDEX_PARAMS = [
     pytest.param("h3", id="h3"),
     pytest.param("s2", id="s2"),
@@ -356,10 +267,7 @@ INDEX_PARAMS = [
     pytest.param("kdtree", id="kdtree"),
 ]
 
-# kdtree is absent: unlike the others it has no separate streaming SQL builder
-# (`_add_kdtree_streaming` goes through the same `_build_sampling_query` the
-# table path uses), so a streaming case would re-cover test 1's code rather than
-# a second implementation.
+# kdtree is absent: its streaming path uses the same `_build_sampling_query` as the table path.
 STREAMING_INDEX_PARAMS = [p for p in INDEX_PARAMS if p.values[0] != "kdtree"]
 
 
@@ -384,11 +292,6 @@ def _assert_cells_match_golden(index: str, actual: list, context: str) -> None:
     )
 
 
-# --------------------------------------------------------------------------- #
-# Test 1 -- add_*_table produces the golden cell values.
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("index", INDEX_PARAMS)
 def test_add_table_matches_golden_cells(index: str, golden_table: pa.Table) -> None:
     """Each add_*_table keys the fixture into exactly the pinned cells."""
@@ -403,11 +306,6 @@ def test_add_table_matches_golden_cells(index: str, golden_table: pa.Table) -> N
     _assert_cells_match_golden(index, result.column(spec["column"]).to_pylist(), "add_*_table")
 
 
-# --------------------------------------------------------------------------- #
-# Test 2 -- partition_by_* routes rows by the same cell values.
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("index", INDEX_PARAMS)
 def test_partition_keys_match_golden_cells(index: str, golden_parquet: str, tmp_path: Path) -> None:
     """Partition keys equal the golden cells, truncated to the partition resolution."""
@@ -416,11 +314,8 @@ def test_partition_keys_match_golden_cells(index: str, golden_parquet: str, tmp_
 
     spec["partition"](golden_parquet, str(output_folder), verbose=False, force=True)
 
-    # NOTE: this is a SET comparison, so it is deliberately permutation-blind and
-    # duplicate-blind -- partitioning has no meaningful row order to preserve, and
-    # several fixture rows legitimately share a partition (all four kdtree cells
-    # hold two rows). Ordering is pinned by test 1, which compares the cell column
-    # element-wise; the row-count assertion below covers drops and duplication.
+    # A SET comparison, because partitions have no row order and several rows share one. The
+    # row-count assertion below covers drops and duplication.
     written_keys = {p.stem for p in output_folder.rglob("*.parquet")}
     expected_keys = {spec["partition_key"](v) for v in GOLDEN[index][spec["resolution"]]}
 
@@ -455,20 +350,12 @@ def test_quadkey_sort_order_matches_sorted_golden(golden_table: pa.Table) -> Non
     assert sorted(sorted_table.column("name").to_pylist()) == sorted(ROW_NAMES)
 
 
-# --------------------------------------------------------------------------- #
-# Test 3 -- the streaming keying path produces the same cells.
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("index", STREAMING_INDEX_PARAMS)
 def test_streaming_path_matches_golden_cells(
     index: str, golden_parquet: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Streaming `add_*_column` keys the fixture into the same cells as the table path.
-
-    Dispatch is path-shaped: a stdout destination takes the streaming driver
-    even for a tiny file. This pins its observable cells independently of the
-    table and file writers, which use different input registration paths.
+    A stdout destination takes the streaming driver even for a tiny file.
     """
     spec = INDEX_SPECS[index]
 
@@ -490,11 +377,6 @@ def test_streaming_path_matches_golden_cells(
     _assert_cells_match_golden(
         index, result.column(spec["column"]).to_pylist(), "streaming add_*_column"
     )
-
-
-# --------------------------------------------------------------------------- #
-# Test 4 -- the CLI agrees with the core table function (wiring canary).
-# --------------------------------------------------------------------------- #
 
 
 def test_cli_add_h3_matches_core_table(golden_parquet: str, tmp_path: Path) -> None:

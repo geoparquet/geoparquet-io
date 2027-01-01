@@ -1,10 +1,5 @@
-"""GPIO_DUCKDB_PROFILE writes one DuckDB JSON profile per query (#1268).
-
-DuckDB's ``profiling_output`` names a single file that every profiled
-statement overwrites, so the connection wrapper must rotate the target
-before each statement — these tests pin that per-query behaviour, the
-graceful degradation on an unusable path, and that an unset variable
-leaves profiling off entirely.
+"""GPIO_DUCKDB_PROFILE writes one DuckDB JSON profile per query.
+DuckDB overwrites a single ``profiling_output`` file, so the wrapper rotates the target.
 """
 
 import json
@@ -178,9 +173,9 @@ def test_quote_in_directory_name(tmp_path, monkeypatch):
 
 
 def test_fetchone_profile_is_written_only_once_the_result_is_exhausted(tmp_path, monkeypatch):
-    """Pins the documented limit: DuckDB writes a profile when a result is
-    fully consumed. A one-row result read with a single fetchone() is not
-    exhausted, so the next statement cancels it and no profile is written."""
+    """DuckDB writes a profile only when a result is fully consumed.
+    A single fetchone() does not exhaust its result, so no profile is written.
+    """
     monkeypatch.setenv("GPIO_DUCKDB_PROFILE", str(tmp_path))
     con = _connection()
 
@@ -286,9 +281,9 @@ def test_boolean_looking_name_of_an_existing_directory_is_used(tmp_path):
 
 
 def test_lazy_relation_never_lands_in_an_unrelated_new_file(tmp_path, monkeypatch):
-    """Documented caveat: a con.sql() relation runs when it is fetched, so its
-    profile goes to whatever file is current then. Every file still holds a
-    real profile and no name is reused for a second rotation."""
+    """A con.sql() relation runs when fetched, so its profile goes to whatever file is current then.
+    Every file still holds a real profile and no name is reused.
+    """
     monkeypatch.setenv("GPIO_DUCKDB_PROFILE", str(tmp_path))
     con = _connection()
     rel = con.sql("SELECT 'lazy'")

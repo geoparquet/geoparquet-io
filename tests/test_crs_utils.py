@@ -1,9 +1,4 @@
-"""
-Tests for geoparquet_io.core.crs_utils module.
-
-Tests CRS (Coordinate Reference System) utilities including extraction,
-normalization, and validation of CRS information.
-"""
+"""Tests for the CRS extraction, normalization and validation helpers in core/crs_utils.py."""
 
 import pytest
 
@@ -17,10 +12,6 @@ from geoparquet_io.core.crs_utils import (
     is_default_crs,
     is_geographic,
 )
-
-# =============================================================================
-# Tests for _extract_crs_identifier()
-# =============================================================================
 
 
 class TestExtractCrsIdentifier:
@@ -101,11 +92,6 @@ class TestExtractCrsIdentifier:
         assert result is None
 
 
-# =============================================================================
-# Tests for is_default_crs()
-# =============================================================================
-
-
 class TestIsDefaultCrs:
     """Test default CRS detection (OGC:CRS84 or EPSG:4326)."""
 
@@ -114,7 +100,7 @@ class TestIsDefaultCrs:
         assert is_default_crs(None) is True
 
     def test_empty_string_is_not_default(self):
-        """An empty string names no CRS, so it is unknown, not the default (#1267)."""
+        """An empty string names no CRS, so it is unknown, not the default."""
         assert is_default_crs("") is False
 
     def test_epsg_4326_is_default(self):
@@ -139,11 +125,6 @@ class TestIsDefaultCrs:
     def test_string_ogc_crs84_is_default(self):
         """String 'OGC:CRS84' is default."""
         assert is_default_crs("OGC:CRS84") is True
-
-
-# =============================================================================
-# Tests for _validate_projjson()
-# =============================================================================
 
 
 class TestValidateProjjson:
@@ -177,11 +158,6 @@ class TestValidateProjjson:
     def test_invalid_unrecognized_keys(self):
         """Dict without expected keys is invalid."""
         assert _validate_projjson({"foo": "bar"}) is False
-
-
-# =============================================================================
-# Tests for _wrap_query_with_crs()
-# =============================================================================
 
 
 class TestWrapQueryWithCrs:
@@ -238,11 +214,6 @@ class TestWrapQueryWithCrs:
         assert 'my""geom' in result
 
 
-# =============================================================================
-# Tests for crs_of()
-# =============================================================================
-
-
 class TestExtractCrsFromParquet:
     """Test CRS extraction from parquet files."""
 
@@ -278,11 +249,6 @@ class TestExtractCrsFromParquet:
                 assert identifier[0] == "EPSG"
 
 
-# =============================================================================
-# Tests for _format_crs_display()
-# =============================================================================
-
-
 class TestFormatCrsDisplay:
     """Test CRS display formatting."""
 
@@ -311,11 +277,6 @@ class TestFormatCrsDisplay:
 
         # Should be truncated or formatted somehow
         assert len(result) <= 60 or "..." in result
-
-
-# =============================================================================
-# Tests for get_crs_display_name()
-# =============================================================================
 
 
 class TestGetCrsDisplayName:
@@ -359,11 +320,6 @@ class TestGetCrsDisplayName:
         result = get_crs_display_name(crs)
 
         assert "PROJJSON" in result or result is not None
-
-
-# =============================================================================
-# Integration Tests
-# =============================================================================
 
 
 class TestCrsUtilsIntegration:

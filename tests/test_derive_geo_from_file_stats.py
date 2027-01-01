@@ -1,11 +1,5 @@
-"""Rebuilding a column's ``geo`` entry from native geo statistics.
-
-``core/derive_geo_from_file._geo_col_meta_from_stats`` folds every row group's
-geospatial statistics into one column entry. The single-row-group case runs
-whenever DuckDB writes an M/ZM file; the folding itself -- a row group with no
-statistics, a bbox that has to widen, a Z range that has to widen, an unknown
-type code -- never had a fixture. Stand-ins for the pyarrow metadata objects
-exercise it directly.
+"""Rebuilding a column's ``geo`` entry from native geo statistics, over stand-in metadata objects.
+Covers row groups with no statistics, widening bbox and Z ranges, and unknown type codes.
 """
 
 from __future__ import annotations
@@ -77,11 +71,7 @@ def test_no_statistics_anywhere_gives_types_only(tmp_path):
 
 
 def test_derive_v2_geo_metadata_describes_a_native_geography_column(tmp_path):
-    """A file whose only geo column is a native GEOGRAPHY (no ``geo`` key) gets a block.
-
-    Pins the logical-type test in ``derive_v2_geo_metadata`` itself: a check that
-    knew only ``Geometry`` would find no geo column here and return None.
-    """
+    """A file whose only geo column is a native GEOGRAPHY (no ``geo`` key) gets a block."""
     import geoarrow.pyarrow as ga
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -111,9 +101,8 @@ def test_derive_v2_geo_metadata_describes_a_native_geography_column(tmp_path):
     assert block is not None
     assert block["primary_column"] == "geometry"
     assert block["columns"]["geometry"]["edges"] == "spherical"
-    # The data's edges are a fact about the column, not a request: the block
-    # implies no orientation (#1367 T3e audit 2, finding A -- a regression the
-    # `edges=` spelling introduced, undone).
+    # The data's edges are a fact about the column, not a request, so the block implies no
+    # orientation.
     assert "orientation" not in block["columns"]["geometry"]
 
     # A native GEOGRAPHY must fold longitude the same way on rebuild and refresh.

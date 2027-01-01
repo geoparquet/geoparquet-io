@@ -1,20 +1,5 @@
-"""Every Table method that hands an Arrow table to DuckDB accepts spherical edges (#1253).
-
-DuckDB 1.5 refuses to import a ``geoarrow.wkb`` column whose extension
-metadata says ``"edges"`` is anything but ``"planar"`` ("Can't import non-planar
-edges", ``src/common/arrow/arrow_type_extension.cpp``). A table read from a
-native GEOGRAPHY file carries exactly that, so every ``con.register`` of it
-crashed: ``add_bbox``, the ``add_*`` keys, the sorts, ``extract``, ``reproject``,
-the aggregations and ``stats``. ``bounds`` swallowed the same error and
-returned ``None``.
-
-``duckdb_utils.register_arrow`` is the one registration step: it hands DuckDB
-a planar view of the geometry columns and remembers their input fields, so an
-operation that passes the geometry through can give the result its edges back,
-and one that builds new geometry (an aggregation's cells, a reprojection) does
-not stamp spherical edges on shapes it computed in planar math.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1253
+"""Every Table method that hands an Arrow table to DuckDB accepts spherical edges.
+DuckDB 1.5 refuses a non-planar ``geoarrow.wkb``, so ``register_arrow`` gives it a planar view.
 """
 
 from __future__ import annotations
@@ -70,11 +55,6 @@ def _edges(result, column="geometry"):
         return name.lower()
     raw = (field.metadata or {}).get(EXT_META)
     return (json.loads(raw) if raw else {}).get("edges", "planar")
-
-
-# --------------------------------------------------------------------------
-# The helper itself
-# --------------------------------------------------------------------------
 
 
 def _metadata_only_spherical(rows):
@@ -203,12 +183,8 @@ def _with_geo_block(table, edges):
     ],
 )
 def test_register_follows_the_type_not_the_geo_block(rows, type_edges, block_edges, declared):
-    """``geoarrow_type_edges`` is the type's answer, on purpose.
-
-    DuckDB never reads a ``geo`` block: it refuses a column whose GeoArrow
-    type is non-planar whatever the block says. So the register path relabels
-    on the type, and the geo-block-wins rule stays with
-    ``write_funnels.table_nonplanar_edges``, which decides what a write restores.
+    """Registering relabels on the GeoArrow type's edges, whatever the ``geo`` block says.
+    DuckDB never reads a ``geo`` block: it refuses on the type alone.
     """
     from geoparquet_io.core.write_funnels import table_nonplanar_edges
 
@@ -234,10 +210,6 @@ def test_register_follows_the_type_not_the_geo_block(rows, type_edges, block_edg
     assert count == arrow.num_rows
     assert registered.edges == {"geometry": type_edges}
 
-
-# --------------------------------------------------------------------------
-# Every Table method that registers the table
-# --------------------------------------------------------------------------
 
 #: Operations that pass the geometry through: the result keeps the edges.
 PASS_THROUGH = {
@@ -280,7 +252,7 @@ def test_new_geometry_ops_run_and_do_not_restore_edges(op, table):
 
 
 def test_add_bbox_metadata_reaches_its_own_check(table):
-    """No longer the DuckDB import error: the geo-key check is what refuses now."""
+    """The geo-key check is what refuses, not a DuckDB import error."""
     from geoparquet_io.core.exceptions import GeoParquetError
 
     with pytest.raises(GeoParquetError, match="no GeoParquet metadata"):
@@ -292,9 +264,7 @@ def test_stats_reads_a_spherical_table(table):
 
 
 def test_bounds_do_not_depend_on_the_edges(table, rows, tmp_path):
-    """Same answer as the planar twin (both None today: ``bounds`` wraps a
-    GEOMETRY column in ``ST_GeomFromWKB``, a separate bug, so this pins only
-    that the edges no longer change the outcome)."""
+    """``bounds`` gives the same answer as on the planar twin."""
     planar = gpio.read(
         str(write_native_geo_only(tmp_path / "planar.parquet", rows, {"geometry": (2, ga.wkb())}))
     )
@@ -311,9 +281,7 @@ def test_add_bbox_then_write_keeps_the_geography(table, tmp_path):
 
 def _leaf_logical_type(path, column="geometry") -> str:
     """The Parquet logical type of ``column``, found by leaf path.
-
-    ``ParquetSchema.column(i)`` counts leaves, so a struct before the geometry
-    (a bbox) shifts it. Reading by the Arrow field index lands on a bbox child.
+    ``ParquetSchema.column(i)`` counts leaves, so a struct before the geometry shifts it.
     """
     import pyarrow.parquet as pq
 
@@ -330,12 +298,7 @@ def _leaf_logical_type(path, column="geometry") -> str:
 def test_every_strategy_writes_the_native_type_and_keeps_column_order(
     rows, tmp_path, strategy, with_bbox, edges
 ):
-    """Every write strategy gives the same file: the native logical type with
-    the right edges, and the columns in the table's order.
-
-    disk-rewrite used to move the geometry after every other column, so a bbox
-    added after the geometry came out ahead of it.
-    """
+    """Every write strategy keeps the native logical type, edges and column order."""
     import pyarrow.parquet as pq
 
     geo_type = ga.wkb() if edges == "planar" else ga.wkb().with_edge_type(gt.EdgeType.SPHERICAL)
@@ -372,10 +335,6 @@ def test_wkb_conversion_keeps_the_geometry_in_place():
     assert names == ["id", "geometry", "after"]
 
 
-# --------------------------------------------------------------------------
-# A planar-only op on spherical data says so, once
-# --------------------------------------------------------------------------
-
 PLANAR_MATH = {
     "add_bbox": lambda t: t.add_bbox(),
     "add_kdtree": lambda t: t.add_kdtree(iterations=2),
@@ -410,11 +369,11 @@ def test_pass_through_op_does_not_warn(op, table, caplog):
     assert _planar_warnings(caplog) == []
 
 
-#: The cell keys: a non-planar column keys from a point on the sphere (#1293),
-#: so they no longer run planar math and say nothing.
+#: The cell keys: a non-planar column keys from a point on the sphere, so they run no planar
+#: math and say nothing.
 CELL_KEYS = ["add_quadkey", "add_h3", "add_a5", "add_s2"]
 CELL_KEYS_CLI = {op: ["add", op.removeprefix("add_")] for op in CELL_KEYS}
-#: The aggregations key their cells from the same point (#1293).
+#: The aggregations key their cells from the same point.
 CELL_KEYS_CLI["aggregate"] = ["process", "aggregate", "h3", "--resolution", "3"]
 CELL_KEY_OPS = {**{op: PASS_THROUGH[op] for op in CELL_KEYS}, **NEW_GEOMETRY}
 CELL_KEY_OPS.pop("reproject_3857")
@@ -460,10 +419,6 @@ def test_the_warning_does_not_change_the_result(table):
     )
 
 
-# --------------------------------------------------------------------------
-# The CLI file paths say so too, once per run
-# --------------------------------------------------------------------------
-
 PLANAR_MATH_CLI = {
     "add_bbox": ["add", "bbox"],
     "add_kdtree": ["add", "kdtree", "--partitions", "4"],
@@ -501,10 +456,8 @@ def test_cell_key_cli_on_spherical_file_does_not_warn(op, native_geography, tmp_
 
 @pytest.mark.parametrize("op", ["add_bbox", "simplify"])
 def test_planar_only_cli_on_a_geo_block_spherical_file_warns(op, rows, tmp_path):
-    """A 1.1 WKB file whose geo block declares spherical edges counts too.
-
-    Plain WKB lets simplify take its streaming branch, which never runs
-    simplify_table, so the file check is the only one there.
+    """A 1.1 WKB file whose geo block declares spherical edges warns too.
+    Simplify streams plain WKB without simplify_table, so only the file check can warn there.
     """
     import pyarrow.parquet as pq
 

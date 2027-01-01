@@ -39,18 +39,13 @@ from geoparquet_io.core.sizing import bytes_to_mb
 
 
 class PartitionAnalysisError(PartitionError):
-    """Raised when partition analysis detects a problematic strategy.
-
-    Inherits from PartitionError to participate in the unified exception hierarchy,
-    enabling consistent CLI error handling via handle_core_exception().
-    """
+    """Raised when partition analysis detects a problematic strategy."""
 
     pass
 
 
-#: DuckDB's wording when a Parquet file's ``geo`` metadata declares a geometry
-#: column without the ``geometry_types`` list GeoParquet 1.1 requires. DuckDB
-#: refuses to open such a file at all, so there is nothing to fall back to.
+#: DuckDB's wording when ``geo`` metadata declares a geometry column without the required
+#: ``geometry_types`` list. DuckDB refuses to open such a file at all.
 _MISSING_GEOMETRY_TYPES_RE = re.compile(
     r"Geoparquet column '(?P<column>[^']*)' does not have geometry types"
 )
@@ -58,23 +53,8 @@ _MISSING_GEOMETRY_TYPES_RE = re.compile(
 
 @contextmanager
 def readable_geoparquet(input_parquet: str):
-    """Translate DuckDB's refusal to open a non-conformant GeoParquet (#722).
-
-    Wraps the two DuckDB reads the partition commands make of the *input* — the
-    pre-flight aggregate in :func:`analyze_partition_strategy` and the schema
-    probe in :func:`partition_by_column`. Every gpio writer emits
-    ``geometry_types``, and the partition commands spool a piped stream through
-    :func:`~geoparquet_io.core.write_funnels.read_stdin_to_temp_file`, which fills it
-    in, so what reaches here is normally a file written elsewhere. Say which
-    column is missing what instead of letting a raw
-    ``_duckdb.InvalidInputException`` and its traceback out. Anything else
-    propagates untouched.
-
-    Not every read of the input goes through here: ``preview_partition`` and the
-    index-adding pre-steps (``index_ops.ensure_index_column``) open the file
-    themselves, so a non-conformant input reaching those still surfaces DuckDB's
-    own wording. Widen the wrapper rather than restating the claim if that
-    changes.
+    """Translate DuckDB's refusal to open a GeoParquet file without ``geometry_types``.
+    Other errors propagate. ``preview_partition`` and ``ensure_index_column`` are not covered.
     """
     try:
         yield
@@ -92,17 +72,7 @@ def readable_geoparquet(input_parquet: str):
 
 
 def sanitize_filename(value: str) -> str:
-    """
-    Sanitize a string value for use in a filename.
-
-    Replaces special characters with underscores while preserving alphanumeric and common safe chars.
-
-    Args:
-        value: String value to sanitize
-
-    Returns:
-        Sanitized string safe for filenames
-    """
+    """Sanitize a string for use in a filename, replacing special characters with underscores."""
     # Replace problematic characters with underscores
     # Keep alphanumeric, dash, underscore, and period
     sanitized = re.sub(r"[^a-zA-Z0-9._-]", "_", value)
@@ -116,15 +86,7 @@ def sanitize_filename(value: str) -> str:
 
 
 def calculate_partition_stats(output_folder: str, num_partitions: int) -> tuple[float, float]:
-    """Calculate total and average size of created partitions.
-
-    Args:
-        output_folder: Path to the folder containing partition files.
-        num_partitions: Number of partitions created.
-
-    Returns:
-        Tuple of (total_size_mb, avg_size_mb).
-    """
+    """Calculate (total_size_mb, avg_size_mb) of created partitions."""
     total_size_bytes = sum(os.path.getsize(f) for f in get_all_parquet_files(output_folder))
     total_size_mb = bytes_to_mb(total_size_bytes)
     avg_size_mb = total_size_mb / num_partitions if num_partitions > 0 else 0
@@ -132,25 +94,8 @@ def calculate_partition_stats(output_folder: str, num_partitions: int) -> tuple[
 
 
 def raise_if_no_rows(input_parquet: str) -> None:
-    """Stop cleanly when the input has no rows at all (issue #823).
-
-    A zero-row GeoParquet is an ordinary outcome of a spatial filter, and it has
-    no row groups and no partition values, so DuckDB's aggregates over it come
-    back all-NULL. That used to reach :func:`_calculate_size_estimates` as
-    ``total_rows=None`` and raise a bare ``TypeError``.
-
-    Called twice over, deliberately. Each ``partition_by_*`` entry point calls it
-    on the input it was handed, so nothing is rewritten to add an index column
-    and no admin boundaries are fetched before the command gives up; and
-    :func:`analyze_partition_strategy`, :func:`preview_partition` and
-    :func:`partition_by_column` call it again, which covers direct Python API
-    callers and the ``--skip-analysis`` / ``--force`` paths that bypass the
-    pre-flight analysis.
-
-    Fails open: if the row count cannot be read (a glob, a directory of
-    partitions, an unreadable remote), let the normal code path report whatever
-    it would have reported. The ``None`` guard in
-    :func:`_calculate_size_estimates` is the backstop.
+    """Stop cleanly when the input has no rows at all; DuckDB's aggregates over it are all NULL.
+    Fails open: if the row count cannot be read, the normal code path reports the problem.
     """
 
     try:
@@ -166,10 +111,7 @@ def raise_if_no_rows(input_parquet: str) -> None:
 
 def _calculate_size_estimates(file_size_bytes, total_rows, min_rows, max_rows, avg_rows):
     """Calculate partition size estimates based on file size and row distribution.
-
-    ``total_rows`` and the row-distribution aggregates are ``None`` when the
-    grouped pre-scan matched nothing (a zero-row input, or a partition column
-    that is entirely NULL), so every operand is coerced before use (#823).
+    Aggregates are ``None`` for a zero-row input or an all-NULL column, so each is coerced.
     """
     if file_size_bytes and total_rows:
         bytes_per_row = file_size_bytes / total_rows
@@ -278,39 +220,8 @@ def analyze_partition_strategy(
     warn_min_rows: int = 10000,
     verbose: bool = False,
 ) -> dict:
-    """
-    Analyze a partition strategy before execution to detect potential issues.
-
-    Calculates comprehensive statistics about how data would be partitioned and
-    checks for pathological cases like too many partitions, tiny partitions,
-    extreme imbalance, etc.
-
-    Args:
-        input_parquet: Input file path
-        column_name: Column to partition by
-        column_prefix_length: If set, use first N characters of column value
-        max_partitions: Maximum allowed partitions (raises error if exceeded)
-        min_rows_per_partition: Minimum rows per partition (raises error if avg below this)
-        min_partition_size_mb: Minimum partition size in MB (raises error if avg below this)
-        max_imbalance_ratio: Maximum ratio of largest to median partition (raises error if exceeded)
-        warn_imbalance_ratio: Warn if imbalance ratio exceeds this
-        warn_partition_count: Warn if partition count exceeds this
-        warn_min_rows: Warn if average rows per partition below this
-        verbose: Print detailed analysis
-
-    Returns:
-        Dictionary with analysis results including:
-        - partition_count: Number of partitions
-        - total_rows: Total number of rows
-        - row_stats: Dict with min, max, avg, median, stddev
-        - size_stats: Dict with estimated sizes
-        - imbalance_ratio: Ratio of max to median partition size
-        - warnings: List of warning messages
-        - errors: List of error messages (blocking)
-        - largest_partition_pct: Percentage of data in largest partition
-
-    Raises:
-        PartitionAnalysisError: If blocking issues are detected
+    """Analyze a partition strategy before execution and return its statistics.
+    Raises PartitionAnalysisError on blocking issues. Sizes are estimates, not measurements.
     """
     raise_if_no_rows(input_parquet)
 
@@ -368,9 +279,8 @@ def analyze_partition_strategy(
     # Unpack results
     partition_count, total_rows, min_rows, max_rows, avg_rows, median_rows = result
 
-    # No groups: the column is entirely NULL (a zero-row input already stopped
-    # in raise_if_no_rows above). Every aggregate below is NULL, so report it
-    # the way preview_partition does instead of dividing by None (#823).
+    # No groups: the column is entirely NULL, so every aggregate below is NULL. Report it
+    # instead of dividing by None.
     if not partition_count:
         raise PartitionError(f"No non-NULL values found in column '{column_name}'")
 
@@ -465,21 +375,7 @@ def _generate_recommendations(
     imbalance_ratio: float,
     column_prefix_length: int | None = None,
 ) -> list:
-    """
-    Generate actionable recommendations based on partition analysis.
-
-    Args:
-        partition_count: Number of partitions
-        total_rows: Total number of rows
-        avg_rows: Average rows per partition
-        max_rows: Maximum rows in a partition
-        avg_size_mb: Average partition size in MB
-        imbalance_ratio: Ratio of max to median partition
-        column_prefix_length: If partitioning by prefix (e.g., H3 resolution)
-
-    Returns:
-        List of recommendation strings
-    """
+    """Generate actionable recommendations based on partition analysis."""
     recommendations = []
 
     # Very small dataset - not worth partitioning
@@ -593,19 +489,7 @@ def preview_partition(
     limit: int = 15,
     verbose: bool = False,
 ) -> dict:
-    """
-    Preview the partitions that would be created without actually creating them.
-
-    Args:
-        input_parquet: Input file path
-        column_name: Column to partition by
-        column_prefix_length: If set, use first N characters of column value
-        limit: Maximum number of partitions to display (default: 15)
-        verbose: Print detailed output
-
-    Returns:
-        Dictionary with partition statistics
-    """
+    """Preview the partitions that would be created, without creating them; returns statistics."""
     raise_if_no_rows(input_parquet)
 
     # Show remote read message
@@ -715,13 +599,8 @@ def _build_column_expression(column_name, column_prefix_length):
 def _build_staging_select(
     input_url, column_name, column_prefix_length, keep_partition_column, alias
 ):
-    """Build the SELECT for the single partitioned COPY.
-
-    Adds an aliased partition key (``alias``) that PARTITION_BY drops from the
-    output files, so the original column is kept or excluded independently via
-    ``keep_partition_column``. Only non-NULL partition values are written,
-    matching the previous per-value behaviour. The column name is quoted via
-    ``quote_identifier`` so names with quotes/spaces cannot break the SQL.
+    """Build the SELECT for the single partitioned COPY; NULL partition values are not written.
+    PARTITION_BY drops the aliased key from the files, so the original column is kept separately.
     """
     qcol = quote_identifier(column_name)
     if column_prefix_length is not None:
@@ -773,43 +652,11 @@ def partition_by_column(
     filename_prefix: str | None = None,
     write: WriteOptions | None = None,
 ) -> int:
-    """
-    Common function to partition a GeoParquet file by column values.
-
-    Supports both local and remote outputs (S3, GCS, Azure). Remote outputs
-    are written to a temporary local directory, then uploaded.
-
-    Args:
-        input_parquet: Input file path
-        output_folder: Output directory (local path or remote URL)
-        column_name: Column to partition by
-        column_prefix_length: If set, use first N characters of column value
-        hive: Use Hive-style partitioning
-        overwrite: Overwrite existing files
-        verbose: Print detailed output
-        keep_partition_column: Whether to keep the partition column in output files (default: True)
-        force: Force partitioning even if analysis detects issues
-        skip_analysis: Skip partition strategy analysis (for performance)
-        filename_prefix: Optional prefix for partition filenames (e.g., 'fields' → fields_USA.parquet)
-        write: The write options (codec, level, row groups, profile, version, memory)
-
-    Returns:
-        Number of partitions actually written this run. With overwrite=False,
-        partitions whose output file already exists are skipped and not counted.
-
-    Notes:
-        Rows are routed to partitions in a single ``COPY ... PARTITION_BY`` scan
-        of the input (issue #478); each staging partition is then re-encoded into
-        its final file (a second write of the data, for tight per-partition bbox
-        and the requested compression). When ``skip_analysis`` is False an extra
-        cheap aggregate pre-scan validates the strategy. Row order *within* a
-        partition is not preserved (sort each output file afterward if needed).
-        Distinct partition values that sanitize to the same filename raise a
-        ``PartitionError`` rather than silently dropping rows.
+    """Partition a GeoParquet file by column values (local or remote); returns partitions written.
+    Row order within a partition is not preserved. Values sanitizing to one filename raise.
     """
     write = write or WriteOptions()
-    # Stop before touching the output: nothing to partition means nothing to
-    # write, and --skip-analysis/--force must not get past this either (#823).
+    # Stop before touching the output: --skip-analysis/--force must not get past this either.
     raise_if_no_rows(input_parquet)
 
     # Show remote read message
@@ -836,10 +683,8 @@ def partition_by_column(
             if verbose:
                 debug(f"Partitioning by {partition_description} in a single pass...")
 
-            # A partition alias that cannot collide with a real input column. This
-            # is the first DuckDB read when --skip-analysis skipped the pre-flight,
-            # so it is the other place a non-conformant input surfaces -- probed
-            # before the output directory exists, so a refusal leaves nothing behind.
+            # An alias that cannot collide with an input column. With --skip-analysis this is the
+            # first DuckDB read, and it runs before the output directory exists.
             with readable_geoparquet(input_parquet):
                 input_cols = query_schema(
                     con, f"SELECT * FROM {build_read_parquet_expr(input_url)}"
@@ -851,11 +696,8 @@ def partition_by_column(
             if verbose:
                 debug(f"Created output directory: {actual_output}")
 
-            # Resolved here, once, from the file this run reads, which is also
-            # every partition write's witness for the CRS and edges the staging
-            # file cannot carry -- see PartitionWriteOptions. For `partition
-            # string` that file is the user's own; the index-adding drivers pass
-            # their scratch file, which is lossless with respect to it (#993).
+            # Resolved once, from the file this run reads: it is the witness for the CRS and edges
+            # the staging file cannot carry.
             write_options = PartitionWriteOptions(
                 geoparquet_version=resolve_output_geoparquet_version(
                     write.geoparquet_version, input_file=input_parquet, verbose=verbose
@@ -864,9 +706,8 @@ def partition_by_column(
                 write=write,
             )
 
-            # Single pass: COPY ... PARTITION_BY routes every row in one input scan
-            # into a staging dir, then each (small) staging partition is rewritten
-            # into its final file with correct per-partition metadata (issue #478).
+            # One COPY ... PARTITION_BY scan fills a staging dir, then each staging partition is
+            # rewritten into its final file with correct per-partition metadata.
             staging_dir = create_staging_dir(actual_output)
             partition_count = 0
             seen_outputs: dict[str, str] = {}

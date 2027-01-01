@@ -1,11 +1,5 @@
-"""``gpio check <cmd> "*.parquet" --fix`` acts on every file the glob matched (#1041).
-
-Every test here drives the real CLI over a directory of genuinely defective
-files and judges *each* output with
-:func:`tests.fix_output_oracle.assert_fix_output_is_sound`, so a fix that runs
-on N files is held to exactly the standard a fix on one file is held to. The
-fixture is ``austria_bbox_covering.parquet``: 30 rows in EPSG:31287, so a
-rewrite that drops the CRS cannot hide behind CRS84 being the default (#993).
+"""``gpio check <cmd> "*.parquet" --fix`` acts on every file the glob matched.
+The fixture is EPSG:31287, so a dropped CRS cannot hide behind the CRS84 default.
 """
 
 from __future__ import annotations
@@ -109,14 +103,7 @@ def failing_on(fix_function: str, name: str, error: BaseException):
 
 
 class TestGlobFixesEveryMatch:
-    """The bug itself: N matched, N fixed.
-
-    One command stands for the four that share ``runner.fix_file``; each of
-    those four is also driven over a glob by
-    ``TestOneFailureAmongMany::test_a_file_that_cannot_be_checked_is_reported_and_the_run_continues``,
-    which asserts the other matches are fixed, and ``check all``'s own loop is
-    ``TestFilesThatNeedNothing::test_a_multi_file_run_prints_one_line_per_file_not_a_banner``.
-    """
+    """N matched, N fixed; one command stands for the four that share ``runner.fix_file``."""
 
     @pytest.mark.parametrize("case", [COMPRESSION], ids=["compression"])
     def test_every_matched_file_is_rewritten_and_sound(
@@ -220,11 +207,8 @@ class TestFixOutputMustHoldOneOutputPerInput:
     def test_two_inputs_with_one_basename_cannot_share_a_directory(
         self, austria_bbox_covering_file, tmp_path
     ):
-        """A hive layout: ``k=1/part-0.parquet`` and ``k=2/part-0.parquet``.
-
-        Written to their own name inside the directory, the second repair would
-        land on the first -- the very "Fixed 2 files: out/part-0.parquet twice"
-        the file-path refusal exists for, through the directory door.
+        """Hive inputs ``k=1/part-0.parquet`` and ``k=2/part-0.parquet`` are refused.
+        Written into one directory, the second repair would land on the first.
         """
         files = [
             COMPRESSION.make_broken(
@@ -244,11 +228,8 @@ class TestFixOutputMustHoldOneOutputPerInput:
         self._assert_refused(result, files, before)
 
     def test_a_directory_holding_an_input_is_refused(self, austria_bbox_covering_file, tmp_path):
-        """``--fix-output data/`` for ``data/`` itself.
-
-        The repair of ``sub/a.parquet`` would land on ``data/a.parquet`` -- an
-        input, overwritten as a "different" file with no backup and no prompt.
-        It is the same refusal: two inputs, one output name.
+        """``--fix-output data/`` for ``data/`` itself is refused.
+        The repair of ``sub/a.parquet`` would overwrite the input ``data/a.parquet`` with no backup.
         """
         data = tmp_path / "data"
         (data / "sub").mkdir(parents=True)
@@ -355,12 +336,7 @@ class TestNoBackupOverAGlob:
 
 
 class TestOneFailureAmongMany:
-    """A file that cannot be checked or fixed must not silence the rest, or exit 0.
-
-    Two paths: the four single-check commands share ``runner.fix_file``, and
-    ``check all`` has its own (``apply_check_all_fixes``, which restores the
-    backup itself).
-    """
+    """A file that cannot be checked or fixed must not silence the rest, or exit 0."""
 
     @pytest.mark.parametrize(
         ("case", "fix_function"),
@@ -397,11 +373,7 @@ class TestOneFailureAmongMany:
     def test_a_file_that_cannot_be_checked_is_reported_and_the_run_continues(
         self, case, austria_bbox_covering_file, tmp_path
     ):
-        """The failure a real directory hits first: a file DuckDB cannot open.
-
-        It fails in the *check* stage, before any fix; the run still names
-        what it did rewrite, and exits 1.
-        """
+        """A file DuckDB cannot open fails its check; the run names what it rewrote and exits 1."""
         files = broken_files(case, austria_bbox_covering_file, tmp_path / "data")
         before = {path: digest(path) for path in files}
         files[1].write_bytes(b"not a parquet file")
@@ -424,11 +396,7 @@ class TestOneFailureAmongMany:
     def test_an_interrupt_stops_the_run_and_still_lists_what_was_rewritten(
         self, austria_bbox_covering_file, tmp_path
     ):
-        """Ctrl-C reaches gpio as DuckDB's ``InterruptException`` -- a plain ``Exception``.
-
-        Treating it as "this file failed, next" would keep rewriting files after
-        the user asked it to stop.
-        """
+        """Ctrl-C, raised as DuckDB's plain ``InterruptException``, must stop gpio."""
         files = broken_files(COMPRESSION, austria_bbox_covering_file, tmp_path / "data")
         before = {path: digest(path) for path in files}
 

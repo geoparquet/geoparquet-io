@@ -1,9 +1,4 @@
-"""What kind of geo-bearing Parquet file is this, and is a bbox column wanted?
-
-One answer -- GeoParquet 1.x, GeoParquet 2.0, native-geo-only, or unknown --
-derived from the file's ``geo`` metadata and its Parquet logical types, cached
-by path and mtime because nearly every command asks it at least once.
-"""
+"""What kind of geo-bearing Parquet file is this, and is a bbox column wanted?"""
 
 from typing import Any
 
@@ -26,10 +21,8 @@ def _check_file_type_cache(parquet_file: str) -> dict | None:
     cache_key, mtime = _get_file_cache_key(parquet_file)
     if cache_key in _file_type_cache:
         cached_mtime, result = _file_type_cache[cache_key]
-        # For remote files (mtime=0), always use cache
-        # For local files, invalidate if file changed
-        # shortcut: a remote file's positive answer is never revalidated, so a
-        # replaced object reads stale until restart; key on ETag if that bites.
+        # A remote file has mtime 0 and always uses the cache, so a replaced object reads stale
+        # until restart. Key on the ETag if that matters.
         if mtime == 0 or cached_mtime == mtime:
             return result
     return None
@@ -51,32 +44,9 @@ def _update_file_type_cache(parquet_file: str, result: dict) -> None:
 
 
 def detect_geoparquet_file_type(parquet_file, verbose=False, con=None):
-    """
-    Detect the GeoParquet/Parquet-geo type of a file.
+    """Return ``file_type``, "geoparquet_v1", "geoparquet_v2", "parquet_geo_only" or "unknown".
 
-    Determines whether a file is:
-    - GeoParquet 1.x (has geo metadata with version 1.x)
-    - GeoParquet 2.0 (has geo metadata with version 2.x, uses native Parquet geo types)
-    - Parquet-geo-only (has native Parquet geo types but NO geo metadata)
-    - Unknown (no geo indicators found)
-
-    Performance notes (Issue #232):
-    - For local files, uses PyArrow for ~300x faster metadata reads
-    - Results are cached with mtime-based invalidation
-    - Pass `con` to reuse an existing DuckDB connection for remote files
-
-    Args:
-        parquet_file: Path to the parquet file
-        verbose: Whether to print verbose output
-        con: Optional DuckDB connection to reuse (for remote file operations)
-
-    Returns:
-        dict with:
-            - has_geo_metadata: bool - Has 'geo' key in metadata
-            - geo_version: str - GeoParquet version from metadata (e.g., "1.1.0", "2.0.0") or None
-            - has_native_geo_types: bool - Has Parquet GEOMETRY/GEOGRAPHY logical types
-            - file_type: str - One of: "geoparquet_v1", "geoparquet_v2", "parquet_geo_only", "unknown"
-            - bbox_recommended: bool - Whether bbox column is recommended for this file type
+    Also ``geo_version`` (or None), ``has_native_geo_types`` and ``bbox_recommended``. Cached.
     """
     # Check cache first (skip if connection provided - caller wants fresh read)
     if con is None:
@@ -99,18 +69,13 @@ def detect_geoparquet_file_type(parquet_file, verbose=False, con=None):
     if geo_meta:
         result["has_geo_metadata"] = True
         if isinstance(geo_meta, dict) and "version" in geo_meta:
-            # A version that is not a string is no version this can report:
-            # `2` reached `.startswith` below and took `check spec`,
-            # `check bbox`, `check optimization` and `add bbox` down with a bare
-            # `AttributeError` (#979). `geo_version` is documented as the
-            # version *or None*, and every consumer already handles None.
+            # A version that is not a string reads as None, which every consumer handles.
             result["geo_version"] = declared_version(
                 geo_meta, default=None, source=str(parquet_file)
             )
 
-    # Check for native Parquet geo types using schema. A GeoArrow struct column
-    # counts here (its coordinate stats prune like native ones, #461), but only
-    # a true Parquet GEOMETRY/GEOGRAPHY column makes a file parquet_geo_only (#624).
+    # A GeoArrow struct column counts here (its stats prune like native ones), but only a
+    # true Parquet GEOMETRY/GEOGRAPHY column makes a file parquet_geo_only.
     if detect_geometry_columns(parquet_file, con=con):
         result["has_native_geo_types"] = True
 

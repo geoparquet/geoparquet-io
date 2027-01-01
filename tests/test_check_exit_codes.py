@@ -1,15 +1,5 @@
-"""Every ``gpio check`` subcommand shares one exit-code contract (#1241, #1091).
-
-* a **failure** -- a spec violation, a file that is not GeoParquet at all, data a
-  reader would mis-read -- exits 1;
-* an advisory **warning** -- "GeoParquet 2.0 is available", a non-ZSTD codec, a
-  row-group size outside the band -- exits 0, and 1 under ``--strict``;
-* a clean file exits 0 with or without ``--strict``;
-* an input that matches no files -- a glob that resolves to nothing, an empty
-  directory -- exits 1, with or without ``--fix``.
-
-Before this, six of the eight subcommands printed a failure and exited 0, so
-``gpio check all`` could not gate a CI build.
+"""Every ``gpio check`` subcommand shares one exit-code contract.
+A failure or an input that matches no files exits 1; a warning exits 0, or 1 under ``--strict``.
 """
 
 import json
@@ -110,7 +100,7 @@ def illegal_covering(module_tmp):
 
 @pytest.fixture(scope="module")
 def bboxless_covering(module_tmp):
-    """The #954 shape: a 1.1 covering with no ``bbox`` member; geopandas cannot open it."""
+    """A 1.1 covering with no ``bbox`` member; geopandas cannot open it."""
 
     def mutate(geo):
         geo["version"] = "1.1.0"
@@ -281,12 +271,7 @@ class TestNotGeoParquet:
 
 
 class TestClean:
-    """A clean file exits 0 under ``--strict``, so its verdict is a pass.
-
-    The non-strict run of the same file is the owner's table
-    (``TestVerdictHelpers::test_exit_code_table``: a pass exits 0 either way),
-    so only the strict run is made per subcommand (#1402).
-    """
+    """A clean file exits 0 under ``--strict``, so its verdict is a pass."""
 
     @pytest.mark.parametrize("subcommand", [*RUNNER_SUBCOMMANDS, "spec"])
     @pytest.mark.parametrize("strict", [True])
@@ -305,7 +290,7 @@ WARNING_CASES = [
     ("optimization", "places"),
     ("row-group", "tiny_row_groups"),  # "poor" is still a recommendation
     ("spatial", "unsorted"),
-    ("spec", "spec_warning"),  # used to exit 2
+    ("spec", "spec_warning"),
 ]
 
 
@@ -414,7 +399,7 @@ class TestFixRecheck:
 
 
 class TestCheckCouldNotRun:
-    """A check that could not run is a failure in the verdict, never a pass (#624)."""
+    """A check that could not run is a failure in the verdict, never a pass."""
 
     @pytest.mark.parametrize("strict", [False, True])
     def test_check_all_fails_when_spec_validation_cannot_run(self, clean, strict, monkeypatch):
@@ -518,7 +503,7 @@ class TestMultiFile:
 
 
 class TestZeroMatches:
-    """#1091: a glob that matches nothing is not a success, with or without --fix."""
+    """A glob that matches nothing is not a success, with or without --fix."""
 
     @pytest.fixture
     def empty_dir(self, tmp_path):
@@ -606,10 +591,6 @@ class TestStac:
 
         assert result.exit_code == 1, result.output
 
-
-# =============================================================================
-# Review fixes on #1252
-# =============================================================================
 
 PGO_SNAPPY = DATA / "fields_pgo_5070_snappy.parquet"  # parquet-geo-only, SNAPPY, spec-failing
 
@@ -753,7 +734,7 @@ class TestOneCouldNotRunMechanism:
 
 
 class TestPerIssueSeverity:
-    """Each printed issue carries its own check's verdict, not the file's worst (#1239)."""
+    """Each printed issue carries its own check's verdict, not the file's worst."""
 
     def test_issue_severity_overrides_per_issue(self):
         from geoparquet_io.core.check_verdict import ISSUE_SEVERITY_KEY, labelled_issues

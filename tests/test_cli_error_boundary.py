@@ -1,12 +1,5 @@
-"""A DuckDB-rejected input gets an error line, not a traceback (#983).
-
-The root group converts a DuckDB failure that no gpio frame owned into gpio's
-error line. Which failures those are, and why the set is narrower than
-``duckdb.Error``, is reasoned once on
-:data:`geoparquet_io.core.duckdb_utils.INPUT_FILE_DUCKDB_ERRORS`; this file
-pins the behaviour in both directions -- input-caused failures become an error
-line, gpio-caused ones keep their traceback -- and pins the ``--verbose``
-promise that makes hiding a traceback recoverable.
+"""A DuckDB-rejected input gets an error line, not a traceback; a gpio bug keeps its traceback.
+``INPUT_FILE_DUCKDB_ERRORS`` decides which is which, and ``--verbose`` restores a hidden one.
 """
 
 from __future__ import annotations
@@ -31,8 +24,7 @@ from geoparquet_io.core.duckdb_utils import INPUT_FILE_DUCKDB_ERRORS
 # One WKB point (1.0, 2.0), little-endian.
 POINT_WKB = struct.pack("<BI2d", 1, 1, 1.0, 2.0)
 
-#: The reproduction from #983: valid JSON, a string version, nothing gpio's own
-#: guards object to, and nothing DuckDB will read.
+#: Valid JSON and a string version: gpio's own guards accept it, and DuckDB refuses it.
 DUCKDB_REJECTED_GEO = {"version": "1.1.0"}
 
 
@@ -46,16 +38,8 @@ def rejected_file(tmp_path):
     return str(path)
 
 
-# ``configure_verbose`` is one-way and the logger is a module global, so a
-# ``--verbose`` test hands DEBUG to whatever runs next. This file's own local
-# fixture only covered the tests below, and the tests it could not save are the
-# two that build their own ``ErrorBoundaryGroup`` -- ``cli`` resets the level on
-# every invocation through ``setup_cli_logging``, a throwaway group does not.
-# ``tests/conftest.py`` now puts every ``geoparquet_io`` logger back to a
-# known-clean state around *every* test in the suite, which is what it takes:
-# the poison arrived from ``test_add.py``'s module-scoped ``--verbose`` fixtures
-# on the same xdist worker, before any function-scoped fixture could look.
-# See ``tests/test_logging_state_isolation.py``.
+# ``configure_verbose`` is one-way and the logger is a module global. ``tests/conftest.py``
+# resets every ``geoparquet_io`` logger around each test, so no local fixture is needed.
 
 
 def _group_raising(exc: BaseException):
@@ -70,11 +54,6 @@ def _group_raising(exc: BaseException):
         raise exc
 
     return root
-
-
-# =============================================================================
-# The translation itself
-# =============================================================================
 
 
 class TestCliErrorFor:
@@ -96,12 +75,7 @@ class TestCliErrorFor:
         ],
     )
     def test_every_input_caused_failure_is_covered_not_just_the_reproductions(self, exc):
-        """The trigger is any input DuckDB refuses, not one particular block.
-
-        ``HTTPException`` is covered because it hangs below ``IOException``: a
-        remote URL that will not fetch is a property of the path the user named,
-        and ``isinstance`` picks it up without a separate entry.
-        """
+        """The trigger is any input DuckDB refuses, including ``HTTPException`` for a remote URL."""
         assert isinstance(cli_error_for(exc), click.ClickException)
 
     @pytest.mark.parametrize(
@@ -122,13 +96,8 @@ class TestCliErrorFor:
         ],
     )
     def test_a_query_gpio_got_wrong_keeps_its_traceback(self, sql, expected):
-        """The negative direction, and the reason the tuple is not ``duckdb.Error``.
-
-        gpio authors every SQL string it runs, so a query that will not parse or
-        bind is never news about the user's file -- it is a bug in something we
-        generated, which is the defect class behind #700, #718 and #944. Raised
-        by really executing the bad SQL rather than by constructing the
-        exception, so the class is DuckDB's answer and not this test's guess.
+        """A query that will not parse or bind is a gpio bug, so it keeps its traceback.
+        The bad SQL really runs, so the exception class is DuckDB's answer.
         """
         with pytest.raises(expected) as raised:
             duckdb.connect().execute(sql)
@@ -136,26 +105,15 @@ class TestCliErrorFor:
         assert cli_error_for(raised.value) is None
 
     def test_the_unquoted_identifier_defect_is_not_reported_as_a_bad_file(self):
-        """The concrete misattribution the narrowing prevents.
-
-        A name with an apostrophe that reached the SQL unquoted is #718's exact
-        shape. Answering it with ``Error:`` -- the line gpio uses to say "your
-        file is bad" -- would send the user looking at their data for a bug that
-        is ours.
-        """
+        """A name with an apostrophe that reached the SQL unquoted is not reported as a bad file."""
         with pytest.raises(duckdb.Error) as raised:
             duckdb.connect().execute("SELECT * FROM range(1) WHERE 'o'brien' = 1")
 
         assert cli_error_for(raised.value) is None
 
     def test_the_tuple_cannot_be_collapsed_to_a_shared_base_class(self):
-        """Why the entries are enumerated instead of named by an ancestor.
-
-        A tripwire on duckdb's own class tree rather than on gpio's code: if
-        duckdb ever reorganises so that an ancestor *does* split along this
-        line, the enumeration can be replaced -- and until then, any base class
-        wide enough to include ``InvalidInputException`` is wide enough to
-        include the three classes that are its opposite.
+        """No DuckDB base class covers the input errors without also covering gpio's own SQL errors.
+        If this fails, duckdb's class tree changed and the enumeration may be replaceable.
         """
         assert issubclass(duckdb.InvalidInputException, duckdb.ProgrammingError)
         for gpio_authored in (duckdb.ParserException, duckdb.BinderException):
@@ -175,15 +133,8 @@ class TestCliErrorFor:
 
 
 class TestAnUnpublishedExtensionIsNotABadInputFile:
-    """A 404 from the extension registry hangs below ``IOException`` (#778).
-
-    Without asking first, ``INSTALL geography FROM community`` failing because
-    the registry has no build for this platform would be answered with the line
-    gpio uses for "your input file is unreachable" -- and lose the guidance
-    ``_UNPUBLISHED_EXTENSION_HINTS`` exists to give. Three ``INSTALL`` sites are
-    unwrapped (``core/duckdb_utils._install_and_load_extension``,
-    ``core/extract_bigquery``, ``core/partition/admin_hierarchical``), so their
-    failures arrive here raw.
+    """A 404 from the extension registry, though an ``IOException``, is not a bad input file.
+    It gets the guidance in ``_UNPUBLISHED_EXTENSION_HINTS`` instead.
     """
 
     NOT_PUBLISHED = (
@@ -202,13 +153,7 @@ class TestAnUnpublishedExtensionIsNotABadInputFile:
         assert "gpio add a5" in message
 
     def test_a_remote_input_file_that_404s_is_still_a_bad_input_file(self):
-        """The guard that keeps the check from over-claiming.
-
-        ``is_unpublished_extension_error`` matches on "http 404" anywhere in the
-        message, and a remote *input* that is simply not there 404s too. Naming
-        an extension is what separates the two, so a missing file keeps the
-        plain error line and gets no advice about the extension registry.
-        """
+        """A missing *input* also says "http 404", but names no extension: it is a bad file."""
         missing = duckdb.HTTPException(
             "HTTP Error: HTTP GET error on 'https://host/missing.parquet' (HTTP 404)"
         )
@@ -219,7 +164,7 @@ class TestAnUnpublishedExtensionIsNotABadInputFile:
         assert error.format_message().endswith("(HTTP 404)")
 
     def test_an_offline_download_failure_is_not_blamed_on_the_registry(self):
-        """#778's own distinction: only the 404 means "no build exists"."""
+        """Only a 404 means "no build exists"; an offline download failure does not."""
         offline = duckdb.IOException(
             'IO Error: Failed to download extension "geography" at URL '
             '"https://community-extensions.duckdb.org/..." '
@@ -230,11 +175,7 @@ class TestAnUnpublishedExtensionIsNotABadInputFile:
 
 
 class TestTheMessageIsSanitized:
-    """DuckDB's message carries text gpio did not author (#983 review).
-
-    Pre-existing at every other site that prints one -- ``cli_error_for`` is
-    where it can be fixed once, because it is the single funnel.
-    """
+    """DuckDB's message carries text gpio did not author, so ``cli_error_for`` sanitizes it."""
 
     def test_a_presigned_signature_does_not_reach_the_error_line(self):
         exc = duckdb.HTTPException(
@@ -252,9 +193,7 @@ class TestTheMessageIsSanitized:
         assert "https://host/a.parquet" in cli_error_for(exc).format_message()
 
     def test_an_input_cannot_author_the_error_line_with_ansi_escapes(self):
-        """A value the *file* chose is quoted back verbatim by DuckDB. With the
-        escapes intact it could rewind the line and print an ``Error:`` of its
-        own choosing."""
+        """A value the *file* chose cannot print its own ``Error:`` line through ANSI escapes."""
         exc = duckdb.InvalidInputException(
             "Invalid Input Error: bad value '\x1b[2K\rError: everything is fine\x1b[0m'"
         )
@@ -267,11 +206,6 @@ class TestTheMessageIsSanitized:
     def test_a_tab_or_newline_is_not_stripped(self):
         exc = duckdb.InvalidInputException("Invalid Input Error: a\n\tb")
         assert cli_error_for(exc).format_message() == "Invalid Input Error: a\n\tb"
-
-
-# =============================================================================
-# The boundary the translation is installed on
-# =============================================================================
 
 
 class TestTheRootGroupIsTheBoundary:
@@ -321,17 +255,10 @@ class TestTheRootGroupIsTheBoundary:
 
 
 class TestVerboseRestoresTheHiddenTraceback:
-    """Hiding a traceback is only acceptable if it is recoverable.
+    """``--verbose`` restores the hidden traceback, even when no core function was reached first."""
 
-    It was not, on four of the eleven commands, until ``--verbose`` stopped
-    depending on the failing path having reached a core function first. See
-    :func:`geoparquet_io.cli.decorators.enable_verbose_logging`.
-    """
-
-    #: The four that were measured *not* to restore it before the flag's own
-    #: callback raised the level (their paths fail before any
-    #: ``configure_verbose`` call), plus one that did, so a regression in either
-    #: direction shows up.
+    #: Four commands whose paths fail before any ``configure_verbose`` call, plus one whose path
+    #: does not.
     COMMANDS = [
         ("add bbox", ["add", "bbox", "{in}", "{out}"]),
         ("sort hilbert", ["sort", "hilbert", "{in}", "{out}"]),
@@ -358,10 +285,7 @@ class TestVerboseRestoresTheHiddenTraceback:
         assert "InvalidInputException" in verbose.output
 
     def test_the_flag_raises_the_level_before_the_command_body_runs(self):
-        """The mechanism, without a failure in the way: by the time any gpio
-        code runs, DEBUG is already on. Nothing inside the command is asked to
-        arrange it, which is exactly what the four commands above could not do.
-        """
+        """DEBUG is already on by the time any gpio code runs, without the command arranging it."""
         logging.getLogger("geoparquet_io").setLevel(logging.INFO)
         seen = {}
 
@@ -379,9 +303,7 @@ class TestVerboseRestoresTheHiddenTraceback:
         assert seen["level"] == logging.DEBUG
 
     def test_verbose_is_a_per_command_flag(self, rejected_file):
-        """Where it goes, pinned so the docs and the PR cannot drift from it:
-        the root group has no ``--verbose``, so before the subcommand it is a
-        usage error, not a quiet no-op."""
+        """The root group has no ``--verbose``: there it is a usage error, not a no-op."""
         result = CliRunner().invoke(cli, ["--verbose", "check", "optimization", rejected_file])
 
         assert result.exit_code == 2
@@ -389,21 +311,12 @@ class TestVerboseRestoresTheHiddenTraceback:
 
 
 class TestInnerHandlersStillRunFirst:
-    """The boundary is outermost, so it never preempts a recovery (#988).
-
-    ``convert`` identifies DuckDB's curved-geometry refusal by matching
-    "Unsupported geometry type in WKB" on the exception, linearizes the source
-    and writes again. That refusal is an ``InvalidInputException``, which is
-    exactly what ``INPUT_FILE_DUCKDB_ERRORS`` claims -- so if the boundary ran
-    anywhere but last, it would convert the error into a ``ClickException`` and
-    the retry would never happen.
+    """The boundary is outermost, so it never preempts an inner recovery.
+    ``convert`` must see DuckDB's curved-geometry refusal in order to linearize and retry.
     """
 
-    #: Measured, all of it, against ``tests/data/curved_geometry_test.gdb``:
-    #: ``ST_AsWKB(geom)`` over ``ST_Read`` on that fixture raises
-    #: ``duckdb.InvalidInputException`` with exactly this message. The substring
-    #: ``_is_linearizable_curve_error`` matches on is the tail of it; the
-    #: "Invalid Input Error:" prefix is DuckDB's, not this test's.
+    #: The exact ``duckdb.InvalidInputException`` message from ``ST_AsWKB(geom)`` over
+    #: ``ST_Read`` on ``tests/data/curved_geometry_test.gdb``; "Invalid Input Error:" is DuckDB's.
     CURVE_REFUSAL = "Invalid Input Error: Unsupported geometry type in WKB"
 
     def test_the_curve_refusal_is_a_class_the_boundary_would_otherwise_claim(self):
@@ -413,12 +326,8 @@ class TestInnerHandlersStillRunFirst:
         assert cli_error_for(exc) is not None
 
     def test_the_real_curved_filegdb_still_converts_through_the_boundary(self, tmp_path):
-        """End to end on #988's own fixture, through the real ``cli``.
-
-        ``--skip-hilbert`` removes the bounds pass, so the curve refusal happens
-        on the write and only the retry can rescue it. Exit 0 here means the
-        boundary let the recovery run; a regression would show up as exit 1 with
-        DuckDB's message on a file that used to convert.
+        """A curved FileGDB converts end to end, so the boundary let the linearize retry run.
+        ``--skip-hilbert`` removes the bounds pass, so the refusal happens on the write.
         """
         gdb = pathlib.Path(__file__).parent / "data" / "curved_geometry_test.gdb"
         if not gdb.exists():  # pragma: no cover - fixture ships with the repo
@@ -431,9 +340,7 @@ class TestInnerHandlersStillRunFirst:
         assert out.exists()
 
     def test_a_refusal_the_inner_handler_declines_still_becomes_an_error_line(self):
-        """The other half of the contract: what the recovery re-raises (a
-        Parquet input, or ``--no-linearize-curves``) is still input-caused, so
-        it gets the error line rather than a traceback."""
+        """What recovery re-raises (a Parquet input, ``--no-linearize-curves``) is an error line."""
 
         @click.group(cls=ErrorBoundaryGroup)
         def root():
@@ -453,12 +360,7 @@ class TestInnerHandlersStillRunFirst:
         assert "Traceback" not in result.output
 
 
-# =============================================================================
-# The four commands the issue reproduces on, end to end
-# =============================================================================
-
-#: #983 reported these four. ``inspect head`` and ``convert geoparquet`` are the
-#: two that already behaved, and are here as the parity the fix matches.
+#: Commands that must answer a DuckDB-rejected file with an error line.
 REPORTED = [
     ("check optimization", ["check", "optimization", "{in}"]),
     ("add bbox", ["add", "bbox", "{in}", "{out}"]),
@@ -476,14 +378,8 @@ ALREADY_CLEAN = [
     ("name", "argv"), REPORTED + ALREADY_CLEAN, ids=[n for n, _ in REPORTED + ALREADY_CLEAN]
 )
 def test_a_rejected_file_gets_an_error_line_and_exit_one(name, argv, rejected_file, tmp_path):
-    """Both halves in one pass: what the user sees, and what it was underneath.
-
-    The class matters because the fix only keeps #983 fixed if the exception
-    these four really raise is in ``INPUT_FILE_DUCKDB_ERRORS`` -- so a future
-    narrowing that excluded one of them fails loudly here rather than quietly
-    restoring a traceback. ``standalone_mode=False`` is what leaves the
-    ``ClickException`` itself in reach; under the default Click has already
-    turned it into the ``SystemExit`` that carries exit code 1.
+    """The user sees an error line and exit 1, and the cause is in ``INPUT_FILE_DUCKDB_ERRORS``.
+    ``standalone_mode=False`` leaves the ``ClickException`` itself in reach.
     """
     args = [
         a.format(**{"in": rejected_file, "out": str(tmp_path / f"{name}.parquet")}) for a in argv

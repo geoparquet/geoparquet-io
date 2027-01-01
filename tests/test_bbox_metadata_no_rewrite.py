@@ -1,16 +1,5 @@
-"""`add bbox-metadata` adds a footer key without re-encoding the file (#1141).
-
-The command is documented as metadata-only and implemented it as a full DuckDB
-COPY of every page. A Parquet file does not record the compression *level* it
-was written at, so the rewrite could not carry it: a zstd-15 fixture came back
-at DuckDB's default of 3, 11.6% bigger, and a real 11.73 MB file came back at
-15.93 MB. Everything else the rewrite defended -- the geometry column's
-physical type (#712), the quoting of preserved keys (#700, #756), the row-group
-size -- it defended because it was re-encoding. Patching the footer removes the
-question.
-
-`tests/test_bbox_metadata_integrity.py` covers what the command refuses and
-what metadata it writes; this file covers what the file does *not* do.
+"""`add bbox-metadata` adds a footer key without re-encoding the file.
+A Parquet file does not record its compression level, so a rewrite could not preserve it.
 """
 
 import json
@@ -60,12 +49,7 @@ def _column_stats(path) -> list[tuple]:
 
 @pytest.fixture
 def zstd15_file(tmp_path):
-    """The shape that showed the defect: zstd 15, bloom filters, WKB, a bbox column.
-
-    Written at 1.1 with plain WKB rather than a native GEOMETRY column, so the
-    fixture is one the rewrite path had to be taught to keep intact (#712) and
-    the patch keeps without being taught.
-    """
+    """A 1.1 file with zstd 15, bloom filters, plain WKB geometry and a bbox column."""
     path = tmp_path / "level15.parquet"
     conn = get_duckdb_connection(load_spatial=True)
     try:
@@ -155,13 +139,7 @@ def test_an_output_file_leaves_the_input_alone(zstd15_file, tmp_path):
 
 
 def test_a_footer_it_cannot_patch_falls_back_to_the_rewrite(zstd15_file, monkeypatch):
-    """The safety net: an unreadable footer costs what the command cost before.
-
-    The rewrite is still the only way to reach an encrypted footer or a thrift
-    structure the skip does not recognise, so it stays wired up. This plants
-    the refusal rather than crafting such a file, because what is under test is
-    the hand-off, not the refusal.
-    """
+    """A footer that cannot be patched (encrypted, unknown thrift) is handed to the rewrite."""
 
     def refuse(*args, **kwargs):
         raise FooterPatchUnsupported("planted")
@@ -174,14 +152,13 @@ def test_a_footer_it_cannot_patch_falls_back_to_the_rewrite(zstd15_file, monkeyp
     geo = json.loads(pq.read_metadata(str(zstd15_file)).metadata[b"geo"])
     assert "covering" in geo["columns"]["geometry"], "the fallback did not write the key"
     assert _data_section(zstd15_file) != before, "the fallback is the rewrite: pages re-encoded"
-    # The rewrite writes the facade's row groups, not the input's four of 5,000
-    # (approved change 3; it used the input's average rows per group).
+    # The rewrite writes the facade's row groups, not the input's four of 5,000.
     md = pq.read_metadata(str(zstd15_file))
     assert [md.row_group(i).num_rows for i in range(md.num_row_groups)] == [20_000]
 
 
 def test_the_fallback_on_a_native_file_writes_one_geo_entry(tmp_path, monkeypatch):
-    """#1225: the rewrite used 'V2' beside a KV `geo` block, and DuckDB appended its own."""
+    """The fallback writes one `geo` entry; DuckDB's 'V2' option would append a second."""
     path = tmp_path / "native.parquet"
     conn = get_duckdb_connection(load_spatial=True)
     try:
@@ -227,14 +204,7 @@ def test_the_fallback_on_a_native_file_writes_one_geo_entry(tmp_path, monkeypatc
 
 
 def test_a_failed_rewrite_leaves_the_input_and_no_staging_debris(zstd15_file, monkeypatch):
-    """#1244's other half: a failed fallback leaves the input as it was.
-
-    The rewrite writes into ``atomic_write``'s staging directory beside the
-    file and only a finished one is swapped in, so a write that dies part-way
-    leaves nothing next to the input. (#1244's leaked connection has no
-    successor: the fallback, ``write_funnels.rewrite_footer_kv``, streams with
-    pyarrow and opens none.)
-    """
+    """A failed fallback leaves the input as it was, with no staging debris beside it."""
 
     def refuse(*args, **kwargs):
         raise FooterPatchUnsupported("planted")
@@ -246,8 +216,7 @@ def test_a_failed_rewrite_leaves_the_input_and_no_staging_debris(zstd15_file, mo
     monkeypatch.setattr("geoparquet_io.core.write_funnels.sized_stream", boom)
     before = zstd15_file.read_bytes()
 
-    # The funnel's own error, unwrapped: the fallback is the funnel's rewrite
-    # (`write_funnels.rewrite_footer_kv`), not this command's (#1367 T2d).
+    # The error reaches the caller unwrapped, from `write_funnels.rewrite_footer_kv`.
     with pytest.raises(RuntimeError, match="planted failure"):
         add_bbox_metadata(str(zstd15_file))
 
@@ -274,13 +243,8 @@ def test_a_verbose_fallback_reports_the_keys_it_writes(zstd15_file, monkeypatch,
 def test_the_fallback_keeps_sidecar_keys_but_not_the_inputs_arrow_and_pandas_blocks(
     tmp_path, monkeypatch
 ):
-    """The fallback is a write like any other: its footer keys are the facade's.
-
-    It used to carry every input key verbatim, the input's ``pandas`` block and
-    ``ARROW:schema`` included (pyarrow writes the output's own ``ARROW:schema``), which describe the input's rows and are dropped
-    by every other gpio write (``output_schema_metadata``, #710, #1268). A
-    sidecar key such as ``stac:collection`` still survives (#690, #756), and a
-    1.1 file's geometry stays plain WKB rather than turning native (#712).
+    """The fallback drops the input's ``pandas`` and ``ARROW:schema`` blocks, like any gpio write.
+    Sidecar keys such as ``stac:collection`` survive, and a 1.1 file's geometry stays plain WKB.
     """
     import pandas as pd
     import pyarrow as pa

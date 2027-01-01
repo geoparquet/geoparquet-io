@@ -1,13 +1,6 @@
-"""CSV/WKT and lat/lon rows with NULL geometry must survive conversion (#655).
+"""CSV/WKT and lat/lon rows with NULL geometry survive conversion.
 
-`gpio convert` dropped them silently — `WHERE <wkt> IS NOT NULL` was applied to
-the conversion query, not just to the bounds pass — so attribute data attached
-to a missing geometry disappeared with no warning. Every other input path keeps
-such rows, and after #651 NULL and empty geometry sort last rather than being
-dropped or failing the conversion.
-
-`--skip-invalid` keeps its documented meaning: rows whose WKT is present but
-unparsable are still dropped. Only *missing* geometry is retained.
+`--skip-invalid` drops only rows whose WKT is present but unparsable.
 """
 
 import re
@@ -51,7 +44,7 @@ class TestNullWktRows:
         assert [(i, is_null) for i, is_null in rows if is_null] == [(2, True)]
 
     def test_null_geometry_sorts_last(self, tmp_path):
-        """#651's unorderable-first ordering has to cover these rows too."""
+        """Rows with NULL geometry sort last."""
         source = _write(
             tmp_path / "wkt.csv",
             "id,geom\n1,POINT(9 9)\n2,\n3,POINT(1 1)\n4,\n5,POINT(5 5)\n",
@@ -101,7 +94,7 @@ class TestSkipInvalid:
         assert [(i, is_null) for i, is_null in rows if is_null] == [(2, True)]
 
     def test_skip_invalid_output_is_hilbert_ordered(self, tmp_path):
-        """--skip-invalid must not silently disable Hilbert ordering (#1157)."""
+        """--skip-invalid must not silently disable Hilbert ordering."""
         source = _write(
             tmp_path / "wkt.csv",
             "id,geom\n1,POINT(9 9)\n2,NOT WKT\n3,POINT(1 1)\n4,\n5,POINT(5 5)\n",
@@ -136,10 +129,10 @@ class TestSkipInvalid:
 
 
 class TestSkipInvalidOrdering:
-    """More of #1157: the restored ordering on the paths the first fix missed."""
+    """--skip-invalid output is ordered on the remaining CSV paths."""
 
     def test_a_wkt_column_named_geometry(self, tmp_path):
-        """The parsed value used to be named `geometry` too: a duplicate EXCLUDE entry."""
+        """A WKT column named `geometry` does not make a duplicate EXCLUDE entry."""
         source = _write(
             tmp_path / "wkt.csv",
             "id,Geometry\n1,POINT(9 9)\n2,NOT WKT\n3,POINT(1 1)\n4,\n5,POINT(5 5)\n",
@@ -173,7 +166,7 @@ class TestSkipInvalidOrdering:
         assert [i for i, _ in _rows(output)] == [3, 5, 1]
 
     def test_lat_lon_output_is_hilbert_ordered(self, tmp_path):
-        """--skip-invalid used to switch ordering off for lat/lon CSVs as well."""
+        """--skip-invalid keeps ordering on for lat/lon CSVs as well."""
         source = _write(
             tmp_path / "ll.csv",
             "id,lat,lon\n1,9,9\n2,1,1\n3,5,5\n4,,\n",
@@ -189,11 +182,9 @@ class TestSkipInvalidOrdering:
 
 
 class TestNonFiniteBounds:
-    """A non-finite coordinate never reaches ``ST_MakeEnvelope`` (#1157).
+    """A non-finite coordinate never reaches ``ST_MakeEnvelope``.
 
-    ``POINT(1e400 1)`` parses to an infinite coordinate. The bounds owner
-    refuses it where it is measured (#1165), so convert's own non-finite
-    fallback is gone; only "nothing to measure" falls back to unordered.
+    The bounds owner refuses it where it is measured; only "nothing to measure" goes unordered.
     """
 
     def test_finite_bounds_pass_through_silently(self, caplog):
@@ -206,13 +197,7 @@ class TestNonFiniteBounds:
         assert caplog.text == ""
 
     def test_wkt_inf_coordinate_is_refused_naming_the_geometry(self, tmp_path):
-        """End to end through the CLI: one clear refusal, not a raw DuckDB error (#1165).
-
-        #1157 kept the infinite bound out of ``ST_MakeEnvelope`` and wrote
-        unordered, but the same row then killed the stats pass with
-        ``UnsupportedOperationException``. The bounds owner now refuses the
-        geometry where it is first measured, naming the column and the value.
-        """
+        """An infinite WKT coordinate gets one CLI refusal that names the column and the value."""
         source = _write(
             tmp_path / "wkt.csv",
             "id,geom\n1,POINT(1 1)\n2,POINT(1e400 1)\n3,POINT(5 5)\n",
@@ -267,7 +252,7 @@ class TestBoundsIgnoreNullRows:
 
 
 class TestWarningsMatchBehavior:
-    """The NULL-row warnings must not promise a skip that no longer happens."""
+    """The NULL-row warnings must not promise a skip that does not happen."""
 
     def test_wkt_warning_does_not_claim_rows_are_skipped(self, tmp_path, caplog):
         import logging
@@ -300,8 +285,7 @@ class TestWarningsMatchBehavior:
 
 class TestAllNullLatLon:
     def test_all_null_lat_lon_converts(self, tmp_path):
-        """The lat/lon analogue of all-NULL WKT: range validation has nothing to
-        compare, which used to surface as a raw TypeError from `None < -90`."""
+        """All-NULL lat/lon converts, though range validation has nothing to compare."""
         source = _write(tmp_path / "ll.csv", "id,lat,lon\n1,,\n2,,\n")
         output = tmp_path / "out.parquet"
 
@@ -315,8 +299,7 @@ class TestAllNullLatLon:
 
 class TestSentinelFreeSkipInvalid:
     def test_column_named_like_the_old_sentinel_converts(self, tmp_path):
-        """The skip_invalid path used to synthesize __gpio_wkt_missing, which a
-        column of that name collided with."""
+        """A column named __gpio_wkt_missing converts under skip_invalid."""
         source = _write(
             tmp_path / "wkt.csv",
             "id,geom,__gpio_wkt_missing\n1,POINT(1 1),x\n2,,y\n",
@@ -332,10 +315,7 @@ class TestSentinelFreeSkipInvalid:
 class TestPerAxisRangeValidation:
     """One axis being entirely NULL must not silence the other's range check.
 
-    `MIN`/`MAX` ignore NULLs, so a column of nothing but empty values aggregates
-    to None while the *other* column may still hold measurable — and invalid —
-    coordinates. Guarding both axes together skipped a validation `main`
-    performed, so each is guarded on its own.
+    `MIN`/`MAX` ignore NULLs, so an empty column gives None; each axis is guarded on its own.
     """
 
     def test_bad_lat_still_caught_when_lon_is_all_null(self, tmp_path):
@@ -357,8 +337,7 @@ class TestPerAxisRangeValidation:
         assert "longitude" in result.output
 
     def test_verbose_survives_a_wholly_null_axis(self, tmp_path):
-        """The verbose range debug formats all four bounds with `:.6f`, which the
-        combined early return used to shield from None."""
+        """The verbose range debug, which formats bounds with `:.6f`, survives a None axis."""
         source = _write(tmp_path / "ll.csv", "id,lat,lon\n1,10,\n2,20,\n")
         output = tmp_path / "out.parquet"
 

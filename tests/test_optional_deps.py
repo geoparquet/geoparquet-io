@@ -1,9 +1,5 @@
 """Tests for the optional-dependency import shims (core/optional_deps.py).
-
-These run on every CI leg regardless of which optional packages are
-installed: absence is simulated by poisoning ``sys.modules`` and presence by
-planting a fake module, so the shims' behavior is pinned even on legs where
-contourrs cannot install (Python < 3.12).
+Absence and presence are faked in ``sys.modules``, so they run whatever is installed.
 """
 
 import sys

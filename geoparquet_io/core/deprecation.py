@@ -23,11 +23,8 @@ def _caller_stacklevel() -> int:
 
 
 def warn_deprecated(replacements: Mapping[str, tuple[str, str]]) -> None:
-    """Warn once per spelling/replacement, in sorted field order, outside gpio frames.
-
-    Mapping keys define the sorted field order when an entry point renames a keyword;
-    values are the deprecated spelling and its replacement instruction.
-    A ledger is required even under a caller's ``always`` warning filter.
+    """Warn once per spelling, attributed outside gpio frames, even under an ``always`` filter.
+    Maps the new name (which sets the order) to (deprecated spelling, replacement instruction).
     """
     stacklevel = _caller_stacklevel()
     for field in sorted(replacements):

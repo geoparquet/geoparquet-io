@@ -1,8 +1,4 @@
-"""Classified failures reach the user as one error line, never a traceback.
-
-#1031 (a failed single-file upload; Ctrl-C during a directory upload) and
-#1266 item 3 (an interrupt swallowed by geometry-column detection).
-"""
+"""Classified failures reach the user as one error line, never a traceback."""
 
 from __future__ import annotations
 
@@ -41,7 +37,7 @@ def _run_upload(source, fake_put, destination="s3://example-bucket/out/", extra=
 
 
 def test_a_failed_single_file_upload_is_an_error_line_not_a_traceback(tmp_path):
-    """#1031: obstore's RuntimeError is not a GeoParquetError; it used to escape raw."""
+    """obstore's RuntimeError is not a GeoParquetError, but still becomes an error line."""
     source = tmp_path / "one.parquet"
     source.write_bytes(b"x" * 100)
 
@@ -56,7 +52,7 @@ def test_a_failed_single_file_upload_is_an_error_line_not_a_traceback(tmp_path):
 
 
 def test_ctrl_c_during_a_directory_upload_stops_the_queue(tmp_path, monkeypatch):
-    """#1031: an interrupt sets the stop flag, in-flight uploads finish, the rest never start."""
+    """An interrupt sets the stop flag, in-flight uploads finish, the rest never start."""
     source = tmp_path / "dataset"
     source.mkdir()
     for i in range(10):
@@ -91,7 +87,7 @@ def test_ctrl_c_during_a_directory_upload_stops_the_queue(tmp_path, monkeypatch)
     ids=["runtime-error", "interrupt-exception"],
 )
 def test_geometry_detection_lets_an_interrupt_through(interrupt):
-    """#1266 item 3: the broad ``except`` fell back to a default and carried on."""
+    """Geometry detection lets an interrupt through instead of falling back to a default."""
 
     class _Conn:
         def execute(self, *_a, **_k):

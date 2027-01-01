@@ -1,13 +1,4 @@
-"""Tests distinguishing an explicit ``"crs": null`` (unknown CRS) from an
-omitted crs key (defaults to OGC:CRS84) per the GeoParquet spec.
-
-Covers:
-- the new ``crs_is_explicitly_null`` / ``geoparquet_crs_is_null`` helpers
-- the ``_check_crs_valid`` validate behavior (null -> WARNING, absent -> PASSED)
-- the latent reproject bug (default target must omit crs, never write null)
-- the ``--assume-crs84`` / ``assume_crs84`` fix path
-- the broad "encountered null CRS" warning fired from the shared read path
-"""
+"""An explicit ``"crs": null`` means unknown CRS; an omitted key means OGC:CRS84."""
 
 import pyarrow.parquet as pq
 import pytest
@@ -30,11 +21,6 @@ def _col_crs(parquet_file, geometry_column="geometry"):
     geo = get_geo_metadata(parquet_file)
     col = geo["columns"][geo.get("primary_column", geometry_column)]
     return ("crs" in col, col.get("crs"))
-
-
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
 
 
 def test_crs_is_explicitly_null_true_for_null():
@@ -61,11 +47,6 @@ def test_geoparquet_crs_is_null_false_for_normal(buildings_test_file):
     assert geoparquet_crs_is_null(buildings_test_file) is False
 
 
-# --------------------------------------------------------------------------- #
-# validate
-# --------------------------------------------------------------------------- #
-
-
 def test_validate_crs_null_is_warning():
     check = _check_crs_valid(parse_column_meta("geometry", {"crs": None}), "geometry")
     assert check.status == CheckStatus.WARNING
@@ -85,11 +66,6 @@ def test_validate_crs_projjson_still_passes():
         "geometry",
     )
     assert check.status == CheckStatus.PASSED
-
-
-# --------------------------------------------------------------------------- #
-# latent reproject bug: default target must omit crs (never null)
-# --------------------------------------------------------------------------- #
 
 
 def test_reproject_table_default_target_omits_crs_key(buildings_test_file):
@@ -124,10 +100,7 @@ def test_reproject_default_target_omits_crs(buildings_test_file, temp_output_fil
     assert not (present and value is None)
 
 
-# --------------------------------------------------------------------------- #
-# streaming path: _reproject_streaming is exercised directly (file->file routes
-# through reproject_impl, so these call the streaming function explicitly).
-# --------------------------------------------------------------------------- #
+# File->file routes through reproject_impl, so these call _reproject_streaming directly.
 
 
 def _stream(input_file, output_file, target_crs, assume_crs84=False):
@@ -163,11 +136,6 @@ def test_streaming_null_input_without_flag_raises(null_crs_parquet, temp_output_
 def test_streaming_assume_crs84_null_input_succeeds(null_crs_parquet, temp_output_file):
     _stream(null_crs_parquet, temp_output_file, "EPSG:4326", assume_crs84=True)
     assert "crs" not in get_geo_metadata(temp_output_file)["columns"]["geometry"]
-
-
-# --------------------------------------------------------------------------- #
-# Arrow/Python-API path (reproject_table) must not silently coerce crs:null
-# --------------------------------------------------------------------------- #
 
 
 def _table_with_crs_state(buildings_test_file, crs_state):
@@ -216,11 +184,6 @@ def test_reproject_table_absent_crs_still_reprojects(buildings_test_file):
     assert result.num_rows == table.num_rows
 
 
-# --------------------------------------------------------------------------- #
-# assume_crs84 fix path
-# --------------------------------------------------------------------------- #
-
-
 def test_assume_crs84_null_input_default_dst(null_crs_parquet, temp_output_file):
     reproject(null_crs_parquet, temp_output_file, target_crs="EPSG:4326", assume_crs84=True)
     present, value = _col_crs(temp_output_file)
@@ -252,11 +215,6 @@ def test_assume_crs84_coords_unchanged_for_default(null_crs_parquet, temp_output
     # geo metadata crs must be gone
     geo = json.loads(after.schema.metadata[b"geo"].decode("utf-8"))
     assert "crs" not in geo["columns"]["geometry"]
-
-
-# --------------------------------------------------------------------------- #
-# warning fired from the shared read path (deduped)
-# --------------------------------------------------------------------------- #
 
 
 def _null_crs_warnings(records):
@@ -304,10 +262,6 @@ def test_warn_on_two_distinct_null_files(null_crs_parquet, buildings_test_file, 
         crs_of(second_path)
     assert len(_null_crs_warnings(caplog.records)) == 2
 
-
-# --------------------------------------------------------------------------- #
-# verbose note when an explicit default crs is normalized away (#815)
-# --------------------------------------------------------------------------- #
 
 EPSG_4326 = {"id": {"authority": "EPSG", "code": 4326}}
 OGC_CRS84 = {"id": {"authority": "OGC", "code": "CRS84"}}
@@ -440,12 +394,8 @@ def test_sort_hilbert_verbose_is_silent_for_a_non_default_crs(buildings_test_fil
     assert _col_crs(out)[0] is True
 
 
-# --------------------------------------------------------------------------- #
-# `gpio convert geoparquet` rebuilds the `geo` block from the converted data,
-# so the input's block never reaches apply_output_crs and the note above never
-# fired there -- loudest at 2.0, whose plain-COPY fast path lets DuckDB
-# regenerate the block outright (#844).
-# --------------------------------------------------------------------------- #
+# `gpio convert geoparquet` rebuilds the `geo` block from the converted data, so the input's
+# block never reaches apply_output_crs and needs its own note.
 
 
 def _convert_geoparquet(*args):

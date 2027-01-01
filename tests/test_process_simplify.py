@@ -1,9 +1,6 @@
 """Tests for gpio process simplify (core/process/simplify.py).
 
-The dependency-free tests (validation, geo-block stripping) run on every CI
-leg; the tests that exercise coarsen itself skip where the ``simplify`` extra
-is not installed. The invariant tests double as an upstream regression signal
-for coarsen (ADR-0007).
+Tests that exercise coarsen skip where the ``simplify`` extra is not installed.
 """
 
 import json
@@ -211,9 +208,10 @@ class TestSimplifyFile:
         assert shapely.get_num_coordinates(written) < shapely.get_num_coordinates(circle)
 
     def test_partial_covering_is_not_treated_as_declared(self, tmp_path):
-        """bbox_structure owns covering detection: a covering missing
-        ymin/xmax/ymax is a dangling reference, not a declaration (#738),
-        so simplify must not rewrite (and thereby vouch for) the column."""
+        """Simplify does not rewrite the column of a covering missing ymin/xmax/ymax.
+
+        Such a covering is a dangling reference, not a declaration.
+        """
         shapely = _shapely()
 
         bbox_rows = [{"xmin": -1.0, "ymin": -1.0, "xmax": -1.0, "ymax": -1.0}]
@@ -466,10 +464,9 @@ class TestCleanErrors:
 
 @requires_coarsen
 class TestStreamingPlainMode:
-    """Plain mode must stream: memory bounded by a row group, not the file.
+    """Plain mode streams: memory is bounded by a row group, not the file.
 
-    Coverage mode inherently needs the whole column (shared edges) and keeps
-    the in-memory path; its behavior is pinned by TestCoverageMode above.
+    Coverage mode needs the whole column (shared edges), so it stays in memory.
     """
 
     def _many_group_file(self, tmp_path, groups=5, rows_per=200, name="src.parquet"):
@@ -528,13 +525,9 @@ class TestStreamingPlainMode:
         ]
 
     def test_streaming_matches_in_memory_reference(self, tmp_path, monkeypatch):
-        """The streamed file is byte-equivalent in data and geo metadata to
-        simplify_table + the write funnel on the same input.
+        """The streamed file equals simplify_table plus the write funnel, in data and geo metadata.
 
-        The streaming writer must actually run: the in-memory fallback is
-        nearly the same code as the hand-rolled reference, so without the spy
-        a regression in _can_stream would keep this test green while the
-        feature under test never executed.
+        A spy confirms the streaming writer ran, since the fallback would pass too.
         """
         import geoparquet_io.core.process.simplify as simp
         from geoparquet_io.core.write_funnels import write_geoparquet_table
@@ -576,9 +569,10 @@ class TestStreamingPlainMode:
             assert row["xmin"] <= xmin and row["ymax"] >= ymax
 
     def test_memory_bounded_by_a_row_group(self, tmp_path):
-        """Measured in a subprocess (pa.total_allocated_bytes is process-wide,
-        following tests/test_v2_zm_geo_metadata.py's #1178 pattern): growth
-        while simplifying a 10-group file stays under half the file."""
+        """Memory growth while simplifying a 10-group file stays under half the file.
+
+        Measured in a subprocess, because pa.total_allocated_bytes is process-wide.
+        """
         import subprocess
         import sys as _sys
 
@@ -618,9 +612,10 @@ print(json.dumps({{"writes": len(peaks), "growth": growth, "one_group": one_grou
         )
 
     def test_all_empty_geometries_footer_omits_bbox(self, tmp_path):
-        """No finite bounds means no bbox key, never the inf sentinel:
-        json.dumps would emit it as bare Infinity, which strict JSON
-        parsers (serde_json, JSON.parse, GDAL) reject."""
+        """No finite bounds means no bbox key.
+
+        json.dumps would emit a bare Infinity, which strict JSON parsers reject.
+        """
         shapely = _shapely()
         from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -641,9 +636,10 @@ print(json.dumps({{"writes": len(peaks), "growth": growth, "one_group": one_grou
         assert col["geometry_types"] == ["Polygon"]
 
     def test_mid_stream_failure_leaves_no_output_file(self, tmp_path, monkeypatch):
-        """pyarrow finalizes a readable file even when the loop raises; a
-        failed run must not leave a truncated, geo-less file (or a stray
-        temp sibling) at the destination."""
+        """A failed run must not leave a truncated file or a temp sibling at the destination.
+
+        pyarrow finalizes a readable file even when the loop raises.
+        """
         shapely = _shapely()
         import geoparquet_io.core.process.simplify as simp
         from geoparquet_io.core.exceptions import GeoParquetError
@@ -672,9 +668,7 @@ print(json.dumps({{"writes": len(peaks), "growth": growth, "one_group": one_grou
         assert [p.name for p in tmp_path.iterdir() if p.name.startswith("out.parquet")] == []
 
     def test_output_wkb_parsed_once_per_batch(self, tmp_path, monkeypatch):
-        """Footer stats and the covering refresh reuse the simplify step's
-        parsed geometries: one from_wkb per batch (in _simplify_values),
-        even when a bbox covering column is declared."""
+        """Footer stats and the covering refresh share one from_wkb per batch."""
         shapely = _shapely()
 
         import traceback
@@ -705,11 +699,10 @@ print(json.dumps({{"writes": len(peaks), "growth": growth, "one_group": one_grou
         assert pq.ParquetFile(str(out)).metadata.num_rows == 0
 
     def test_native_2_0_input_falls_back_to_in_memory(self, tmp_path):
-        """An explicit 2.0 output request means native types,
-        which the streaming writer does not produce; the in-memory funnel
-        path must be taken and still yield a valid file. (A native-2.0
-        INPUT reads back as a geoarrow extension column, which simplify
-        rejects today — a separate, pre-existing limitation.)"""
+        """An explicit 2.0 output request takes the in-memory funnel path.
+
+        The streaming writer does not produce native types.
+        """
         shapely = _shapely()
         from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -724,8 +717,7 @@ print(json.dumps({{"writes": len(peaks), "growth": growth, "one_group": one_grou
 
 @requires_coarsen
 class TestDropEmpty:
-    """--drop-empty (#1199): rows whose geometry is empty after
-    simplification are dropped; nulls are kept either way."""
+    """--drop-empty drops rows whose geometry simplifies to empty; nulls are kept."""
 
     def _table_with_empty(self):
         shapely = _shapely()
@@ -778,8 +770,7 @@ class TestDropEmpty:
 
 @requires_coarsen
 class TestNative20Input:
-    """#1198: native GeoParquet 2.0 inputs read back as geoarrow.wkb
-    extension columns; simplify must accept them and write 2.0 back."""
+    """Simplify accepts native 2.0 inputs, read as geoarrow.wkb columns, and writes 2.0."""
 
     def _v2_file(self, tmp_path):
         shapely = _shapely()
@@ -822,9 +813,7 @@ class TestNative20Input:
 
 
 class TestOgcWkbExtension:
-    """Dependency-free: ogc.wkb means WKB bytes exactly like geoarrow.wkb
-    (geoarrow_encoding.WKB_EXTENSION_NAMES is the single definition), so
-    simplify's column resolution and unwrapping must accept it too."""
+    """ogc.wkb means WKB bytes exactly like geoarrow.wkb, so simplify must accept it too."""
 
     class _OgcWkbType(pa.ExtensionType):
         def __init__(self):
@@ -865,7 +854,7 @@ class TestOgcWkbExtension:
 
 
 class TestUtmEpsg:
-    """Dependency-free: the auto-utm zone math (#1197)."""
+    """The auto-utm zone math, with no optional dependency."""
 
     def test_northern_zone(self):
         from geoparquet_io.core.process.simplify import _utm_epsg
@@ -886,8 +875,7 @@ class TestUtmEpsg:
 
 @requires_coarsen
 class TestSimplifyCrs:
-    """#1197: --simplify-crs projects to a metric CRS, simplifies with the
-    tolerance in that CRS's units, and projects back."""
+    """--simplify-crs simplifies in a metric CRS, in its units, and projects back."""
 
     def _degree_circle(self):
         shapely = _shapely()
@@ -943,9 +931,10 @@ class TestSimplifyCrs:
             assert abs(geom.centroid.x - (105.0 + i * 0.05)) < 0.001
 
     def test_auto_utm_sample_scans_past_an_all_null_first_batch(self, tmp_path):
-        """A first row group of nulls must not demote auto-utm to 'nothing to
-        transform': that silently applies the metre tolerance in degrees to
-        every later batch, destroying the geometries."""
+        """A first row group of nulls must not demote auto-utm to 'nothing to transform'.
+
+        That would apply the metre tolerance in degrees to every later batch.
+        """
         shapely = _shapely()
         from geoparquet_io.core.write_funnels import write_geoparquet_table
 
@@ -990,8 +979,7 @@ class TestSimplifyCrs:
 
 @requires_coarsen
 class TestRefreshMetrics:
-    """#1200: --refresh-metrics recomputes vecorel metrics:area/perimeter
-    from the simplified geometry via the add geometry-metrics core."""
+    """--refresh-metrics recomputes vecorel metrics:area/perimeter from the simplified geometry."""
 
     def _file_with_metrics(self, tmp_path):
         shapely = _shapely()
@@ -1215,9 +1203,7 @@ class TestStreamingFallbacks:
         assert "bbox" not in geo["columns"]["geometry"]
 
     def test_all_empty_geometries_stream_strict_json(self, tmp_path):
-        """Empty geometries contribute no finite bounds; the streamed footer
-        omits the bbox key rather than writing a non-finite box, and the whole
-        block stays strict-JSON parseable."""
+        """The streamed footer omits the bbox key when no bounds are finite."""
         shapely = _shapely()
 
         table = pa.table(

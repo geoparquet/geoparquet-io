@@ -1,9 +1,4 @@
-"""
-Utilities for extracting and formatting GeoParquet metadata.
-
-Provides functions to extract and format metadata from GeoParquet files,
-including Parquet file metadata, Parquet geospatial metadata, and GeoParquet metadata.
-"""
+"""Utilities for extracting and formatting GeoParquet metadata."""
 
 import json
 
@@ -37,12 +32,8 @@ from geoparquet_io.core.sizing import format_size
 def _calculate_overall_bbox(
     row_group_stats: list[dict], *, geographic: bool
 ) -> dict[str, float] | None:
-    """The file's bbox from its row-group extents, through the one fold.
-
-    ``geo_metadata.row_group_geometry_stats`` merges X on the circle, so a row
-    group that wraps the antimeridian (xmin > xmax) is not inverted into its
-    complement -- when ``geographic``; a projected CRS folds plainly. A row
-    group missing a bound is skipped.
+    """The file's bbox from its row-group extents; a group missing a bound is skipped.
+    X merges on the circle only when ``geographic``.
     """
     bbox = row_group_geometry_stats(row_group_stats, geographic=geographic).bbox
     if not bbox:
@@ -51,21 +42,8 @@ def _calculate_overall_bbox(
 
 
 def has_parquet_geo_row_group_stats(parquet_file: str, geometry_column: str | None = None) -> dict:
-    """
-    Check if file has row group statistics for geometry columns.
-
-    For files with native Parquet geo types, checks if bbox struct columns exist
-    with proper min/max statistics in row groups that can be used for spatial filtering.
-
-    Args:
-        parquet_file: Path to the parquet file
-        geometry_column: Name of the geometry column (auto-detected if None)
-
-    Returns:
-        dict with:
-            - has_stats: bool - Whether valid row group stats exist
-            - stats_source: str - "bbox_struct" if bbox struct column has stats, None otherwise
-            - sample_bbox: list - [xmin, ymin, xmax, ymax] from first row group, or None
+    """Check if row groups carry usable min/max stats on a bbox struct column.
+    Returns has_stats, stats_source ("bbox_struct" or None) and the first group's sample_bbox.
     """
 
     result = {
@@ -74,12 +52,12 @@ def has_parquet_geo_row_group_stats(parquet_file: str, geometry_column: str | No
         "sample_bbox": None,
     }
 
-    # Native Parquet geo types only: a named column, or any native one. Which
-    # one is not asked here -- the covering below is the primary's (#1171).
+    # Native Parquet geo types only: a named column, or any native one. The covering below
+    # is always the primary's.
     if not geometry_column and not detect_geometry_columns(parquet_file):
         return result
 
-    # The PRIMARY geometry's bbox covering column, or none (#1171).
+    # The PRIMARY geometry's bbox covering column, or none.
     bbox_col_name = check_bbox_structure(parquet_file).get("bbox_column_name")
 
     if not bbox_col_name:
@@ -106,23 +84,10 @@ def extract_bbox_from_row_group_stats(
     parquet_file: str,
     geometry_column: str,
 ) -> list[float] | None:
-    """
-    Extract overall bbox from row group statistics for a geometry column.
+    """Extract [xmin, ymin, xmax, ymax] from bbox column statistics across row groups, or None."""
 
-    This looks for a bbox struct column associated with the geometry column
-    and calculates the overall bbox from the min/max statistics across all row groups.
-
-    Args:
-        parquet_file: Path to the parquet file
-        geometry_column: Name of the geometry column
-
-    Returns:
-        list: [xmin, ymin, xmax, ymax] or None if bbox cannot be calculated
-    """
-
-    # The PRIMARY geometry's bbox covering column, or none. Name-matching any
-    # column ending in bbox/bounds/extent handed back a SECONDARY geometry
-    # column's envelope as the primary's bounds (#1171).
+    # The PRIMARY geometry's bbox covering column, or none. Do not match by name: a
+    # *_bbox column may be a SECONDARY geometry's envelope.
     bbox_col_name = check_bbox_structure(parquet_file).get("bbox_column_name")
 
     if not bbox_col_name:
@@ -367,16 +332,8 @@ def format_parquet_metadata_enhanced(
     json_output: bool,
     row_groups_limit: int | None = 1,
 ) -> None:
-    """
-    Format and output enhanced Parquet file metadata with geo column highlighting.
-
-    Args:
-        parquet_file: Path to the parquet file
-        json_output: Whether to output as JSON
-        row_groups_limit: Number of row groups to display (None for all)
-
-    Geometry columns are highlighted from their native Parquet geo type
-    (``duckdb_metadata.detect_geometry_columns``).
+    """Format and output Parquet file metadata, highlighting native geometry columns.
+    ``row_groups_limit`` None shows every row group.
     """
     from geoparquet_io.core.duckdb_metadata import (
         detect_geometry_columns,
@@ -556,16 +513,8 @@ def _build_geo_columns_info(schema_info: list, geo_columns: dict) -> dict:
 def format_parquet_geo_metadata(
     parquet_file: str, json_output: bool, row_groups_limit: int | None = 1
 ) -> None:
-    """
-    Format and output geospatial metadata from Parquet format specification.
-
-    Reads metadata according to the Apache Parquet geospatial specification:
-    https://github.com/apache/parquet-format/blob/master/Geospatial.md
-
-    Args:
-        parquet_file: Path to the parquet file
-        json_output: Whether to output as JSON
-        row_groups_limit: Number of row groups to read stats from
+    """Format and output geospatial metadata from Parquet format specification.
+    See https://github.com/apache/parquet-format/blob/master/Geospatial.md
     """
 
     file_meta = get_file_metadata(parquet_file)
@@ -615,13 +564,7 @@ def format_parquet_geo_metadata(
 
 
 def format_geoparquet_metadata(parquet_file: str, json_output: bool) -> None:
-    """
-    Format and output GeoParquet metadata from the 'geo' key.
-
-    Args:
-        parquet_file: Path to the parquet file
-        json_output: Whether to output as JSON
-    """
+    """Format and output GeoParquet metadata from the 'geo' key."""
 
     geo_meta = geo_info_of_file(parquet_file)["geo"]
 
@@ -737,7 +680,7 @@ def format_geoparquet_metadata(parquet_file: str, json_output: bool) -> None:
                     console.print("    Covering:")
                     covering = col_meta["covering"]
                     if not isinstance(covering, dict):
-                        # A malformed covering is shown, not indexed (#1062).
+                        # A malformed covering is shown, not indexed.
                         console.print(f"      [red]not an object:[/red] {covering!r}")
                         covering = {}
                     for cover_type, cover_info in covering.items():
@@ -774,14 +717,7 @@ def format_geoparquet_metadata(parquet_file: str, json_output: bool) -> None:
 def format_all_metadata(
     parquet_file: str, json_output: bool, row_groups_limit: int | None = 1
 ) -> None:
-    """
-    Format and output all three metadata sections.
-
-    Args:
-        parquet_file: Path to the parquet file
-        json_output: Whether to output as JSON
-        row_groups_limit: Number of row groups to display
-    """
+    """Format and output all three metadata sections."""
 
     if json_output:
         # For JSON, combine all metadata into one object
@@ -811,19 +747,8 @@ def format_all_metadata(
 def format_row_group_geo_stats(
     parquet_file: str, json_output: bool = False, row_groups: int | None = None
 ) -> None:
-    """
-    Format and display per-row-group geo_bbox statistics.
-
-    Shows a table with row_group_id, num_rows, xmin, ymin, xmax, ymax for
-    each row group. Useful for verifying spatial locality after Hilbert sorting.
-
-    Tries native Parquet geo stats first (GeoParquet 2.0), then falls back to
-    bbox column statistics if no native stats are available.
-
-    Args:
-        parquet_file: Path to the parquet file
-        json_output: Whether to output as JSON
-        row_groups: Limit output to first N row groups (None = all)
+    """Format and display per-row-group bbox statistics, for the first N row groups if limited.
+    Tries native Parquet geo stats, then the bbox column's.
     """
 
     # Native geo stats first (GeoParquet 2.0 / parquet-geo-only), then the bbox column.
@@ -863,12 +788,7 @@ def format_row_group_geo_stats(
 
 
 def _get_num_rows_per_row_group(parquet_file: str, file_meta: dict) -> dict[int, int]:
-    """Get num_rows per row group from file metadata.
-
-    Takes a RAW path: ``sql_path`` is the single SQL-escaping point.
-
-    Returns a mapping of row_group_id to row count.
-    """
+    """Get a mapping of row_group_id to row count, from a RAW path."""
     from geoparquet_io.core.duckdb_metadata import get_row_group_sizes
 
     return {rg["row_group_id"]: rg["num_rows"] for rg in get_row_group_sizes(parquet_file)}

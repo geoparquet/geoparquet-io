@@ -38,13 +38,8 @@ def _add_kdtree_column_to_temp(
     sample_size: int,
     auto_target_rows: tuple | None,
 ) -> str:
-    """Add KD-tree column to input and return path to temp file.
-
-    ``iterations`` is None in auto mode; `add_kdtree_column` then sizes the tree
-    from the row count and reports the partition count it settled on.
-
-    Raises:
-        PartitionError: If column addition fails
+    """Add KD-tree column to input and return path to temp file; raises PartitionError on failure.
+    ``iterations`` None sizes the tree from the row count.
     """
     if verbose and iterations is not None:
         debug(f"Adding KD-tree column '{kdtree_column_name}' with {2**iterations} partitions...")
@@ -137,42 +132,8 @@ def partition_by_kdtree(
     row_group_rows: int | None = None,
     memory_limit: str | None = None,
 ) -> None:
-    """
-    Partition a GeoParquet file by KD-tree cells.
-
-    Supports Arrow IPC streaming for input:
-    - Input "-" reads from stdin (output is always a directory)
-
-    If the KD-tree column doesn't exist, it will be automatically added before
-    partitioning.
-
-    Performance Note: Approximate mode is O(n), exact mode is O(n × iterations).
-
-    Args:
-        input_parquet: Input GeoParquet file (local, remote URL, or "-" for stdin)
-        output_folder: Output directory
-        kdtree_column_name: Name of KD-tree column (default: 'kdtree_cell')
-        iterations: Number of recursive splits (1-20). Required unless
-            auto_target_rows is given, which sizes the tree from the row count,
-            or the input already carries the kdtree column (nothing is added,
-            so there is no tree to size).
-        hive: Use Hive-style partitioning
-        overwrite: Overwrite existing files
-        preview: Show preview of partitions without creating files
-        preview_limit: Maximum number of partitions to show in preview (default: 15)
-        verbose: Verbose output
-        keep_kdtree_column: Whether to keep KD-tree column in output files
-        force: Force partitioning even if analysis detects issues
-        skip_analysis: Skip partition strategy analysis (for performance)
-        sample_size: Number of points to sample for computing boundaries
-        filename_prefix: Prefix for output filenames
-        profile: AWS profile name (S3 only, optional)
-        geoparquet_version: GeoParquet version to write
-        compression: Compression codec (default: the compression owner's)
-        compression_level: Compression level (default: 15)
-        row_group_size_mb: Row group size in MB (mutually exclusive with row_group_rows)
-        row_group_rows: Row group size in number of rows (mutually exclusive with row_group_size_mb)
-        memory_limit: DuckDB memory limit for write operations (e.g., "2GB")
+    """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by KD-tree cells, adding the column.
+    Needs ``iterations`` (1-20) or ``auto_target_rows`` unless the input already has the column.
     """
     # Configure logging verbosity
     configure_verbose(verbose)
@@ -194,8 +155,7 @@ def partition_by_kdtree(
         actual_input = stdin_temp_file
 
     try:
-        # Nothing to partition: stop before rewriting the whole input just
-        # to add an index column to it (#823).
+        # Nothing to partition: stop before rewriting the whole input to add an index column.
         raise_if_no_rows(actual_input)
 
         # Check if KD-tree column exists and get row count for dataset size validation
@@ -207,14 +167,8 @@ def partition_by_kdtree(
 
         column_exists = has_column(column_names, kdtree_column_name)
 
-        # Auto mode leaves `iterations` None on purpose: `add_kdtree_column` sizes
-        # the tree from the row count below. Defaulting it to 9 here (as this did
-        # until #813) silently overrode `--auto` with 512 partitions whatever the
-        # input -- the same guess the Python API used to make.
-        #
-        # An input already carrying the kdtree column needs no sizing at all:
-        # the add step is skipped and the existing cells drive the partition, so
-        # only the contradiction of naming both is still refused.
+        # Leave `iterations` None in auto mode: a default here would silently override `--auto`.
+        # An input that already carries the column needs no sizing.
         if not column_exists:
             require_iterations_or_auto(iterations, auto_target_rows)
         elif iterations is not None and auto_target_rows is not None:

@@ -1,12 +1,6 @@
-"""The extension-availability probe must skip, not fail, when offline (#1347).
+"""The extension-availability probe skips, not fails, when offline.
 
-``tests/conftest._community_extension_available`` drives the skip helpers
-(``skip_if_grid_unavailable`` and friends). a5 on DuckDB 2.0 installs from the
-Query.Farm repository over the network, so with no network the probe's INSTALL
-fails with DuckDB's download error -- not the unpublished 404. That is still
-"this environment cannot run the extension", so the probe reports unavailable
-(the test skips) instead of erroring the test. Any other failure -- a corrupt
-extension, a permission error -- must still raise and fail loudly.
+Any other failure, such as a corrupt extension or a permission error, must still raise.
 """
 
 import os
@@ -24,10 +18,8 @@ _OFFLINE_DETAIL = (
     "(ERROR Could not establish connection)"
 )
 
-# DuckDB 2.0's *cold* offline shape: with no persisted query_farm registration,
-# the CREATE EXTENSION REPOSITORY statement itself fails fetching the repo
-# metadata, before any extension download starts -- so this text does NOT say
-# "Failed to download extension". Observed empirically on DuckDB 2.0.0.
+# DuckDB 2.0's cold offline shape: CREATE EXTENSION REPOSITORY fails on the repo metadata before
+# any download starts, so the text does not say "Failed to download extension".
 _COLD_OFFLINE_DETAIL = (
     "installing 'a5' from the Query.Farm repository "
     "(https://duckdb-extensions.query.farm) failed: IO Error: "
@@ -54,12 +46,7 @@ def test_download_failure_counts_as_unavailable(monkeypatch):
 
 
 def test_cold_start_metadata_failure_counts_as_unavailable(monkeypatch):
-    """Offline with nothing cached, 2.0 fails before any download starts.
-
-    The repository-metadata fetch error carries no "failed to download
-    extension" phrase, so matching only that phrase made the probe raise in
-    exactly the offline case this file exists to cover.
-    """
+    """Offline with nothing cached, 2.0 fails before any download; that is unavailable."""
     assert _probe(monkeypatch, _COLD_OFFLINE_DETAIL) is False
 
 
@@ -80,12 +67,9 @@ def test_download_failure_detector_knows_the_repository_metadata_shape():
 
 
 def test_a5_is_available_in_ci():
-    """CI must FAIL, not skip, when a5 is expected but unavailable (#1347).
+    """CI must fail, not skip, when a5 is unavailable.
 
-    The skip helpers are the right behavior for a developer's offline laptop,
-    but in CI they would turn a Query.Farm outage or a registry regression
-    into a green build that silently ran no a5 tests. This canary asserts the
-    probe's answer instead of honoring it, so that failure mode turns CI red.
+    Otherwise a Query.Farm outage would be a green build that ran no a5 tests.
     """
     if not os.environ.get("GITHUB_ACTIONS"):
         pytest.skip("a5 availability canary is only meaningful in CI")

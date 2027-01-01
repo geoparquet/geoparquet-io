@@ -1,8 +1,5 @@
-"""inspect stats on TIMESTAMPTZ columns, with and without pytz.
-
-DuckDB's Python row conversion (``fetchone``) of a TIMESTAMP WITH TIME ZONE
-value imports ``pytz``. gpio does not depend on pytz, so these tests hide it
-(``sys.modules['pytz'] = None``) to prove the stats path never needs it.
+"""inspect stats on TIMESTAMPTZ columns work without pytz, which gpio does not depend on.
+DuckDB's ``fetchone`` of such a value imports it, so ``sys.modules['pytz'] = None`` hides it.
 """
 
 import json
@@ -315,9 +312,8 @@ def test_api_table_stats_interrupt_is_not_swallowed(monkeypatch, temporal_file, 
         table.stats()
 
 
-# Values Python's datetime cannot hold. fetchone() clamps infinities to
-# datetime.max/min and returns BC or year 10000+ values as DuckDB's text, and
-# the stats must keep doing so rather than crash.
+# Values Python's datetime cannot hold. fetchone() clamps infinities to datetime.max/min and
+# returns BC or year 10000+ values as text; the stats must do the same.
 
 EDGE_COLUMNS = "ts_inf, d_ninf, d_bc, d_far, tstz_inf, tstz_bc, tstz_far"
 TZ_BC = "0100-01-01 (BC) 00:00:00+00"

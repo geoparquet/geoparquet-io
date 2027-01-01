@@ -10,11 +10,8 @@ import pytest
 @pytest.mark.parametrize(
     "args,groups,absent",
     [
-        # Picking a command must not pay for a database driver. A Click option's
-        # default reached for ``core.check_options`` at ``cli/decorators.py``'s
-        # module scope, and ``check_bbox_values`` behind it imports duckdb
-        # (#1436). A group's own help does load its core modules, so duckdb is
-        # asked about only for the root help.
+        # Root help must not pay for a database driver. A group's help loads its core modules, so
+        # duckdb is asked about only here.
         (["--help"], [], ["duckdb"]),
         (["inspect", "--help"], ["inspect"], []),
         (["extract", "--help"], ["extract"], []),

@@ -29,7 +29,9 @@ class TestTippecanoeNotFoundError:
 
     def test_error_message_content(self):
         """Test error message contains installation instructions."""
-        from geoparquet_io.core.pmtiles import TippecanoeNotFoundError
+        from unittest.mock import patch
+
+        from geoparquet_io.core.pmtiles import TippecanoeNotFoundError, _run_pipeline
 
         error = TippecanoeNotFoundError()
         error_msg = str(error)
@@ -37,6 +39,10 @@ class TestTippecanoeNotFoundError:
         assert "tippecanoe not found" in error_msg
         assert "brew install tippecanoe" in error_msg
         assert "sudo apt install tippecanoe" in error_msg
+
+        # A relative PATH entry must be resolved before changing the tiler's cwd.
+        with patch("shutil.which", return_value=None), pytest.raises(TippecanoeNotFoundError):
+            _run_pipeline([], ["tippecanoe", "-o", "maps/output.pmtiles"], False)
 
 
 class TestGpioExecutableDetection:
@@ -104,7 +110,7 @@ class TestBuildGpioCommands:
         assert "--include-cols" in extract_cmd
         assert "name,type" in extract_cmd
         assert "--verbose" in extract_cmd
-        assert "--profile" in extract_cmd
+        assert "--aws-profile" in extract_cmd
         assert "my-profile" in extract_cmd
 
         convert_cmd = commands[1]
@@ -201,6 +207,7 @@ class TestBuildTippecanoeCommand:
         assert "-P" in cmd
         assert "-o" in cmd
         assert "output.pmtiles" in cmd
+        assert "--name=output" in cmd
         assert "-l" in cmd
         assert "test_layer" in cmd
         assert "-zg" in cmd
@@ -212,7 +219,7 @@ class TestBuildTippecanoeCommand:
         ids=["explicit", "none"],
     )
     def test_temporary_directory_becomes_dash_t(self, explicit, expected):
-        """#1115: the resolved scratch directory is tippecanoe's ``-t``."""
+        """The resolved scratch directory is tippecanoe's ``-t``."""
         from geoparquet_io.core.pmtiles import _build_tippecanoe_command
 
         cmd = _build_tippecanoe_command(
@@ -367,9 +374,7 @@ class TestBuildTippecanoeCommand:
     def test_maximum_tile_bytes_sets_cap_and_suppresses_no_limit(self):
         """--maximum-tile-bytes takes precedence over --no-tile-size-limit.
 
-        The two are contradictory: passing an explicit cap while also
-        disabling the limit would defeat the cap. The byte cap wins so
-        that --drop-densest-as-needed has a limit to drop features against.
+        --drop-densest-as-needed needs the cap as a limit to drop features against.
         """
         from geoparquet_io.core.pmtiles import _build_tippecanoe_command
 
@@ -497,6 +502,7 @@ class TestPathValidation:
             create_pmtiles_from_geoparquet(
                 input_path="input.parquet; rm -rf /",
                 output_path="output.pmtiles",
+                backend="tippecanoe",
             )
 
     def test_create_pmtiles_rejects_dangerous_output_path(self):
@@ -505,13 +511,22 @@ class TestPathValidation:
 
         with pytest.raises(ValueError, match="dangerous character"):
             create_pmtiles_from_geoparquet(
-                input_path="input.parquet",
-                output_path="output.pmtiles | cat",
+                input_path="input.parquet", output_path="output.pmtiles | cat", backend="tippecanoe"
             )
 
 
 class TestPMTilesIntegration:
     """Integration tests for PMTiles creation (require tippecanoe)."""
+
+    @staticmethod
+    def _check_archive_metadata(output):
+        """Check the published metadata on both real tiler paths."""
+        from pmtiles.reader import MemorySource, Reader
+
+        metadata = Reader(MemorySource(output.read_bytes())).metadata()
+        assert metadata["name"] == metadata["description"] == output.stem
+        assert output.parent.name not in metadata["generator_options"]
+        assert output.name in metadata["generator_options"]
 
     @skip_windows
     @pytest.mark.skipif(not has_gpio(), reason="gpio not installed")
@@ -534,10 +549,12 @@ class TestPMTilesIntegration:
             output_path=str(output_file),
             layer="places",
             verbose=True,
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
         assert output_file.stat().st_size > 0
+        self._check_archive_metadata(output_file)
 
     @skip_windows
     @pytest.mark.skipif(not has_gpio(), reason="gpio not installed")
@@ -562,6 +579,7 @@ class TestPMTilesIntegration:
             bbox="-180,-90,180,90",
             precision=5,
             verbose=True,
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
@@ -590,6 +608,7 @@ class TestPMTilesIntegration:
             min_zoom=0,
             max_zoom=10,
             verbose=True,
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
@@ -618,26 +637,30 @@ class TestPMTilesIntegration:
             max_zoom=10,
             verbose=True,
             layer_by_column="address",
+            backend="tippecanoe",
         )
 
         assert output_file.exists()
         assert output_file.stat().st_size > 0
+        self._check_archive_metadata(output_file)
 
-        with pytest.raises(ValueError):
-            # ensure that both a layer by column
-            # and a single layer name cannot be specified
-            # since these are mutually exclusive
-            create_pmtiles_from_geoparquet(
-                input_path=str(input_file),
-                output_path=str(output_file),
-                verbose=True,
-                layer_by_column="address",
-                layer="DUMMY",
-            )
+
+@pytest.mark.parametrize("backend", ["tylertoo", "tippecanoe"])
+def test_layer_and_layer_by_column_are_mutually_exclusive(places_test_file, tmp_path, backend):
+    from geoparquet_io.core.pmtiles import create_pmtiles_from_geoparquet
+
+    with pytest.raises(ValueError, match="cannot specify both"):
+        create_pmtiles_from_geoparquet(
+            places_test_file,
+            str(tmp_path / "out.pmtiles"),
+            layer="DUMMY",
+            layer_by_column="address",
+            backend=backend,
+        )
 
 
 class TestScratchDirectory:
-    """#1115: one resolution rule for where a pmtiles run's scratch goes."""
+    """One resolution rule for where a pmtiles run's scratch goes."""
 
     def test_explicit_directory_is_made_absolute(self, tmp_path):
         """tippecanoe warns on a relative ``-t``; the resolved path never is."""
@@ -689,20 +712,34 @@ class TestScratchDirectory:
     def test_gpio_children_inherit_the_scratch_as_tmpdir(self, tmp_path):
         """``-t`` only moves tippecanoe; the extract|convert chain spills where
         its own TMPDIR points, so the run hands it the same directory."""
+        from io import BytesIO
         from unittest.mock import MagicMock, patch
 
         from geoparquet_io.core.pmtiles import _run_pipeline
 
-        proc = MagicMock()
-        proc.stdout = MagicMock()
+        scratch = str(tmp_path)
+        archive = tmp_path / "map exports" / "places.pmtiles"
+        command = ["tippecanoe", "-o", str(archive), "-t", scratch]
+        proc = MagicMock(returncode=0)
+        proc.stdout = BytesIO(b'{"type":"Feature","properties":{"group":"roads"}}\n')
+        tiler = MagicMock(returncode=0)
+        tiler.poll.return_value = None
         with (
-            patch("geoparquet_io.core.pmtiles.subprocess.Popen", return_value=proc) as popen,
-            patch("geoparquet_io.core.pmtiles._run_simple"),
+            patch(
+                "geoparquet_io.core.pmtiles.subprocess.Popen", side_effect=[proc, tiler]
+            ) as popen,
+            patch("shutil.which", return_value="bin/tippecanoe"),
         ):
-            _run_pipeline([["gpio", "extract"]], ["tippecanoe"], False, None, str(tmp_path))
+            _run_pipeline([["gpio", "extract"]], command, False, "group", scratch)
 
-        env = popen.call_args.kwargs["env"]
+        gpio, tippecanoe = popen.call_args_list
+        env = gpio.kwargs["env"]
         assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(tmp_path)
+        assert gpio.kwargs.get("cwd") is None
+        assert tippecanoe.kwargs["cwd"] == str(archive.parent)
+        assert tippecanoe.kwargs["executable"] == str(Path("bin/tippecanoe").absolute())
+        assert tippecanoe.args[0] == ["tippecanoe", "-o", archive.name, "-t", scratch]
+        assert command[2] == str(archive)
 
     def test_create_threads_the_resolved_directory_to_tippecanoe_and_children(self, tmp_path):
         from unittest.mock import patch
@@ -714,7 +751,7 @@ class TestScratchDirectory:
             patch("geoparquet_io.core.pmtiles._run_pipeline") as run,
         ):
             create_pmtiles_from_geoparquet(
-                "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path)
+                "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path), backend="tippecanoe"
             )
 
         _gpio_cmds, tippecanoe_cmd, _verbose, _layer, scratch = run.call_args.args
@@ -732,7 +769,10 @@ class TestScratchDirectory:
             pytest.raises(InvalidParameterError, match="not a directory"),
         ):
             create_pmtiles_from_geoparquet(
-                "in.parquet", "out.pmtiles", temporary_directory=str(tmp_path / "nope")
+                "in.parquet",
+                "out.pmtiles",
+                temporary_directory=str(tmp_path / "nope"),
+                backend="tippecanoe",
             )
         probe.assert_not_called()
 
@@ -760,10 +800,10 @@ class TestPMTilesCreateCLIFlags:
 
         assert result.exit_code == 0, result.output
         kwargs = mock_create.call_args.kwargs
-        assert kwargs["simplify_only_low_zooms"] is True
-        assert kwargs["no_simplification_of_shared_nodes"] is True
-        assert kwargs["no_tile_size_limit"] is True
-        assert kwargs["drop_densest_as_needed"] is True
+        assert kwargs["simplify_only_low_zooms"] is None
+        assert kwargs["no_simplification_of_shared_nodes"] is None
+        assert kwargs["no_tile_size_limit"] is None
+        assert kwargs["drop_densest_as_needed"] is None
         assert kwargs["maximum_tile_bytes"] is None
         assert kwargs["force"] is False
 
@@ -819,12 +859,7 @@ class TestPMTilesCreateCLIFlags:
 
 
 class TestRunPipelineErrorSurfacing:
-    """Pipeline errors must surface upstream stderr.
-
-    Regression for issue #421: a failing upstream gpio process had its stderr
-    captured to PIPE, drained, then discarded — the raised RuntimeError only
-    contained the exit code, leaving users debugging blind.
-    """
+    """Pipeline errors must surface upstream stderr, not only the exit code."""
 
     @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX shell")
     def test_pipeline_error_includes_upstream_stderr(self):
@@ -847,9 +882,7 @@ class TestRunPipelineErrorSurfacing:
     def test_tippecanoe_failure_still_surfaces_upstream_stderr(self):
         """When tippecanoe also exits non-zero, upstream stderr must still surface.
 
-        Real-world failure mode: upstream gpio crashes, tippecanoe sees a
-        truncated stream and also exits non-zero. The previous implementation
-        short-circuited on tippecanoe's exit code, hiding the real cause.
+        A crashed upstream truncates the stream, which makes tippecanoe fail too.
         """
         from geoparquet_io.core.pmtiles import _run_pipeline
 
@@ -872,10 +905,9 @@ class TestRunPipelineErrorSurfacing:
 
 
 class TestTablePMTilesFrontDoor:
-    """`Table.create_pmtiles` / `Table.create_pmtiles_pyramid` (#1108).
+    """`Table.create_pmtiles` and `Table.create_pmtiles_pyramid`, with core patched.
 
-    Core is patched, so tippecanoe never runs: these pin which file core is
-    handed and that a derived Table's scratch copy does not outlive the call.
+    Pins which file core is handed, and that a scratch copy does not outlive the call.
     """
 
     # (method, core module, core function, one option and the value to forward)

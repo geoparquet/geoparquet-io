@@ -1,37 +1,5 @@
-"""``gpio check --fix`` must not write a file its own checks then fail (#972).
-
-``core/check_fixes.py`` hardcoded ``row_group_rows=100000`` at all five of its
-write sites. The Parquet writer emits whole 2,048-row vectors, so that request
-landed at 100,352 -- inside ``GENERAL_ROW_COUNT_RANGE`` (the pass/fail band of
-``check row-group``) but well outside ``SPATIAL_ROW_COUNT_RANGE``, which is the
-band ``check_optimization`` scores as one of its five factors. A ``--fix`` run
-therefore produced a file that ``gpio check optimization`` marked ``[fail]`` on
-its row-group factor and told the user to re-partition.
-
-Which band ``--fix`` targets is a decision, not an oversight, so state it: it
-targets the **spatial** band, via ``DEFAULT_ROW_GROUP_ROWS`` (49,152).
-Three reasons.
-
-* ``--fix`` is remedial. Its whole job is to leave a file that passes gpio's
-  checks, and the spatial band is the stricter of the two, so only a file
-  inside it is clean under every check gpio runs afterwards. Writing into the
-  general band leaves the score exactly as ``--fix`` found it.
-* ``--fix`` already Hilbert-sorts the file (``fix_spatial_ordering``). Sorting
-  exists to make spatial predicates prune row groups, so a repair that sorts
-  for spatial pruning and then writes groups too large to prune well is
-  self-contradicting.
-* Of the two bands, only ``SPATIAL_ROW_COUNT_RANGE`` has a measurement behind
-  it (#775); ``GENERAL_ROW_COUNT_RANGE``'s top is inherited, as its own comment
-  says.
-
-The value is not typed here either. ``DEFAULT_ROW_GROUP_ROWS`` is
-``align_to_writer_vector(SPATIAL_BAND_TOP_ROWS)`` -- the same constant and the
-same snapping helper ``gpio sort`` uses since #967 -- so ``check --fix`` and
-``gpio sort`` cannot drift apart, and neither can drift from the band. That is
-also what #795 asked for when it noted that ``fix_spatial_order`` should
-inherit the sort default.
-
-Related: #961, #795, #967, #959.
+"""``gpio check --fix`` must not write a file its own checks then fail.
+It targets the stricter spatial band, through ``DEFAULT_ROW_GROUP_ROWS`` as ``gpio sort`` does.
 """
 
 from __future__ import annotations
@@ -59,7 +27,7 @@ BAND_FIXTURE_ROWS = 110_000
 
 
 def assert_band_output_is_sound(path, *, version):
-    """WP-1 (#1018): a file inside the band still has to be a file gpio accepts."""
+    """A file inside the band still has to be a file gpio accepts."""
     assert_fix_output_is_sound(
         path,
         expected_rows=BAND_FIXTURE_ROWS,
@@ -125,8 +93,7 @@ class TestEveryFixAsksForTheSortDefault:
     def test_fix_spatial_ordering_inherits_the_sort_default(
         self, monkeypatch, places_test_file, tmp_path
     ):
-        """#795: the Hilbert repair asked for 100,000 while ``gpio sort hilbert``
-        wrote 49,152, so the two spellings of the same operation disagreed."""
+        """The Hilbert repair and ``gpio sort hilbert`` write the same row-group size."""
         recorded = _spy(monkeypatch, "hilbert_order")
 
         check_fixes.fix_spatial_ordering(places_test_file, str(tmp_path / "out.parquet"))
@@ -147,16 +114,11 @@ class TestTheFixDefaultIsDerivedRatherThanTyped:
         assert align_to_writer_vector(DEFAULT_ROW_GROUP_ROWS) == DEFAULT_ROW_GROUP_ROWS
 
     def test_no_write_site_names_a_literal_row_count(self):
-        """The bug was five copies of one literal. Pin that there are none.
-
-        A literal here cannot be checked against the band, so it is free to
-        drift out of it again -- which is exactly what 100,000 did.
-        """
+        """No fix write site names a literal row count, which could drift out of the band."""
         requested = set(re.findall(r"row_group_rows=([^,\n)]+)", CHECK_FIXES_SOURCE))
 
-        # `row_group_rows` is fix_spatial_ordering's answer from the facade's
-        # resolve_row_group_rows_for_rewrite, which keeps the input's group
-        # count (#1098) and is DEFAULT_ROW_GROUP_ROWS whenever that already does.
+        # `row_group_rows` comes from resolve_row_group_rows_for_rewrite, keeping the input's group
+        # count and otherwise returns DEFAULT_ROW_GROUP_ROWS.
         assert requested == {"DEFAULT_ROW_GROUP_ROWS", "row_group_rows"}, (
             "core/check_fixes.py asks a writer for a row-group size that is not "
             "the derived sort default. Use DEFAULT_ROW_GROUP_ROWS so the "
@@ -164,8 +126,7 @@ class TestTheFixDefaultIsDerivedRatherThanTyped:
         )
 
     def test_the_summary_line_reports_the_size_actually_written(self, monkeypatch, tmp_path):
-        """It said "100k rows/group" -- a number the fix no longer writes, and
-        never quite wrote (the writer rounded that request to 100,352)."""
+        """The summary line reports the row-group size the fix actually wrote."""
         _spy(monkeypatch, "fix_compression")
 
         summary = check_fixes._apply_compression_fix(
@@ -183,10 +144,7 @@ class TestTheFixDefaultIsDerivedRatherThanTyped:
 @pytest.fixture
 def oversized_row_group_file(places_test_file, tmp_path) -> str:
     """A file with enough rows that a 100,352-row layout has two groups.
-
-    Below that threshold the whole question is invisible: a file under 64 MB
-    with a single row group is exempt from the row-group factor, so the
-    reproduction needs more rows than one 100,352-row group can hold.
+    A file under 64 MB with a single row group is exempt from the row-group factor.
     """
     source = pq.read_table(places_test_file).select(["fsq_place_id", "geometry"])
     schema_metadata = pq.ParquetFile(places_test_file).schema_arrow.metadata
@@ -240,12 +198,8 @@ class TestAFixedFilePassesTheRowGroupFactor:
 
 @pytest.fixture
 def spatially_oversized_file(places_test_file, tmp_path) -> str:
-    """110,000 rows in two 55,000-row groups.
-
-    Sized so the file sits *inside* ``GENERAL_ROW_COUNT_RANGE`` and *outside*
-    ``SPATIAL_ROW_COUNT_RANGE`` -- the exact band gap #972 is about. Two groups
-    rather than one, because a sub-64 MB file with a single row group is exempt
-    from the row-count assessment altogether.
+    """110,000 rows in two 55,000-row groups: inside the general band, outside the spatial one.
+    Two groups, because a sub-64 MB file with one is exempt from the assessment.
     """
     source = pq.read_table(places_test_file).select(["fsq_place_id", "geometry"])
     schema_metadata = pq.ParquetFile(places_test_file).schema_arrow.metadata
@@ -269,22 +223,7 @@ def _row_group_factor(output: str) -> str:
 
 
 class TestTheIssuesOwnReproductionThroughTheCli:
-    """``--fix`` then ``check optimization``, as the user runs it (#972).
-
-    The fix that closed #972 changed what ``--fix`` *writes*. It did not change
-    what *triggers* it: ``fix_available`` came from ``assess_row_count``, whose
-    verdict is deliberately the **general** band, so a 100,352-row-group file was
-    "optimal", no fix ran, and the issue's transcript still reproduced verbatim
-    after the fix. Worse, whether ``check all --fix`` left a
-    ``check optimization``-clean file depended on whether some *unrelated*
-    repair happened to force a rewrite: ``check spatial --fix``,
-    ``check compression --fix`` and ``check bbox --fix`` all fixed the row groups
-    as a side effect, while ``check row-group --fix`` -- the one named after the
-    problem -- declined.
-
-    The tests above call ``check_fixes.fix_*`` directly, so they cannot see that
-    gate. These go through the CLI.
-    """
+    """``--fix`` then ``check optimization`` through the CLI, which decides if a fix runs."""
 
     def test_check_row_group_fix_leaves_a_file_that_passes_check_optimization(
         self, spatially_oversized_file
@@ -361,12 +300,7 @@ class TestTheTriggerFollowsTheSpatialBand:
     def test_a_general_band_file_still_reads_as_optimal_but_offers_a_fix(
         self, spatially_oversized_file
     ):
-        """#795/#958 settled the *verdict* on the general band. Do not move it.
-
-        Only the trigger moves: the file is laid out the way mainstream writers
-        lay files out, so it is not "wrong" -- but ``--fix`` writes 49,152 rows
-        per group, so there is something for it to do.
-        """
+        """A general-band file keeps its optimal verdict, but ``--fix`` offers to regroup it."""
         from geoparquet_io.core.check_parquet_structure import check_row_groups
 
         results = check_row_groups(spatially_oversized_file, return_results=True, quiet=True)

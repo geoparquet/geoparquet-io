@@ -1,15 +1,4 @@
-"""
-DuckDB KV_METADATA write strategy.
-
-This strategy uses DuckDB's native COPY TO with the KV_METADATA option to write
-geo metadata directly during the streaming write. Single atomic operation with
-no post-processing required.
-
-Best for: Very large files, minimal memory usage
-Memory: O(1) - nearly constant
-Speed: Fast writes, no post-processing needed
-Reliability: Atomic write - either succeeds completely or fails
-"""
+"""DuckDB KV_METADATA write strategy."""
 
 from __future__ import annotations
 
@@ -87,10 +76,7 @@ def _native_typed_query(
     geoparquet_version: str,
 ) -> str:
     """``query`` with every geometry column typed with the CRS ``geo_meta`` gives it.
-
-    The block built for the output is the answer for the type too, at 2.0 and
-    at parquet-geo-only alike: a column it calls unknown is typed ``srid:0``,
-    never left bare (#1276), and each secondary gets its own CRS (#1277 review).
+    An unknown CRS is typed ``srid:0``, never left bare.
     """
     columns = geo_meta.get("columns") or {}
     type_crs = input_crs
@@ -105,22 +91,7 @@ def _plain_wkb_for_secondary_columns(
     table, geometry_column: str, verbose: bool, geometry_info: dict | None = None
 ):
     """Give every NON-primary geometry column the canonical plain-WKB carrier.
-
-    Named from the table's own carried ``geo`` key *and* its schema (a GeoArrow
-    extension field is a geometry column whether or not a ``geo`` key says so,
-    #1175), which is all a table entry point has. The primary is left alone (it is
-    passed as ``native_columns``): the caller converts it explicitly, and casting
-    it here would both copy the whole geometry column and undo the
-    field-metadata detection the query wrapper depends on (#727).
-
-    Both carrier shapes reach here -- a resolved ``geoarrow.wkb`` extension type,
-    and plain ``large_binary`` carrying only an ``ARROW:extension:name`` field
-    metadata key, which PyArrow leaves unresolved but DuckDB still registers as
-    GEOMETRY, making the COPY write a native Parquet GEOMETRY type that is
-    illegal below GeoParquet 2.0 (#706, #727). ``_canonicalize_wkb_columns``
-    handles both, and its ``_WKB_EXTENSION_NAMES`` guard leaves a *native* nested
-    carrier (``geoarrow.point`` over ``struct<x, y>``) alone rather than forcing
-    it through a binary cast PyArrow cannot perform.
+    DuckDB registers a geoarrow.wkb field as GEOMETRY, and a native type is illegal below 2.0.
     """
 
     carried_geo = sanitized_carried_geo(table.schema.metadata)
@@ -138,21 +109,7 @@ def _table_query_with_native_geometry(
     con, table, geometry_column: str, geometry_info: dict | None, geoparquet_version: str
 ) -> str:
     """``SELECT`` over the registered ``input_table`` with its WKB columns made GEOMETRY.
-
-    Only a column the owner reads as WKB (``GeometryRead.kind == "wkb"``, a
-    BLOB on ``con``) is decoded. A geoarrow.wkb column -- including gpio's own
-    plain ``large_binary`` carrying ``ARROW:extension:name`` (#727) -- already
-    registers as GEOMETRY, a GeoArrow coordinate struct is passed through as the
-    native encoding it is, and a WKT string is not WKB at all: handing any of
-    them to ST_GeomFromWKB is a binder error.
-
-    At 2.0 the same goes for a secondary the table's carried ``geo`` key declares
-    as plain WKB bytes: left a BLOB, it is described in ``geo.columns`` but not
-    natively typed, which 2.0 requires of every geometry column (#1175). The
-    same holds at parquet-geo-only, where the type is the column's only geometry
-    identity. It gets its own declared CRS, never the primary's, and ``srid:0``
-    when that CRS is unknown (#1277 review). Below 2.0 the secondaries stay WKB
-    and the write path's blob conversion handles them.
+    Only a BLOB is decoded: ST_GeomFromWKB on any other type is a binder error.
     """
     replacements = []
     columns = [geometry_column]
@@ -185,9 +142,7 @@ def _build_copy_options(
     geoparquet_version: str,
 ) -> list[str]:
     """Build COPY TO options list.
-
-    The codec clauses come from the owner, so an unset ZSTD level is written
-    at gpio's 15 rather than DuckDB's own 3 (#1335).
+    Codec clauses come from the owner, so an unset ZSTD level is gpio's 15, not DuckDB's 3.
     """
     options = ["FORMAT PARQUET", *codec.duckdb_copy_options(), "GEOPARQUET_VERSION 'NONE'"]
     metadata = output_schema_metadata(
@@ -208,13 +163,7 @@ def _build_copy_options(
 
 
 class DuckDBKVStrategy(BaseWriteStrategy):
-    """
-    Use DuckDB COPY TO with native KV_METADATA for geo metadata.
-
-    This strategy streams data directly through DuckDB's COPY TO command
-    with the KV_METADATA option, which embeds geo metadata directly in
-    the Parquet footer during the write. No post-processing is needed.
-    """
+    """Use DuckDB COPY TO with native KV_METADATA for geo metadata."""
 
     name = "duckdb-kv"
     description = "DuckDB streaming write with native metadata support"
@@ -248,8 +197,7 @@ class DuckDBKVStrategy(BaseWriteStrategy):
 
         codec = resolve_codec(compression, compression_level, context="write")
 
-        # DuckDB COPY TO sizes row groups by row count, so translate any MB target
-        # into rows before it can take effect on this strategy (fixes #547); the
+        # DuckDB COPY TO sizes row groups by row count, so translate any MB target into rows. The
         # sample runs under the write's cap, before the strategy's scope below.
         row_group_rows = resolve_row_group_rows_for_write(
             con, query, row_group_rows, row_group_size_mb, memory_limit, verbose
@@ -317,19 +265,8 @@ class DuckDBKVStrategy(BaseWriteStrategy):
             if is_remote:
                 unlink_released_file(local_path)
 
-    #: Settings this strategy pins for the duration of one write, on top of the
-    #: shared memory policy in ``scoped_write_memory_limit`` (#1174: one policy,
-    #: so a stricter limit the caller set on their own connection is respected
-    #: here too instead of being raised to the percentage default).
-    #:
-    #: ``threads = 1`` is required for memory control (DuckDB #8270) and replaces
-    #: the scope's own thread cap. ``preserve_insertion_order = false`` lets COPY
-    #: TO parquet flush row groups to disk instead of buffering the entire result
-    #: to preserve order: without it the writer holds the whole output in RAM and
-    #: a large COPY runs out of memory even with a memory_limit + temp_directory
-    #: set (the constant-memory design from #185 relied on that spilling). Safe
-    #: because threads=1 already makes the single pipeline emit rows in order, so
-    #: output ordering (e.g. sorted files) is preserved.
+    #: ``threads = 1`` is required for memory control in DuckDB and keeps rows in order.
+    #: ``preserve_insertion_order = false`` lets COPY flush row groups, not buffer it all.
     _PINNED_SETTINGS = {"threads": 1, "preserve_insertion_order": False}
 
     def _get_local_path(self, output_path: str, is_remote: bool) -> str:
@@ -357,11 +294,8 @@ class DuckDBKVStrategy(BaseWriteStrategy):
         if verbose:
             debug("Writing parquet-geo-only (no geo metadata)...")
 
-        # DuckDB 1.5+: Keep native GEOMETRY type, which DuckDB writes as native
-        # Parquet geometry directly. The type is each column's only CRS here, so
-        # the block is still built, never written, to type every geometry column
-        # the way a 2.0 write does. Typing the primary alone left an unknown
-        # secondary unset, which reads as OGC:CRS84 (#1277 review).
+        # DuckDB 1.5+ writes native Parquet geometry directly. The block is built, never written, to
+        # type every geometry column: an untyped secondary would read as OGC:CRS84.
         geo_meta = compose_geo_block(
             QuerySource(con, query, original_metadata),
             GeoBlockOptions(
@@ -428,13 +362,8 @@ class DuckDBKVStrategy(BaseWriteStrategy):
             ),
         )
 
-        # For v1.x: Cast to BLOB so DuckDB writes plain binary WKB. EVERY geometry
-        # column, not just the primary: validation applies the same per-version
-        # requirement to each column in geo["columns"], and a secondary left as
-        # DuckDB's GEOMETRY type lands as a native Parquet GEOMETRY logical type
-        # inside a 1.x file, which is invalid (#706).
-        # For v2.0: Keep native GEOMETRY type with CRS — DuckDB writes native
-        # Parquet geometry encoding and CRS directly, for every geometry column.
+        # v1.x: cast EVERY geometry column to BLOB, or DuckDB writes a native GEOMETRY type, which
+        # is invalid there. v2.0: keep GEOMETRY with its CRS.
         if geoparquet_version in ("1.0", "1.1"):
             secondary_columns = resolve_geometry_columns(
                 geometry_column, geometry_info, geo_meta
@@ -468,26 +397,8 @@ class DuckDBKVStrategy(BaseWriteStrategy):
         geo_meta: dict,
         verbose: bool,
     ) -> dict[str, dict]:
-        """The bbox/geometry_types each geometry column's block entry lacks, measured.
-
-        Both come out of one scan, so a caller that invalidated both (a row
-        filter, a reprojection, a multi-file merge) pays for a single pass.
-
-        An empty ``geometry_types`` is a gap, not a value, mirroring
-        ``backfill_derived_stats``: ``[]`` is the spec's "not known" sentinel a
-        merge/partition write leaves on a column whose stats it could not carry
-        (#934), and gating on key absence made it sticky — no file → file
-        command ever recomputed it (#952). This path holds the rows, so it
-        answers the question once; a genuinely empty result writes ``[]`` back
-        and that is the end of it, with no warning and no second pass.
-
-        A SECONDARY column gets the same gap-fill (#952/#1000), keyed on the
-        spec-required ``geometry_types`` alone: a secondary whose types are known
-        is not rescanned for the optional ``bbox``. Only columns the query emits
-        as GEOMETRY (or a GeoArrow struct) can be measured; a secondary that
-        reaches the query as a plain BLOB -- an Arrow stream from a non-gpio
-        producer -- keeps its carried metadata, the same way the 1.x WKB wrap
-        leaves it alone; binding ST_* to it would abort the whole write.
+        """The bbox/geometry_types each geometry column's block entry lacks, measured in one scan.
+        An empty ``geometry_types`` is a gap. A secondary that is a plain BLOB cannot be measured.
         """
         columns = geo_meta["columns"]
         stats = {}
@@ -571,23 +482,15 @@ class DuckDBKVStrategy(BaseWriteStrategy):
             geoparquet_version, table=table, verbose=verbose
         )
 
-        # DuckDB registers a `geoarrow.wkb` column as GEOMETRY, and the COPY then
-        # writes it as a native Parquet GEOMETRY logical type. That is right for
-        # 2.0 and wrong inside a 1.x file. The primary column is handled by the
-        # blob conversion further down, which is keyed on names this entry point
-        # does not have for the secondaries -- so strip them here, named by the
-        # table's own carried geo key (#706).
-        # This entry point gets no `geometry_info`, so the table's own schema is
-        # what names the secondaries a block-less table carries (#1175). Resolved
-        # before the 1.x strip below, which needs their names, and threaded into
-        # `write_from_query` so the output's `geo` block describes them too.
+        # Name the secondaries from the table's own schema and geo key, and strip them here: the
+        # COPY would write a `geoarrow.wkb` column as native GEOMETRY, wrong in a 1.x file.
         geometry_info = table_geometry_info(
             table, geometry_column, sanitized_carried_geo(table.schema.metadata)
         )
 
         if effective_version == "1.1-geoarrow":
-            # The encoding the table's own block declares for the primary, which
-            # passes through untouched at this version (#1437, #1438).
+            # The encoding the table's own block declares for the primary, which passes through
+            # untouched at this version.
             geometry_info = with_declared_primary_encoding(
                 geometry_info,
                 geometry_column,
@@ -630,12 +533,8 @@ class DuckDBKVStrategy(BaseWriteStrategy):
         extra_kv_metadata: dict[str, str] | None = None,
         memory_limit: str | None = None,
     ) -> None:
-        """Write plain Parquet (no geo metadata) from an Arrow table.
-
-        Preservation must not depend on whether the table happens to have a
-        geometry column (#708). This path cannot reuse ``_build_copy_options``:
-        that helper emits ``GEOPARQUET_VERSION 'NONE'``, which the spatial
-        extension provides, and the connection below deliberately omits spatial.
+        """Write plain Parquet (no geo metadata) from an Arrow table, keeping its sidecar keys.
+        Cannot reuse ``_build_copy_options``: GEOPARQUET_VERSION needs spatial, which is not loaded.
         """
         from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
@@ -679,13 +578,8 @@ class DuckDBKVStrategy(BaseWriteStrategy):
         extra_kv_metadata: dict[str, str] | None = None,
         memory_limit: str | None = None,
     ) -> None:
-        """Write plain Parquet (no geo metadata) from a query.
-
-        Same contract as the table entry point above: a query with no geometry
-        column still carries the input's sidecar keys (#708). The COPY is
-        bounded like every other gpio write (#1156): ``--write-memory`` when
-        given, else the ceiling-based default, instead of DuckDB's own
-        80%-of-RAM default on all threads.
+        """Write plain Parquet (no geo metadata) from a query, keeping the input's sidecar keys.
+        The COPY is bounded by ``memory_limit``, else the ceiling-based default.
         """
 
         is_remote = is_remote_url(output_path)

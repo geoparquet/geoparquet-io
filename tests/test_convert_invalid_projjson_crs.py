@@ -1,14 +1,5 @@
-"""convert must never copy an invalid PROJJSON CRS into its output (#705).
-
-`convert` reads the input's ``crs`` and writes it to the output verbatim. When
-the input CRS is not valid PROJJSON, the output inherits the defect: gpio's own
-post-write check warns, but the command still exits 0, so `gpio convert && next`
-proceeds on a file `gpio check spec` rejects.
-
-The contract these tests pin is *not* the exit code of the post-write warning
-(deliberately unchanged): it is that convert either produces a file that passes
-`validate_geoparquet`, or fails loudly naming the bad input. It must never
-silently write an invalid file.
+"""convert must never copy an invalid PROJJSON CRS into its output.
+It either writes a file that passes `validate_geoparquet`, or fails naming the bad input.
 """
 
 import json
@@ -127,7 +118,7 @@ def test_valid_projjson_crs_is_untouched(tmp_path):
 
 
 def test_python_api_convert_rejects_unresolvable_crs(tmp_path):
-    """The Python API read path must repair-or-reject like the CLI (#705)."""
+    """The Python API read path must repair-or-reject like the CLI."""
     import geoparquet_io as gpio
 
     src = _write_geoparquet_with_crs(tmp_path / "bad.parquet", UNRESOLVABLE_CRS)

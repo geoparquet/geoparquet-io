@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Combined spatial query optimization check.
-
-Evaluates five factors that affect spatial query performance:
-1. Native geo types (v2.0 or parquet-geo-only)
-2. Per-row-group geo bbox statistics
-3. Spatial sorting (e.g. Hilbert curve)
-4. Appropriate row group size for spatial queries
-5. Efficient compression (ZSTD)
-"""
+"""Combined spatial query optimization check."""
 
 from geoparquet_io.core.check_parquet_structure import (
     _NO_COMPRESSION_INFO,
@@ -23,14 +15,7 @@ from geoparquet_io.core.sizing import bytes_to_mb
 
 
 def _score_to_level(score):
-    """Convert a numeric score (0-5) to an optimization level string.
-
-    Args:
-        score: Number of checks that passed (0-5)
-
-    Returns:
-        One of 'fully_optimized', 'partially_optimized', or 'not_optimized'
-    """
+    """Convert a score (0-5) to 'fully_optimized', 'partially_optimized', or 'not_optimized'."""
     if score >= 5:
         return "fully_optimized"
     if score >= 3:
@@ -39,11 +24,7 @@ def _score_to_level(score):
 
 
 def _check_native_geo_types(parquet_file, verbose=False):
-    """Check whether the file uses native Parquet geo types (v2.0 or parquet-geo-only).
-
-    Returns:
-        dict with 'passed' (bool) and 'detail' (str)
-    """
+    """Check whether the file uses native Parquet geo types (v2.0 or parquet-geo-only)."""
     file_info = detect_geoparquet_file_type(parquet_file, verbose)
     has_native = file_info.get("has_native_geo_types", False)
 
@@ -60,11 +41,7 @@ def _check_native_geo_types(parquet_file, verbose=False):
 
 
 def _check_geo_bbox_stats(parquet_file, verbose=False):
-    """Check whether per-row-group geo bbox statistics are present.
-
-    Returns:
-        dict with 'passed' (bool) and 'detail' (str)
-    """
+    """Check whether per-row-group geo bbox statistics are present."""
 
     stats_info = has_parquet_geo_row_group_stats(parquet_file)
     if stats_info["has_stats"]:
@@ -76,13 +53,7 @@ def _check_geo_bbox_stats(parquet_file, verbose=False):
 
 
 def _check_spatial_sorting(parquet_file, verbose=False):
-    """Check whether data appears spatially sorted.
-
-    Uses the bbox-stats method when available, falls back to sampling.
-
-    Returns:
-        dict with 'passed' (bool) and 'detail' (str)
-    """
+    """Check whether data appears spatially sorted, by bbox stats or else by sampling."""
 
     try:
         result = check_spatial_order(
@@ -108,11 +79,7 @@ def _check_spatial_sorting(parquet_file, verbose=False):
 
 
 def _check_row_group_size(parquet_file, verbose=False):
-    """Check whether row group size is appropriate for spatial queries (10k-50k rows).
-
-    Returns:
-        dict with 'passed' (bool) and 'detail' (str)
-    """
+    """Check whether row group size is appropriate for spatial queries (10k-50k rows)."""
     from geoparquet_io.core.check_parquet_structure import (
         SPATIAL_ROW_COUNT_RANGE,
         get_row_group_stats,
@@ -130,9 +97,6 @@ def _check_row_group_size(parquet_file, verbose=False):
         }
 
     spatial_low, spatial_high = SPATIAL_ROW_COUNT_RANGE
-    # The band is imported rather than repeated: its docstring names this
-    # function as one of the things it governs, which was only true by
-    # coincidence while the numbers were spelled out here as well.
     return {
         "passed": spatial_low <= avg_rows <= spatial_high,
         "detail": (
@@ -143,18 +107,14 @@ def _check_row_group_size(parquet_file, verbose=False):
 
 
 def _check_compression(parquet_file, verbose=False):
-    """Check whether geometry column uses ZSTD compression.
-
-    Returns:
-        dict with 'passed' (bool) and 'detail' (str)
-    """
+    """Check whether geometry column uses ZSTD compression."""
 
     result = check_compression(parquet_file, verbose=False, return_results=True, quiet=True)
     if result is None:
         return {"passed": False, "detail": "No geometry column found"}
 
     if result.get("geometry_column") and result.get("current_compression") is None:
-        # No row groups, so no codec to report -- don't claim ZSTD (#823).
+        # No row groups, so no codec to report: don't claim ZSTD.
         return {"passed": True, "detail": _NO_COMPRESSION_INFO}
 
     if result.get("passed"):
@@ -180,30 +140,8 @@ _RECOMMENDATION_MAP = {
 
 
 def check_optimization(parquet_file, verbose=False, return_results=False, quiet=False):
-    """Run combined spatial query optimization check.
-
-    Evaluates five factors that affect spatial query performance:
-    1. Native geo types present (v2.0 or parquet-geo-only)
-    2. Per-row-group geo bbox statistics present
-    3. Spatial sorting detected (Hilbert or similar)
-    4. Row group size appropriate for spatial queries (10k-50k rows)
-    5. ZSTD compression on geometry column
-
-    Args:
-        parquet_file: Path to parquet file
-        verbose: Print additional information
-        return_results: If True, return structured results dict
-        quiet: If True, suppress all output
-
-    Returns:
-        dict if return_results=True, containing:
-            - passed: bool (True only when all 5 checks pass)
-            - score: int (0-5, number of passing checks)
-            - total_checks: int (always 5)
-            - level: str ('fully_optimized', 'partially_optimized', 'not_optimized')
-            - checks: dict of sub-check results
-            - issues: list of issue descriptions
-            - recommendations: list of recommendations
+    """Score the five factors behind spatial query speed.
+    Returns a results dict if return_results is True; it passes only when all five pass.
     """
     checks = {
         "native_geo_types": _check_native_geo_types(parquet_file, verbose),
@@ -257,7 +195,7 @@ def _print_results(checks, score, total_checks, level, issues, recommendations):
     progress("\nChecklist:")
     for name, check in checks.items():
         label = name.replace("_", " ").title()
-        # Every factor is advice, so a miss is a warning, not a failure (#1241).
+        # Every factor is advice, so a miss is a warning, not a failure.
         if check["passed"]:
             success(f"  {PASS_GLYPH} {label}: {check['detail']}")
         else:

@@ -27,16 +27,14 @@ H3_SCHEME = GridScheme(
     default_column=SPEC.column_name,
     # h3_latlng_to_cell_string takes (lat, lng) -> note Y before X.
     key_template=SPEC.expression("ST_X({pt})", "ST_Y({pt})", "{res}"),
-    # The WKB form parses straight to a GEOMETRY -- no WKT round trip. Every
-    # vertex comes back wrapped into [-180, 180], so a cell straddling the
+    # Every vertex comes back wrapped into [-180, 180], so a cell straddling the
     # antimeridian arrives torn; the shared builder repairs it.
     boundary_template=geom_from_wkb_sql("h3_cell_to_boundary_wkb({cell})"),
     latlng_template="h3_cell_to_latlng({cell})",
     # h3_cell_to_latlng returns [lat, lng]; ST_Point wants (lng, lat).
     centroid_wkb_template=as_wkb_sql("ST_Point({ll}[2], {ll}[1])"),
-    # H3 is *not* equal-area -- a cell near a pole is about a quarter smaller
-    # than one at the equator -- so `pct_cell` divides each cell by its own
-    # measured area rather than a per-resolution average (#1181).
+    # H3 is *not* equal-area, so `pct_cell` divides each cell by its own measured area
+    # rather than a per-resolution average.
     cell_area_template="h3_cell_area({cell}, 'm^2')",
 )
 

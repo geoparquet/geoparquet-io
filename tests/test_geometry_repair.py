@@ -1,4 +1,4 @@
-"""Tests for the shared geometry-repair helper (issue #506)."""
+"""Tests for the shared geometry-repair helper."""
 
 import logging
 
@@ -158,7 +158,7 @@ def test_repair_query_geometry_non_spatial_column_is_passthrough():
 
 
 def test_repair_arrow_table_geometry_tolerates_malformed_wkb():
-    """Malformed/non-WKB bytes must not crash extraction (issue #506 robustness)."""
+    """Malformed or non-WKB bytes must not crash extraction."""
     import pyarrow as pa
 
     table = pa.table({"geometry": [b"test1", b"test2", b"test3"], "name": ["a", "b", "c"]})
@@ -184,10 +184,7 @@ def _wkb_table_with_nulls(con, *wkts, geom_col="geometry"):
 def test_repair_arrow_table_geometry_with_null_rows(caplog):
     """NULL geometry rows must not crash the repair pass and must survive it.
 
-    Issue #642: the previous single-WHERE invalid count segfaulted DuckDB's
-    spatial extension on real-world tables containing NULL geometry rows
-    (selection-vector misalignment under conditional execution). The layered
-    count shape is logically identical and crash-free; NULL rows pass through.
+    A single-WHERE invalid count segfaults DuckDB spatial on NULL rows, so the count is layered.
     """
     con = _con()
     table = _wkb_table_with_nulls(con, SQUARE_WKT, None, BOWTIE_WKT, None, SQUARE_WKT)
@@ -226,15 +223,9 @@ def test_repair_query_geometry_with_null_rows():
 
 
 def test_repair_arrow_table_geometry_null_rows_at_scale():
-    """The #642 segfault only reproduces at scale — keep one big case.
+    """The NULL-row segfault only shows at scale (~8k rows), and not on every machine.
 
-    Review probing on #645 crashed the old single-WHERE count from ~8k rows
-    with this exact recipe (NULL every 997 rows, invalid every 13), while the
-    small fixtures above pass either form. Being memory corruption, the crash
-    is environment-dependent (it does not reproduce on every machine), so this
-    catches a regression where it manifests rather than everywhere — the best
-    a test can do for an upstream crash — and pins the counts at scale
-    regardless.
+    The counts are pinned at scale regardless.
     """
     con = _con()
     n = 10_000

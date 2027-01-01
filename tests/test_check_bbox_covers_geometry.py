@@ -1,10 +1,6 @@
-"""Does the bbox column's arithmetic actually describe the geometry beside it?
+"""Whether each row's bbox values cover that row's geometry (``core/check_bbox_values.py``).
 
-``check_bbox_structure`` answers whether a bbox column exists and is declared.
-These tests cover the separate question in ``core/check_bbox_values.py``: do
-the four numbers on each row cover that row's geometry. The asymmetry is the
-point -- an undersized bbox makes a reader's spatial filter prune rows that do
-intersect, which is a wrong answer; an oversized one only costs an over-fetch.
+An undersized bbox makes a spatial filter drop rows that intersect; an oversized one over-fetches.
 """
 
 import json
@@ -35,8 +31,7 @@ SF_BBOX = (-122.4, 37.7, -122.3, 37.8)
 def _wkb_values(wkts):
     """WKB bytes for each WKT, with None passed through as a NULL geometry.
 
-    Each distinct WKT is encoded once: the sampling fixtures repeat one square
-    thousands of times, and a query per row was most of this file's run time.
+    Each distinct WKT is encoded once, because a query per row is slow.
     """
     con = get_duckdb_connection(load_spatial=True)
     try:
@@ -64,16 +59,9 @@ def _write_geoparquet(
     use_dictionary=False,
     extra_columns=None,
 ):
-    """A GeoParquet 1.1 file with exactly the bbox values asked for.
+    """A GeoParquet 1.1 file with exactly the bbox values asked for, written through pyarrow.
 
-    Written straight through pyarrow rather than through gpio's own writers on
-    purpose: the point of every test here is a bbox that disagrees with its
-    geometry, which no gpio write path will produce.
-
-    ``geometry`` replaces the WKB built from ``wkts`` with raw bytes (corrupt
-    values included); a bbox tuple may hold None for a NULL field inside a
-    non-NULL struct. ``crs``, ``edges`` and ``file_bbox`` go into the column's
-    ``geo`` entry; ``covering=False`` leaves the bbox column undeclared.
+    ``geometry`` replaces the WKB with raw bytes; ``covering=False`` leaves the bbox undeclared.
     """
     if geometry is None:
         geometry = _wkb_values(wkts)
@@ -437,10 +425,7 @@ class TestSampling:
 def native_geometry_file(tmp_path, honest_file):
     """A native-Parquet-GEOMETRY file carrying a bbox column that is too small.
 
-    GeoParquet 2.0 and parquet-geo-only files discourage a bbox column, but one
-    that is there and wrong is wrong in exactly the way a 1.1 covering is, and
-    DuckDB hands the geometry back as ``GEOMETRY`` rather than ``BLOB`` -- the
-    other half of :func:`_geometry_expression`.
+    DuckDB hands its geometry back as ``GEOMETRY`` rather than ``BLOB``.
     """
     con = get_duckdb_connection(load_spatial=True)
     native = tmp_path / "native.parquet"
@@ -542,11 +527,7 @@ class TestFoldedIntoCheckBbox:
 
 
 class TestExitCodes:
-    """The verdict has to be usable as a gate, not only readable.
-
-    Asserting on stdout alone is how a check that printed ``❌`` and exited 0
-    shipped, so the exit code is pinned for all three outcomes.
-    """
+    """The exit code is pinned for all three outcomes, so the check works as a gate."""
 
     def _exit_code(self, path, *args):
         return CliRunner().invoke(check, ["bbox", str(path), *args]).exit_code
@@ -675,12 +656,7 @@ class TestCheckBboxCli:
 
 
 class TestPythonApi:
-    """Both new CLI options have a twin on ``Table.check_bbox``.
-
-    ``Table`` is the whole Python door for the ``check`` group: `ops` is
-    table-in/table-out and a check returns a report, which is why
-    ``tests/test_api.py`` pins every ``check_*`` method as ``Table``-only.
-    """
+    """Both CLI options have a twin on ``Table.check_bbox``."""
 
     def test_table_check_bbox_detects_a_wrong_bbox(self, tmp_path):
         import geoparquet_io as gpio
@@ -708,11 +684,6 @@ class TestPythonApi:
         result = gpio.read(path).check_bbox(sample_rows=0)
         assert result.passed() is True
 
-
-# --------------------------------------------------------------------------
-# Review findings on #1239. Each class pins one behaviour the first version
-# got wrong; the fixtures are the reviewers' repros, shrunk.
-# --------------------------------------------------------------------------
 
 #: A point's WKB header with a truncated body: parses as nothing.
 BAD_WKB = b"\x01\x01\x00\x00\x00garbage"
@@ -913,7 +884,7 @@ class TestNullAndNanFields:
 
 
 class TestSeverity:
-    """Undersized fails; oversized warns -- and each issue carries its own level (#1252)."""
+    """Undersized fails and oversized warns; each issue carries its own level."""
 
     def test_oversized_is_a_warning_not_a_pass(self, tmp_path):
         path = _write_geoparquet(tmp_path / "wide.parquet", [SQUARE], [(-5.0, -5.0, 15.0, 15.0)])

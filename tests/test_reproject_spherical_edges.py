@@ -1,12 +1,6 @@
-"""Reprojecting to a projected CRS must not carry `edges: spherical` (#601).
+"""Reprojecting to a projected CRS drops `edges: spherical`; a geographic one keeps it.
 
-Reprojection transforms *vertices*. gpio does not densify along great circles
-first, so the edges of the output are straight lines in the destination CRS.
-``planar`` (the spec default) is the truthful description of that output, so a
-non-planar ``edges`` declaration is dropped — with one warning per column —
-whenever the destination CRS is projected. A geographic destination (a datum
-shift, e.g. EPSG:4326 -> EPSG:4269) keeps great-circle semantics, so the
-declaration survives there unchanged.
+gpio transforms vertices without densifying, so the output edges are straight lines.
 """
 
 import json
@@ -147,13 +141,7 @@ def spherical_two_columns(tmp_path):
 
 
 class TestMultiGeometryColumns:
-    """Only the column actually transformed loses its declaration.
-
-    Reproject transforms the primary geometry column only; a secondary column
-    keeps its geographic CRS and untransformed coordinates, so its great-circle
-    ``edges`` declaration still holds and must survive — without a warning
-    falsely claiming it was reprojected.
-    """
+    """Only the column actually transformed loses its declaration, or is named in a warning."""
 
     def test_only_transformed_column_loses_edges(self, spherical_two_columns, tmp_path, caplog):
         out = tmp_path / "out.parquet"
@@ -260,7 +248,7 @@ class TestValidatorWarnsOnSphericalPlusProjected:
         assert result.is_valid, [c.message for c in result.checks if c.status == CheckStatus.FAILED]
 
     def test_cli_check_spec_does_not_fail_the_file(self, spherical_crs84, tmp_path):
-        """A warning exits 0 (1 only under --strict); a failure would be exit 1 (#1241)."""
+        """A warning exits 0 (1 only under --strict); a failure would be exit 1."""
         out = tmp_path / "out.parquet"
         reproject(str(spherical_crs84), str(out), target_crs="EPSG:3857")
         _set_edges(out, "spherical")

@@ -1,10 +1,4 @@
-"""
-Tests for GeoJSON RFC 7946 CRS defaulting (fixes #323).
-
-When a GeoJSON file has no detectable CRS metadata (common with remote files
-on GCS/S3), the code should default to EPSG:4326 per RFC 7946 instead of
-raising 'No CRS found'.
-"""
+"""A GeoJSON file with no detectable CRS metadata defaults to EPSG:4326, per RFC 7946."""
 
 from unittest.mock import patch
 

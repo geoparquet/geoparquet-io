@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 
-"""Tests for the shared CRS-normalization helpers (issue #525).
-
-Spatial operations (admin joins, lon/lat grid keying) assume OGC:CRS84 input.
-These helpers produce the SQL needed to reproject non-CRS84 input to the
-operation's expected CRS before the spatial work happens.
-"""
+"""The shared helpers that build the SQL to reproject input for lon/lat operations."""
 
 from unittest import mock
 
@@ -91,14 +86,9 @@ class TestSourceCrsString:
 
 
 class TestCrsStringFromTable:
-    """Table-API CRS detection must be independent of ``geoarrow.pyarrow`` import.
+    """Table CRS detection works whether or not ``geoarrow.pyarrow`` is imported.
 
-    Importing ``geoarrow.pyarrow`` (which many code paths and tests do
-    transitively) registers its extension types, so ``pyarrow.parquet`` returns
-    a parquet-geo-only geometry as a registered extension type — the CRS then
-    lives on ``field.type.crs`` and the raw ``ARROW:extension:metadata`` key is
-    consumed off ``field.metadata``. Detection must work either way; otherwise
-    the table-API grid ops silently skip reprojection (#525).
+    Once imported, the CRS moves from ``ARROW:extension:metadata`` to ``field.type.crs``.
     """
 
     def _read_table(self, parquet_file):
@@ -107,12 +97,8 @@ class TestCrsStringFromTable:
         return pq.read_table(parquet_file)
 
     def test_detects_projected_without_geoarrow_extension(self, fields_5070_file):
-        # geoarrow.pyarrow's extension-type registration is global and
-        # irreversible, and several tests in the suite import it; under -n auto
-        # the import order is nondeterministic. Run in a fresh subprocess that
-        # never imports geoarrow.pyarrow, so this provably exercises the raw
-        # ARROW:extension:metadata (Case 2) branch rather than the registered
-        # extension type (Case 1).
+        # geoarrow.pyarrow's type registration is global and irreversible, so run in a fresh
+        # subprocess that never imports it, to exercise the raw ARROW:extension:metadata branch.
         import subprocess
         import sys
         import textwrap
@@ -159,12 +145,7 @@ class TestCrsStringFromTable:
 
 
 class TestHotPathUnchanged:
-    """Regression guard (#525 perf): CRS84 input must not pay for reprojection.
-
-    The reprojection is keyed off a detected source CRS. For default/CRS84 input
-    the join SQL must keep its bbox pre-filter and contain no ST_Transform, so the
-    common path is byte-for-byte what it was before this change.
-    """
+    """CRS84 input keeps its bbox pre-filter and gets no ST_Transform."""
 
     def test_join_condition_keeps_bbox_prefilter_without_transform(self):
         from geoparquet_io.core.duckdb_utils import build_spatial_join_condition
@@ -197,13 +178,7 @@ def _read_column(parquet_file, column):
 
 
 class TestGridKeyingIsCrsAware:
-    """Class B (#525): lon/lat grid keying must reproject projected input.
-
-    Keying a projected (EPSG:5070) file must yield the same cells as keying a
-    reprojected-to-CRS84 copy of the same data. Before the fix the projected
-    metres were fed to ``*_lonlat_to_cell`` as degrees, producing different
-    (wrong) cells.
-    """
+    """A projected (EPSG:5070) file gets the same grid cells as its CRS84 copy."""
 
     @pytest.fixture
     def reprojected_4326(self, fields_5070_file, tmp_path):
@@ -238,11 +213,8 @@ class TestGridKeyingIsCrsAware:
         proj_cells = _read_column(str(proj_out), column)
         wgs_cells = _read_column(str(wgs_out), column)
 
-        # Keying the projected file (now reprojected internally) must agree with
-        # keying a reprojected copy. A few fine-resolution boundary cells can flip
-        # due to the reproject-to-file coordinate rounding in the oracle, so allow
-        # a tiny mismatch — without the fix, ~every cell differs (metres keyed as
-        # degrees), so this still cleanly distinguishes fixed from broken.
+        # A few fine-resolution boundary cells can flip from coordinate rounding in the reprojected
+        # copy, so allow a tiny mismatch.
         assert len(proj_cells) == len(wgs_cells)
         mismatches = sum(1 for a, b in zip(proj_cells, wgs_cells, strict=True) if a != b)
         assert mismatches <= max(1, len(proj_cells) // 100)
@@ -251,13 +223,7 @@ class TestGridKeyingIsCrsAware:
 
 
 class TestGridKeyingStreamingIsCrsAware:
-    """Class B (#530), streaming path: stdout streaming must reproject too.
-
-    ``gpio add quadkey projected.parquet -`` routes through the streaming path
-    (output ``-``). It must reproject projected input to lon/lat before keying,
-    exactly like the file path — otherwise the documented stdin/stdout feature
-    silently emits wrong cells (metres keyed as degrees) for projected input.
-    """
+    """Streaming to stdout reprojects projected input before keying, as the file path does."""
 
     def _stream_quadkeys(self, input_file, monkeypatch, resolution):
         """Run the streaming quadkey path to stdout and read the cells back."""
@@ -352,14 +318,7 @@ class TestGridKeyingStreamingIsCrsAware:
 
 
 class TestGridKeyingTableApiIsCrsAware:
-    """Class B (#525), Python API: the table-centric grid ops must reproject too.
-
-    ``gpio.read(projected).add_h3(...)`` routes through ``add_*_table`` (not the
-    file path). These must reproject projected input to lon/lat before keying,
-    exactly like the CLI/file path — otherwise the public API silently emits
-    wrong cells (metres fed to ``*_lonlat_to_cell`` as degrees), and quadkey
-    rejects projected input outright.
-    """
+    """The table API (``add_*_table``) reprojects projected input before keying."""
 
     @pytest.fixture
     def reprojected_4326(self, fields_5070_file, tmp_path):
@@ -388,9 +347,7 @@ class TestGridKeyingTableApiIsCrsAware:
         proj_cells = op(gpio.read(fields_5070_file)._table, **kwargs).column(column).to_pylist()
         wgs_cells = op(gpio.read(reprojected_4326)._table, **kwargs).column(column).to_pylist()
 
-        # Reprojecting internally must agree with keying a reprojected copy. Allow
-        # a tiny boundary-cell tolerance (same as the file-path oracle); without
-        # the fix ~every projected cell differs (metres keyed as degrees).
+        # Allow a tiny boundary-cell tolerance for coordinate rounding in the reprojected copy.
         assert len(proj_cells) == len(wgs_cells)
         mismatches = sum(1 for a, b in zip(proj_cells, wgs_cells, strict=True) if a != b)
         assert mismatches <= max(1, len(proj_cells) // 100)
@@ -407,11 +364,7 @@ class TestGridKeyingTableApiIsCrsAware:
 
 
 def _con_with_admin():
-    """Connection with a CRS84 admin polygon covering the 5070 fixture's extent.
-
-    The fixture's geometries reproject to roughly lon 18 / lat 47, so the admin
-    polygon spans (17..19, 46..48).
-    """
+    """Connection with a CRS84 admin polygon (17..19, 46..48) covering the 5070 fixture's extent."""
     con = get_duckdb_connection(load_spatial=True)
     con.execute("SET geometry_always_xy = true;")
     con.execute(
@@ -423,11 +376,7 @@ def _con_with_admin():
 
 
 class TestAdminJoinIsCrsAware:
-    """Class A (#525): admin spatial joins must reproject projected input.
-
-    Without reprojection a projected (EPSG:5070) input either errors on a CRS
-    mismatch or silently matches nothing (metres compared against degrees).
-    """
+    """Admin spatial joins reproject projected input, instead of erroring or matching nothing."""
 
     def test_admin_divisions_join_assigns_with_reprojection(self, fields_5070_file):
         from geoparquet_io.core.admin_datasets import build_admin_join_query
@@ -483,12 +432,9 @@ class TestAdminJoinIsCrsAware:
 
 
 class TestAdminReprojectsAdminSideWithBbox:
-    """Class A perf (#525): with bboxes on both sides the admin side is reprojected.
+    """With bboxes on both sides, the admin side is reprojected and the input is left untransformed.
 
-    Reprojecting the (small) admin polygons into the input CRS — instead of the
-    large input into CRS84 — keeps the cheap bbox pre-filter, so the join does
-    not degrade to a full nested-loop ST_Intersects (the #460 regression). The
-    input geometry must be left untransformed.
+    That keeps the bbox pre-filter, so the join is not a full nested-loop ST_Intersects.
     """
 
     def test_join_query_keeps_bbox_prefilter_and_leaves_input_untransformed(self):
@@ -539,7 +485,7 @@ class TestAdminReprojectsAdminSideWithBbox:
             source_crs="EPSG:5070",
         )
         assert "ST_Transform" in sql  # admin reprojected
-        # Identifiers are quoted (#926); the input geom is still untransformed.
+        # Identifiers are quoted; the input geom is untransformed.
         assert 'ST_Intersects(b."geom", a."geometry")' in sql
         assert 'a."bbox".xmin <= b."bbox".xmax' in sql  # bbox pre-filter restored
         assert "struct_pack" in sql

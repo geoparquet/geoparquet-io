@@ -31,10 +31,8 @@ from geoparquet_io.core.parquet_writer import (
 )
 from geoparquet_io.core.sort_common import advised_output_version, run_sort
 
-# STR's strip count is derived from the same number the writer sizes row groups
-# with, so its fallback tracks the sort default rather than the general write
-# default: a bare `gpio sort str` and `gpio sort str --row-group-size-mb ...`
-# then build the same ordering (#775).
+# STR's strip count is derived from the number the writer sizes row groups with, so the
+# ordering is the same with or without an explicit row-group size.
 DEFAULT_STR_TILE_SIZE = DEFAULT_ROW_GROUP_ROWS
 
 
@@ -45,11 +43,7 @@ def _validate_tile_size(tile_size: int) -> None:
 
 def _str_layout(row_count: int, tile_size: int) -> tuple[int, int, int]:
     """Return ``(tile_count, strip_count, strip_size)`` for a 2D STR pack.
-
-    ``strip_size`` is rounded up to a whole number of tiles. Deriving it as
-    ``ceil(row_count / strip_count)`` instead leaves a fractional tile at each
-    strip boundary, so the row group that spans the boundary covers two strips
-    and its bounding box stretches across the whole X extent.
+    ``strip_size`` is whole tiles, or a boundary row group would span the whole X extent.
     """
     _validate_tile_size(tile_size)
     tile_count = max(1, math.ceil(row_count / tile_size))
@@ -68,13 +62,7 @@ def _str_order_query(
     has_empty: bool = False,
 ) -> str:
     """Build the STR leaf-packing query used by all input/output paths.
-
-    ``key_expr`` is the owner's read expression for the geometry column
-    (``geometry_detection.resolve_geometry_read(...).expr``), not the quoted
-    column: a GeoArrow coordinate struct is no argument to ``ST_IsEmpty`` or
-    ``ST_XMin``, and the owner hands those its representative point -- the
-    centre of the value's coordinate extent, which is the STR key -- instead of
-    dying on it (#1438).
+    ``key_expr`` is the owner's read expression, because ST_* takes no GeoArrow struct.
     """
     _, _, strip_size = _str_layout(row_count, tile_size)
     geom = key_expr
@@ -153,17 +141,8 @@ def str_order_table(
     geometry_column: str | None = None,
     tile_size: int = DEFAULT_STR_TILE_SIZE,
 ) -> pa.Table:
-    """Reorder an Arrow Table with 2D Sort-Tile-Recursive leaf packing.
-
-    Geometry envelope centers are sorted into X strips. Each strip is sorted on
-    Y, alternating direction between strips so adjacent strips stay close. Empty
-    and NULL geometries are placed at the end.
-
-    ``tile_size`` does not pack rows into tiles directly: it only selects the
-    number of X strips, as ``ceil(sqrt(ceil(num_rows / tile_size)))``. That is a
-    coarse control -- nearby ``tile_size`` values often produce an identical
-    ordering -- so treat it as "roughly the rows I intend to put in a row
-    group", not as an exact tile capacity.
+    """Reorder an Arrow Table with 2D Sort-Tile-Recursive leaf packing; empty and NULL go last.
+    ``tile_size`` only selects the number of X strips, so nearby values often order alike.
     """
     _validate_tile_size(tile_size)
     geom_col = resolve_geometry_column(table, geometry_column, where="the table")
@@ -173,8 +152,8 @@ def str_order_table(
     try:
         registered = register_arrow(con, "__input_table", table)
         source = create_geometry_view(con, "__input_table", geom_col)
-        # The owner's read of the column as the view leaves it: GEOMETRY after
-        # a WKB decode, a coordinate struct when it is GeoArrow-native (#1438).
+        # The owner's read of the column as the view leaves it: GEOMETRY after a WKB decode, a
+        # coordinate struct when it is GeoArrow-native.
         read = resolve_geometry_read(con, source, geom_col, relation=True)
 
         row_count, total_count = _str_row_counts(con, source, read.expr)
@@ -189,9 +168,7 @@ def str_order_table(
                 "These will be placed at the end of the sorted output."
             )
 
-        # A GeoArrow-native column goes out as itself: it never became a
-        # GEOMETRY to encode back, and ST_AsWKB has no reading of a coordinate
-        # struct (#1438).
+        # A GeoArrow-native column goes out as itself: ST_AsWKB does not take a coordinate struct.
         selected_geom = geom if read.kind == "geoarrow" else as_wkb_sql(geom)
         output_expressions = [
             f"{selected_geom} AS {geom}" if column == geom_col else quote_identifier(column)
@@ -227,10 +204,8 @@ def str_order(
 ) -> None:
     """Reorder a GeoParquet file with Sort-Tile-Recursive packing."""
     configure_verbose(verbose)
-    # ``resolve_row_group_rows`` validates the value the user actually
-    # typed -- the error names --row-group-size rather than the internal
-    # tile_size it is derived into -- and every sort subcommand goes through it,
-    # so all four reject a non-positive request the same way.
+    # Validates the value the user typed, so the error names --row-group-size and not the
+    # internal tile_size derived from it.
     row_group_rows = resolve_row_group_rows(row_group_rows, row_group_size_mb)
     tile_size = DEFAULT_STR_TILE_SIZE if row_group_rows is None else row_group_rows
     _validate_tile_size(tile_size)

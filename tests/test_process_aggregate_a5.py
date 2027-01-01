@@ -10,11 +10,9 @@ from geoparquet_io.core.process.aggregate.options import AggregateOptions
 
 
 def _write_points_geoparquet(path, rows):
-    """rows: list of (lon, lat, crop, area). Writes a tiny GeoParquet of points.
+    """Write a tiny GeoParquet of points; rows: list of (lon, lat, crop, area).
 
-    Writes a real GEOMETRY-typed column (as DuckDB 1.5 produces and reads back for
-    GeoParquet), NOT a plain WKB blob -- so these tests exercise the same
-    geometry typing the tool sees on real input files.
+    The column is a real GEOMETRY, not a WKB blob, as on real input files.
     """
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy = true")
@@ -33,11 +31,7 @@ def _write_points_geoparquet(path, rows):
 @pytest.mark.slow
 @pytest.mark.network
 def test_aggregate_a5_native_geometry_column(tmp_path):
-    """Regression: DuckDB 1.5 reads GeoParquet geometry as GEOMETRY (not WKB BLOB).
-
-    The tool must not unconditionally wrap the column in ST_GeomFromWKB, which only
-    accepts BLOB and raised a Binder Error on real GeoParquet input.
-    """
+    """A native GEOMETRY column aggregates; ST_GeomFromWKB accepts only BLOB."""
     src = tmp_path / "fields.parquet"
     out = tmp_path / "agg.parquet"
     _write_points_geoparquet(src, [(10.0, 50.0, "wheat", 4.0), (10.001, 50.001, "corn", 2.0)])
@@ -58,11 +52,7 @@ def test_aggregate_a5_native_geometry_column(tmp_path):
 @pytest.mark.slow
 @pytest.mark.network
 def test_aggregate_a5_null_geometry_feature(tmp_path):
-    """Regression: features with NULL/empty geometry have no assignable cell.
-
-    Their NULL cell id must yield a row with NULL geometry (like admin's
-    'unassigned' bucket), not crash ST_MakePolygon on a degenerate boundary.
-    """
+    """Features with NULL or empty geometry have no cell and yield a row with NULL geometry."""
     src = tmp_path / "f.parquet"
     out = tmp_path / "o.parquet"
     con = duckdb.connect()

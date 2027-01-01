@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Detect the shape of a `gpio process aggregate` output for overview rollups.
-
-Given an aggregate file (or registered relation), works out which bucketing
-scheme produced it (a5 / h3 / admin), the base level of the cell ids, how each
-column rolls up to a coarser level, and what output geometry to regenerate.
-"""
+"""Detect the shape of a `gpio process aggregate` output for overview rollups."""
 
 from __future__ import annotations
 
@@ -58,9 +53,8 @@ class RollupColumn:
     name: str
     func: str  # "sum" | "avg" | "min" | "max" | "pct_cell"
     cast_to_bigint: bool = False  # SUM(BIGINT) widens to HUGEINT; cast back
-    # For "pct_cell": the sum column the parent's percentage is recomputed from.
-    # A percentage is not an average of its children's percentages, so it needs
-    # the total behind it (#1181).
+    # For "pct_cell": the sum column the parent's percentage is recomputed from, because a
+    # percentage is not an average of its children's.
     source_column: str | None = None
 
 
@@ -167,11 +161,8 @@ def _classify_columns(columns: list[tuple[str, str]], cell_column: str, scheme: 
     special = {cell_column, "count", BUILT_GEOMETRY_COLUMN, "centroid"}
     if scheme == ADMIN_SCHEME:
         special.add("admin_name")
-    # Single-sourced from the aggregate engine's metric functions so adding a
-    # metric func there cannot silently drop its columns here; breakdown
-    # count_* columns roll up as sums, and --breakdown-metric pivots are named
-    # <func>_<col>_<value> precisely so this recogniser needs no new rule
-    # (see aggregate.common.breakdown_prefix for the contract and its limits).
+    # Taken from the aggregate engine's metric functions, so a new one is not dropped here.
+    # --breakdown-metric pivots are named <func>_<col>_<value> to match the same prefixes.
     prefix_to_func = {f"{func}_": func for func in sorted(VALID_METRIC_FUNCS)}
     prefix_to_func["count_"] = "sum"
     # A `pct_<col>` column (--metric pct_cell:<col>) is recomputed at the parent
@@ -211,12 +202,7 @@ def _classify_columns(columns: list[tuple[str, str]], cell_column: str, scheme: 
 def _pct_cell_source(name: str, names: set[str], scheme: str) -> str | None:
     """The ``sum_<col>`` a ``pct_<col>`` column is recomputed from, or None.
 
-    None means the column cannot be rolled up and is dropped rather than
-    averaged: averaging children's percentages gives the wrong answer whenever
-    they hold different totals, and a parent needs its *own* cell area as the
-    denominator. That happens when the aggregate carries no matching sum (a
-    hand-built or pre-#1181 file), and for admin rollups, where a country is
-    not a cell and has no cell area at all.
+    None (no matching sum, or an admin rollup) means the column is dropped, never averaged.
     """
     if scheme == ADMIN_SCHEME:
         return None
@@ -288,11 +274,7 @@ def detect_aggregate_info(
 ) -> AggregateInfo:
     """Detect scheme, base level, column roles, and output geometry.
 
-    ``relation`` must be usable in a FROM clause (``read_parquet('...')`` or a
-    registered table name). ``con`` needs the spatial extension loaded; grid
-    community extensions are installed on demand for base-level probing.
-    ``scheme`` (a5/h3/admin) skips scheme inference for ambiguous cell columns
-    (e.g. H3 ids stored as integers).
+    ``con`` needs spatial loaded. ``scheme`` skips inference, e.g. for H3 ids stored as integers.
     """
     ordered = _describe_columns(con, relation)
     columns = dict(ordered)
@@ -329,13 +311,7 @@ def aggregate_connection(
 ):
     """Yield ``(con, relation)`` for reading an aggregate file.
 
-    Shared connection boilerplate for every consumer of an aggregate file
-    (overview building, pyramid planning, file detection): spatial + httpfs
-    connection, lon/lat axis order, and a ``read_parquet`` relation string.
-
-    The connection is bounded (#1179): a rollup ends in ``.arrow().read_all()``
-    with no COPY to scope, so the memory limit belongs to the connection.
-    ``memory_limit`` None takes the ceiling-based default.
+    The memory limit is on the connection: a rollup has no COPY to scope it to.
     """
     url = resolve_file_url(input_parquet, verbose)
     con = open_bounded_connection(
@@ -349,7 +325,6 @@ def aggregate_connection(
         )
     finally:
         con.close()
-        # Release GDAL/spatial native handles before the next spatial
-        # connection opens; leaked native state can segfault sibling
-        # xdist tests.
+        # Release GDAL/spatial native handles before the next spatial connection opens:
+        # leaked native state can segfault.
         gc.collect()

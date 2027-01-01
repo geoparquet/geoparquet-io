@@ -1,4 +1,4 @@
-"""orientation_matches_data: exterior rings CCW and holes CW when orientation is declared (#586)."""
+"""orientation_matches_data: exterior rings CCW and holes CW when orientation is declared."""
 
 import json
 from pathlib import Path
@@ -33,9 +33,7 @@ def _write_v2(path, wkts):
 
 def _write_wkb_with_orientation(path, wkts, orientation="counterclockwise"):
     """A plain-WKB GeoParquet file that *declares* an orientation.
-
-    ``_write_v2`` leaves the field unset, which makes the orientation check
-    short-circuit to SKIPPED -- useless for an end-to-end assertion.
+    Without one, the orientation check short-circuits to SKIPPED.
     """
     con = get_duckdb_connection(load_spatial=True)
     values = ", ".join(f"(ST_AsWKB(ST_GeomFromText('{w}')))" for w in wkts)
@@ -167,14 +165,8 @@ class TestEdges:
 
 
 class TestPathEscapedExactlyOnce:
-    """#937: the check escaped its own path twice.
-
-    ``resolve_geometry_read(con, raw_url, ...)`` escapes its argument itself (it
-    builds ``read_parquet({sql_path(raw_url)})``), so passing the already
-    escaped ``safe_file_url()`` result turned ``o'brien`` into ``o''''brien``
-    inside the literal. The read then failed, the broad ``except`` caught it,
-    and a perfectly valid file was reported as *failing* the orientation
-    check -- the #718 failure mode, in a check whose verdict users act on.
+    """The check hands ``resolve_geometry_read`` a raw path, so an apostrophe is escaped once.
+    Escaped twice, a valid file would be reported as *failing* the check.
     """
 
     def test_apostrophe_in_path_does_not_fail_a_valid_file(self, tmp_path, con):
@@ -198,11 +190,7 @@ class TestPathEscapedExactlyOnce:
         assert "1 of 1" in check.message
 
     def test_reported_through_validate_geoparquet(self, tmp_path):
-        """The whole `check spec` run, not just the helper.
-
-        Needs a file that actually *declares* an orientation, or the check
-        short-circuits to SKIPPED before it ever builds the query.
-        """
+        """The whole `check spec` run, not just the helper."""
         directory = tmp_path / "o'brien"
         directory.mkdir()
         path = _write_wkb_with_orientation(directory / "f.parquet", [CCW])

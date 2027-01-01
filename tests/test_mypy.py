@@ -10,9 +10,8 @@ from pathlib import Path
 
 import pytest
 
-# Repo tooling checks: these shell out to mypy and duplicate the CI lint job,
-# so they run in the meta lane instead of the fast suite. The full package
-# type-check keeps its own `slow` mark on top of this.
+# These shell out to mypy and duplicate the CI lint job, so they run in the meta lane instead of
+# the fast suite. The full type-check has its own `slow` mark.
 pytestmark = pytest.mark.meta
 
 # Timeout in seconds for subprocess calls
@@ -86,9 +85,8 @@ class TestMypyConfiguration:
                 pkg_path = _REPO_ROOT / Path(*parts) / "__init__.py"
                 if py_path.exists() or pkg_path.exists():
                     continue
-                # A third-party override (e.g. numpy's stub skip) is valid
-                # when the module resolves in the environment; the guard
-                # still catches typos and entries gone stale.
+                # A third-party override (e.g. for numpy) is valid if the module resolves in the
+                # environment; the guard still catches typos and stale entries.
                 root = module_name.removesuffix(".*").split(".")[0]
                 if importlib.util.find_spec(root) is not None:
                     continue
@@ -101,11 +99,8 @@ class TestMypyConfiguration:
         assert importlib.util.find_spec("tomllib") is not None
 
 
-# A consumer's module, type-checked outside the repo and against the INSTALLED
-# package: this is what the py.typed marker promises. `good.py` must come back
-# clean, and `bad.py` must come back with the one error it earns -- a run that
-# reported nothing at all would pass just as happily if the marker were gone
-# and every name resolved to Any.
+# A consumer's module, checked outside the repo against the INSTALLED package. `bad.py` must
+# give its one error, because without py.typed every name would silently resolve to Any.
 _CONSUMER_GOOD = '''\
 """Only the published API, fully annotated."""
 
@@ -128,10 +123,8 @@ import geoparquet_io as gpio
 wrong: str = gpio.read("in.parquet").num_rows
 """
 
-# The documented promise (docs/api/python-api.md, "Type Checking"): every path
-# argument on the published surface takes a `pathlib.Path` as happily as a
-# `str`. Runtime always accepted one; a bare `str` annotation made a type
-# checker reject it, so this consumer is the claim's test.
+# The promise in docs/api/python-api.md, "Type Checking": every path argument on the published
+# surface takes a `pathlib.Path` as well as a `str`.
 _CONSUMER_PATHS = '''\
 """Every published path argument, handed a pathlib.Path."""
 
@@ -171,10 +164,7 @@ def run(src: Path, dst: Path, out_dir: Path) -> None:
 
 def test_the_installed_package_ships_usable_types(tmp_path):
     """An outside caller type-checks against gpio: py.typed plus real annotations.
-
-    Run from a directory of its own, with its own mypy config, so nothing of
-    the repo's -- not the per-module overrides, not `ignore_missing_imports` --
-    is in play: only what a `pip install geoparquet-io` leaves behind.
+    It runs in its own directory with its own mypy config, so only what ships is in play.
     """
     (tmp_path / "mypy.ini").write_text("[mypy]\npython_version = 3.11\n")
     (tmp_path / "good.py").write_text(_CONSUMER_GOOD)
@@ -198,11 +188,7 @@ def test_the_installed_package_ships_usable_types(tmp_path):
 
 
 def test_every_published_path_argument_accepts_pathlib_path(tmp_path):
-    """A consumer handing `pathlib.Path` to the published API checks clean.
-
-    Same outside-the-repo setup as the usability test: the installed package
-    and a bare mypy config, so only what ships is in play.
-    """
+    """A consumer handing `pathlib.Path` to the published API checks clean."""
     (tmp_path / "mypy.ini").write_text("[mypy]\npython_version = 3.11\n")
     (tmp_path / "paths.py").write_text(_CONSUMER_PATHS)
 
@@ -221,11 +207,7 @@ def test_every_published_path_argument_accepts_pathlib_path(tmp_path):
 
 def test_the_lazy_root_declares_every_export_to_a_type_checker():
     """``geoparquet_io/__init__.py``'s TYPE_CHECKING block covers ``_LAZY_EXPORTS``.
-
-    PEP 562 laziness hides the public names from a type checker, which resolves
-    whatever ``__getattr__`` serves to ``Any``. The TYPE_CHECKING imports are
-    what py.typed actually delivers, so a name added to ``_LAZY_EXPORTS`` and
-    not to that block would ship untyped.
+    A name missing from it ships untyped, because ``__getattr__`` resolves to ``Any``.
     """
     import geoparquet_io
 

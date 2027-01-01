@@ -58,9 +58,7 @@ class TestOperationRegistry:
             get_operation("nonexistent-operation")
 
     def test_add_country_runs_admin_divisions_country_level(self, monkeypatch, tmp_path):
-        """``add-country`` benchmarks the one admin join: ``add admin-divisions``
-        at the country level on Overture (the separate country_codes module is
-        gone, #1367)."""
+        """``add-country`` benchmarks ``add admin-divisions`` at the country level on Overture."""
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -203,11 +201,7 @@ class TestChainOperations:
 
 @pytest.mark.slow
 class TestChainOperationExecution:
-    """Tests for actual execution of chain operations.
-
-    Uses real test fixtures from tests/data/ directory to ensure
-    operations work with valid GeoParquet data.
-    """
+    """Chain operations execute on real GeoParquet fixtures from tests/data/."""
 
     def test_chain_extract_bbox_sort_runs(self, places_test_file):
         """Test chain-extract-bbox-sort operation runs."""
@@ -376,9 +370,7 @@ class TestProfilingIntegration:
             output_dir = Path(tmpdir) / "output"
             output_dir.mkdir()
 
-            # Use invalid operation to trigger error
-            # Note: This test will need adjustment based on how errors are handled
-            # For now, test that profile_path key exists even on failure
+            # An invalid operation triggers the error; profile_path must exist even on failure.
             result = run_single_operation(
                 operation="read",
                 input_path=test_parquet,

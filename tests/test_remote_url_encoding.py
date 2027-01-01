@@ -1,21 +1,5 @@
-"""
-An http(s) URL is taken as already percent-encoded (#825).
-
-``resolve_file_url()`` used to percent-encode the path component of every
-HTTP(S) URL, with ``%`` absent from its ``safe`` set. A URL the user pasted
-from a browser -- ``https://example.com/my%20file.parquet`` -- was therefore
-encoded a second time into ``my%2520file.parquet``, and the server answered
-404 for a file it holds.
-
-There is no way to tell ``my%20file.parquet`` (an encoded space) from
-``my%2520file.parquet`` (a file whose name really contains ``%20``) by looking
-at the string, which is the same shape as the SQL-escaping problem #718/#803
-solved: transform exactly once, at a boundary where the input's state is known.
-Per RFC 3986 a URL *is* the encoded form, so the boundary is the caller: gpio
-passes an http(s) URL through verbatim and encodes nothing.
-
-The deliberate cost is the breaking side, pinned below: a URL containing a raw
-space or bracket is no longer encoded for the user either.
+"""An http(s) URL is taken as already percent-encoded and passed through verbatim.
+A raw space or bracket is not encoded for the user either.
 """
 
 import functools
@@ -29,24 +13,18 @@ import pytest
 from geoparquet_io.core.duckdb_utils import sql_path
 from geoparquet_io.core.file_utils import resolve_file_url
 
-# =============================================================================
-# resolve_file_url(): an http(s) URL is passed through
-# =============================================================================
-
 
 class TestHttpUrlIsTakenAsEncoded:
     """A user-supplied http(s) URL reaches the reader byte-for-byte."""
 
     def test_percent_encoded_space_is_not_re_encoded(self):
-        """The regression in #825: ``%20`` must not become ``%2520``."""
+        """``%20`` must not become ``%2520``."""
         url = "https://example.com/my%20file.parquet"
         assert resolve_file_url(url) == url
 
     def test_literal_percent_20_in_a_filename_survives(self):
         """A file genuinely named ``my%20file.parquet`` is requested as written.
-
-        Its URL spells the ``%`` as ``%25``; encoding again would ask for
-        ``my%252520file.parquet``.
+        Its URL spells the ``%`` as ``%25``.
         """
         url = "https://example.com/my%2520file.parquet"
         assert resolve_file_url(url) == url
@@ -65,18 +43,12 @@ class TestHttpUrlIsTakenAsEncoded:
         assert resolve_file_url(url) == url
 
     def test_raw_space_is_now_passed_through_unencoded_breaking_change(self):
-        """BREAKING (#825): gpio no longer encodes a raw space for the user.
-
-        A URL with a literal space is not a valid URL per RFC 3986. gpio used
-        to paper over that; it now hands the string to the reader as given, so
-        this is the case that changes behaviour for existing callers. Encode
-        the URL before passing it in.
-        """
+        """gpio does not encode a raw space: the string reaches the reader as given."""
         url = "https://example.com/my file.parquet"
         assert resolve_file_url(url) == url
 
     def test_raw_bracket_is_now_passed_through_unencoded_breaking_change(self):
-        """BREAKING (#825): the same for any other character gpio used to encode."""
+        """gpio does not encode a raw bracket either."""
         url = "https://example.com/my<file>.parquet"
         assert resolve_file_url(url) == url
 
@@ -86,10 +58,8 @@ class TestHttpUrlIsTakenAsEncoded:
         assert resolve_file_url(url, verbose=True) == url
 
     def test_non_http_remote_schemes_unchanged(self):
-        """S3/GCS URLs were never encoded and still are not.
-
-        Azure is absent on purpose: ``az://`` reads are refused at this boundary
-        (write destinations only) -- see tests/test_file_utils.py.
+        """S3/GCS URLs are not encoded.
+        Azure is absent on purpose: ``az://`` reads are refused (write destinations only).
         """
         for url in (
             "s3://bucket/my%20file.parquet",
@@ -110,7 +80,7 @@ class TestSqlPathTransformsOnce:
         assert sql_path(resolve_file_url(url)) == f"'{url}'"
 
     def test_raw_space_is_now_passed_through_unencoded_breaking_change(self):
-        """BREAKING (#825): the SQL boundary does not encode either."""
+        """The SQL boundary does not encode either."""
         url = "https://example.com/my file.parquet"
         assert sql_path(resolve_file_url(url)) == f"'{url}'"
 
@@ -118,11 +88,6 @@ class TestSqlPathTransformsOnce:
         """The one transform at the SQL boundary is the quote escape."""
         url = "https://example.com/o'brien%20data.parquet"
         assert sql_path(resolve_file_url(url)) == "'https://example.com/o''brien%20data.parquet'"
-
-
-# =============================================================================
-# End to end: the server sees the path the user typed
-# =============================================================================
 
 
 class _RecordingHandler(http.server.SimpleHTTPRequestHandler):
@@ -145,9 +110,7 @@ class _RecordingHandler(http.server.SimpleHTTPRequestHandler):
 @pytest.fixture
 def recording_http_server(tmp_path):
     """Serve a directory over loopback HTTP, recording the raw paths requested.
-
-    Yields ``(base_url, served_dir, seen_paths)``. No outside network is
-    touched, so this is not a ``network`` test.
+    Yields ``(base_url, served_dir, seen_paths)``.
     """
 
     served = tmp_path / "served"
@@ -190,7 +153,7 @@ class TestRemoteReadRequestsTheUrlVerbatim:
 
 
 def test_no_module_percent_encodes_a_read_path():
-    """Guard the deletion: ``file_utils`` no longer encodes anything (#825)."""
+    """``file_utils`` percent-encodes nothing."""
     source = (Path(__file__).parents[1] / "geoparquet_io" / "core" / "file_utils.py").read_text(
         encoding="utf-8"
     )

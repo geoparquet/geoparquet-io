@@ -1,42 +1,6 @@
-"""One output-version decision, asked of every write path (#1367 concept 1).
+"""Every write path takes its output version from ``resolve_output_geoparquet_version``.
 
-``parquet_writer.resolve_output_geoparquet_version`` is the only place an
-output GeoParquet version is decided. Auto mode (no ``--geoparquet-version``)
-reads the input file, then the carried ``geo`` key, then the table's own
-schema, then falls back to the default; an explicit request always wins. The
-table below is that rule, and every path is held to it:
-
-=====================  ==========  ===========  ===========
-input                  auto        ``1.1``      ``2.0``
-=====================  ==========  ===========  ===========
-GeoParquet 1.0 + bbox  1.1.0       1.1.0        2.0.0
-GeoParquet 1.1 + bbox  1.1.0       1.1.0        2.0.0
-GeoParquet 2.0         2.0.0       1.1.0        2.0.0
-native, no ``geo``     2.0.0       1.1.0        2.0.0
-=====================  ==========  ===========  ===========
-
-The whole table is asked of the owner directly
-(``test_the_owner_answers_the_whole_table``). Each write path is then held to
-three of its cells, the ones a path that skips the owner gets wrong: a 1.0 input
-in auto mode (a pass-through keeps 1.0), a native-geo-only input in auto mode
-(a path that ignores the native schema falls to the 1.1 default) and an explicit
-``1.1`` over a 2.0 input (a path that ignores the request keeps 2.0). The other
-nine cells are the same three branches of the owner again.
-
-Before the owner held the whole decision, the paths answered it themselves.
-``add bbox`` passed a 1.0 input's version straight through when the bbox column
-was already there (approved change 7: it now writes 1.1 like every other
-command), and ``write_geoparquet_table`` wrote a GeoArrow table with no ``geo``
-key as parquet-geo-only while ``Table.write`` and the file paths wrote it as 2.0
-(approved change 10).
-
-``add bbox`` copies its input only when the facade's answer is the version the
-input already declares. So a native-geo-only input that already has a bbox
-column is written at 2.0, as the one without a bbox always was; before, the
-copy kept it with no ``geo`` key (recorded under approved change 7, "the facade
-decides", and flagged for the maintainer as the one cell beyond its letter).
-A repair (``check --fix``) asks the same resolver with ``preserve_input=True``
-and keeps the input's own version: 1.0 stays 1.0, native-geo-only stays keyless.
+Auto writes 1.x as 1.1 and native input as 2.0; an explicit request always wins.
 """
 
 from __future__ import annotations
@@ -142,9 +106,7 @@ def _cli(command: list[str]):
 def _streaming(*extra: str):
     """A stdin stream into ``add bbox``: the ``stream_io.write_output`` path.
 
-    Without ``--force`` an input that already has its bbox column is passed
-    through rather than recomputed -- the branch that used to keep a 1.0 input
-    at 1.0 (approved change 7).
+    Without ``--force``, an input that has its bbox column is passed through, not recomputed.
     """
 
     def run(src, out, requested):
@@ -184,7 +146,7 @@ PATHS = {
 }
 
 
-#: The cells a path that does not ask the owner gets wrong (see the module docstring).
+#: The cells a path that does not ask the owner gets wrong.
 ROUTING_CELLS = (("pgo", None), ("v10", None), ("v20", "1.1"))
 
 
@@ -207,7 +169,7 @@ def test_every_write_path_declares_the_owners_version(
 
 
 def test_add_bbox_on_a_1_0_input_with_a_bbox_is_not_copied_through(inputs, tmp_path):
-    """Approved change 7: the existing bbox no longer pins the output at 1.0."""
+    """An existing bbox does not pin the output at 1.0."""
     out = tmp_path / "out.parquet"
     result = _invoke("add", "bbox", inputs["v10"], out)
     assert _declared_version(out) == "1.1.0"
@@ -215,7 +177,7 @@ def test_add_bbox_on_a_1_0_input_with_a_bbox_is_not_copied_through(inputs, tmp_p
 
 
 def test_add_bbox_still_copies_an_input_already_at_the_owners_version(inputs, tmp_path):
-    """The copy shortcut (#728) survives where it writes what the owner would."""
+    """The copy shortcut applies where it writes what the owner would."""
     out = tmp_path / "out.parquet"
     _invoke("add", "bbox", inputs["v11"], out)
     assert out.read_bytes() == inputs["v11"].read_bytes()

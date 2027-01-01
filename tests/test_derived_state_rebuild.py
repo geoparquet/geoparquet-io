@@ -1,19 +1,6 @@
-"""G8: derived ``geo`` metadata is rebuilt from the data, not patched in place (#1367).
+"""Derived ``geo`` metadata is rebuilt from the written rows, including in footer-patched files.
 
-``geo.bbox``, ``geometry_types``, the bbox ``covering`` and ``edges`` describe
-the rows of the file they sit in. A rewrite that changes the rows has to state
-them for the rows it wrote; carrying the input's block through with fields
-overwritten is how #812, #1200, #1225 and #966 happened. Each case here starts
-from a written file, changes the data through a real CLI rewrite, and compares
-the output's geo block, field by field, with a *fresh* build: the output's own
-rows (schema metadata stripped) written by ``gpio.Table(...).write``.
-
-The ``edges`` case cannot be rebuilt from stripped rows, since edges are a
-declaration and not a property of the coordinates; the fresh build gets the
-declaration back as GeoArrow extension metadata on the geometry column, the
-way the API carries it.
-
-All cells must describe the written rows, including footer-patched files.
+Each case compares a CLI rewrite's block, field by field, with a fresh ``Table.write`` of its rows.
 """
 
 from __future__ import annotations
@@ -85,11 +72,6 @@ def _field(geo: dict, field: str):
     return value
 
 
-# ---------------------------------------------------------------------------
-# The rewrite paths
-# ---------------------------------------------------------------------------
-
-
 def _extract_where(tmp: Path) -> tuple[Path, str | None]:
     """Drop the polygon, which held the extreme coordinates and the only Polygon type."""
     src = write_with_geo(
@@ -137,10 +119,8 @@ def _extract_where_spherical(tmp: Path) -> tuple[Path, str | None]:
     return out, "spherical"
 
 
-#: A ``geo`` block whose derived fields no longer describe the rows: what a
-#: file looks like after its data changed under a path that patched the block.
-#: A rewrite that rebuilds from the data drops every stale value; one that
-#: copies the input's block through carries them.
+#: A ``geo`` block whose derived fields do not describe the rows. A rewrite that copies the
+#: input's block through carries these stale values.
 STALE_BBOX = [0.0, 0.0, 1.0, 1.0]
 
 
@@ -202,11 +182,7 @@ FIELDS = ("bbox", "geometry_types", "covering", "edges")
 
 
 class _Rewritten(dict):
-    """(output block, fresh block) per path, built the first time a cell asks.
-
-    A worker runs only some of the cells, so it builds only their paths instead
-    of all ten.
-    """
+    """(output block, fresh block) per path, built the first time a cell asks."""
 
     def __init__(self, tmp_path_factory):
         super().__init__()

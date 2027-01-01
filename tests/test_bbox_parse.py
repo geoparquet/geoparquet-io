@@ -1,13 +1,4 @@
-"""One bbox parser (#1367, concept 15): every --bbox and bbox= gives the same verdict.
-
-Three parsers answered "what bbox did the user ask for" (``core/extract.parse_bbox``,
-``format_writers._normalize_bbox``, ``preview._validated_bbox``) and three CLI
-commands parsed the string inline. They disagreed: ``'nan,0,1,1'`` reached
-DuckDB as the SQL token ``nan`` from ``gpio extract`` and was rejected by
-``gpio convert``; ``gpio extract arcgis/wfs/carto`` sent swapped and NaN corners
-to the service. ``core/bbox_parse.parse_bbox`` is the one parser now, and the
-table below is the one verdict for every entry point.
-"""
+"""One bbox parser: every --bbox and bbox= entry point gives the same verdict."""
 
 from __future__ import annotations
 
@@ -47,11 +38,8 @@ SEQUENCE_CASES = [
     (["a", 0, 1, 1], None),
     ([None, 0, 1, 1], None),
 ]
-#: What each entry point is run on: the owner gives every case its verdict
-#: (``test_the_owner_verdict``); an entry point only has to show it asks the
-#: owner, so it is run on one plain accept, the antimeridian wrap (accepted,
-#: which a local ``xmin < xmax`` check would refuse) and the NaN corner the
-#: parsers disagreed on (#1402).
+#: An entry point only has to show it asks the owner, so it runs on one plain accept, one
+#: antimeridian wrap and one NaN corner. ``test_the_owner_verdict`` covers every case.
 ROUTING_VALUES = {"0,0,1,1", "1,0,0,1", "nan,0,1,1"}
 ROUTING_TEXT = [(v, e) for v, e in TEXT_CASES if v in ROUTING_VALUES]
 ROUTING_IDS = [repr(v) for v, _ in ROUTING_TEXT]
@@ -151,12 +139,8 @@ def test_preview_bbox_filter_agrees(buildings_test_file, value, expected):
         ops.preview_bbox_filter(buildings_test_file, value)
 
 
-# --- The antimeridian wrap (#1367 audit ruling) ---------------------------
-#
-# ``xmin > xmax`` is the antimeridian wrap (RFC 7946 5.2), the one reading
-# ``validate`` and ``check_bbox_values`` already give it. Base refused such a
-# bbox outright; now every SQL filter honours it through BBox.pieces, and a
-# service that cannot send one says so with AntimeridianBBoxError.
+# ``xmin > xmax`` is the antimeridian wrap (RFC 7946 5.2). SQL filters honour it through
+# BBox.pieces; a service that cannot send one raises AntimeridianBBoxError.
 
 
 def test_the_wrap_predicate_and_pieces():
@@ -311,12 +295,8 @@ def test_the_api_parses_with_the_owner(entry, monkeypatch):
     assert exc.value.param_name == "bbox"
 
 
-# --- One wrap rule, three gates (#1367 audit pass 2) ------------------------
-#
-# xmin > xmax is the wrap only when (1) both x are longitudes in [-180, 180]
-# and (2) the CRS is geographic or unknown. BBox.crosses_antimeridian is the
-# whole rule; every reader of a wrapped bbox (parse_bbox, validate, check bbox,
-# preview, merge_longitude_ranges, check stac) asks it.
+# xmin > xmax is the wrap only when both x are longitudes in [-180, 180] and the CRS is
+# geographic or unknown. BBox.crosses_antimeridian is the whole rule.
 
 WRAP_TABLE = [
     # (box, geographic, wraps)

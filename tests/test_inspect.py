@@ -405,9 +405,7 @@ def test_preview_data_returns_wkt():
 
 def test_preview_data_returns_wkt_for_native_geoarrow():
     """get_preview_data must convert native GeoArrow geometry to WKT (not crash).
-
-    Native GeoArrow geometry is exposed by DuckDB as a raw STRUCT/LIST, which
-    ST_AsText cannot handle. head/tail must detect this and convert via geoarrow.
+    DuckDB exposes it as a raw STRUCT/LIST, which ST_AsText cannot handle.
     """
     test_file = os.path.join(
         os.path.dirname(__file__), "data", "data-polygon-encoding_native.parquet"
@@ -1327,11 +1325,6 @@ def test_columns_that_fit_max_columns_floor_one():
     assert _columns_that_fit(40, 500, max_columns=-5) == 1
 
 
-# ---------------------------------------------------------------------------
-# Task 2: width-aware _create_preview_table tests
-# ---------------------------------------------------------------------------
-
-
 def _wide_preview(num_cols=20, num_rows=2):
     cols = {f"c{i}": [f"val_{i}_{r}" for r in range(num_rows)] for i in range(num_cols)}
     table = pa.table(cols)
@@ -1407,11 +1400,6 @@ def test_create_preview_table_few_columns_no_hidden():
     )
     assert len(rich_table.columns) == 2
     assert hidden == 0
-
-
-# ---------------------------------------------------------------------------
-# Task 3: CLI --max-columns / --no-truncate for inspect head/tail
-# ---------------------------------------------------------------------------
 
 
 def test_inspect_head_max_columns(runner):

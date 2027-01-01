@@ -1,9 +1,5 @@
-"""Tests for FileGDB CRS detection.
-
-DuckDB's ST_Read_Meta returns empty for FileGDB directories (a known limitation).
-These tests verify our workaround that iterates through internal .gdbtable files.
-
-These tests require GDAL (ogr2ogr) to be installed.
+"""FileGDB CRS detection reads the internal .gdbtable files; requires GDAL (ogr2ogr).
+DuckDB's ST_Read_Meta returns empty for a FileGDB directory.
 """
 
 import os
@@ -22,13 +18,7 @@ OGR2OGR_TIMEOUT = 60
 
 @pytest.fixture
 def filegdb_path():
-    """Create a test FileGDB using ogr2ogr.
-
-    We use ogr2ogr because DuckDB's COPY TO with OpenFileGDB driver
-    has issues with required parameters.
-
-    Requires GDAL (ogr2ogr) to be installed.
-    """
+    """Create a test FileGDB using ogr2ogr, because DuckDB's COPY needs extra parameters."""
     import uuid
 
     # Create unique paths to avoid conflicts
@@ -87,11 +77,7 @@ def filegdb_path():
 
 @pytest.mark.slow
 class TestFileGDBCrsDetection:
-    """Tests for FileGDB CRS detection workaround.
-
-    These tests use ogr2ogr to create test fixtures, which involves
-    subprocess calls to external tools.
-    """
+    """The FileGDB CRS workaround, on fixtures that ogr2ogr creates in a subprocess."""
 
     def test_detect_crs_from_filegdb_returns_crs(self, filegdb_path):
         """Test that CRS is detected from a FileGDB directory."""
@@ -171,13 +157,7 @@ class TestFileGDBCrsDetection:
 
 @pytest.fixture
 def multi_layer_filegdb_path():
-    """Create a test FileGDB with multiple layers having different CRS.
-
-    This tests the edge case where tables in a FileGDB have different CRS.
-    Our implementation returns the first CRS found from a user table.
-
-    Requires GDAL (ogr2ogr) to be installed.
-    """
+    """Create a test FileGDB whose layers have different CRSs; requires GDAL (ogr2ogr)."""
     import uuid
 
     unique_id = uuid.uuid4().hex[:8]
@@ -288,19 +268,10 @@ def multi_layer_filegdb_path():
 
 @pytest.mark.slow
 class TestFileGDBMultiLayerCrs:
-    """Tests for FileGDB with multiple layers having different CRS.
-
-    These tests use ogr2ogr to create test fixtures, which involves
-    subprocess calls to external tools.
-    """
+    """FileGDB whose layers have different CRSs, on fixtures that ogr2ogr creates."""
 
     def test_multi_layer_filegdb_returns_a_crs(self, multi_layer_filegdb_path):
-        """Test that CRS detection returns a valid CRS from multi-layer FileGDB.
-
-        Note: Our implementation returns the first CRS found when iterating
-        through .gdbtable files. For FileGDBs with mixed CRS, users should
-        specify --crs explicitly or use layer selection.
-        """
+        """CRS detection returns the first CRS found from a multi-layer FileGDB."""
         con = get_duckdb_connection(load_spatial=True)
         try:
             crs = detect_crs_from_spatial_file(multi_layer_filegdb_path, con, verbose=False)

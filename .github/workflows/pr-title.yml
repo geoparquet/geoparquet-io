@@ -1,13 +1,5 @@
-# The pull request title is the changelog entry.
-#
-# A squash merge uses the PR title as the commit message, and
-# scripts/release_notes.py groups the changelog by the conventional-commit type
-# in that title. The commitizen commit-msg hook checks local commits, but
-# nothing checked the title — so a well-formed branch could still land as
-# "Fix the thing" and arrive in the changelog with no section.
-#
-# A title that cannot be fixed (an outside contributor who has moved on) is not
-# a blocker: rewrite it for the changelog in scripts/release_title_overrides.json.
+# A squash merge uses the PR title as the commit message, and scripts/release_notes.py groups by
+# its type. To fix a merged title, add it to scripts/release_title_overrides.json.
 name: PR title
 
 on:
@@ -33,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Check the title against the commit convention
         env:

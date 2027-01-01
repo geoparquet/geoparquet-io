@@ -1,36 +1,6 @@
-"""The streaming path must not demote a native geometry column to plain binary.
+"""The streaming path keeps a native geometry column's type instead of demoting it to binary.
 
-Two sites on the pipe path are a plain-pyarrow read or write of a table that
-carries a Parquet ``GEOMETRY``/``GEOGRAPHY`` column:
-
-* ``cli/commands/convert.py`` -- ``gpio convert geoparquet in.parquet -`` writes
-  its result to a scratch file, reads it back in batches and puts those
-  batches on stdout as an Arrow IPC stream.
-* ``core/write_funnels.read_stdin_to_temp_file`` -- the other end of the same pipe,
-  spooling incoming IPC batches to a scratch Parquet file.
-
-Whether either keeps the geometry column's type depends on nothing in the data
-and everything in the *process*: importing ``geoarrow.pyarrow`` registers the
-extension types that make pyarrow materialise a Parquet ``GEOMETRY`` column as
-``geoarrow.wkb`` and write it back as one, and that registration is global.
-Without it the column round-trips as plain ``binary`` -- the logical type, and
-the CRS stored inside it, gone from the Arrow schema.
-
-End to end this is lossless anyway, because the ``geo`` key travels alongside
-and carries the CRS, which is why it is a latent shape rather than a live
-defect (#1006). It stops being lossless for a consumer that reads the Arrow
-field type rather than the KV, and it is one import away from being the #993
-defect again if anything downstream starts trusting the schema.
-
-**Every test of the registration here runs in a subprocess, and has to.** This
-module's own imports register the extension types process-wide, so an
-in-process test of a process-global registration is green whatever the code
-under test does -- which is exactly how #993's first version shipped with the
-bug in it. The one in-process test is about handle discipline, not the
-registration, and says so.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/1006
-Refs: https://github.com/geoparquet/geoparquet-io/issues/993
+Registration tests need a subprocess: this module's imports register the types process-wide.
 """
 
 from __future__ import annotations
@@ -47,10 +17,7 @@ import pytest
 
 from tests.native_geo_probes import EPSG_5070
 
-#: A wedge cap rather than a performance budget, matching
-#: ``tests/test_add_preserves_native_geo.py``: each of these pays a cold
-#: interpreter's full CLI import (pyarrow, geoarrow, duckdb) with no warm
-#: process to share it.
+#: A cap for a wedged process, not a performance budget: each one pays a cold CLI import.
 _SUBPROCESS_TIMEOUT = 300
 
 
@@ -79,14 +46,9 @@ def _geometry_field_of_stream(payload: bytes) -> pa.Field:
 
 
 def _is_geoarrow(field: pa.Field) -> bool:
-    """Did the producer describe this field as a geometry, by either carrier?
+    """Whether the producer described this field as a geometry, by either carrier.
 
-    Read in a process that *has* registered the extension types, a field the
-    producer emitted as ``geoarrow.wkb`` comes back as an extension type; read
-    in one that has not, the same field is plain ``binary`` carrying
-    ``ARROW:extension:name``. Both are the producer saying "geometry", and this
-    accepts either so the assertion is about the producer rather than about
-    this process's own imports.
+    A registered process sees an extension type; others see binary with ``ARROW:extension:name``.
     """
     if getattr(field.type, "extension_name", None):
         return True
@@ -98,9 +60,7 @@ def _is_geoarrow(field: pa.Field) -> bool:
 def stream_of(projected_conus, tmp_path_factory) -> Path:
     """The EPSG:5070 fixture as an Arrow IPC stream file, geometry typed.
 
-    Built here rather than by a gpio command on purpose: the consumer test below
-    has to be handed a stream that is known-good, or a failure could not be told
-    apart from the producer's.
+    Built without gpio, so a consumer failure cannot be the producer's.
     """
     table = pq.read_table(str(projected_conus))
     assert table.schema.field("geometry").type.extension_name == "geoarrow.wkb", (
@@ -133,22 +93,9 @@ def test_convert_to_stdout_keeps_the_geo_key(projected_conus):
 
 
 def test_convert_to_stdout_closes_the_scratch_file_before_deleting_it(projected_conus, monkeypatch):
-    """The handle-closed invariant behind a Windows-only failure, asserted on every OS.
+    """The scratch file is read through a ``ParquetFile`` that is closed before the file is deleted.
 
-    With the extension types registered, the table ``pq.read_table`` returned
-    kept its reader reachable past the frame, and ``temp_path.unlink()`` in the
-    ``finally`` raised ``PermissionError: [WinError 32]`` on all three Windows
-    legs -- POSIX unlinks an open file, so nothing else saw it. The rule (see
-    ``windows-os-replace-open-handle``) is that a handle on a file the code
-    later deletes is closed first.
-
-    The leaked reader is not observable from POSIX -- no descriptor stays open,
-    the difference is in how Windows treats a reader the collector has not yet
-    reached -- so what can be pinned on every OS is the discipline that keeps
-    the invariant: the scratch file is streamed through a ``ParquetFile`` that is
-    closed before its scratch context deletes it, and never through ``pq.read_table``,
-    whose reader is closed whenever it is collected. In-process on purpose: it
-    is about handle discipline, not the registration.
+    ``pq.read_table`` leaves its reader open until collected, and Windows then refuses the unlink.
     """
     import pyarrow.parquet as pq
     from click.testing import CliRunner
@@ -224,13 +171,9 @@ def test_convert_to_stdout_closes_the_scratch_file_before_deleting_it(projected_
 
 
 def test_read_stdin_to_temp_file_keeps_the_native_logical_type(stream_of):
-    """The scratch Parquet file a piped-into command reads must stay native.
+    """The scratch Parquet file a piped-into command reads stays native.
 
-    ``read_stdin_to_temp_file`` is what every ``gpio <cmd> -`` runs first, and
-    its output is the file the command then treats as the user's input -- the
-    witness ``write_parquet_with_metadata`` reads the version and the CRS from
-    (#993). A scratch file that has dropped the Parquet ``GEOMETRY`` logical
-    type is a witness that has forgotten half of what it is asked.
+    ``write_parquet_with_metadata`` reads the version and the CRS from that file.
     """
     driver = (
         "import json;"

@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 
-"""
-Admin partition dataset abstraction layer.
-
-This module provides a plugin-like architecture for different administrative
-boundary datasets with hierarchical level support. Datasets can be local files
-or remote URLs, with automatic caching and error handling.
-"""
+"""Admin partition dataset abstraction layer."""
 
 import hashlib
 import os
@@ -58,10 +52,6 @@ from geoparquet_io.core.memory_limits import open_bounded_connection, scoped_wri
 from geoparquet_io.core.overture import OVERTURE_FALLBACK_RELEASE, get_latest_overture_release
 from geoparquet_io.core.remote import is_remote_url
 
-# =============================================================================
-# Cache Configuration
-# =============================================================================
-
 
 class _BoundedAdminSource(str):
     """SQL relation already filtered and simplified for one input extent."""
@@ -70,38 +60,22 @@ class _BoundedAdminSource(str):
 # Cache age threshold in seconds (6 months)
 CACHE_AGE_THRESHOLD_SECONDS = 6 * 30 * 24 * 60 * 60  # ~180 days
 
-# Geometry simplification tolerance (in degrees) applied when building the
-# per-level Overture admin caches. 0.0001° is ~11 m near the equator (~7 m at
-# 50°N). This trades near-border attribution accuracy for much smaller caches
-# and faster ST_Intersects joins. Country and region layers are simplified
-# independently, so shared borders are not perfectly coincident (see todo 016).
+# Degrees; ~11 m near the equator. Trades near-border accuracy for smaller caches. Layers are
+# simplified independently, so shared borders are not perfectly coincident.
 _OVERTURE_SIMPLIFY_TOLERANCE_DEG = 0.0001
 
-# Land-only filter shared by every Overture level. ``IS NOT FALSE`` (not
-# ``= true``) drops only explicitly-maritime polygons and keeps land polygons
-# whose flag is NULL, so genuine territory with an unset flag is not silently
-# lost to SQL three-valued logic. See _build_level_cache_query for why maritime
-# (EEZ) polygons have to go.
+# ``IS NOT FALSE`` (not ``= true``) keeps land polygons whose flag is NULL and drops only
+# explicitly-maritime (EEZ) ones.
 _OVERTURE_LAND_FILTER = "is_land IS NOT FALSE"
 
-# Overture files three ISO-coded islands under placeholder X* codes: Saba (XS)
-# and Sint Eustatius (XE) are both part of Bonaire, Sint Eustatius and Saba
-# (ISO 3166-1 BQ), and Jan Mayen (XJ) is part of Svalbard and Jan Mayen (SJ).
-# They are not disputed, so the X* filter below would drop real territory
-# (NULL -> 'ZZ' under --vecorel). Every other X* code (XK for Kosovo, ...) is a
-# genuine placeholder for a territory with no ISO code and stays excluded —
-# that policy predates #819.
+# Overture files Saba (XS), Sint Eustatius (XE) and Jan Mayen (XJ) under placeholder codes,
+# which the X* filter would drop. Other X* codes (XK, ...) have no ISO code and stay excluded.
 _OVERTURE_PLACEHOLDER_CODE_REMAP = {"XE": "BQ", "XS": "BQ", "XJ": "SJ"}
 
 
 def _overture_country_code_sql(col: str = "country") -> str:
     """The country code for ``col``, with Overture's placeholder codes remapped.
-
-    Used both by the cache producer (so the remapped rows survive the X*
-    filter, which is applied to this expression rather than to the raw column)
-    and by the join-time column transform (so a ``--no-cache`` run, which reads
-    the raw release, emits the same codes the cache stores). Re-applying it to
-    an already-remapped value is a no-op, so the cached path is unaffected.
+    The remap is idempotent, so it is safe on a cache that already stores remapped codes.
     """
     whens = " ".join(
         f"WHEN {col} = {sql_literal(raw)} THEN {sql_literal(iso)}"
@@ -110,36 +84,12 @@ def _overture_country_code_sql(col: str = "country") -> str:
     return f"CASE {whens} ELSE {col} END"
 
 
-# Per-level cache schema for Overture. Declares, in one place, the Overture
-# subtypes each level draws from, the columns its cache projects, and any
-# level-specific row filters, so the cache producer (_build_level_cache_query)
-# and the no-cache subtype filter share a single source of truth and an unknown
-# level fails loudly instead of being silently treated as a region.
+# Per-level subtypes, projected columns and row filters. The cache producer and the no-cache
+# filter both read this, so an unknown level fails loudly.
 _OVERTURE_LEVEL_CACHE_CONFIG: dict[str, dict[str, list[str]]] = {
     "country": {
-        # Overture splits its two country-shaped classes: "country" (219 land
-        # rows — sovereign states plus a few that are not, such as MF, SX, TW
-        # and XK) from dependent territories ("dependency", 53: French Guiana,
-        # Puerto Rico, Reunion, Guadeloupe, Mayotte, New Caledonia, Greenland,
-        # Hong Kong, Macao, Guam, the Channel Islands, ...) — 197 and 53
-        # respectively once the X*/AQ filters below apply, the three
-        # placeholder-coded dependencies being remapped rather than dropped.
-        # Both classes carry an ISO 3166-1 alpha-2 `country` code, so the
-        # country level takes both; filtering to 'country' alone left every
-        # dependency unattributed (NULL -> 'ZZ' under --vecorel). See #819.
-        #
-        # This keeps the level effectively non-overlapping, so few features
-        # meet two countries (the join keeps one either way, #543): a
-        # dependency is not contained
-        # in its sovereign's polygon (Overture's FR is metropolitan France
-        # only). Measured on the simplified geometry this cache actually stores
-        # (release 2026-07-22.0), the only country/dependency intersections are
-        # six shared borders — SR/GF, HK/CN, BR/GF, MO/CN, ES/GI, CA/GL — and
-        # they are sub-hectare slivers (3.6e-07 deg² at worst, ~0 for CA/GL)
-        # left by simplifying each polygon independently. That is six orders of
-        # magnitude below the country-country overlaps the join already lives
-        # with (CL-AR alone is 0.192 deg²), so the invariant is approximate, not
-        # exact: a feature sitting inside such a sliver is emitted twice.
+        # Dependencies (Puerto Rico, Greenland, ...) carry ISO codes too, and Overture keeps them
+        # out of the sovereign's polygon. Only sub-hectare border slivers overlap.
         "subtypes": ["country", "dependency"],
         "cols": ["bbox", "country", "subtype"],
         # Exclude Antarctica and the disputed/uncoded X* territories — applied
@@ -181,12 +131,7 @@ def _level_cache_config(level: str) -> dict[str, list[str]]:
 
 def _remove_stale_level_caches(cache_dir: Path, version: str, level: str, cache_path: Path) -> None:
     """Delete this level's superseded cache files for ``version``.
-
-    The cache key encodes the filters baked into the file, so it changes
-    whenever those filters change: the "-land" rename (todo 031) orphaned the
-    unsuffixed file, and the "-dependency" segment (#819) orphaned the ~40MB
-    ``-country-land.parquet`` one. Anything matching this level and version
-    that is not the file we are about to use is dead weight.
+    The cache key encodes the filters, so any other file for this level and version is stale.
     """
     for stale in cache_dir.glob(f"overture-{version}-{level}*.parquet"):
         if stale == cache_path:
@@ -209,11 +154,8 @@ def _remove_stale_level_caches(cache_dir: Path, version: str, level: str, cache_
 
 
 def _overture_level_predicate(level: str) -> str | None:
-    """The full row predicate for one Overture admin level.
-
-    Subtypes, the land-only filter and the level's own extra filters, ANDed —
-    exactly the ``WHERE`` the level's cache is built with. ``None`` for a level
-    with no cache config.
+    """The full row predicate for one Overture admin level, or ``None`` with no cache config.
+    It is exactly the ``WHERE`` the level's cache is built with.
     """
     config = _OVERTURE_LEVEL_CACHE_CONFIG.get(level)
     if not config:
@@ -228,12 +170,8 @@ def _overture_level_predicate(level: str) -> str | None:
 
 
 def _overture_levels_predicate(levels: list[str]) -> str | None:
-    """The row predicate admitting every configured level in ``levels``.
-
-    Levels are OR'd, not AND'd, and each keeps its own filters: the country
-    level's placeholder/Antarctica filters must not leak onto the region level.
-    A repeated level contributes once. The result is parenthesised when it
-    contains an ``OR``, because callers AND it with an extent filter.
+    """OR together the row predicates of ``levels``, so one level's filters never leak onto another.
+    Parenthesised when it contains an ``OR``, because callers AND it with an extent filter.
     """
     seen: list[str] = []
     for level in levels:
@@ -248,25 +186,12 @@ def _overture_levels_predicate(levels: list[str]) -> str | None:
 
 
 def get_cache_dir() -> Path:
-    """
-    Get the cache directory for admin datasets.
-
-    Returns:
-        Path to cache directory: ~/.geoparquet-io/cache/admin/
-    """
+    """Get the cache directory for admin datasets: ~/.geoparquet-io/cache/admin/"""
     return Path.home() / ".geoparquet-io" / "cache" / "admin"
 
 
 def get_cached_path(dataset: "AdminDataset") -> Path:
-    """
-    Get the expected cache file path for a dataset.
-
-    Args:
-        dataset: AdminDataset instance
-
-    Returns:
-        Path where the cached file should be stored
-    """
+    """Get the expected cache file path for a dataset."""
     cache_dir = get_cache_dir()
     dataset_name = dataset.get_default_prefix()  # "gaul", "overture", "current"
     version = dataset.get_version()
@@ -275,15 +200,7 @@ def get_cached_path(dataset: "AdminDataset") -> Path:
 
 
 def check_cache_age(cache_file: Path) -> str | None:
-    """
-    Check if a cache file is older than the threshold (6 months).
-
-    Args:
-        cache_file: Path to the cache file
-
-    Returns:
-        Warning message if cache is old, None otherwise
-    """
+    """Return a warning message if a cache file is older than 6 months, else None."""
     if not cache_file.exists():
         return None
 
@@ -302,11 +219,7 @@ def check_cache_age(cache_file: Path) -> str | None:
 
 
 def spill_dir_bytes(paths: Iterable[Path]) -> int:
-    """Total size of the files under each of ``paths``.
-
-    Unreadable entries count as zero rather than raising: this only ever prices
-    a directory that is about to be deleted anyway.
-    """
+    """Total size of the files under each of ``paths``; unreadable entries count as zero."""
     total = 0
     for path in paths:
         for entry in Path(path).rglob("*"):
@@ -319,14 +232,8 @@ def spill_dir_bytes(paths: Iterable[Path]) -> int:
 
 
 def cache_spill_dirs(cache_dir: Path | None = None) -> list[Path]:
-    """Leftover spill directories in the admin cache, priced before deletion.
-
-    ``gpio add admin-divisions`` and ``gpio partition admin`` spill onto the
-    admin cache volume, so a run killed mid-spill orphans a directory that can
-    hold gigabytes -- in ``~/.geoparquet-io/cache/admin/``, where no OS tmp
-    reaper will ever collect it. Only directories whose owning process has
-    exited are listed; a concurrent run's scratch space is not ours to price or
-    delete.
+    """Leftover spill directories in the admin cache whose owning process has exited.
+    A concurrent run's scratch space is never listed.
     """
     return [
         Path(p) for p in orphaned_spill_dirs(get_cache_dir() if cache_dir is None else cache_dir)
@@ -351,20 +258,8 @@ def _cache_inventory(cache_dir: Path) -> dict[str, list[Path]]:
 
 
 def clear_cache(confirm: bool = False) -> dict | None:
-    """
-    Clear level caches, completed object parts, and abandoned cache scratch.
-
-    Args:
-        confirm: If True, actually delete files. If False, return without action.
-
-    Returns:
-        Dictionary with deletion stats: ``files_deleted``/``bytes_freed`` for the
-        cached datasets and object parts, ``spill_dirs_deleted``/``spill_bytes_freed`` for the
-        leftovers of interrupted runs; staging_dirs_deleted/staging_bytes_freed
-        report eligible staging residue. The groups are counted apart because a spill
-        directory is not a cached dataset: it is a bug's residue, and saying so
-        is the point of reporting it at all.
-        Returns None or {"cancelled": True} if confirm is False.
+    """Clear level caches, completed object parts, and abandoned cache scratch.
+    Returns deletion stats per group; if `confirm` is False, None or {"cancelled": True}.
     """
     if not confirm:
         return {"cancelled": True}
@@ -429,24 +324,8 @@ def get_or_cache_dataset(
     no_cache: bool = False,
     verbose: bool = False,
 ) -> str:
-    """
-    Get the data source for a dataset, using cache if available.
-
-    For remote datasets:
-    1. If no_cache=True, return remote URL directly
-    2. If cached file exists and is valid, return cached path
-    3. Otherwise, download and cache the dataset, return cached path
-
-    For local/custom datasets:
-    - Return the path as-is (no caching)
-
-    Args:
-        dataset: AdminDataset instance
-        no_cache: If True, skip cache and use remote directly
-        verbose: Enable verbose logging
-
-    Returns:
-        Path or URL to use for the dataset
+    """Get the data source for a dataset, downloading a remote one to the cache if needed.
+    `no_cache` returns the remote URL; a local dataset returns its path as-is.
     """
     # Custom/local sources are not cached
     if dataset.source_path is not None:
@@ -503,67 +382,34 @@ def get_or_cache_dataset(
 
 
 class AdminDataset(ABC):
-    """
-    Base class for administrative partition datasets.
-
-    Provides a common interface for different admin boundary datasets with
-    hierarchical level support (e.g., continent → country → subdivisions).
-    """
+    """Base class for administrative partition datasets with hierarchical levels."""
 
     # Version identifier for this dataset release.
     # Subclasses MUST define this attribute with their release version.
     VERSION: str = "unknown"
 
-    # The --write-memory limit for this dataset's cache downloads (#1156). The
-    # commands that have the flag set it once the dataset exists; everyone
-    # else keeps None, the ceiling-based default.
+    # The --write-memory limit for this dataset's cache downloads. Set by the commands that
+    # have the flag; None means the ceiling-based default.
     memory_limit: str | None = None
 
     def __init__(self, source_path: str | None = None, verbose: bool = False):
-        """
-        Initialize the admin dataset.
-
-        Args:
-            source_path: Path or URL to the dataset. If None, uses dataset's default.
-            verbose: Enable verbose logging
-        """
+        """Initialize the admin dataset; a None `source_path` uses the dataset's default."""
         self.source_path = source_path
         self.verbose = verbose
 
     def get_version(self) -> str:
-        """
-        Get the version identifier for this dataset.
-
-        Returns:
-            Version string (e.g., "2024-12-19" or "2026-05-20.0")
-        """
+        """Get the version identifier for this dataset, usually a release date."""
         return self.VERSION
 
     def _download_to_cache(self, cache_path: Path) -> Path:
-        """
-        Download the dataset to the cache location.
-
-        This method downloads the full remote dataset and stores it locally.
-        The default implementation uses DuckDB to read and write the parquet file.
-
-        Args:
-            cache_path: Path where the cached file should be written
-
-        Returns:
-            Path to the cached file
-
-        Raises:
-            Exception: If download fails
-        """
+        """Download the full remote dataset to `cache_path` with DuckDB and return that path."""
 
         source = self.get_default_source()
         cache_path.parent.mkdir(parents=True, exist_ok=True)
 
         with s3_config_scope(self.get_s3_config()):
-            # Spill onto the cache volume to bound memory on the remote scan
-            # (todo 013). A private leaf under it, never the cache dir itself:
-            # DuckDB's spill filenames carry no connection identity, so two runs
-            # sharing this well-known directory overwrite each other's blocks.
+            # Spill to a private leaf on the cache volume, never the cache dir itself: DuckDB's
+            # spill filenames carry no connection identity, so two runs would overwrite each other.
             con = open_bounded_connection(
                 load_spatial=True,
                 load_httpfs=True,
@@ -596,94 +442,45 @@ class AdminDataset(ABC):
 
     @abstractmethod
     def get_dataset_name(self) -> str:
-        """
-        Get the human-readable name of this dataset.
-
-        Returns:
-            Dataset name (e.g., "GAUL L2 Admin Boundaries")
-        """
+        """Get the human-readable name of this dataset."""
         pass
 
     @abstractmethod
     def get_default_source(self) -> str:
-        """
-        Get the default source URL/path for this dataset.
-
-        Returns:
-            Default URL or file path
-        """
+        """Get the default source URL/path for this dataset."""
         pass
 
     @abstractmethod
     def get_available_levels(self) -> list[str]:
-        """
-        Get list of available hierarchical levels for this dataset.
-
-        Returns:
-            List of level names (e.g., ["continent", "country", "department"])
-        """
+        """Get the hierarchical level names, such as ["continent", "country", "department"]."""
         pass
 
     @abstractmethod
     def get_level_column_mapping(self) -> dict[str, str]:
-        """
-        Get mapping from level names to dataset column names.
-
-        Returns:
-            Dictionary mapping level names to column names
-            (e.g., {"continent": "continent", "country": "gaul0_name"})
-        """
+        """Get mapping from level names to dataset column names."""
         pass
 
     @abstractmethod
     def get_geometry_column(self) -> str:
-        """
-        Get the name of the geometry column in this dataset.
-
-        Returns:
-            Geometry column name
-        """
+        """Get the name of the geometry column in this dataset."""
         pass
 
     @abstractmethod
     def get_bbox_column(self) -> str | None:
-        """
-        Get the name of the bbox column in this dataset, if available.
-
-        Returns:
-            Bbox column name or None if not available
-        """
+        """Get the name of the bbox column in this dataset, or None."""
         pass
 
     def get_source(self) -> str:
-        """
-        Get the data source path (either custom or default).
-
-        Returns:
-            Path or URL to the dataset
-        """
+        """Get the data source path (either custom or default)."""
         return self.source_path if self.source_path else self.get_default_source()
 
     def is_remote(self) -> bool:
-        """
-        Check if the data source is a remote URL (:func:`is_remote_url`).
-
-        Returns:
-            True if remote, False if local file
-        """
+        """Check if the data source is a remote URL (:func:`is_remote_url`)."""
         source = self.get_source()
         return is_remote_url(source)
 
     def validate_levels(self, levels: list[str]) -> None:
-        """
-        Validate that requested levels are available in this dataset.
-
-        Args:
-            levels: List of level names to validate
-
-        Raises:
-            InvalidParameterError: If any level is not available
-        """
+        """Raise InvalidParameterError if any requested level is not available."""
         available = self.get_available_levels()
         invalid = [level for level in levels if level not in available]
         if invalid:
@@ -694,17 +491,8 @@ class AdminDataset(ABC):
             )
 
     def get_partition_columns(self, levels: list[str]) -> list[str]:
-        """
-        Get the actual column names for the requested hierarchical levels.
-
-        Args:
-            levels: List of level names (e.g., ["continent", "country"])
-
-        Returns:
-            List of column names in the dataset
-
-        Raises:
-            InvalidParameterError: If any level is invalid
+        """Get the dataset's column names for the requested levels.
+        Raises InvalidParameterError if any level is invalid.
         """
         self.validate_levels(levels)
         mapping = self.get_level_column_mapping()
@@ -719,12 +507,7 @@ class AdminDataset(ABC):
         raise NotImplementedError(f"{self.get_dataset_name()} has no per-level sources")
 
     def source_for_level(self, level: str, no_cache: bool = False) -> str | None:
-        """The source a join of ``level`` reads: the level's own, or ``None``.
-
-        The one rule for it: a dataset that :meth:`supports_per_level_sources`
-        reads each level from :meth:`get_source_for_level`; any other reads its
-        own source, which :meth:`table_reference` picks for ``None``.
-        """
+        """The source a join of ``level`` reads, or ``None`` for the dataset's own source."""
         if not self.supports_per_level_sources():
             return None
         return self.get_source_for_level(level, no_cache=no_cache)
@@ -740,87 +523,29 @@ class AdminDataset(ABC):
         return source, self.table_reference(source)
 
     def get_read_parquet_options(self) -> dict:
-        """
-        Get additional options to pass to read_parquet() for this dataset.
-
-        Returns:
-            Dictionary of option names to values
-        """
+        """Get additional read_parquet() options for this dataset, as names to values."""
         return {}
 
     def get_subtype_filter(self, levels: list[str], source: str | None = None) -> str | None:
-        """
-        Get SQL WHERE clause to filter by subtype (for datasets that use subtype).
-
-        Args:
-            levels: List of level names to include
-            source: The resolved source the clause will run against. Datasets
-                whose filters depend on which source is being read (a raw
-                release vs. a pre-filtered cache) use it; others ignore it.
-
-        Returns:
-            SQL WHERE clause string or None if not applicable
+        """Get the SQL WHERE clause selecting ``levels``, or None if the dataset has no subtypes.
+        `source` is the resolved source: a raw release needs filters a pre-filtered cache does not.
         """
         return None
 
     def get_column_transform(self, level_name: str) -> str | None:
-        """
-        Get SQL expression to transform a column value for Vecorel compliance.
-
-        This method allows datasets to specify transformations needed to make
-        their native column values conform to the Vecorel administrative division
-        extension specification.
-
-        Args:
-            level_name: The level name (e.g., "country", "region")
-
-        Returns:
-            SQL transformation expression or None if no transform needed
-        """
+        """Get SQL that makes a level's values Vecorel-compliant, or None if none is needed."""
         return None
 
     def get_default_prefix(self) -> str:
-        """
-        Get the default prefix for this dataset's output columns.
-
-        Default implementation extracts the first word from the dataset name
-        and lowercases it. Subclasses can override for custom behavior.
-
-        Returns:
-            Default prefix string (e.g., "gaul", "overture", "current")
-
-        Examples:
-            "GAUL L2 Admin Boundaries" -> "gaul"
-            "Overture Maps Divisions" -> "overture"
-            "Current (source.coop countries)" -> "current"
-        """
+        """Get the default output column prefix: the dataset name's first word, lowercased."""
         # Extract first word from dataset name and lowercase
         dataset_name = self.get_dataset_name()
         first_word = dataset_name.split()[0]
         return first_word.lower()
 
     def get_output_column_name(self, level_name: str, prefix: str | None = None) -> str:
-        """
-        Get the output column name for a given administrative level.
-
-        This allows datasets to specify custom output column names with
-        configurable prefixes to support multi-dataset workflows.
-
-        Args:
-            level_name: The level name (e.g., "country", "region")
-            prefix: Optional prefix for column names. If None, uses get_default_prefix().
-                   If "admin", uses colon format (admin:level).
-                   If "vecorel", uses Vecorel-compliant column names.
-                   Otherwise uses underscore format (prefix_level).
-
-        Returns:
-            Output column name (e.g., "gaul_country", "admin:country", "custom_country")
-
-        Examples:
-            get_output_column_name("country", prefix=None) -> "gaul_country" (for GAUL)
-            get_output_column_name("country", prefix="admin") -> "admin:country"
-            get_output_column_name("country", prefix="vecorel") -> "admin:country_code"
-            get_output_column_name("country", prefix="mycustom") -> "mycustom_country"
+        """Get the output column name for a level: ``prefix_level`` (default prefix if None).
+        Prefix "admin" gives ``admin:level``; "vecorel" gives the Vecorel-compliant name.
         """
         if prefix is None:
             # Use dataset's default prefix with underscore format
@@ -836,50 +561,23 @@ class AdminDataset(ABC):
             return f"{prefix}_{level_name}"
 
     def get_vecorel_column_name(self, level_name: str) -> str:
-        """Get Vecorel-compliant output column name for an admin level.
-
-        Subclasses can override for dataset-specific mappings.
-        Default maps to admin:{level_name}.
-        """
+        """Get the Vecorel-compliant output column name; defaults to admin:{level_name}."""
         return f"admin:{level_name}"
 
     def get_s3_config(self) -> dict:
         """Return S3 configuration for this dataset. Override in subclasses.
-
-        A public dataset returns ``"profile": None`` so an outer AWS profile
-        (``--aws-profile`` or an exported ``AWS_PROFILE``) does not build a
-        signed ``credential_chain`` secret for it. That secret would sign the
-        anonymous read, and its endpoint would beat the dataset's own.
+        A public dataset returns ``"profile": None`` so an outer AWS profile cannot sign the read.
         """
         return {}
 
     @abstractmethod
     def configure_s3(self, con: duckdb.DuckDBPyConnection) -> None:
-        """
-        Configure S3 settings for this dataset.
-
-        Default implementation does nothing (uses standard AWS S3).
-        Subclasses can override this method if they require custom S3 configuration
-        (e.g., custom endpoints like source.coop).
-
-        Args:
-            con: DuckDB connection to configure
-        """
+        """Configure S3 settings for this dataset, such as an endpoint; no-op by default."""
         pass  # Default: no custom S3 configuration needed (standard AWS S3)
 
     def table_reference(self, source: str | None = None) -> str:
-        """The admin relation an admin join reads: ``read_parquet(<source>, <options>)``.
-
-        The one builder of it (#1367): the dataset's read options (Overture's
-        ``hive_partitioning``) go on every read of it -- the cache download,
-        each per-level join, the aggregate join. ``source`` is a RAW path or URL
-        (a per-level cache, say), quoted and escaped here by :func:`sql_path`
-        (#802). ``None`` means the dataset's own source, which for a local file
-        is checked to exist first.
-
-        Raises:
-            FileNotFoundGeoParquetError: ``source`` is None and the dataset's
-                local source does not exist.
+        """Build ``read_parquet(<source>, <options>)`` from a RAW path or URL, escaped here.
+        None reads the dataset's own source, raising FileNotFoundGeoParquetError if it is missing.
         """
         if source is None:
             source = self.get_source()
@@ -934,16 +632,7 @@ class CurrentAdminDataset(AdminDataset):
 
 
 class GAULAdminDataset(AdminDataset):
-    """
-    GAUL L2 Admin Boundaries dataset.
-
-    Provides hierarchical administrative boundaries at three levels:
-    - continent: Continental grouping
-    - country: Country level (GAUL0)
-    - department: Second-level admin units (GAUL2)
-
-    Version corresponds to the data release date from source.coop.
-    """
+    """GAUL L2 Admin Boundaries: continent, country (GAUL0) and department (GAUL2) levels."""
 
     # GAUL dataset version (from source.coop release)
     VERSION = "2024-12-19"
@@ -983,33 +672,8 @@ class GAULAdminDataset(AdminDataset):
 
 
 class OvertureAdminDataset(AdminDataset):
-    """
-    Overture Maps Divisions dataset (the latest release, see core/overture.py).
-
-    Provides hierarchical administrative boundaries at two levels, compliant with
-    the Vecorel administrative division extension specification:
-    - country: Country level → admin:country_code. Covers both of Overture's
-      two country-shaped classes, ``subtype`` ``country`` (219 rows: sovereign
-      states plus a few that are not, such as MF, SX, TW and XK) and
-      ``dependency`` (53 dependent territories such as French Guiana, Puerto
-      Rico and Greenland), since both carry ISO 3166-1 alpha-2 codes.
-    - region: First-level subdivisions (3,544 unique regions) → admin:subdivision_code
-
-    Vecorel Compliance:
-    - Outputs ISO 3166-1 alpha-2 country codes (e.g., "US", "AR", "DE")
-    - Outputs ISO 3166-2 subdivision codes WITHOUT country prefix (e.g., "CA" not "US-CA")
-    - Automatically transforms Overture's region column to strip country prefix
-
-    Schema includes:
-    - country: ISO 3166-1 alpha-2 code (maps to admin:country_code)
-    - region: ISO 3166-2 code with country prefix (e.g., "US-CA", transformed to "CA")
-    - subtype: Category (country, region, locality, etc.)
-    - names.primary: Primary name for the division
-    - geometry: Polygon geometry (GEOMETRY type)
-    - bbox: Bounding box struct (xmin, xmax, ymin, ymax)
-
-    See: https://docs.overturemaps.org/guides/divisions/
-    See: https://vecorel.org/administrative-division-extension/v0.1.0/schema.yaml
+    """Overture Maps Divisions, latest release: country (with dependencies) and region levels.
+    See https://docs.overturemaps.org/guides/divisions/
     """
 
     VERSION = OVERTURE_FALLBACK_RELEASE
@@ -1054,12 +718,7 @@ class OvertureAdminDataset(AdminDataset):
 
     def _is_prefiltered_source(self, source: str | None) -> bool:
         """Whether ``source`` already holds exactly the rows a level selects.
-
-        True for the bounded inline relations and per-level caches this class produces —
-        :meth:`_build_level_cache_query` bakes every filter in, and the cache
-        projects only ``bbox``/``country``/``subtype`` (no ``is_land``), so the
-        full predicate could not even bind against it — and for a user-supplied
-        ``--admin-source``, whose schema gpio does not control.
+        Caches have no ``is_land`` column to filter on; an ``--admin-source`` schema is unknown.
         """
         if self.source_path is not None:
             return True
@@ -1069,19 +728,7 @@ class OvertureAdminDataset(AdminDataset):
 
     def get_subtype_filter(self, levels: list[str], source: str | None = None) -> str | None:
         """The row filter that selects the requested admin levels.
-
-        Against Overture's raw release — the ``--no-cache`` path — this is the
-        whole per-level predicate: subtypes, the land-only filter and the
-        level's own extra filters, exactly the ``WHERE`` its cache is built
-        with, so both paths admit the same rows (#819). Emitting the subtype
-        clause alone let a feature match both a territory's land polygon and
-        its maritime (EEZ) polygon, and the plain LEFT JOIN then emitted it
-        twice — for every sovereign, and for the 53 dependencies this level now
-        attributes.
-
-        Against a pre-filtered source (see :meth:`_is_prefiltered_source`) only
-        the subtype clause is emitted: the rest is already baked in, and
-        ``is_land`` is not there to filter on.
+        A raw release needs the full cache predicate; a pre-filtered source gets only subtypes.
         """
         if self._is_prefiltered_source(source):
             subtypes = _overture_subtypes_for_levels(levels)
@@ -1089,33 +736,16 @@ class OvertureAdminDataset(AdminDataset):
         return _overture_levels_predicate(levels)
 
     def get_column_transform(self, level_name: str) -> str | None:
-        """
-        Get SQL expression to transform a column value for Vecorel compliance.
-
-        For country codes, remaps Overture's placeholder X* codes for the three
-        ISO-coded islands that carry them (XS/XE -> BQ, XJ -> SJ). The cache
-        already stores the remapped code, so this only bites on the
-        ``--no-cache`` path, where it reads the raw release; re-applying it to a
-        cached BQ/SJ is a no-op.
-
-        For region codes, strips the country prefix from ISO 3166-2 codes.
-        Example: 'US-CA' becomes 'CA', 'AR-U' becomes 'U'
-
-        Args:
-            level_name: The level name (e.g., "country", "region")
-
-        Returns:
-            SQL transformation expression or None if no transform needed
+        """Get SQL that makes a level's values Vecorel-compliant, or None if none is needed.
+        Remaps placeholder country codes, and strips the country from regions ('US-CA' to 'CA').
         """
         if level_name == "country":
-            # Qualified with the admin alias `b.` (and quoted) for the same
-            # reason as the region transform below: the input may carry its own
-            # `country` column, which `a.*` forwards through the join.
+            # Qualified with the admin alias `b.`: the input may carry its own `country` column,
+            # which `a.*` forwards through the join.
             return _overture_country_code_sql('b."country"')
         if level_name == "region":
-            # Strip country prefix for Vecorel compliance. Qualify with the admin
-            # alias `b.` (and quote) so the ref is unambiguous when the input
-            # already carries a `region` column (a.* forwards it via the join).
+            # Strip the country prefix. Qualified with the admin alias `b.`: the input may carry
+            # its own `region` column, which `a.*` forwards through the join.
             return (
                 "CASE WHEN b.\"region\" LIKE '%-%' "
                 'THEN split_part(b."region", \'-\', 2) ELSE b."region" END'
@@ -1136,14 +766,8 @@ class OvertureAdminDataset(AdminDataset):
     def get_cached_path_for_level(self, level: str) -> Path:
         cache_dir = get_cache_dir()
         version = self.get_version()
-        # The filename encodes the filters baked into the file so a stale cache
-        # is never silently reused. "-land" invalidates pre-fix caches that
-        # mixed in maritime (EEZ) polygons (see _build_level_cache_query); the
-        # subtypes a level draws on beyond its own name are appended, so the
-        # dependency-aware country cache (#819) gets a fresh key while the
-        # unchanged region cache keeps its own and is not re-downloaded.
-        # An unknown level raises here rather than naming a file that
-        # _build_level_cache_query would then refuse to fill.
+        # The filename encodes the filters baked into the file, so a cache built with other
+        # filters is never reused. An unknown level raises here.
         config = _level_cache_config(level)
         extra = [s for s in config["subtypes"] if s != level]
         suffix = f"-{'-'.join(extra)}" if extra else ""
@@ -1152,28 +776,8 @@ class OvertureAdminDataset(AdminDataset):
     def _build_level_cache_query(
         self, level: str, source: str, extent: tuple[float, float, float, float] | None = None
     ) -> str:
-        """Build the SELECT that produces a non-overlapping per-level cache.
-
-        Only land polygons are kept. Overture stores a separate maritime (EEZ)
-        polygon per division whose geometry spans the whole territory —
-        including the entire landmass — so keeping both classes makes every
-        land feature match two polygons per level, inflating spatial-join
-        output ~2x per level. Land-only keeps each level's polygons (nearly)
-        non-overlapping, so the join's one-match dedup (see
-        ``duckdb_utils.build_spatial_join_query``) only has to settle border
-        features and the slivers simplification leaves, not every land feature.
-
-        The filter is ``is_land IS NOT FALSE`` (not ``= true``): it drops only
-        explicitly-maritime polygons and keeps land polygons whose flag is
-        NULL, so genuine territory with an unset flag is not silently lost to
-        SQL three-valued logic. Columns and level-specific filters come from
-        :data:`_OVERTURE_LEVEL_CACHE_CONFIG` so an unknown level raises rather
-        than being mis-projected, and the ``WHERE`` is the same predicate
-        :meth:`get_subtype_filter` hands the ``--no-cache`` path.
-
-        The projected ``country`` column carries the placeholder-code remap
-        (see :func:`_overture_country_code_sql`), so the cache stores BQ/SJ
-        rather than Overture's XS/XE/XJ.
+        """Build the SELECT for a level's cache: land polygons only, placeholder codes remapped.
+        A division's maritime (EEZ) polygon spans its land too, so keeping both would match twice.
         """
         config = _level_cache_config(level)
         tol = _OVERTURE_SIMPLIFY_TOLERANCE_DEG
@@ -1235,8 +839,6 @@ class OvertureAdminDataset(AdminDataset):
         con: duckdb.DuckDBPyConnection | None = None,
     ) -> bool:
         """Read inline when two estimated remote scans cost less than one complete scan.
-
-        Compare geometry chunk bytes, not geographic area or row-group counts.
         Unknown bounds count as fetched; unknown sizes cannot prove savings.
         """
         xmin, xmax, ymin, ymax = extent
@@ -1273,16 +875,7 @@ class OvertureAdminDataset(AdminDataset):
                     con.close()
 
     def _download_per_level_caches(self, levels: Iterable[str] | None = None) -> None:
-        """Download only the requested level caches (all levels for the base fallback).
-
-        The full Overture divisions dataset is ~4.5GB with 1M+ rows. We split
-        into per-level, land-only files (see :meth:`_build_level_cache_query`)
-        so spatial joins run against land polygons rather than land plus the
-        maritime polygons that cover the same territory. Geometries are
-        simplified to ~11m tolerance to keep files small; the slivers where
-        simplified neighbours overlap are settled by the join's one-match dedup
-        (#543).
-        """
+        """Download only the requested level caches (all levels for the base fallback)."""
 
         cache_dir = get_cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1292,9 +885,8 @@ class OvertureAdminDataset(AdminDataset):
         info("This is a one-time download. Future runs will use the cached version.")
 
         with s3_config_scope(self.get_s3_config()):
-            # Spill onto the cache volume so the remote scan + simplification of
-            # the ~4.5GB dataset bounds peak memory rather than OOM-ing (todo
-            # 013), into a leaf of its own so concurrent runs cannot collide.
+            # Spill onto the cache volume so scanning the ~4.5GB dataset does not OOM, into a leaf
+            # of its own so concurrent runs cannot collide.
             con = open_bounded_connection(
                 load_spatial=True,
                 load_httpfs=True,
@@ -1365,12 +957,7 @@ class OvertureAdminDataset(AdminDataset):
 
 
 class AdminDatasetFactory:
-    """
-    Factory for creating admin dataset instances.
-
-    Provides a centralized way to instantiate the correct dataset class
-    based on user selection.
-    """
+    """Factory for creating admin dataset instances."""
 
     _datasets = {
         "current": CurrentAdminDataset,
@@ -1380,31 +967,15 @@ class AdminDatasetFactory:
 
     @classmethod
     def get_available_datasets(cls) -> list[str]:
-        """
-        Get list of available dataset names.
-
-        Returns:
-            List of dataset identifiers
-        """
+        """Get list of available dataset names."""
         return list(cls._datasets.keys())
 
     @classmethod
     def create(
         cls, dataset_name: str, source_path: str | None = None, verbose: bool = False
     ) -> AdminDataset:
-        """
-        Create an admin dataset instance.
-
-        Args:
-            dataset_name: Name of the dataset ("current", "gaul", "overture")
-            source_path: Optional custom path/URL to dataset
-            verbose: Enable verbose logging
-
-        Returns:
-            AdminDataset instance
-
-        Raises:
-            InvalidParameterError: If dataset_name is invalid
+        """Create an admin dataset instance ("current", "gaul" or "overture").
+        Raises InvalidParameterError if dataset_name is invalid.
         """
         if dataset_name not in cls._datasets:
             raise InvalidParameterError(
@@ -1418,24 +989,8 @@ class AdminDatasetFactory:
 
 
 def default_admin_levels(dataset_name: str, source_path: str | None = None) -> list[str]:
-    """Return the levels to add when the caller did not name any.
-
-    Single source of truth for "no levels specified" across both front doors:
-    ``gpio add admin-divisions`` with no ``--levels`` and
-    ``ops.add_admin_divisions`` / ``Table.add_admin_divisions`` with
-    ``levels=None`` both add every level the dataset provides, so the two
-    produce the same output schema.
-
-    Args:
-        dataset_name: Name of the dataset ("current", "gaul", "overture")
-        source_path: Optional custom path/URL to the dataset
-
-    Returns:
-        Every level the dataset exposes, e.g. ``["continent", "country",
-        "department"]`` for GAUL.
-
-    Raises:
-        InvalidParameterError: If dataset_name is invalid
+    """Return the levels to add when the caller named none: every level the dataset provides.
+    Raises InvalidParameterError if dataset_name is invalid.
     """
     dataset = AdminDatasetFactory.create(dataset_name, source_path, verbose=False)
     return dataset.get_available_levels()
@@ -1443,12 +998,7 @@ def default_admin_levels(dataset_name: str, source_path: str | None = None) -> l
 
 def _boundary_column_ref(i: int, col: str) -> tuple[str, str]:
     """(subquery projection, name the join reads it by) for one boundary column.
-
-    A plain column name is quoted. A boundary "column" containing ``[`` or
-    ``(`` is a struct/list access expression (e.g. Overture's
-    ``names['primary']``) and is projected bare as ``_col_<i>``: it comes from
-    the dataset definitions in this module, never from an input file, so it
-    is outside the file-metadata threat model that quoting defends (#935, #942).
+    An expression with ``[`` or ``(`` is projected unquoted, so it must never come from a file.
     """
     if "[" in col or "(" in col:
         return f"{col} as _col_{i}", f"_col_{i}"
@@ -1457,37 +1007,20 @@ def _boundary_column_ref(i: int, col: str) -> tuple[str, str]:
 
 
 def admin_column_ref(i: int, col: str, alias: str = "b") -> str:
-    """How a select list reads boundary column ``i`` off :func:`build_admin_subquery`.
-
-    ``b."country"`` for a plain column, ``b._col_<i>`` for an expression
-    column; the naming rule is :func:`_boundary_column_ref`'s, so the select
-    lists, the tiebreak and the subquery cannot disagree.
-    """
+    """How a select list reads boundary column ``i`` off :func:`build_admin_subquery`."""
     return f"{alias}.{_boundary_column_ref(i, col)[1]}"
 
 
 def admin_side_reprojected(source_crs: str | None, admin_bbox_col: str | None) -> bool:
-    """Whether an admin join reprojects the admin side into the input CRS (#525).
-
-    The one reprojection rule of every admin join. The admin boundaries are
-    OGC:CRS84; for a non-CRS84 input either side can move. When the admin
-    dataset carries a bbox, the (small) admin side is reprojected and its bbox
-    rebuilt in the input CRS, so the join keeps a cheap bbox pre-filter
-    instead of transforming the (large) input per row (#460). Without an
-    admin bbox there is no pre-filter to keep, and the input geometry is
-    reprojected inline instead.
+    """Whether an admin join reprojects the admin side into the input CRS.
+    Needs an admin bbox, which is rebuilt in the input CRS to keep the cheap bbox pre-filter.
     """
     return bool(source_crs) and bool(admin_bbox_col)
 
 
 def admin_input_reprojected(source_crs: str | None, admin_bbox_col: str | None) -> bool:
-    """Whether an admin join reprojects the *input* geometry into OGC:CRS84 (#525).
-
-    The other side of :func:`admin_side_reprojected`: a non-CRS84 input moves
-    when the admin side cannot, because it has no bbox to rebuild. The join
-    (:func:`build_admin_join_query`) and every report of its strategy (``add
-    admin-divisions``' status line and dry run) read it here, so what is
-    reported is what runs.
+    """Whether an admin join reprojects the *input* geometry into OGC:CRS84.
+    A non-CRS84 input moves only when the admin side has no bbox to rebuild.
     """
     return bool(source_crs) and not admin_side_reprojected(source_crs, admin_bbox_col)
 
@@ -1500,12 +1033,7 @@ def _admin_input_extent(
     source_crs: str | None = None,
 ) -> tuple[float, float, float, float] | None:
     """The input's (xmin, xmax, ymin, ymax) in the admin CRS (OGC:CRS84), or None.
-
-    Read off the input's bbox column when it has one in CRS84; for a non-CRS84
-    input the stored bbox is in the source CRS, so the extent is computed over
-    the reprojected geometry (#525). ``input_relation`` is a SQL relation (a
-    :func:`sql_path` literal or a table name). Identifiers are quoted; only the
-    column segment of a struct-field access is, leaving ``.xmin`` bare (#926).
+    ``input_relation`` is a SQL relation: a :func:`sql_path` literal or a table name.
     """
     if input_bbox_col and not source_crs:
         source = QuerySource(con, f"SELECT * FROM {input_relation}")
@@ -1539,13 +1067,7 @@ def _admin_where_clause(
     verbose: bool = False,
 ) -> str:
     """The admin side's ``WHERE`` for an admin join, or ``""``.
-
-    The level's subtype filter (how much it carries depends on whether
-    ``admin_source`` is a pre-filtered cache or a raw release, #819) ANDed with
-    a bbox-overlap filter against the input ``extent`` from
-    :func:`_admin_input_extent`, so only admin polygons near the data are read.
-    It runs on the stored (CRS84) columns, before any reprojection.
-    :func:`run_admin_join` is its caller, with the extent read once.
+    It filters on the stored (CRS84) columns, before any reprojection.
     """
     clauses = []
     subtype_filter = dataset.get_subtype_filter(levels, source=admin_source)
@@ -1574,17 +1096,7 @@ def build_admin_subquery(
     reproject_to: str | None = None,
 ) -> str:
     """The admin side of an admin spatial join, as a parenthesised subquery.
-
-    It projects the admin geometry, its bbox (when the dataset has one) and
-    the boundary columns (see :func:`_boundary_column_ref` for how each is
-    named). ``admin_table_ref`` is :meth:`AdminDataset.table_reference`;
-    ``where_sql`` is :func:`_admin_where_clause`, run on the stored (CRS84)
-    columns before any reprojection.
-
-    ``reproject_to`` (an ``"AUTH:CODE"`` string, needs ``admin_bbox_col``)
-    reprojects the admin polygons into a non-CRS84 input's CRS and rebuilds
-    their bbox there -- see :func:`admin_side_reprojected` (#525, preserving
-    #460).
+    ``reproject_to`` ("AUTH:CODE") needs ``admin_bbox_col``; ``where_sql`` runs before reprojection.
     """
     cols = ", ".join(_boundary_column_ref(i, c)[0] for i, c in enumerate(boundary_columns))
     q_geom = quote_identifier(admin_geom_col)
@@ -1609,10 +1121,7 @@ def build_admin_subquery(
 
 def admin_match_order(boundary_columns: list[str], alias: str = "b") -> list[str]:
     """The tiebreak keys for a one-match admin join: the boundary columns, in order.
-
-    Passed as ``match_order`` to
-    :func:`~geoparquet_io.core.duckdb_utils.build_spatial_join_query`, so a
-    feature meeting two admin polygons keeps the one with the smallest codes.
+    A feature meeting two admin polygons keeps the one with the smallest codes.
     """
     return [admin_column_ref(i, c, alias) for i, c in enumerate(boundary_columns)]
 
@@ -1632,25 +1141,8 @@ def build_admin_join_query(
     input_alias: str = "a",
     input_is_point: bool = False,
 ) -> str:
-    """The admin spatial join, for every admin command.
-
-    ``gpio add admin-divisions``, ``gpio partition admin`` and ``gpio process
-    aggregate admin`` all build their join here. A ``LEFT JOIN`` of every input
-    row (alias ``input_alias``) to the admin polygons it intersects (alias
-    ``b``), read through :func:`build_admin_subquery`:
-
-    - the ON clause is the owner's, every identifier quoted (#926, #942);
-    - one admin region per input row, the one whose ``boundary_columns`` sort
-      first (#543) -- see
-      :func:`~geoparquet_io.core.duckdb_utils.build_spatial_join_query` for the
-      spill-safe dedup and the tiebreak;
-    - for a non-CRS84 input (``source_crs``), the side that is reprojected is
-      decided once, by :func:`admin_side_reprojected` (#525).
-
-    ``input_is_point`` marks ``input_geom_col`` as a per-row POINT (aggregate's
-    join point, already in CRS84), for the point-in-bbox pre-filter.
-    ``admin_select_clause`` reads the admin columns off ``b`` (see
-    :func:`admin_column_ref`).
+    """The admin ``LEFT JOIN``: one row per input row, the region whose codes sort first.
+    ``input_is_point`` marks ``input_geom_col`` as a per-row POINT already in CRS84.
     """
     reproject_admin = admin_side_reprojected(source_crs, admin_bbox_col)
     input_geom_sql = None
@@ -1692,48 +1184,7 @@ def open_admin_join_connection(
     verbose: bool = False,
 ) -> duckdb.DuckDBPyConnection:
     """Open the DuckDB connection an admin spatial join runs on.
-
-    The one place that decides how an admin join runs. The memory ceiling and
-    DuckDB's share of it are ``memory_limits``' (#1156, #1174, #1179); this
-    picks between the two shapes the admin commands need:
-
-    ``spill_to_cache=True`` -- the join against the per-level Overture caches
-    in ``add admin-divisions`` and ``partition admin``, which runs as a
-    ``CREATE TEMP TABLE``/``COPY`` wrapped in ``scoped_write_memory_limit``
-    (todo 013):
-
-    - ``temp_directory`` on the admin cache volume (which already holds the
-      multi-GB cached dataset, so it has the room), in a private leaf per
-      connection -- DuckDB's spill filenames carry no connection identity, so
-      two runs sharing the cache dir itself would overwrite each other's blocks.
-    - ``threads = 1``: parallel spatial-join / window operators each grab
-      memory and cannot coordinate spilling, so they OOM even with a temp
-      directory set (DuckDB #8270). Single-threaded execution spills
-      predictably, for every per-level join, not just the final write.
-    - ``preserve_insertion_order = false`` lets operators stream/flush to disk
-      instead of buffering the result to keep order. The one-match join orders
-      its output by input row itself (#543).
-
-    ``memory_limit`` is refused for both: their statements take the limit
-    from ``scoped_write_memory_limit``, so a connection-level one would be
-    dropped without a word.
-
-    ``spill_to_cache=False`` is the default connection, spilling under the OS
-    temp directory (a single-source dataset such as GAUL).
-
-    ``materialize=True`` is for a join whose result is read client-side
-    (``process aggregate admin`` reads it with ``.arrow().read_all()``), so no
-    statement exists for ``scoped_write_memory_limit`` to wrap: the connection
-    itself carries ``memory_limit`` (else the default), through
-    :func:`~geoparquet_io.core.memory_limits.open_bounded_connection`. It keeps
-    the default spill-budget thread cap -- each thread keeps a spillable share of the
-    limit -- instead of ``threads=1``: aggregate's join point is a POINT per
-    row with a GROUP BY right after it, and nothing has measured the
-    single-threaded shape on it, so it is not imposed here. It cannot combine
-    with ``spill_to_cache``.
-
-    Every shape loads spatial through ``get_duckdb_connection``, which sets
-    ``geometry_always_xy`` -- the lon/lat order the CRS-aware join (#525) needs.
+    ``memory_limit`` needs ``materialize``: other joins get theirs from ``scoped_write_memory_limit``.
     """
     if memory_limit is not None and not materialize:
         raise ValueError(
@@ -1756,9 +1207,12 @@ def open_admin_join_connection(
         load_spatial=True,
         load_httpfs=True,
         temp_directory=spill_directory(temp_dir),
+        # Parallel join and window operators run out of memory instead of spilling:
+        # https://github.com/duckdb/duckdb/issues/8270
         threads=1,
     )
     try:
+        # Lets operators flush to disk; the one-match join orders its own output by input row.
         con.execute("SET preserve_insertion_order = false")
     except BaseException:
         con.close()
@@ -1769,13 +1223,7 @@ def open_admin_join_connection(
 @dataclass(frozen=True)
 class AdminJoinStep:
     """One join of an admin chain, as :func:`run_admin_join` hands it out.
-
-    ``levels`` are the admin levels it adds (one per step for a per-level
-    dataset, all of them in one step otherwise), ``source`` the admin source it
-    reads (``None``: the dataset's own), ``query`` the join's ``SELECT``, and
-    ``target`` the temp table it fills -- for the last step the caller's
-    ``final_table``, or ``None`` when its query goes to the caller's
-    ``final_step``.
+    ``source`` None is the dataset's own; ``target`` None sends the query to ``final_step``.
     """
 
     index: int
@@ -1840,35 +1288,8 @@ def run_admin_join(
     dry_run: bool = False,
     on_step: Callable[[AdminJoinStep], None] | None = None,
 ) -> None:
-    """Run the admin join of ``add admin-divisions`` and ``partition admin``.
-
-    A dataset with per-level sources (Overture) is joined one level at a time,
-    each level against its own source (:meth:`get_source_for_level`), each
-    later level reading the temp table the one before it filled, so a feature
-    carries every admin column forward. Any other dataset is one join of all
-    ``levels`` against ``admin_source`` (``None``: the dataset's own source,
-    read through :meth:`AdminDataset.table_reference`). Each step:
-
-    - reads the input -- ``input_path``, RAW, through :func:`sql_path` -- or,
-      after the first step, the previous step's temp table, by its bare name;
-    - uses a warm Overture level cache, or reads a cold level directly with
-      extent pushdown and the cache's simplification, without publishing a
-      partial-coverage global cache;
-    - filters the admin side to its levels and to the input's extent, which is
-      read once for the whole chain and only when the admin side has a bbox to
-      filter on (#480);
-    - joins through :func:`build_admin_join_query` (one match per input, #543;
-      one reprojection rule, #525), with ``select_for(levels, columns)`` as
-      the admin columns;
-    - is handed to ``on_step``, then fills its temp table under
-      ``scoped_write_memory_limit`` (#1174). The last step's table is
-      ``final_table``, filled the same way; a caller that writes the result
-      somewhere else passes ``final_step`` instead, which takes the last step.
-      Exactly one of the two is given.
-
-    ``dry_run`` builds and hands out every step without running any.
-    ``admin_bbox_col`` is the dataset's, passed by the caller that has
-    already read it.
+    """Join the admin levels onto the RAW ``input_path``, one per step when each has its source.
+    Pass exactly one of ``final_table`` and ``final_step``; ``dry_run`` only builds the steps.
     """
     if (final_step is None) == (final_table is None):
         raise ValueError("run_admin_join takes final_step or final_table, not both or neither")
@@ -1954,20 +1375,10 @@ def resolve_admin_dataset(
     verbose: bool = False,
 ) -> tuple["AdminDataset", list[str], str | None]:
     """The admin dataset an admin command reads, its boundary columns, and its source.
-
-    The one place an admin command picks its dataset and its levels: ``add
-    admin-divisions`` (``cache=True``), ``partition admin``, ``process
-    aggregate admin`` and the overview rollup (``cache=False``). The levels are
-    validated here, and ``memory_limit`` (``--write-memory``) is set before any
-    cache download it bounds (#1156).
-
-    The source is ``None`` for a dataset with per-level sources -- each level
-    resolves its own, as it is joined -- and for ``cache=False``, which reads
-    the dataset's own source through :meth:`AdminDataset.table_reference`.
-    With ``cache=True`` it is :func:`get_or_cache_dataset`'s path (``no_cache``
-    reads the remote source directly).
+    The source is ``None`` when each level resolves its own, or when ``cache=False``.
     """
     dataset = AdminDatasetFactory.create(dataset_name, source_path, verbose)
+    # Set before the cache download below, which it bounds.
     dataset.memory_limit = memory_limit
     if verbose:
         debug(f"\nUsing admin dataset: {dataset.get_dataset_name()}")

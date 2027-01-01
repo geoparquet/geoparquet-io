@@ -1,9 +1,6 @@
-"""The one HTTP retry policy (#1367, concept 14), pinned as a table.
+"""The one HTTP retry policy, pinned as a table.
 
-Retried: transport failures and 408/429/5xx. Backoff: ``retry_delay * 2**attempt``.
-``Retry-After`` raises the wait to the server's minimum; nothing waits longer than
-``MAX_RETRY_AFTER``. Driven through ``make_request_with_retry`` over the offline
-transport, which records the value handed to ``time.sleep``.
+Retries transport failures and 408/429/5xx; nothing waits longer than ``MAX_RETRY_AFTER``.
 """
 
 from __future__ import annotations

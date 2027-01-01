@@ -1,11 +1,4 @@
-"""Non-streaming converters reject `-` with an actionable message.
-
-Regression tests for #749. `gpio convert geojson - out.geojson` works (#723),
-but csv/flatgeobuf/geopackage/shapefile have no stdin-consuming path: `-` was
-passed through as an ordinary path and surfaced from GDAL/DuckDB as
-``Failed to create CSV: File not found: -``, which says neither what happened
-nor what to do about it.
-"""
+"""Non-streaming converters (csv, flatgeobuf, geopackage, shapefile) reject `-` with advice."""
 
 import pytest
 from click.testing import CliRunner
@@ -73,12 +66,7 @@ def test_helper_does_not_fire_on_an_ordinary_path(tmp_path):
 
 
 def test_geojson_still_accepts_stdin(buildings_test_file, tmp_path):
-    """The guard must not touch `convert geojson`, which does consume stdin.
-
-    Asserted end to end rather than by inspecting the helper: `convert geojson`
-    reaches a different writer, and the point is that a real stream still comes
-    out the other side (#723, #746).
-    """
+    """The guard leaves `convert geojson` alone: a real stream still comes out the other side."""
     runner = CliRunner()
     stream = runner.invoke(convert, ["geoparquet", str(buildings_test_file), "-"])
     assert stream.exit_code == 0, stream.output
@@ -91,12 +79,9 @@ def test_geojson_still_accepts_stdin(buildings_test_file, tmp_path):
 
 
 def test_the_suggested_workaround_actually_runs(buildings_test_file, tmp_path):
-    """The two commands the error prints must work when run.
+    """The two commands the error prints work when run.
 
-    The message used to suggest `gpio convert geoparquet - tmp.parquet`, which
-    accepts `-` as an *output* only -- so following the advice produced the very
-    `File not found: -` the message exists to replace. The commands are parsed
-    back out of the message so the two cannot drift apart again (#749).
+    They are parsed out of the message, so the message and the test cannot drift apart.
     """
     runner = CliRunner()
     message = runner.invoke(convert, ["csv", "-", str(tmp_path / "out.csv")]).output

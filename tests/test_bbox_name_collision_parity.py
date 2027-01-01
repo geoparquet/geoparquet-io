@@ -1,14 +1,5 @@
-"""One collision, one behaviour: a column named ``bbox`` that is not a bbox (#1176).
-
-``gpio convert`` picks a free name and declares the covering over it (#1079,
-#1168). The other two paths disagreed: ``add_bbox_table`` -- behind
-``Table.add_bbox()`` and ``gpio extract arcgis/wfs/carto`` -- silently *dropped*
-the user's column, and ``gpio add bbox`` wrote the computed struct under a name
-DuckDB renamed while the covering still pointed at the string column, i.e. an
-invalid file. A case-variant (``BBOX``) collided too, invisibly: Parquet column
-names are case-sensitive, DuckDB's binder is not.
-
-All of them now take convert's decision.
+"""Every path keeps a user column named ``bbox`` that is not a bbox, and picks a free name instead.
+``BBOX`` collides too: Parquet names are case-sensitive, DuckDB's binder is not.
 """
 
 import json
@@ -88,12 +79,8 @@ UPPER_CHILD_NAMES = ("XMIN", "YMIN", "XMAX", "YMAX")
 
 @pytest.fixture
 def table_with_upper_child_bbox(buildings_test_file):
-    """A ``bbox`` struct whose children are ``XMIN/YMIN/XMAX/YMAX``.
-
-    A column spelled that way is not one gpio may read as a bbox: the file-based
-    detector matches child names as spelled, and no 1.1 ``covering`` may point at
-    it (``bbox_covering_problem``). So it is the user's own data, and the
-    computed struct has to move aside -- it must not be removed and replaced.
+    """A ``bbox`` struct with ``XMIN/YMIN/XMAX/YMAX`` children, which gpio treats as user data.
+    No 1.1 ``covering`` may point at it, so the computed struct has to move aside.
     """
     table = _at_1_1(pq.read_table(buildings_test_file))
     corners = [
@@ -212,7 +199,7 @@ class TestAddBboxFileBased:
         assert "bbox_1" in caplog.text
 
     def test_an_existing_bbox_column_is_still_a_pass_through(self, buildings_test_file, tmp_path):
-        """Not a collision: an input that already has a usable bbox is copied (#728)."""
+        """Not a collision: an input that already has a usable bbox is copied."""
         with_bbox = tmp_path / "with_bbox.parquet"
         add_bbox_column(buildings_test_file, str(with_bbox))
         output = tmp_path / "out.parquet"
@@ -289,9 +276,9 @@ class TestThreePathsAgree:
     def test_a_struct_with_case_variant_children_is_user_data(
         self, file_with_upper_child_bbox, table_with_upper_child_bbox, tmp_path
     ):
-        """``XMIN/YMIN/XMAX/YMAX`` children: no covering may point there, so the
-        column is the user's and the computed struct moves aside on all three
-        paths. The Arrow path used to *destroy* it (#1176)."""
+        """A struct with ``XMIN/YMIN/XMAX/YMAX`` children survives on all three paths.
+        No covering may point there, so the computed struct moves aside.
+        """
         from geoparquet_io.core.convert import convert_to_geoparquet
 
         from_file = tmp_path / "from_file.parquet"

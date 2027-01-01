@@ -1,18 +1,5 @@
-"""One staging owner (#1367 concept 11, #1076): what a rewrite leaves behind.
-
-Every command that writes over a destination stages beside it and publishes
-with one move (``file_utils.atomic_write``). These tests hold the commands to
-what that owner promises, through the real CLI:
-
-* a write that fails at the publish step -- an ``OSError`` or a Ctrl-C --
-  leaves the destination as it was and no temp file anywhere (#1076's family:
-  each command used to clean up its own temp, some on ``Exception`` only, some
-  not at all);
-* a rewrite keeps the destination's mode, and a new output gets the umask's
-  mode, not ``mkstemp``'s 0600 (HANDOFFS row 34);
-* an in-place ``check --fix`` of a symlinked input rewrites the link's target
-  and keeps the link (#1076 item 2), and a second in-place fix keeps the first
-  fix's backup of the original (#1076 item 1).
+"""Every command that writes over a destination stages through ``file_utils.atomic_write``.
+A failed publish leaves the destination intact and no temp file; file modes are kept.
 """
 
 from __future__ import annotations
@@ -206,7 +193,7 @@ def test_a_new_output_gets_the_umask_mode(name, tmp_path):
 
 @pytest.mark.parametrize("command", _cases("symlink", "bbox", "compression"))
 def test_an_in_place_fix_of_a_symlink_rewrites_its_target(command, tmp_path):
-    """#1076 item 2: the link stays a link, and the file it names is the one fixed."""
+    """The link stays a link, and the file it names is the one fixed."""
     real = tmp_path / "real.parquet"
     pq.write_table(pq.read_table(BUILDINGS), real, compression="snappy")
     link = tmp_path / "link.parquet"
@@ -221,7 +208,7 @@ def test_an_in_place_fix_of_a_symlink_rewrites_its_target(command, tmp_path):
 
 
 def test_a_second_in_place_fix_keeps_the_first_backup(tmp_path):
-    """#1076 item 1: the ``.bak`` holding the original is never written over."""
+    """The ``.bak`` holding the original is never written over."""
     target = tmp_path / "f.parquet"
     pq.write_table(pq.read_table(BUILDINGS), target, compression="snappy")
     original = target.read_bytes()

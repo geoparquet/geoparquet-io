@@ -54,28 +54,7 @@ def advised_output_version(
 ) -> str | None:
     """The GeoParquet version this run will actually write, or None if unknowable.
 
-    Whether ``gpio sort hilbert`` and ``gpio sort str`` advise
-    ``--geoparquet-version 2.0``, and whether they offer their row-group
-    guidance at all, both hang off this answer -- so it has to be the *write's*
-    answer. It asks the write facade the same question the write asks it, with
-    the same two witnesses (the input file, then its carried metadata), and the
-    facade's answer includes the default the write would fall back to.
-
-    It used to re-implement that decision instead, reading only the carried
-    ``geo`` key. Once the facade started consulting the file, the two answers
-    diverged on exactly the input class the facade exists to fix: for a
-    native-geo-only input this said "1.1" and advised switching to 2.0 over a
-    file it was writing as 2.0 -- #738's bug arriving from the other side --
-    while the row-group guidance, gated on 2.0, could never fire for it.
-
-    Returns None rather than a default when the version cannot be established:
-    a stdin stream (whose version the writer resolves from the stream's own
-    metadata, not from anything visible here) or an input that will not open.
-    Callers use None to stay silent. Defaulting instead is what produced the
-    original wrong warning -- a failed read is not evidence of a 1.1 input.
-    The facade cannot make that distinction on its own: it swallows a failed
-    read and answers with the default, which is the guess. So the read stays
-    here, as the gate on saying anything at all.
+    On None callers must stay silent: a failed read is no evidence of the default version.
     """
     if geoparquet_version:
         return geoparquet_version
@@ -141,13 +120,7 @@ def run_sort(
 ):
     """Validate before dispatch, then build and write one ordering query.
 
-    ``build_key(con, source, metadata, working)`` resolves the ordering key;
-    the default resolves a geometry column. ``build_query`` receives that key
-    and returns (query, reordered). ``prepare_input(path, verbose)`` supplies
-    any required file-backed columns and returns (working_path, temporary_path).
-    The runner stages stdin for that contract and owns both temporary files.
-    ``allow_schema_diff=None`` requires a single file; a boolean accepts datasets.
-    File queries retain their file witness for bounds and metadata policy.
+    ``build_query`` returns ``(query, reordered)``. ``allow_schema_diff=None`` requires one file.
     """
     if effective_version == "1.1":
         warn(

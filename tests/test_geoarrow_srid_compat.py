@@ -1,18 +1,5 @@
 """A ``srid:N`` type crs must not crash a read once ``geoarrow.pyarrow`` is loaded.
-
-PyArrow maps a Parquet GEOMETRY whose crs is ``srid:5070`` (or the ``srid:0``
-gpio writes for an unknown CRS, #1276) to geoarrow extension metadata
-``{"crs": "5070", "crs_type": "srid"}``. geoarrow-types turns that into
-``StringCrs("5070")``, whose JSON form decodes the text to the *integer* 5070.
-``crs.create(5070)`` then raises inside ``__arrow_ext_deserialize__``, and
-PyArrow does not survive that exception: the process segfaults in
-``pq.read_table``. That is why the reads run in a subprocess here, a crash
-would otherwise take the pytest worker down with it.
-
-The child ends with ``os._exit(0)``. Arrow's thread pool can deadlock in its
-own teardown at interpreter exit after any native GEOMETRY read with
-``geoarrow.pyarrow`` loaded, srid or not. That is a separate upstream issue
-and not what these tests measure.
+Reads run in a subprocess because PyArrow segfaults; it exits by ``os._exit`` to avoid a deadlock.
 """
 
 from __future__ import annotations
@@ -53,7 +40,7 @@ def _run(code: str) -> subprocess.CompletedProcess:
     )
 
 
-# Cold-imports gpio in a fresh subprocess, too slow for the fast lane's cap on Windows (#1340).
+# Cold-imports gpio in a fresh subprocess, too slow for the fast lane's cap on Windows.
 @pytest.mark.slow
 @pytest.mark.parametrize(
     ("srid", "expected_crs"),
@@ -159,11 +146,8 @@ def test_the_probe_tells_a_broken_crs_round_trip_from_a_fixed_one():
 
 
 def test_the_probe_matches_the_installed_geoarrow_types():
-    """Pins the upstream bug (geoarrow/geoarrow-python#73) the shim exists for.
-
-    The child loads the shim's file alone, so geoarrow-types is probed before
-    anything has patched it. When an upstream release fixes the round trip,
-    this fails and the shim can go.
+    """Pins the upstream bug in geoarrow-python's srid round trip that the shim exists for.
+    When an upstream release fixes the round trip, this fails and the shim can go.
     """
     from geoparquet_io.core import geoarrow_compat
 

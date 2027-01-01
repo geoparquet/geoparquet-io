@@ -14,9 +14,7 @@ _SUBPROCESS_TIMEOUT = 120
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _PYPROJECT = _PROJECT_ROOT / "pyproject.toml"
 
-# Maximum number of bandit skips allowed.  A generous upper bound that
-# prevents the skip list from growing unchecked (which would silently
-# defeat the purpose of running bandit at all).
+# Upper bound on bandit skips, so that the skip list cannot grow unchecked.
 _MAX_BANDIT_SKIPS = 15
 
 
@@ -28,12 +26,9 @@ def _load_pyproject() -> dict:
 
 @pytest.mark.meta
 class TestSecurityToolAvailability:
-    """Verify that security tools are installed and runnable.
+    """Security tools are installed and runnable.
 
-    Tooling checks only: they spawn `uv run` subprocesses and are covered for
-    real by the dedicated `security` job, which actually runs bandit and
-    pip-audit. Marked `meta` so they stay out of the fast suite. The bandit
-    configuration tests below are plain pyproject.toml parsing and stay fast.
+    Marked `meta`: these spawn `uv run`, and the `security` CI job runs the tools for real.
     """
 
     def test_bandit_command_exists(self):
@@ -59,15 +54,8 @@ class TestSecurityToolAvailability:
         assert result.returncode == 0, f"pip-audit --version failed:\n{result.stderr}"
 
 
-# NOTE: The live dependency audit ("does pip-audit pass?") intentionally does
-# NOT live here as a pytest test. It runs in the dedicated `security` job in
-# .github/workflows/tests.yml, which blocks PRs on new vulnerabilities and is
-# non-blocking on nightly schedules. The self-expiring CVE-ignore list lives in
-# .pip-audit-ignores at the repo root (parsed by scripts/pip_audit_ignores.py)
-# and is shared with security-audit.yml. A duplicate audit used to live here
-# and its ignore list drifted out of sync with the workflow's (PYSEC-2026-196),
-# silently breaking `main` on every push. Keep the audit in exactly one place —
-# the workflow — and the ignore list in exactly one file.
+# The live dependency audit runs only in the `security` job of tests.yml, and its ignore list
+# lives only in .pip-audit-ignores. Do not add a second copy here.
 
 
 class TestBanditConfiguration:
@@ -91,11 +79,9 @@ class TestBanditConfiguration:
         assert ".venv" in exclude_dirs, ".venv dir not excluded from bandit scan"
 
     def test_skips_list_is_bounded(self):
-        """Guard against unbounded growth of the bandit skip list.
+        """Each bandit skip weakens the scan, so the list has an upper limit.
 
-        Each skip weakens the security scan, so we enforce an upper limit.
-        If you legitimately need to raise the cap, update _MAX_BANDIT_SKIPS
-        and add a comment explaining why.
+        To raise it, update _MAX_BANDIT_SKIPS and add a comment explaining why.
         """
         config = _load_pyproject()
         skips = config["tool"]["bandit"].get("skips", [])

@@ -1,17 +1,6 @@
-"""G9: one strict expected failure per open defect the #1367 consolidation closes.
+"""Regression repros of cross-command defects, each named for its issue.
 
-Each test is the repro from the issue (and from the appendix of #1367), turned
-into an assertion of the *expected* behaviour. While the defect is open the test
-fails, and ``xfail(strict=True)`` keyed to the issue number keeps the suite
-green; the commit that fixes the defect at its owner flips the test to passing,
-strict mode turns that into a failure, and that same commit removes the marker.
-
-A repro that already passes on the base (3185269f) is a plain regression test
-here, and its docstring says which pull request fixed it.
-
-Fixtures are built in-test with pyarrow (see ``tests/_defrag_fixtures.py``).
-Every test drives the real CLI or the public Python API; only the network is
-mocked (#1034).
+They drive the real CLI or the public Python API; only the network is mocked.
 """
 
 from __future__ import annotations
@@ -50,17 +39,10 @@ def _explain(result) -> str:
     return f"exit {result.exit_code}; exception {exc!r}; output:\n{result.output[-2000:]}"
 
 
-# ---------------------------------------------------------------------------
-# #913 -- reproject reads `geo` from the Arrow schema, not the footer
-# ---------------------------------------------------------------------------
-
-
 def test_913_reproject_assume_crs84_reads_geo_appended_after_writer_open(tmp_path):
-    """Failed with ``KeyError: b'geo'`` in ``_sanitize_null_crs_file`` (fixed in T3a).
+    """Reproject reads a ``geo`` key appended after ``ParquetWriter`` opened.
 
-    The ``geo`` key is appended to the footer after ``ParquetWriter`` opened, so
-    pyarrow's ``schema_arrow.metadata`` (rebuilt from ``ARROW:schema``) does not
-    carry it; only the raw footer does.
+    ``schema_arrow.metadata`` does not carry such a key; only the raw footer does.
     """
     src = tmp_path / "nullcrs.parquet"
     geo = geo_block(crs=None)
@@ -80,11 +62,6 @@ def test_913_reproject_assume_crs84_reads_geo_appended_after_writer_open(tmp_pat
     assert out.exists()
 
 
-# ---------------------------------------------------------------------------
-# #982 -- `add quadkey` reads the carried `geo` block raw
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "malformed",
     [
@@ -96,23 +73,15 @@ def test_913_reproject_assume_crs84_reads_geo_appended_after_writer_open(tmp_pat
     ],
 )
 def test_982_add_quadkey_survives_a_malformed_geo_block(tmp_path, malformed):
-    """Failed with ``AttributeError: 'list'/'str' object has no attribute 'get'`` (fixed in T3a).
-
-    ``core/add/quadkey.py`` read ``geo_meta.get("columns")`` and
-    ``columns_meta[geom_col].get("crs")`` without a shape check. Elsewhere a
-    malformed block warns and is treated as absent (approved change 6), and
-    the quadkey CRS check now reads it through the same sanitizer.
-    """
+    """The quadkey CRS check treats a malformed ``geo`` block as absent; no crash."""
     src = write_with_geo(tmp_path / "bad_geo.parquet", points_table(), malformed)
     out = tmp_path / "out.parquet"
     result = _run("add", "quadkey", src, out)
     # The block now reaches the CRS check through the sanitizer: it warns and
     # reads as absent instead of crashing in `crs_of`.
     assert "Ignoring malformed 'geo' metadata" in result.output, _explain(result)
-    # What happens next is DuckDB's: its Parquet reader refuses these blocks
-    # outright, as it does for every other DuckDB-read command (`sort hilbert`,
-    # `add bbox` on the base), and the CLI boundary turns that into an error
-    # line (#983). A raw Python exception is the defect.
+    # DuckDB's Parquet reader refuses these blocks, and the CLI turns that into an error line. A raw
+    # Python exception is the defect.
     assert result.exception is None or isinstance(result.exception, SystemExit), _explain(result)
     if result.exit_code == 0:
         assert "quadkey" in pq.read_schema(str(out)).names
@@ -120,19 +89,8 @@ def test_982_add_quadkey_survives_a_malformed_geo_block(tmp_path, malformed):
         assert result.output.rstrip().splitlines()[-1].startswith("Error:"), _explain(result)
 
 
-# ---------------------------------------------------------------------------
-# #1015 -- `check bbox --fix` drops sidecar KV keys and `epoch`
-# ---------------------------------------------------------------------------
-
-
 def test_1015_check_bbox_fix_keeps_sidecar_keys(tmp_path):
-    """Failed with ``[geo]`` for ``[collection, fiboa, geo]`` (fixed in T2d).
-
-    ``check_fixes.fix_bbox_removal`` passed ``original_metadata=None``, so the
-    bbox-removal rewrite of a 2.0 file dropped every file-level key but ``geo``.
-    It now hands the funnel the input's keys like every other rewrite; the
-    covering over the dropped column goes with the column, and ``epoch`` stays.
-    """
+    """The bbox-removal rewrite of a 2.0 file keeps every sidecar file-level key and ``epoch``."""
     geo = geo_block(version="2.0.0", epoch=2020.5)
     src = write_with_geo(
         tmp_path / "f1015.parquet", points_table(with_bbox=True), geo, extra_kv=SIDECAR_KEYS
@@ -149,17 +107,8 @@ def test_1015_check_bbox_fix_keeps_sidecar_keys(tmp_path):
     assert "covering" not in column, column
 
 
-# ---------------------------------------------------------------------------
-# #1335 -- unset --compression-level on COPY paths writes DuckDB's 3, not 15
-# ---------------------------------------------------------------------------
-
-
 def test_1335_unset_compression_level_is_level_15(tmp_path):
-    """Unset is the documented 15, not DuckDB's 3.
-
-    Appendix (base): unset 61,554 B; level 3 61,554 B; level 15 57,963 B, and
-    unset was byte-identical to level 3.
-    """
+    """An unset compression level writes the documented 15, not DuckDB's 3."""
     outputs = {}
     for label, extra in (
         ("unset", ()),
@@ -175,11 +124,6 @@ def test_1335_unset_compression_level_is_level_15(tmp_path):
     assert outputs["unset"] != outputs["l3"]
 
 
-# ---------------------------------------------------------------------------
-# #1243 -- a regular file whose name holds `[` is refused as partitioned input
-# ---------------------------------------------------------------------------
-
-
 def test_1243_sort_hilbert_accepts_a_regular_file_named_with_a_bracket(tmp_path):
     """Failed on the base with ``Partitioned input detected: .../l[c.parquet``."""
     src = tmp_path / "l[c.parquet"
@@ -188,11 +132,6 @@ def test_1243_sort_hilbert_accepts_a_regular_file_named_with_a_bracket(tmp_path)
     result = _run("sort", "hilbert", src, out)
     assert result.exit_code == 0, _explain(result)
     assert pq.read_metadata(str(out)).num_rows == pq.read_metadata(str(PLACES)).num_rows
-
-
-# ---------------------------------------------------------------------------
-# #1075 / #1332 -- a remote glob is a dataset, not one file
-# ---------------------------------------------------------------------------
 
 
 def test_1332_preview_of_a_remote_glob_describes_its_first_file(remote_parts):
@@ -221,19 +160,10 @@ def test_1075_check_fix_refuses_a_remote_glob_before_checking(remote_parts):
     assert all(method in ("GET", "HEAD") for method, _ in requests)
 
 
-# ---------------------------------------------------------------------------
-# #1359 -- convert geojson on a zero-row geometry column
-# ---------------------------------------------------------------------------
-
-
 def test_1359_convert_geojson_writes_an_empty_collection_for_zero_rows(tmp_path):
-    """Failed with ``Binder Error: No function matches ... 'ST_IsValid(BLOB)'`` (fixed in T3c:
-    ``geojson_stream`` decodes a WKB column through ``geometry_detection.create_geometry_view``).
+    """A zero-row file converts to an empty collection.
 
-    The file is written the way the issue found it, by DuckDB itself: with no
-    geometry observed DuckDB writes no ``geo`` key, so the column scans back as
-    BLOB. (A pyarrow-written zero-row file *with* a ``geo`` block scans as
-    GEOMETRY and already converts.)
+    With no geometry observed DuckDB writes no ``geo`` key, so the column scans back as BLOB.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 
@@ -256,13 +186,9 @@ def test_1359_convert_geojson_writes_an_empty_collection_for_zero_rows(tmp_path)
 
 
 def test_1359_convert_geojson_keeps_rows_whose_geometry_is_all_null(tmp_path):
-    """The other half of #1359: rows, but not one geometry among them.
+    """Rows whose geometry is all NULL convert to an empty collection.
 
-    DuckDB again observes no geometry, writes no ``geo`` key, and the column
-    scans back as BLOB, so this reaches the same ``ST_IsValid(BLOB)`` binder
-    error the zero-row file did unless the column is decoded first. Both
-    GeoJSON writers drop NULL-geometry rows (``geojson_stream``), so the
-    result is an empty collection.
+    DuckDB writes no ``geo`` key for them, so the column scans back as BLOB and must be decoded.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 
@@ -282,13 +208,8 @@ def test_1359_convert_geojson_keeps_rows_whose_geometry_is_all_null(tmp_path):
     assert json.loads(out.read_text()) == {"type": "FeatureCollection", "features": []}
 
 
-# ---------------------------------------------------------------------------
-# #1292 -- Table.bounds is None for a GeoArrow WKB column with no geo key
-# ---------------------------------------------------------------------------
-
-
 def test_1292_table_bounds_of_a_geoarrow_wkb_column():
-    """Was ``bounds`` is ``None``; the bounds owner reads the GeoArrow WKB column (T3b)."""
+    """The bounds owner reads the GeoArrow WKB column."""
     import geoarrow.pyarrow as ga
 
     import geoparquet_io as gpio
@@ -300,17 +221,10 @@ def test_1292_table_bounds_of_a_geoarrow_wkb_column():
     assert table.bounds == (1.0, 2.0, 1.0, 2.0)
 
 
-# ---------------------------------------------------------------------------
-# #906 -- check spec rejects NAD83 points because EPSG:4269's area of use wraps
-# ---------------------------------------------------------------------------
-
-
 def test_906_check_spec_accepts_nad83_points_in_its_area_of_use(tmp_path):
-    """Was ``✗ coordinates outside valid range for CRS  min_x=-70.5000 < 167.65`` (fixed by T4c).
+    """Continental US points pass, though EPSG:4269's area of use crosses the antimeridian.
 
-    EPSG:4269's area of use runs 167.65 east to -40.73 west, across the
-    antimeridian, so a min/max comparison against (west, east) rejected every
-    continental US point. A wrapping area of use now tests latitude only.
+    A wrapping area of use tests latitude only.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from tests.native_geo_probes import projjson
@@ -336,18 +250,8 @@ def test_906_check_spec_accepts_nad83_points_in_its_area_of_use(tmp_path):
     assert result.exit_code == 0, _explain(result)
 
 
-# ---------------------------------------------------------------------------
-# #1165 -- a non-finite coordinate kills the stats pass with a raw DuckDB error
-# ---------------------------------------------------------------------------
-
-
 def test_1165_convert_geoparquet_handles_an_infinite_coordinate(tmp_path):
-    """Was ``Error: Conversion failed: Invalid Input Error: UnsupportedOperationException:``; now one clear refusal (T3b).
-
-    The issue accepts either contract -- write with honest (possibly absent)
-    stats, or reject up front with a clear error naming the non-finite value --
-    so the test accepts either and rejects only the raw DuckDB exception.
-    """
+    """An infinite coordinate is either written with honest stats or refused with a clear error."""
     table = pa.table(
         {
             "id": pa.array([0, 1], pa.int64()),
@@ -366,18 +270,8 @@ def test_1165_convert_geoparquet_handles_an_infinite_coordinate(tmp_path):
         assert isinstance(result.exception, SystemExit), _explain(result)
 
 
-# ---------------------------------------------------------------------------
-# #236 -- a bbox that is not four numbers: crashing on one, and writing one
-# ---------------------------------------------------------------------------
-
-
 def test_236_inspect_reads_a_bbox_of_nulls_without_crashing(tmp_path):
-    """Failed on the base with ``Error: unsupported format string passed to NoneType.__format__``.
-
-    The issue's geoarrow-rs file declares ``"bbox": [null, null, null, null]``
-    for a column holding an EMPTY geometry. Fixed on the integration branch
-    by T3a's sanitized decoder, which warns and drops the malformed ``bbox``.
-    """
+    """Inspect reads ``"bbox": [null, null, null, null]``, which warns and is dropped."""
     geo = geo_block(bbox=[None, None, None, None])
     src = write_with_geo(tmp_path / "nullbbox.parquet", points_table(3), geo)
     for command in (("inspect", "summary"), ("inspect", "meta")):
@@ -411,12 +305,9 @@ def _assert_finite_bbox_or_clean_refusal(result, out: Path) -> None:
 
 
 def test_236_no_write_path_declares_a_non_finite_bbox(tmp_path):
-    """Was ``"bbox": [1.0, 0.0, Infinity, 1.0]`` -- not JSON; the owner refuses the geometry (T3b).
+    """No write path declares a non-finite bbox: the bounds owner refuses the geometry.
 
-    The gpio side of #236: a degenerate value measured into the ``geo`` block
-    is what made the issue's file unreadable. ``--no-repair-geometry`` keeps
-    the DuckDB stats pass from dying on ``ST_MakeValid`` first (#1165); the
-    Python API measures the same table on the Arrow path.
+    ``--no-repair-geometry`` reaches the DuckDB stats pass; the Python API uses the Arrow path.
     """
     import geoparquet_io as gpio
 
@@ -436,18 +327,8 @@ def test_236_no_write_path_declares_a_non_finite_bbox(tmp_path):
         assert "Infinity" not in raw, raw
 
 
-# ---------------------------------------------------------------------------
-# #1146 -- a trailing row group holding only NULL geometry has no bbox stats
-# ---------------------------------------------------------------------------
-
-
 def test_1146_every_row_group_holds_a_located_geometry(tmp_path):
-    """The trailing NULL rows join the preceding located group, preserving row order.
-
-    ``convert`` orders located rows first and NULL/EMPTY rows last, so when
-    the located count is an exact multiple of the row-group size the writer
-    flushes the degenerate rows as a group of their own.
-    """
+    """The trailing NULL rows join the preceding located row group, preserving row order."""
     n = 4096
     geoms = [point_wkb(-10.0 + 20.0 * ((i * 7919) % n) / n, 40.0) for i in range(n)]
     table = pa.table(
@@ -470,19 +351,10 @@ def test_1146_every_row_group_holds_a_located_geometry(tmp_path):
         )
 
 
-# ---------------------------------------------------------------------------
-# #1014 -- an explicit EPSG:4326 geo block silently loses to the logical type
-# ---------------------------------------------------------------------------
-
-
 def test_1014_explicit_4326_block_against_a_5070_logical_type_is_not_silent(tmp_path, caplog):
-    """Was: the output said EPSG:5070 and no warning named the disagreement (fixed by T4c).
+    """An explicit EPSG:4326 ``geo`` block against an EPSG:5070 logical type is not silent.
 
-    Row 3 of the issue's table: the ``geo`` block states an explicit EPSG:4326
-    PROJJSON, the Parquet logical type states EPSG:5070. ``_crs_from_geo_block``
-    treats the explicit 4326 as "nothing stated" and the logical type wins with
-    no signal. Either the block wins (the documented preference) or the
-    disagreement is warned about naming both; today neither happens.
+    Either the block wins or a warning names both.
     """
     import geoarrow.pyarrow as ga
 
@@ -518,21 +390,11 @@ def test_1014_explicit_4326_block_against_a_5070_logical_type_is_not_silent(tmp_
     assert warned or block_won, _explain(result)
 
 
-# ---------------------------------------------------------------------------
-# #1034 -- a WFS error that echoes the URL leaks the api key into `Error:`
-# ---------------------------------------------------------------------------
-
-
 SECRET = "SUPERSECRETKEY123"
 
 
 def test_1034_wfs_error_output_does_not_carry_the_api_key(tmp_path, monkeypatch):
-    """The ``Error:`` line does not repeat ``apikey=SUPERSECRETKEY123`` (#1034).
-
-    The capabilities request fails with a message that echoes the request URL,
-    query string and all (as OWSLib and GDAL do). Every gpio error sanitizes its
-    message at construction, so the key never reaches the ``Error:`` line.
-    """
+    """The ``Error:`` line does not repeat the API key from the echoed request URL."""
     service = f"https://wfs.example.com/geoserver/wfs?apikey={SECRET}"
 
     def _refuse(url, version="1.0.0", **_kwargs):
@@ -549,16 +411,10 @@ def test_1034_wfs_error_output_does_not_carry_the_api_key(tmp_path, monkeypatch)
     assert SECRET not in result.output, _explain(result)
 
 
-# ---------------------------------------------------------------------------
-# #1362 -- a VARIANT column through the write path's schema probe
-# ---------------------------------------------------------------------------
-
-
 def test_1362_output_query_schema_survives_a_variant_column():
-    """Already fixed on main by #1362 (3185269f): a plain regression test.
+    """The write path's schema probe survives a VARIANT column.
 
-    On DuckDB 1.5 the ``LIMIT 0`` Arrow probe raised ``OSError: Not implemented
-    Error: Unsupported Arrow type VARIANT`` and killed every write path.
+    DuckDB 1.5 has no Arrow type for VARIANT, so a plain ``LIMIT 0`` Arrow probe raises.
     """
     # T1c moved the probe to its owner: geo_metadata.output_query_schema -> duckdb_utils.query_schema.
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, query_schema
@@ -571,10 +427,7 @@ def test_1362_output_query_schema_survives_a_variant_column():
     assert "id" in schema.names
 
 
-# ---------------------------------------------------------------------------
-# #1030 -- geometry-free aggregate and overview outputs skip the facade's
-# row-group count (one row group for the whole file)
-# ---------------------------------------------------------------------------
+#: More rows than one default row group, each in its own H3 cell at r14 and r15,
 
 #: More rows than one default row group, each in its own H3 cell at r14 and r15,
 #: so a geometry-free output has as many rows as its input.
@@ -593,11 +446,7 @@ def _facade_groups(num_rows: int) -> int:
 
 
 def test_1030_geometry_free_aggregate_and_overview_get_the_facade_row_groups(tmp_path):
-    """Base (3185269f) wrote ``[60000]`` for both; the geometry branch ``[49152, 10848]``.
-
-    ``grid_common`` and ``overview/run`` called ``pq.write_table`` with no
-    ``row_group_size`` on the ``--out-geometry none`` branch.
-    """
+    """Geometry-free aggregate and overview outputs get the write facade's row groups."""
     from tests._defrag_fixtures import grid_points_table
 
     src = tmp_path / "pts.parquet"
@@ -624,19 +473,10 @@ def test_1030_geometry_free_aggregate_and_overview_get_the_facade_row_groups(tmp
         assert len(sizes) == _facade_groups(ROWS_1030), f"{out.name}: {sizes}"
 
 
-# ---------------------------------------------------------------------------
-# #1098 -- `check spatial --fix` collapses a file below the input's row groups
-# ---------------------------------------------------------------------------
-
-
 def test_1098_check_spatial_fix_keeps_the_input_row_group_count(tmp_path):
-    """Base: 12 groups of 5,000 shuffled points came back as ``[49152, 10848]``.
+    """``check spatial --fix`` keeps the input's row-group count, here 12 groups of 2,048 rows.
 
-    ``fix_spatial_ordering`` wrote ``DEFAULT_ROW_GROUP_ROWS`` whatever the input
-    had, so a file the spatial check could judge (12 groups) left ``--fix`` with
-    two, below the eight it needs to judge at all. The pin runs 12 groups of
-    2,048 (the writer's vector size, the smallest group it keeps): the defect
-    writes them back as one 24,576-row group (#1402).
+    Fewer than eight groups would leave a file the spatial check cannot judge.
     """
     import random
 
@@ -658,15 +498,8 @@ def test_1098_check_spatial_fix_keeps_the_input_row_group_count(tmp_path):
     assert len(_row_group_sizes(out)) >= 12, _row_group_sizes(out)
 
 
-# ---------------------------------------------------------------------------
-# #1215 -- `--row-group-size-mb` is ignored on the plain COPY path and by the
-# streaming strategy
-# ---------------------------------------------------------------------------
-
-
-#: Rows in the MB fixture: about 4 MB at ~350 bytes a row, so a 1 MB target is
-#: several groups, and well under both defaults the defect wrote (DuckDB's
-#: 122,880 rows, the streaming strategy's 100,000), which then come out as one.
+#: Rows in the MB fixture: about 4 MB at ~350 bytes a row, so a 1 MB target is several groups,
+#: and either writer's row-count default is one.
 MB_ROWS = 12_000
 
 
@@ -695,16 +528,7 @@ def _mb_expected_groups(path, mb: float) -> int:
 
 @pytest.mark.parametrize("path", ["convert", "table_write_streaming"])
 def test_1215_row_group_size_mb_is_applied_on_every_path(tmp_path, path):
-    """Base: a 2.0 input's plain COPY wrote ``[60000]``, ``streaming`` ``[49152, 10848]``.
-
-    ``resolve_row_group_rows`` answers ``None`` for an MB target (a byte target
-    needs data to measure), and only the strategies measured it: the plain-COPY
-    fast path a 2.0 input takes wrote DuckDB's own 122,880-row default, and the
-    streaming strategy its own 100,000. The pin runs the two paths the issue
-    found (``convert`` is the plain-COPY fast path); ``sort hilbert`` and
-    ``extract`` take the row-group answer from the same facade, which the G7
-    ``row_groups`` invariant and the G1 ``row_group_policy`` arm hold (#1402).
-    """
+    """The plain-COPY fast path and the streaming strategy apply an MB row-group target."""
     import geoparquet_io as gpio
 
     src = _mb_fixture(tmp_path)
@@ -721,20 +545,8 @@ def test_1215_row_group_size_mb_is_applied_on_every_path(tmp_path, path):
     assert len(sizes) == _mb_expected_groups(src, 1) > 1, sizes
 
 
-# ---------------------------------------------------------------------------
-# #957 -- the sanitizer's malformed-`geo` warning names no file
-# ---------------------------------------------------------------------------
-
-
 def test_957_malformed_geo_warning_names_each_file(tmp_path, caplog):
-    """Failed with one un-sourced warning for the first file and silence for the second.
-
-    The issue's repro, verbatim: ``crs_of`` over two files
-    with the same malformed block in one process. ``sanitize_geo_metadata`` took
-    no ``source``, so its warn-once cache keyed on the detail alone. Every CLI
-    command already names its input through ``geometry_detection`` (#945); the
-    readers that sanitize rather than guard are what this pins.
-    """
+    """Two files with the same malformed ``geo`` block each get a warning that names the file."""
     from geoparquet_io.core.crs_utils import crs_of
     from geoparquet_io.core.geo_metadata import reset_malformed_geo_warnings
 
@@ -753,18 +565,8 @@ def test_957_malformed_geo_warning_names_each_file(tmp_path, caplog):
         assert any("'primary_column' is a number" in m for m in named), caplog.text
 
 
-# ---------------------------------------------------------------------------
-# #1080 -- one malformed `geometry_types` is two FAILED verdicts
-# ---------------------------------------------------------------------------
-
-
 def test_1080_check_spec_reports_a_string_geometry_types_once(tmp_path):
-    """Failed with ``geometry_types_list`` *and* ``geometry_types_match_data``.
-
-    ``"geometry_types": "Point"`` is one defect. The data check compared the
-    string to the data as a set of its letters and FAILed ``{'Point'}`` as
-    undeclared on top of the metadata verdict.
-    """
+    """A malformed ``"geometry_types": "Point"`` is one FAILED verdict, not two."""
     block = geo_block()
     block["columns"]["geometry"]["geometry_types"] = "Point"
     src = write_with_geo(tmp_path / "gt_string.parquet", points_table(), block)
@@ -772,11 +574,6 @@ def test_1080_check_spec_reports_a_string_geometry_types_once(tmp_path):
     failed = [line for line in result.output.splitlines() if "✗" in line]
     assert len(failed) == 1, _explain(result)
     assert '"geometry_types" list' in failed[0]
-
-
-# ---------------------------------------------------------------------------
-# #543 / #942 -- the admin spatial join (fixed by the T1d+T1e PR, #1386)
-# ---------------------------------------------------------------------------
 
 
 def _local_overture(tmp_path, monkeypatch, bbox_name="bbox"):
@@ -830,11 +627,7 @@ def _three_points(tmp_path):
 
 
 def test_543_a_feature_in_two_admin_polygons_is_counted_once(tmp_path, monkeypatch):
-    """Fixed by the T1d+T1e PR (#1386): a plain regression test.
-
-    On the base the LEFT JOIN fanned out: ``add admin-divisions`` wrote 4 rows
-    for 3 inputs, and ``process aggregate admin`` counted AA 2 + BB 2.
-    """
+    """A feature in two admin polygons is counted once by the join and by the aggregate."""
     _local_overture(tmp_path, monkeypatch)
     src = _three_points(tmp_path)
     added = tmp_path / "added.parquet"
@@ -854,15 +647,7 @@ def test_543_a_feature_in_two_admin_polygons_is_counted_once(tmp_path, monkeypat
 
 
 def test_942_partition_admin_joins_through_the_owner(tmp_path, monkeypatch):
-    """Fixed by the T1d+T1e PR (#1386): a plain regression test.
-
-    ``partition admin`` hand-rolled its ON clause and its admin subquery, so
-    what the owner's tests cover (a bbox name that needs quoting, the
-    one-match rule) did not reach it. Through the owner it quotes ``b "box"``
-    and assigns exactly as ``add admin-divisions`` does. On the base the
-    overlap point went to both partitions: ``country=AA [1, 2]``,
-    ``country=BB [2, 3]``.
-    """
+    """``partition admin`` quotes the column ``b "box"`` and keeps one match per row."""
     _local_overture(tmp_path, monkeypatch, bbox_name='b "box"')
     src = _three_points(tmp_path)
     out = tmp_path / "parts"

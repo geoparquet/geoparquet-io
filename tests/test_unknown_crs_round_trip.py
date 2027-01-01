@@ -1,20 +1,5 @@
-"""#1276: an unknown CRS stays unknown when gpio writes it back out.
-
-The GeoParquet spec says an omitted ``crs`` is OGC:CRS84 and ``crs: null`` is
-unknown. At 2.0 the Parquet GEOMETRY type of an unknown column SHOULD carry
-``srid:0``, because an unset type CRS is OGC:CRS84 too. Before this fix every
-write path dropped the null, so a file with an unknown CRS came out declaring
-lon/lat.
-
-The rule, per output version:
-
-* 1.0 / 1.1 keep ``crs: null`` in the ``geo`` block (there is no native type).
-* 2.0 keeps ``crs: null`` and types the column ``srid:0``.
-* parquet-geo-only has no ``geo`` block and types the column ``srid:0``.
-
-The inputs are the three spellings of "unknown": a 1.1 null, a 2.0 null with a
-``srid:0`` type, and a parquet-geo-only ``srid:0`` type. An empty ``crs``
-(#1267) is unknown too and comes out the same way.
+"""An unknown CRS stays unknown when gpio writes it back out.
+1.x keeps ``crs: null``, 2.0 also types the column ``srid:0``, parquet-geo-only only does that.
 """
 
 from __future__ import annotations
@@ -126,15 +111,8 @@ def assert_unknown(path, version: str) -> None:
     assert _crs_check_failures(path) == []
 
 
-# --------------------------------------------------------------------------- #
-# CLI rewrites
-# --------------------------------------------------------------------------- #
-
-
-#: Each path is run at every output version (the rule differs per version) on
-#: one of the unknown spellings; the spellings are spread across the paths, and
-#: that every spelling *reads* as unknown is the owner's question
-#: (``test_source_crs_is_unknown_for_every_unknown_input``) (#1402).
+#: Each path is run at every output version, on one of the unknown spellings, which are
+#: spread across the paths.
 CLI_SOURCES = {"sort-hilbert": "v11_null", "extract-geoparquet": "pgo_srid0"}
 STRATEGY_SOURCES = {
     "duckdb-kv": "pgo_srid0",
@@ -160,11 +138,6 @@ def test_cli_rewrite_keeps_unknown(command, source, version, tmp_path):
     assert_unknown(out, version)
 
 
-# --------------------------------------------------------------------------- #
-# Python API, every strategy
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("version", VERSIONS)
 @pytest.mark.parametrize(
     ("source", "strategy"),
@@ -177,16 +150,10 @@ def test_table_write_keeps_unknown(source, strategy, version, tmp_path):
     assert_unknown(out, version)
 
 
-# --------------------------------------------------------------------------- #
-# Empty values (#1267) come out as null too
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize("version", VERSIONS)
 def test_empty_crs_is_written_as_unknown(version, tmp_path):
-    # Only `{}` here: DuckDB refuses to *read* a source whose crs is "", [] or
-    # 0 ("has invalid CRS"), loudly, before gpio sees a row. The unit tests on
-    # `apply_output_crs` below cover those values.
+    # Only `{}` here: DuckDB refuses to *read* a source whose crs is "", [] or 0
+    # ("has invalid CRS") before gpio sees a row.
     src = _write_v11(tmp_path / "in.parquet", {})
     out = tmp_path / "out.parquet"
     result = CliRunner().invoke(
@@ -194,11 +161,6 @@ def test_empty_crs_is_written_as_unknown(version, tmp_path):
     )
     assert result.exit_code == 0, result.output
     assert_unknown(out, version)
-
-
-# --------------------------------------------------------------------------- #
-# Unchanged: the default and a real CRS
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -236,11 +198,6 @@ def test_reproject_with_assume_crs84_writes_the_default(tmp_path):
     assert col is not None and "crs" not in col
 
 
-# --------------------------------------------------------------------------- #
-# Read side: srid:0 is unknown, never a CRS string to carry
-# --------------------------------------------------------------------------- #
-
-
 def test_srid0_type_reads_as_unknown(tmp_path):
     src = INPUTS["pgo_srid0"](tmp_path)
     assert crs_of(src) is None
@@ -256,9 +213,7 @@ def test_srid0_is_never_written_into_the_geo_block(tmp_path):
     assert _geo_column(out)["crs"] is None
 
 
-# --------------------------------------------------------------------------- #
-# The Arrow-side funnel (arcgis, carto, wfs, bigquery, aggregate, overview)
-# --------------------------------------------------------------------------- #
+# The Arrow-side funnel (arcgis, carto, wfs, bigquery, aggregate, overview).
 
 
 def _unknown_table(crs) -> pa.Table:
@@ -274,11 +229,6 @@ def test_write_geoparquet_table_keeps_unknown(crs, version, tmp_path):
     out = tmp_path / "out.parquet"
     write_geoparquet_table(_unknown_table(crs), str(out), geoparquet_version=version)
     assert_unknown(out, version)
-
-
-# --------------------------------------------------------------------------- #
-# Unit level: the helpers the write paths share
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize(

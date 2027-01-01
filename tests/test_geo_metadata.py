@@ -1,9 +1,4 @@
-"""
-Tests for geoparquet_io.core.geo_metadata module.
-
-Tests GeoParquet metadata handling including parsing, creation,
-and bbox covering metadata.
-"""
+"""Tests for parsing, creating and covering GeoParquet metadata in core/geo_metadata.py."""
 
 import json
 
@@ -30,11 +25,6 @@ def _schema(*names):
     bbox = pa.struct([(n, pa.float64()) for n in ("xmin", "ymin", "xmax", "ymax")])
     types = {"bbox": bbox, "h3": pa.string(), "s2": pa.string()}
     return pa.schema([(n, types.get(n, pa.binary())) for n in names])
-
-
-# =============================================================================
-# Tests for Constants
-# =============================================================================
 
 
 class TestGeoParquetVersions:
@@ -66,11 +56,6 @@ class TestGeoParquetVersions:
     def test_default_version(self):
         """Default version is 1.1."""
         assert DEFAULT_GEOPARQUET_VERSION == "1.1"
-
-
-# =============================================================================
-# Tests for read_raw_geo() (the raw diagnostic decoder)
-# =============================================================================
 
 
 class TestReadRawGeo:
@@ -119,11 +104,6 @@ class TestReadRawGeo:
         assert result == {}
 
 
-# =============================================================================
-# Tests for sanitized_carried_geo() (the carried decoder compose_geo_block reads with)
-# =============================================================================
-
-
 class TestSanitizedCarriedGeo:
     """Test parsing existing geo metadata from original metadata."""
 
@@ -148,11 +128,6 @@ class TestSanitizedCarriedGeo:
     def test_returns_none_for_invalid_json(self):
         """Returns None for invalid JSON."""
         assert sanitized_carried_geo({b"geo": b"invalid"}) == {}
-
-
-# =============================================================================
-# Tests for SQL-based Metadata Computation
-# =============================================================================
 
 
 class TestComputeBboxViaSql:
@@ -256,11 +231,6 @@ class TestComputeGeometryTypesViaSql:
         assert len(types) >= 2
 
 
-# =============================================================================
-# Integration Tests
-# =============================================================================
-
-
 class TestGeoMetadataIntegration:
     """Integration tests with real GeoParquet files."""
 
@@ -307,11 +277,6 @@ class TestGeoMetadataIntegration:
         assert restored == geo_meta
 
 
-# =============================================================================
-# Edge Cases
-# =============================================================================
-
-
 class TestGeoMetadataEdgeCases:
     """Test edge cases in geo metadata handling."""
 
@@ -336,7 +301,7 @@ class TestGeoMetadataEdgeCases:
         assert result["description"] == "Données géographiques"
 
     def test_deeply_nested_covering(self):
-        """Nested index entries survive beside a bbox member; never without one (#954)."""
+        """Nested index entries survive beside a bbox member; never without one."""
         custom = {
             "covering": {
                 "h3": {"column": "h3", "resolution": 10},
@@ -354,9 +319,8 @@ class TestGeoMetadataEdgeCases:
         assert covering["s2"]["level"] == 15
         assert "bbox" in covering
 
-        # Without a bbox column there is no spec-conformant member to write,
-        # so the whole covering is omitted (geopandas indexes covering["bbox"]
-        # unguarded).
+        # Without a bbox column there is no spec-conformant member to write, so the covering is
+        # omitted (geopandas indexes covering["bbox"] unguarded).
         bboxless = compose_geo_block(
             SchemaSource(_schema("geometry", "h3", "s2")),
             GeoBlockOptions("geometry", version="1.1", custom_metadata=custom),

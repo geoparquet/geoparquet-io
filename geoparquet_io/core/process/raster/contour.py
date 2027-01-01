@@ -82,9 +82,7 @@ def contour_array(
     verbose: bool = False,
 ) -> pa.Table:
     """Extract filled contour bands into a GeoParquet-ready table.
-
-    Each output row is one band polygon attributed with the band's
-    ``[min, max)`` break values.
+    Each row is one band polygon with the band's ``[min, max)`` break values.
     """
     if min_column == max_column:
         raise InvalidParameterError(
@@ -94,9 +92,8 @@ def contour_array(
         if value == BUILT_GEOMETRY_COLUMN:
             raise InvalidParameterError(name, "collides with the output's geometry column name")
     if max_column == "value" and min_column != "value":
-        # contourrs' own output column is named 'value'; appending the max
-        # column under that name would make the rename below hit both and
-        # write two identically named columns.
+        # contourrs' own output column is named 'value'. A max column with that name would make
+        # the rename below write two identically named columns.
         raise InvalidParameterError(
             "max_column", "collides with the contour band's own 'value' column"
         )

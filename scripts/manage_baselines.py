@@ -1,25 +1,6 @@
 #!/usr/bin/env python3
-"""
-Baseline management utilities for gpio benchmarks.
-
-Provides commands to list, download, and compare benchmark baselines
-stored in GitHub Actions artifacts.
-
-Usage:
-    # List available baselines
-    uv run python scripts/manage_baselines.py list
-
-    # Download a specific baseline
-    uv run python scripts/manage_baselines.py download v0.9.0
-
-    # Download multiple baselines
-    uv run python scripts/manage_baselines.py download v0.9.0 v0.8.0 v0.7.0
-
-    # Compare specific baselines
-    uv run python scripts/manage_baselines.py compare v0.8.0 v0.9.0
-
-    # Analyze trends
-    uv run python scripts/manage_baselines.py trends v0.7.0 v0.8.0 v0.9.0
+"""List, download, and compare gpio benchmark baselines stored in GitHub Actions artifacts.
+Usage: uv run python scripts/manage_baselines.py {list,download,compare,trends} [VERSION ...]
 """
 
 import argparse

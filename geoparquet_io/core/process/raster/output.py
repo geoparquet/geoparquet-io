@@ -1,14 +1,4 @@
-"""Shape a contourrs Arrow table into a gpio-owned GeoParquet table.
-
-contourrs ``*_arrow()`` output carries its own ``geo`` schema metadata and a
-``geoarrow.wkb`` extension annotation on the geometry field. gpio owns the
-output metadata (ADR-0007): the foreign block and extension annotation are
-stripped and replaced with a minimal carried ``geo`` block — encoding and CRS
-only — so the write funnel computes ``geometry_types`` and ``bbox`` from the
-data, exactly as for any other table.
-
-Docs: docs/guide/process-raster.md
-"""
+"""Shape a contourrs Arrow table into a gpio-owned GeoParquet table."""
 
 from __future__ import annotations
 
@@ -33,8 +23,7 @@ def finalize_raster_table(
 ) -> pa.Table:
     """Strip foreign metadata, rename columns, attach the minimal geo block.
 
-    ``crs`` is a PROJJSON dict (or ``None`` when the raster declares none —
-    the ``geo`` block then omits the key rather than guessing).
+    ``crs`` is a PROJJSON dict, or None, which omits the key rather than guessing.
     """
     rename = rename or {}
     table = table.rename_columns([rename.get(name, name) for name in table.column_names])

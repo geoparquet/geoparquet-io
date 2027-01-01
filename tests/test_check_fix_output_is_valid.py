@@ -1,15 +1,6 @@
-"""Every ``gpio check --fix`` path, run on a broken file, judged on its output.
+"""Every ``gpio check --fix`` path, run on an input with the defect, judged on its output.
 
-WP-1 of #1018. Every test here runs a fix on an input that **actually has the
-defect** -- a fix that declines to run proves nothing -- then asks the fix's own
-check whether the defect is gone, and hands the output to
-:func:`tests.fix_output_oracle.assert_fix_output_is_sound`.
-
-The four shapes in :data:`SHAPES` are the four a fix has to answer the version
-and CRS questions about differently; each fix runs on the shapes that tell its
-output apart (see :func:`shape`), and two of them are deliberately not in the
-default CRS: a file already in CRS84 cannot tell a path that keeps the CRS
-from one that loses it, because an absent ``crs`` already means CRS84 (#993).
+Two :data:`SHAPES` are not CRS84, because an absent ``crs`` already means CRS84.
 """
 
 from __future__ import annotations
@@ -41,12 +32,7 @@ from tests.fix_output_oracle import (
 class Shape:
     """One input shape, and what a ``--fix`` output built from it must look like.
 
-    The two ``*_version``/``*_covering`` pairs differ on purpose: the rewrite
-    fixes (compression, row-group, spatial) let the write facade pick the output
-    version from the input, while ``check all`` names it explicitly from its own
-    checks (``resolve_output_geoparquet_version(..., preserve_input=True)``). Where the two
-    disagree that is a fact about gpio, so it is written down rather than
-    papered over.
+    Rewrite fixes let the facade pick the version; ``check all`` names it, so the pairs differ.
     """
 
     name: str
@@ -76,9 +62,8 @@ SHAPES = [
         rewrite_covering=True,
         check_all_version="1.0",
         check_all_covering=False,
-        # `check all --fix` keeps the version the user handed it -- a fix that
-        # quietly upgrades a file is a defect of the same family as one that
-        # loses its CRS -- so the "outdated" advisory survives its own repair.
+        # `check all --fix` keeps the version the user handed it, so the "outdated" advisory
+        # survives its own repair.
         check_all_residual="GeoParquet version 1.0.0 is outdated",
     ),
     # 1.1 WKB, a projected CRS, a non-default bbox column name, with a covering.
@@ -107,8 +92,8 @@ SHAPES = [
         check_all_version="2.0",
         check_all_covering=False,
     ),
-    # Native geo types, EPSG:5070, no `geo` key at all -- the CRS lives in one
-    # place only, so a rewrite that forgets the witness loses it (#1001).
+    # Native geo types, EPSG:5070, no `geo` key at all: the CRS lives in one place only, so a
+    # rewrite that forgets the witness loses it.
     Shape(
         name="pgo_epsg5070",
         fixture="projected_conus",
@@ -129,12 +114,7 @@ SHAPE_BY_NAME = {spec.name: spec for spec in SHAPES}
 def shape(request) -> tuple[Shape, Path]:
     """The :class:`Shape` named by the test's ``shape_name`` parameter, with its source.
 
-    Each fix runs on the shapes that tell its output apart, not on all four:
-    the version and CRS each shape carries are decided by the write facade's
-    owners (``resolve_output_geoparquet_version``, the CRS witness), which have
-    their own tests and the G7 invariants; the native-geo-only shape's
-    compression, row-group and ``check all`` repairs are judged in
-    ``tests/test_check_fix_preserves_native_geo.py`` (#1402).
+    Each fix runs on the shapes that tell its output apart, not on all four.
     """
     spec = SHAPE_BY_NAME[request.node.callspec.params["shape_name"]]
     source = request.getfixturevalue(spec.fixture)
@@ -152,10 +132,8 @@ def shape_modes(*pairs: tuple[str, bool]):
     )
 
 
-# ---------------------------------------------------------------------------
-# Defect injection. A fix only runs on a file it finds something wrong with, so
-# every input below is deliberately broken in the one way the fix repairs.
-# ---------------------------------------------------------------------------
+# Defect injection: a fix only runs on a file it finds something wrong with, so every input
+# below is broken in the one way the fix repairs.
 
 
 def _read(source: Path) -> pa.Table:
@@ -178,12 +156,9 @@ def make_tiny_row_groups(source: Path, target: Path, rows_per_group: int = 5) ->
 
 
 def make_unsorted(source: Path, target: Path, compression: str = "ZSTD") -> Path:
-    """Shuffled into ten tiny row groups: ``check spatial --fix`` has work.
+    """Shuffled into ten tiny row groups, so ``check spatial --fix`` has work.
 
-    Both halves matter. The spatial check judges from the row-group boxes and
-    only from eight row groups up (#755): with fewer it withholds the verdict,
-    whatever the rows contain, and ``--fix`` then declines. A single-row-group
-    file was the older form of the same trap (#940).
+    Below eight row groups the check withholds its verdict and ``--fix`` declines.
     """
     table = _read(source)
     order = np.random.RandomState(0).permutation(table.num_rows)
@@ -223,7 +198,7 @@ def make_without_covering(source: Path, target: Path, geometry_column: str = "ge
 
 
 def make_bboxless_covering(source: Path, target: Path, geometry_column: str = "geometry") -> Path:
-    """A covering whose only member is an index entry: the #954 shape, #1173's fix."""
+    """A covering whose only member is an index entry, with no bbox."""
     table = _read(source)
     metadata = dict(table.schema.metadata or {})
     block = json.loads(metadata[b"geo"])
@@ -274,11 +249,6 @@ def assert_shape_output(shape: Shape, path: Path, *, rewrite: bool) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# fix_compression
-# ---------------------------------------------------------------------------
-
-
 class TestCompressionFixOutput:
     """``check compression --fix`` -> ``check_fixes.fix_compression``."""
 
@@ -295,14 +265,9 @@ class TestCompressionFixOutput:
         assert "No fix needed" not in output, "the fix declined, so nothing was measured"
         if in_place:
             assert Path(f"{broken}.bak").exists(), "an in-place fix must leave a backup"
-        # The fix's own check no longer finds the defect: valid is not the same as fixed.
+        # The fix's own check finds no defect: valid is not the same as fixed.
         assert "ZSTD recommended" not in run_cli("check", "compression", fixed)
         assert_shape_output(spec, fixed, rewrite=True)
-
-
-# ---------------------------------------------------------------------------
-# fix_row_groups
-# ---------------------------------------------------------------------------
 
 
 class TestRowGroupFixOutput:
@@ -326,11 +291,6 @@ class TestRowGroupFixOutput:
         assert_shape_output(spec, fixed, rewrite=True)
 
 
-# ---------------------------------------------------------------------------
-# fix_spatial_ordering
-# ---------------------------------------------------------------------------
-
-
 class TestSpatialFixOutput:
     """``check spatial --fix`` -> ``check_fixes.fix_spatial_ordering``."""
 
@@ -352,17 +312,14 @@ class TestSpatialFixOutput:
         after = _read(fixed).column(spec.id_column).to_pylist()
         assert sorted(after) == sorted(before), "the rows are not the input's rows"
         assert after != before, "the fix wrote the rows back in the order it found them"
-        # The fix's own check no longer finds the defect: valid is not the same as fixed.
+        # The fix's own check finds no defect: valid is not the same as fixed.
         assert "Poor spatial ordering" not in run_cli(
             "check", "spatial", fixed, "--random-sample-size", 20
         )
         assert_shape_output(spec, fixed, rewrite=True)
 
 
-# ---------------------------------------------------------------------------
-# fix_bbox_column / fix_bbox_metadata / fix_bbox_all
-# (fix_bbox_removal is judged in test_check_fix_preserves_native_geo.py)
-# ---------------------------------------------------------------------------
+# fix_bbox_removal is judged in test_check_fix_preserves_native_geo.py.
 
 
 class TestBboxFixOutput:
@@ -429,11 +386,7 @@ class TestBboxFixOutput:
     def test_an_adversarial_primary_column_name_survives_the_fix(
         self, name, buildings_test_file, tmp_path
     ):
-        """``geo.primary_column`` is interpolated into SQL by the bbox fix.
-
-        CLAUDE.md calls it an injection surface; a quoting bug would show here
-        as a column that disappears, is duplicated, or holds the wrong bounds.
-        """
+        """The bbox fix puts ``geo.primary_column`` in SQL, so a hostile name must survive."""
         broken = make_with_geometry_column_named(
             Path(str(buildings_test_file)), tmp_path / "named.parquet", name
         )
@@ -454,17 +407,10 @@ class TestBboxFixOutput:
         assert_bbox_column_matches_geometry(fixed, geometry_column=name)
 
 
-# ---------------------------------------------------------------------------
-# fix_bboxless_cover
-# ---------------------------------------------------------------------------
-
-
 class TestBboxlessCoveringFixOutput:
-    """``check all --fix`` -> ``check_fixes.fix_bboxless_cover`` (#1173).
+    """``check all --fix`` repairs a bboxless covering, 2.0 files included.
 
-    The 2.0 shape is the one no other fix reaches: a 2.0 file wants no bbox
-    column, so nothing else in the chain has work and the illegal covering used
-    to survive the whole run.
+    A 2.0 file wants no bbox column, so no other fix in the chain reaches it.
     """
 
     @pytest.mark.parametrize("shape_name", ["v2_0_crs84"], ids=["v2_0"])
@@ -484,11 +430,6 @@ class TestBboxlessCoveringFixOutput:
         assert "Dropped covering with no bbox member" in output, output
         assert_no_unexpected_residue(spec, output)
         assert_shape_output(spec, fixed, rewrite=False)
-
-
-# ---------------------------------------------------------------------------
-# apply_all_fixes
-# ---------------------------------------------------------------------------
 
 
 class TestCheckAllFixOutput:
@@ -523,11 +464,6 @@ class TestCheckAllFixOutput:
         assert_shape_output(spec, target, rewrite=False)
 
 
-# ---------------------------------------------------------------------------
-# Multi-file
-# ---------------------------------------------------------------------------
-
-
 class TestMultiFileFixOutput:
     """``--all-files --fix`` rewrites a whole partition; every output is judged."""
 
@@ -546,18 +482,10 @@ class TestMultiFileFixOutput:
             assert_shape_output(spec, written, rewrite=True)
 
 
-# ---------------------------------------------------------------------------
-# A fixture whose failure is not the fix's fault
-# ---------------------------------------------------------------------------
-
-
 class TestAnExpectedFailureStaysExactlyOneFailure:
-    """``fields_pgo_5070_snappy`` is labelled EPSG:5070 with data over Europe.
+    """``fields_pgo_5070_snappy`` is labelled EPSG:5070 over Europe, so it always fails once.
 
-    ``check spec`` scores it ``✗ coordinates outside valid range for CRS``
-    whatever the command under test did, so the oracle is given that one failure
-    as an explicit baseline rather than being weakened to "no *new* failures".
-    A second failure still fails the test, and so does this one disappearing.
+    The explicit baseline fails the test on a second failure, or when this one disappears.
     """
 
     OUT_OF_AREA = {
@@ -584,11 +512,6 @@ class TestAnExpectedFailureStaysExactlyOneFailure:
             expects_covering=False,
             known_spec_failures=self.OUT_OF_AREA,
         )
-
-
-# ---------------------------------------------------------------------------
-# The census itself
-# ---------------------------------------------------------------------------
 
 
 #: Every public entry point in ``core/check_fixes.py`` and the test that judges
@@ -624,13 +547,7 @@ def _resolve(reference: str) -> object:
 
 
 def test_every_fix_entry_point_is_covered():
-    """A ``--fix`` path added without an output oracle has to be visible.
-
-    WP-1 exists because five commands grew seven write paths and no test ever
-    looked at what any of them wrote. Reading the entry points off the module
-    rather than listing them by hand is what keeps the eighth from arriving
-    unnoticed; resolving each reference is what keeps the list honest.
-    """
+    """Every ``--fix`` entry point, read off the module, names a test that judges its output."""
     from geoparquet_io.core import check_fixes
 
     public = {

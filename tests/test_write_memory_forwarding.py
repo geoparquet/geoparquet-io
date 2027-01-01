@@ -1,19 +1,5 @@
-"""Tests asserting --write-memory is forwarded, validated, and never silently dropped.
-
-Companion to the sort-hilbert fix in PR #627: the `output_format_options`
-decorator attaches `--write-memory` to many commands, but several of them
-captured `write_memory` in their signature and never forwarded it to the core
-function / DuckDB write engine.
-
-Layers tested here (the every-command guard is in tests/test_write_options.py):
-  * CLI -> core function: the CLI passes ``write_memory`` through as the
-    keyword argument ``memory_limit`` (not positionally, not dropped).
-  * Core function (file-based path) -> DuckDB write engine: a full, unmocked
-    invocation shows "DuckDB memory limit: <value>" in --verbose output.
-  * Core function (streaming path) -> execute_transform/write_output.
-  * Validation: bad values are rejected as Click parameter errors, and a value
-    crafted to break out of ``SET memory_limit = '…'`` is refused.
-  * Every strategy, the 1.1-geoarrow reroute included, honours it (#761).
+"""--write-memory is forwarded from the CLI to the DuckDB write engine and validated.
+Every strategy honours it, the 1.1-geoarrow reroute included.
 """
 
 from __future__ import annotations
@@ -26,17 +12,8 @@ import duckdb
 import pytest
 from click.testing import CliRunner
 
-# NOTE: import the *submodule object*, never a dotted mock.patch target.
-# `geoparquet_io/__init__.py` does `from geoparquet_io.cli.main import cli`,
-# which rebinds the attribute `geoparquet_io.cli` from the submodule to the
-# Click Group. Python 3.10's mock._get_target getattr-walks that path and lands
-# on `Group.main` (a bound method), so `mock.patch("geoparquet_io.cli.main.X")`
-# raises AttributeError on 3.10 while passing on 3.11+ (which uses
-# pkgutil.resolve_name). `import geoparquet_io.cli.main as cli_main` does NOT
-# help: IMPORT_FROM getattrs the parent and returns the Group on every version.
-# `from geoparquet_io.cli import main as cli_main` is the form that works
-# everywhere. Do not "simplify" this back to a dotted patch target. The same
-# holds for the group modules below: import the module object, patch on it.
+# Import the submodule object, never a dotted mock.patch target: `geoparquet_io.cli` is rebound
+# to the Click Group, so a dotted path fails on Python 3.10.
 from geoparquet_io.cli.commands import add as cli_add
 from geoparquet_io.cli.commands import process as cli_process
 from geoparquet_io.cli.commands import sort as cli_sort
@@ -57,19 +34,8 @@ def _find_non_geometry_column(parquet_file: str) -> str:
     raise AssertionError("No non-geometry columns found in test fixture")
 
 
-# Layer 0 -- no command may declare --write-memory without forwarding it -- is
-# the structural and behavioural guard in tests/test_write_options.py: every
-# write command's body takes one `write` (a WriteOptions built by
-# `pack_write_options`), and each write flag is shown to reach core (#761).
-
-
-# ---------------------------------------------------------------------------
-# Layer 1: CLI forwards --write-memory as memory_limit=<value> BY KEYWORD
-# ---------------------------------------------------------------------------
-
-# The module each case patches is the one that owns the command: `cli.main` for
-# groups still defined there, `cli.commands.<group>` for groups already
-# extracted into their own module (Deep Review 3.2).
+# The module each case patches is the one that owns the command: `cli.main`, or
+# `cli.commands.<group>`.
 CLI_FORWARDING_CASES = [
     pytest.param(
         cli_add,
@@ -119,9 +85,8 @@ CLI_FORWARDING_CASES = [
         lambda in_f, out_f, col: ["sort", "quadkey", in_f, out_f],
         id="sort-quadkey",
     ),
-    # `gpio process` spends its memory on a scan + GROUP BY rather than a
-    # streaming write, but the flag is the same one and must arrive the same
-    # way -- as memory_limit=<value>, on the connection the query runs on (#1179).
+    # `gpio process` spends its memory on a scan + GROUP BY rather than a streaming write, but the
+    # flag must arrive the same way, on the connection the query runs on.
     pytest.param(
         cli_process,
         "aggregate_by_a5_impl",
@@ -193,12 +158,6 @@ class TestCliForwardsWriteMemoryByKeyword:
             f"(kwargs were: {sorted(call_kwargs)})"
         )
         assert call_kwargs["memory_limit"] == "222MB"
-
-
-# ---------------------------------------------------------------------------
-# Layer 2: real (unmocked) file-based invocation reaches the DuckDB write
-# engine, mirroring tests/test_sort.py::test_hilbert_sort_write_memory_reaches_engine
-# ---------------------------------------------------------------------------
 
 
 class TestFileBasedWriteMemoryReachesEngine:
@@ -333,9 +292,8 @@ class TestFileBasedWriteMemoryReachesEngine:
                 "bbox",
                 places_test_file,
                 temp_output_file,
-                # The fixture already has a bbox column without covering
-                # metadata; without --force the command exits early and never
-                # reaches the write engine.
+                # The fixture has a bbox column without covering metadata; without
+                # --force the command exits before the write engine.
                 "--force",
                 "--write-memory",
                 "520MB",
@@ -381,10 +339,6 @@ class TestFileBasedWriteMemoryReachesEngine:
         assert result.exit_code == 0, result.output
         assert "DuckDB memory limit: 522MB" in result.output
 
-
-# ---------------------------------------------------------------------------
-# Layer 3: --write-memory is validated before it reaches SQL
-# ---------------------------------------------------------------------------
 
 INJECTION_PAYLOAD = "1GB'; COPY (SELECT 42 AS x) TO '{path}'; SET memory_limit='2GB"
 
@@ -443,12 +397,7 @@ class TestWriteMemoryValidation:
         assert not os.path.exists(temp_output_file)
 
     def test_core_validator_rejects_injection_payload(self):
-        """Library callers (not just the CLI) are protected at the SET site.
-
-        Imported from its owner, ``core.memory_limits``: every write now reaches
-        the validator through ``scoped_write_memory_limit`` rather than each
-        strategy calling it (#1174), so duckdb-kv no longer re-exports it.
-        """
+        """Library callers (not just the CLI) are protected at the SET site."""
         from geoparquet_io.core.memory_limits import validate_memory_limit
 
         with pytest.raises(ValueError, match="Invalid memory_limit"):
@@ -462,14 +411,8 @@ class TestWriteMemoryValidation:
         assert validate_memory_limit("4.5 GB") == "4.5GB"
 
 
-# ---------------------------------------------------------------------------
-# Layer 4: --write-memory reaches the strategy the write lands on (#761)
-# ---------------------------------------------------------------------------
-
-
 class TestWriteMemoryOnEveryStrategy:
-    """1.1-geoarrow auto-routes to the streaming strategy, and a user may name
-    any strategy; the limit used to be warned away or refused on both."""
+    """The limit holds on any strategy a user names, and on 1.1-geoarrow's route to streaming."""
 
     @pytest.mark.parametrize(
         "args",
@@ -516,11 +459,8 @@ class TestWriteMemoryOnEveryStrategy:
         assert "DuckDB memory limit: 512MB" in result.output
 
 
-# ---------------------------------------------------------------------------
-# Layer 5: streaming helpers forward memory_limit into execute_transform /
-# write_output. Arguments are passed BY KEYWORD so a signature reorder fails
-# loudly instead of silently rebinding every argument.
-# ---------------------------------------------------------------------------
+# Streaming helpers pass memory_limit BY KEYWORD into execute_transform / write_output, so a
+# signature reorder fails loudly instead of rebinding every argument.
 
 
 class TestIndexStreamingForwardMemoryLimit:
@@ -711,12 +651,8 @@ class TestStdoutStreamingIgnoresMemoryLimit:
         from geoparquet_io.core.logging_config import setup_cli_logging
         from geoparquet_io.core.stream_io import write_output
 
-        # The warning reaches stderr only through the CLI stream handler, and
-        # this test calls a core function rather than the CLI -- so it has to
-        # install that handler itself. It used to inherit one another test left
-        # on the process-global package logger, which made it pass or fail on
-        # the xdist schedule; `tests/conftest.py` now hands the logger back
-        # after every test, so the dependency has to be stated here.
+        # The warning reaches stderr only through the CLI stream handler, and this test calls a core
+        # function, so it installs that handler itself.
         setup_cli_logging(verbose=False, use_colors=False)
 
         con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
@@ -735,9 +671,9 @@ class TestStdoutStreamingIgnoresMemoryLimit:
 
 
 class TestWriteMemoryHelpTextIsPerCommand:
-    """`extract bigquery` writes through PyArrow, so its --write-memory bounds the
-    DuckDB scan of the BigQuery result, not a write. Its help text has to say so
-    (gpio #760) — and overriding it there must not change every other command."""
+    """`extract bigquery` says its --write-memory bounds the DuckDB scan, not a write.
+    Overriding the help text there must not change every other command.
+    """
 
     def test_bigquery_help_describes_the_scan_not_a_streaming_write(self):
         result = CliRunner().invoke(cli, ["extract", "bigquery", "--help"])

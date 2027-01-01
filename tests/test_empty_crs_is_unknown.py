@@ -1,15 +1,5 @@
-"""#1267: a ``crs`` that is present but empty is unknown, never lon/lat.
-
-The GeoParquet spec (1.0, 1.1 and 2.0) allows a geometry column's ``crs`` to be
-a PROJJSON object or null. An omitted key means OGC:CRS84 and ``null`` means
-the CRS is unknown. ``""``, ``{}``, ``[]`` and ``0`` are not valid values, and
-none of them names a CRS. Reading one as "absent" made gpio key a projected
-file's metres as degrees with no warning.
-
-The rule is one predicate, :func:`is_empty_crs_value`. An empty value in a
-``geo`` block or in GeoArrow metadata is treated like ``null``. It warns once,
-naming the value, and the CRS is unknown. The Parquet GEOMETRY logical type is
-different: there an unset CRS is the OGC:CRS84 default, so it is not touched.
+"""A ``crs`` that is present but empty is unknown, never lon/lat, and warns once.
+The Parquet logical type differs: there an unset CRS is the OGC:CRS84 default.
 """
 
 from __future__ import annotations
@@ -66,11 +56,6 @@ def _write_projected(path, crs) -> str:
     return str(path)
 
 
-# --------------------------------------------------------------------------- #
-# The predicate
-# --------------------------------------------------------------------------- #
-
-
 class TestIsEmptyCrsValue:
     @pytest.mark.parametrize("value", EMPTY_VALUES, ids=repr)
     def test_empty_values(self, value):
@@ -88,11 +73,6 @@ class TestIsEmptyCrsValue:
     def test_none_and_absent_stay_default_for_the_write_side(self):
         assert is_default_crs(None) is True
         assert is_default_crs(CRS_ABSENT) is True
-
-
-# --------------------------------------------------------------------------- #
-# The sanitizer: an empty value becomes null, not absent
-# --------------------------------------------------------------------------- #
 
 
 class TestSanitizerKeepsEmptyAsUnknown:
@@ -115,11 +95,6 @@ class TestSanitizerKeepsEmptyAsUnknown:
     def test_a_real_crs_is_untouched(self):
         block = _geo_block({"id": {"authority": "EPSG", "code": 32633}})
         assert sanitize_geo_metadata(block) is block
-
-
-# --------------------------------------------------------------------------- #
-# Readers
-# --------------------------------------------------------------------------- #
 
 
 class TestTransformSourceCrs:
@@ -185,11 +160,6 @@ class TestGeoBlockEmptyCrs:
                 is None
             )
         assert _empty_crs_warnings(caplog.records)
-
-
-# --------------------------------------------------------------------------- #
-# Commands: a projected file with an empty crs is never keyed in silence
-# --------------------------------------------------------------------------- #
 
 
 def _loud(result) -> bool:
@@ -270,10 +240,6 @@ def test_a_real_projected_crs_is_still_used(tmp_path):
     src = _write_projected(tmp_path / "utm.parquet", CRS.from_epsg(32633).to_json_dict())
     assert transform_source_crs(crs_of(src)) == "EPSG:32633"
 
-
-# --------------------------------------------------------------------------- #
-# One rule for "is this entry's CRS unknown" (#1277 review)
-# --------------------------------------------------------------------------- #
 
 ALBERS = {"id": {"authority": "EPSG", "code": 5070}}
 

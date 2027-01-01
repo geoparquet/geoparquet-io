@@ -1,28 +1,6 @@
-"""The ``gpio process`` group's ZSTD level, and the global default it differs from (#1299).
+"""The ``gpio process`` group's ZSTD default is 9, where every other command writes 15.
 
-Two separate facts are pinned here.
-
-The first is the group's own default. Benchmarking ``process simplify``,
-``polygonize`` and ``contour`` after #1195 measured ZSTD 15 -- the global
-default -- at 67-90% of the wall clock on the raster commands, for output no
-smaller than level 9 gives: 9 writes 2.8-8.2x faster for at most 4.9% more
-bytes, and on a 217k-row polygonize table it is *both* faster and smaller.
-So the process group resolves an unset ZSTD level to 9, and every other
-command keeps 15.
-
-The second is that an unset level must reach pyarrow as a number at all.
-A pyarrow writer's kwargs (``resolve_codec(...).pyarrow_kwargs()``, which the
-streaming simplify writer and the funnel's footer rewrite use) used to omit the key, which is not "the default" --
-it is pyarrow's own ZSTD default of 1, 14 levels below what the funnel writes
-from the same data. These tests fail if either default drifts, in either
-direction.
-
-Both are checked on the level that reaches pyarrow, not on output size. Size
-ordering does not hold at fixture scale: on a few thousand near-identical
-triangle WKBs, level 9 writes a *larger* file than level 1 (23.9 vs 20.6 KB
-here), the same inversion the benchmark found at level 15 on a 217k-row
-polygonize table. The size argument for 9 is about real data, and asserting it
-on synthetic data would pin the wrong fact.
+Checked on the level that reaches pyarrow: an omitted one means 1, and small files hide it.
 """
 
 from importlib.util import find_spec
@@ -63,11 +41,7 @@ def _wkb_table(rows=3):
 def levels(monkeypatch):
     """Every ZSTD level that reaches pyarrow during the test, in call order.
 
-    Spies on both write entry points -- ``pq.write_table`` for the in-memory
-    funnel and ``pq.ParquetWriter`` for the streaming one -- because which of
-    them a process command uses is exactly what this file must not depend on.
-    A missing ``compression_level`` is recorded as ``None``, which is the bug
-    the second half of #1299 is about, not an absence of evidence.
+    A missing ``compression_level`` is recorded as ``None``, which is a bug.
     """
     seen: list[int | None] = []
     real_write_table = pq.write_table
@@ -195,11 +169,9 @@ class TestRewriteWriterKwargs:
 
 
 class TestVecorelSchemaFixLevel:
-    """The in-place vecorel rewrite must not undo the file's level.
+    """The in-place vecorel rewrite must pass the file's level on.
 
-    ``_fix_vecorel_schema`` detects the codec from the file but Parquet
-    footers carry no level, so an omitted ``compression_level`` silently fell
-    to pyarrow's ZSTD 1 — undoing the level of the write it was fixing.
+    Parquet footers carry no level, so an omitted one falls to pyarrow's ZSTD 1.
     """
 
     def _nullable_id_file(self, tmp_path):
@@ -226,11 +198,7 @@ class TestVecorelSchemaFixLevel:
 
 
 class TestVecorelMetadataRewriteCodec:
-    """The vecorel metadata rewrite keeps the caller's codec.
-
-    Passing the settings through only when a level was set re-encoded a GZIP
-    output as ZSTD on this one rewrite (the funnel's defaults took over).
-    """
+    """The vecorel metadata rewrite keeps the caller's codec, so a GZIP output stays GZIP."""
 
     def test_the_requested_codec_reaches_the_rewrite(self, tmp_path, monkeypatch):
         """The key is a footer patch; the codec matters on its fallback, the
@@ -258,11 +226,7 @@ class TestVecorelMetadataRewriteCodec:
 
 
 class TestHelpTextNamesTheRightDefault:
-    """``--help`` has to name the number the writers actually use.
-
-    Both are imported rather than typed into the help string, so this is a
-    check that the right *decorator* is on each command, not a spell-check.
-    """
+    """``--help`` names the number the writers use, so each command has the right decorator."""
 
     def _help(self, args):
         from click.testing import CliRunner
@@ -299,13 +263,9 @@ class TestHelpTextNamesTheRightDefault:
 
 
 class TestEveryProcessWriterResolves:
-    """The ratchet: a new process command cannot forget the group's default.
+    """Every ``core/process`` function taking a ``compression_level`` resolves the default.
 
-    Checked statically, because the alternative is one end-to-end test per
-    command and the DuckDB-backed ones (aggregate, overview) cost minutes and
-    a community extension to run. Any function under ``core/process`` that
-    takes a ``compression_level`` either resolves it or is listed below as
-    receiving one already resolved by its caller.
+    The ones listed below receive a level their caller already resolved.
     """
 
     #: Private helpers and inner writers, each reached only from a public
@@ -418,7 +378,7 @@ class TestSimplify:
         src = self._input(tmp_path)
         levels.clear()  # drop the fixture write's own level
         simplify_file(src, str(tmp_path / "out.parquet"), 0.01)
-        # The streaming writer is the path that used to inherit pyarrow's 1.
+        # An omitted level on the streaming writer would be pyarrow's 1.
         assert levels and all(level == PROCESS_ZSTD_LEVEL for level in levels)
         assert None not in levels
 
@@ -439,13 +399,7 @@ class TestSimplify:
         assert levels and all(level == 15 for level in levels)
 
     def _metrics_input(self, tmp_path):
-        """An input that actually has metric columns, so the detour runs.
-
-        Without them ``_simplify_then_refresh_metrics`` warns "nothing to
-        refresh" and does a plain simplify — which is how the first version of
-        this test stayed green while the detour's final writes went out at
-        DuckDB's 3 and pyarrow's 1.
-        """
+        """An input with metric columns; without them the refresh detour does not run."""
         from geoparquet_io.core.write_funnels import write_geoparquet_table
 
         base = _wkb_table(rows=8)
@@ -459,14 +413,9 @@ class TestSimplify:
     def test_the_streamed_level_survives_a_refresh_metrics_detour(
         self, tmp_path, levels, monkeypatch
     ):
-        """``--refresh-metrics`` re-enters through another command's core.
+        """Every write of the ``--refresh-metrics`` detour carries the level resolved at entry.
 
-        The resolve happens once at ``simplify_file``'s entry, so the temp
-        sibling *and* every write ``add geometry-metrics`` performs — its two
-        DuckDB COPY passes, the vecorel metadata rewrite, the id column, and
-        the schema fix — have to carry the resolved level rather than fall to
-        their own defaults on the way through. The pq spy sees the pyarrow
-        writes; the DuckDB COPY writes are spied at ``add_computed_column``.
+        The pq spy sees the pyarrow writes; each DuckDB ``COPY`` is spied at ``add_computed_column``.
         """
         import geoparquet_io.core.add.geometry_metrics as gm
         import geoparquet_io.core.constants as consts

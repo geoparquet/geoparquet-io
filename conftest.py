@@ -1,8 +1,5 @@
 """Repository-root pytest configuration.
-
-Exists for one reason: ``pytest_collect_file`` has to be visible from the
-directory being collected, and the documentation examples live in ``docs/guide``,
-outside ``tests/``. Everything else stays in ``tests/conftest.py``.
+``pytest_collect_file`` lives here because docs/guide is outside ``tests/``.
 """
 
 from __future__ import annotations

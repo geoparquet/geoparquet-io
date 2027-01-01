@@ -1,14 +1,4 @@
-"""
-Tests for the convert command.
-
-Tests verify that convert applies all best practices:
-- ZSTD compression
-- 100k row groups
-- Bbox column with metadata
-- Hilbert spatial ordering
-- GeoParquet 1.1.0 metadata
-- Output passes validation
-"""
+"""The convert command applies the best practices, and its output passes validation."""
 
 import json
 import logging
@@ -123,16 +113,10 @@ def csv_mixed_geoms_input(test_data_dir):
 
 @pytest.fixture
 def csv_large_wkt_input(tmp_path):
-    """Create a CSV with WKT geometry exceeding DuckDB's default 2MB line limit.
-
-    This tests that gpio can handle geospatial CSVs with very large WKT strings,
-    such as complex polygons with many vertices (coastlines, administrative boundaries).
-    """
+    """A CSV with WKT geometry exceeding DuckDB's default 2MB line limit."""
     import math
 
-    # Generate a polygon with enough vertices to exceed 2MB
-    # Each coordinate pair like "0.123456 0.654321," is ~20 bytes
-    # Need ~100,000 coordinate pairs to reach 2MB
+    # Each coordinate pair is ~20 bytes, so 2MB needs ~100,000 pairs.
     num_vertices = 120_000
 
     coords = []
@@ -232,10 +216,7 @@ class TestConvertCore:
     def test_convert_verbose(self, shapefile_input, temp_output_file, caplog):
         """Test verbose output.
 
-        Asserted via ``caplog``, not ``capsys``: under pytest the root logger
-        already has handlers (pytest's capture), so gpio's library bootstrap
-        attaches only a NullHandler and log records propagate to pytest's
-        capture instead of being written to stderr.
+        Uses ``caplog``, because gpio attaches only a NullHandler when the root logger has handlers.
         """
         import logging
 
@@ -288,13 +269,7 @@ class TestConvertCore:
 
 @pytest.fixture(scope="module")
 def best_practices_file(tmp_path_factory):
-    """Convert the test shapefile once with default options for read-only checks.
-
-    Every test in TestConvertBestPractices previously re-ran this identical
-    default conversion just to assert one property of the output. The output is
-    only read in assertions, so a single module-scoped conversion is safe
-    (issue #666 item 2).
-    """
+    """Convert the test shapefile once with default options, for read-only checks."""
     from tests.conftest import TEST_DATA_DIR
 
     output = tmp_path_factory.mktemp("convert_best_practices") / "converted.parquet"
@@ -344,10 +319,8 @@ class TestConvertBestPractices:
 
     def test_hilbert_ordering_applied(self, best_practices_file):
         """Verify Hilbert ordering is applied by default."""
-        # Check spatial order - should have good locality (low ratio)
-        # Note: With small test files, this might not show perfect ordering
-        # For now, just verify the file was created and has geometry
-        # The spatial ordering check has its own encoding issues with converted files
+        # With a small file the ordering may not be perfect, so only check that the file was
+        # created.
         assert os.path.exists(best_practices_file)
 
         # Verify we can read the file
@@ -402,15 +375,7 @@ class TestConvertBestPractices:
 
 
 class TestConvertCLI:
-    """CLI plumbing tests for convert (core conversion behavior is tested above).
-
-    Consolidated from eight per-flag tests that each ran a full conversion
-    (issue #666 item 2). What the dropped tests asserted survives elsewhere:
-    GeoJSON and GeoPackage CLI/API conversions are exercised in the fast suite
-    by test_geoparquet_versions.py::TestVersionCLI (CLI convert on GeoJSON) and
-    test_convert_layer.py (GeoPackage), --skip-hilbert CLI plumbing by every
-    TestVersionCLI case, and the remaining flags by the single run below.
-    """
+    """CLI plumbing tests for convert."""
 
     def test_cli_plumbing_full_options(self, shapefile_input, temp_output_file):
         """One CLI run proving options reach core and expected messages print."""
@@ -633,12 +598,7 @@ class TestConvertCSVCore:
         con.close()
 
     def test_convert_csv_large_wkt_exceeding_2mb(self, csv_large_wkt_input, temp_output_file):
-        """Test CSV with WKT geometry exceeding DuckDB's default 2MB line limit.
-
-        Regression test for GitHub issue #301: CSV files with large WKT geometries
-        (like complex polygons from UNESCO world heritage sites) failed with
-        "Maximum line size of 2000000 bytes exceeded" error.
-        """
+        """A CSV with WKT geometry over DuckDB's default 2MB line limit converts."""
         convert_to_geoparquet(csv_large_wkt_input, temp_output_file, verbose=False)
 
         assert os.path.exists(temp_output_file)
@@ -658,11 +618,7 @@ class TestConvertCSVCore:
         con.close()
 
     def test_convert_csv_large_wkt_with_explicit_delimiter(self, tmp_path, temp_output_file):
-        """Test large WKT with explicit delimiter (tests both branches of _build_csv_read_expr).
-
-        Verifies that max_line_size is applied to both read_csv (explicit delimiter)
-        and read_csv_auto (auto-detect) branches.
-        """
+        """max_line_size is applied to both read_csv (explicit delimiter) and read_csv_auto."""
         import math
 
         # Create a moderately large WKT (just over default 2MB limit)
@@ -697,12 +653,9 @@ class TestConvertCSVCore:
         con.close()
 
     def test_delimiter_is_escaped_for_the_sql_literal(self):
-        """#937: `--delimiter` went into `delim='{...}'` unescaped.
+        """`--delimiter` is escaped, so a value containing ``'`` cannot close ``delim='...'`` early.
 
-        The path beside it was already routed through ``sql_path``; the
-        delimiter was not, so a value containing ``'`` closed the literal early
-        and produced a ParserException. ``_escape_sql_string`` takes a RAW
-        value and adds no quotes of its own, so the surrounding ``'...'`` stays.
+        ``_escape_sql_string`` takes a raw value and adds no quotes of its own.
         """
         from geoparquet_io.core.convert import _build_csv_read_expr
 
@@ -759,11 +712,7 @@ class TestConvertCSVCore:
     def test_convert_csv_large_wkt_fails_with_small_limit(
         self, csv_large_wkt_input, temp_output_file
     ):
-        """Verify that large WKT would fail with DuckDB's default 2MB limit.
-
-        This boundary test proves the fix is necessary by showing the old behavior
-        would have failed. We temporarily set max_line_size to 2MB (DuckDB's default).
-        """
+        """The large WKT fails under DuckDB's default 2MB limit, so the fixture does exceed it."""
         from geoparquet_io.core.convert import set_csv_max_line_size
 
         try:
@@ -780,19 +729,9 @@ class TestConvertCSVCore:
             set_csv_max_line_size(None)
 
     def test_csv_read_expr_pins_the_reader_buffer_to_the_line_size(self):
-        """#1113: DuckDB sizes its CSV buffer at 16x ``max_line_size``.
+        """``buffer_size`` tracks the line size; DuckDB defaults it to 16x ``max_line_size``.
 
-        gpio raises ``max_line_size`` to 50MB so a coastline WKT still parses
-        (#301), which silently turned DuckDB's 32MiB read buffer into a single
-        800MiB allocation -- demanded for a three-row CSV as readily as for a
-        large one, and too big to spill. Pinning ``buffer_size`` to the line
-        size keeps the #301 headroom and drops the 16x multiplier.
-
-        The two must track each other, not the default constant:
-        ``docs/troubleshooting.md`` tells users to pass
-        ``--csv-max-line-size 100000000``, and a buffer left at 50MB under a
-        100MB line size is rejected outright by DuckDB with "Buffer Size of
-        52428800 must be a higher value than the maximum line size".
+        DuckDB rejects a buffer smaller than the maximum line size.
         """
         from geoparquet_io.core.convert import (
             CSV_MAX_LINE_SIZE_DEFAULT,
@@ -814,13 +753,7 @@ class TestConvertCSVCore:
                 set_csv_max_line_size(None)
 
     def test_csv_read_buffer_does_not_follow_a_tiny_line_size_down(self):
-        """The buffer is also DuckDB's unit of parallel scan work.
-
-        Tracking ``max_line_size`` below ``CSV_READ_BUFFER_MIN`` starves the
-        scan for no memory worth having: a 200k-row read costs ~170ms at a 1KB
-        buffer against ~26ms at 4MiB. The floor never touches the default, so
-        #1113's 16x reduction is unaffected.
-        """
+        """The buffer, DuckDB's unit of parallel scan, is at least ``CSV_READ_BUFFER_MIN``."""
         from geoparquet_io.core.convert import (
             CSV_MAX_LINE_SIZE_DEFAULT,
             CSV_READ_BUFFER_MIN,
@@ -841,14 +774,7 @@ class TestConvertCSVCore:
     def test_convert_csv_under_a_memory_limit_below_the_old_buffer(
         self, tmp_path, temp_output_file
     ):
-        """#1113: a tiny CSV under a sub-800MiB limit died of OOM.
-
-        ``--write-memory`` defaults to half of *available* RAM, so on a loaded
-        machine the limit lands under the reader's 800MiB buffer and every CSV
-        conversion fails, whatever its size. That is what broke journey 10 on
-        the macOS slow-tests leg, where three pytest workers left DuckDB a
-        703.8 MiB budget.
-        """
+        """A tiny CSV converts under a memory limit far below 16x ``max_line_size`` (800MiB)."""
         csv_path = tmp_path / "tiny.csv"
         csv_path.write_text("id,wkt\n1,POINT (1 2)\n2,POINT (3 4)\n3,POINT (5 6)\n")
 
@@ -876,9 +802,8 @@ class TestConvertCSVValidation:
 
         assert os.path.exists(temp_output_file)
         con = duckdb.connect()
-        # The fixture's 4 rows are: 2 valid POINTs, 1 unparsable, 1 empty WKT.
-        # --skip-invalid drops what cannot be parsed; the row with no WKT at all
-        # is kept, with NULL geometry, so its attributes are not lost (#655).
+        # The 4 rows are 2 valid POINTs, 1 unparsable, 1 empty WKT. --skip-invalid drops what cannot
+        # be parsed and keeps the row with no WKT, with NULL geometry.
         count, nulls = fetch_one(
             con.execute(
                 f"SELECT COUNT(*), COUNT(*) FILTER (WHERE geometry IS NULL) FROM '{temp_output_file}'"
@@ -890,12 +815,9 @@ class TestConvertCSVValidation:
     def test_convert_csv_skip_invalid_metadata_computed(
         self, csv_invalid_wkt_input, temp_output_file
     ):
-        """Test that skip_invalid correctly computes geo metadata.
+        """skip_invalid computes correct geo metadata.
 
-        DuckDB 1.5 introduced segfaults when TRY() expressions in CTEs were
-        inlined by the optimizer and re-evaluated by downstream spatial metadata
-        queries (ST_GeometryType, ST_XMin, etc.). This test verifies that the
-        temp table materialization and CTE workarounds produce correct metadata.
+        DuckDB 1.5 segfaults when the optimizer inlines a TRY() CTE into later spatial queries.
         """
         import json
 
@@ -927,7 +849,7 @@ class TestConvertCSVValidation:
         con.install_extension("spatial")
         con.load_extension("spatial")
         result = con.execute(f"SELECT ST_AsText(geometry) FROM '{temp_output_file}'").fetchall()
-        # 2 parseable POINTs plus the retained no-WKT row (#655).
+        # 2 parseable POINTs plus the retained no-WKT row.
         assert len(result) == 3
         assert sum("POINT" in (r[0] or "") for r in result) == 2
         assert sum(r[0] is None for r in result) == 1
@@ -1058,11 +980,8 @@ class TestConvertCSVCLI:
         assert os.path.exists(temp_output_file)
 
     def test_cli_row_group_size(self, temp_output_file, tmp_path):
-        """Test CLI with --row-group-size option.
+        """--row-group-size is honoured in 2,048-row DuckDB vectors: 3,000 gives ~4,096.
 
-        DuckDB has a minimum row group size of 2,048 rows (vector size).
-        We create a file with 10,000 rows and request 3,000 rows per group.
-        DuckDB will create groups of ~4,096 rows (2 vectors).
         See: https://github.com/duckdb/duckdb/discussions/8392
         """
         # Create a parquet file with 10,000 rows (enough for multiple row groups)
@@ -1133,7 +1052,7 @@ class TestConvertCSVCLI:
 
 
 class TestConvertRowGroupSizeMB:
-    """--row-group-size-mb must actually shrink row groups (regression #547)."""
+    """--row-group-size-mb must actually shrink row groups."""
 
     @pytest.fixture
     def many_row_parquet(self, tmp_path):
@@ -1498,21 +1417,14 @@ class TestDetectParquetGeometryColumn:
 class TestCaseInsensitiveColumnCollision:
     """A source field differing from the GeoJSON ``id`` member only by case.
 
-    ``SELECT *`` over ``ST_Read`` on such a file cannot be bound: DuckDB
-    identifiers are case-insensitive, so the driver-materialised ``id`` field
-    and the source's own ``Id`` are one name. See the class docstring of the
-    fixture below for how the second ``id`` gets there.
+    DuckDB identifiers are case-insensitive, so ``SELECT *`` over ``ST_Read`` cannot be bound.
     """
 
     @pytest.fixture
     def colliding_geojson(self, tmp_path):
         """GeoJSON with a string feature ``id`` member and an ``Id`` property.
 
-        The ``id`` member is a *string*, so the GDAL GeoJSON driver cannot use
-        it as the FID and materialises it as a field literally named ``id``
-        alongside the ``Id`` property. This is what a GeoServer WFS
-        ``outputFormat=application/json`` response looks like: the publisher's
-        ``DescribeFeatureType`` declares one ``Id`` and no ``id``.
+        GDAL cannot use a string as the FID, so it materialises a second field named ``id``.
         """
         path = tmp_path / "colliding.geojson"
         path.write_text(
@@ -1539,13 +1451,7 @@ class TestCaseInsensitiveColumnCollision:
         return str(path)
 
     def test_convert_geojson_with_case_colliding_id(self, colliding_geojson, temp_output_file):
-        """Both columns survive, the later one suffixed.
-
-        Parquet field names are case-sensitive, so nothing about the target
-        format requires either column to be lost -- they only have to stop
-        colliding under DuckDB's case-insensitive binder. The first spelling
-        seen keeps its name; the later one is suffixed.
-        """
+        """Both columns survive: the first spelling keeps its name and the later one is suffixed."""
         convert_to_geoparquet(colliding_geojson, temp_output_file)
 
         table = pq.read_table(temp_output_file)
@@ -1568,12 +1474,7 @@ class TestCaseInsensitiveColumnCollision:
         )
 
     def test_non_colliding_source_is_untouched(self, tmp_path, temp_output_file):
-        """The rescue path must not reach a file whose own names bind.
-
-        This is the regression that matters for everyone else: the collision
-        handling hangs off a failed bind, so an ordinary source has to come
-        out exactly as it did before.
-        """
+        """The rescue path must not reach a file whose own names bind."""
         path = tmp_path / "plain.geojson"
         path.write_text(
             json.dumps(
@@ -1631,12 +1532,9 @@ def colliding_geojson_path(tmp_path):
 
 
 class TestCollisionRescueGivesUp:
-    """Every way the rescue declines, so it never renames on a guess.
+    """Every way the rescue declines, so it never renames a column on a guess.
 
-    The rescue exists to read a file the binder refuses. When it cannot work
-    out the file's real column names it has to leave the original error
-    standing: a wrong alias list renames a column silently, which is worse
-    than the error the user already had.
+    When it cannot work out the real column names, the original error stands.
     """
 
     @pytest.fixture

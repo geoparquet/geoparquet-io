@@ -1,13 +1,6 @@
-"""#1263: coordinates that are not lon/lat fail loudly instead of shipping an empty map.
+"""Coordinates that are not lon/lat fail loudly instead of shipping an empty map.
 
-Two defences behind the CRS fix of #1258:
-
-* ``convert geojson`` that does not reproject checks the input extent and
-  refuses one outside lon/lat range, suggesting ``--src-crs`` on ``convert
-  reproject``; ``--keep-crs`` skips the check because that output is not
-  RFC 7946 by request.
-* ``pmtiles create`` reads the header of the archive it just wrote and fails,
-  removing the archive, when it addresses no tiles although the input had rows.
+``convert geojson`` checks the input extent; ``pmtiles create`` refuses an archive with no tiles.
 """
 
 from __future__ import annotations
@@ -50,11 +43,6 @@ def _lonlat_points(tmp_path):
         }
     )
     return write_with_geo(tmp_path / "lonlat.parquet", table, geo_block())
-
-
-# ---------------------------------------------------------------------------
-# convert geojson
-# ---------------------------------------------------------------------------
 
 
 def test_geojson_refuses_an_extent_outside_lon_lat_when_the_crs_is_unknown(tmp_path):
@@ -150,11 +138,6 @@ def test_table_to_geojson_refuses_it_too(tmp_path):
     assert not (tmp_path / "t.geojson").exists()
 
 
-# ---------------------------------------------------------------------------
-# pmtiles create
-# ---------------------------------------------------------------------------
-
-
 def _write_archive(path, tiles: int) -> None:
     """A real PMTiles archive; ``tiles=0`` has the header of an empty one."""
     with open(path, "wb") as handle:
@@ -203,7 +186,7 @@ def test_an_archive_with_no_tiles_from_a_non_empty_input_is_an_error(tmp_path, f
     src = _lonlat_points(tmp_path)
     out = tmp_path / "out.pmtiles"
     fake_tippecanoe["tiles"] = 0
-    result = _run("pmtiles", "create", src, out)
+    result = _run("pmtiles", "create", src, out, "--backend", "tippecanoe")
     assert result.exit_code != 0, result.output
     assert "no tiles" in result.output.lower()
     assert "--src-crs" in result.output
@@ -214,7 +197,7 @@ def test_an_archive_with_tiles_is_kept(tmp_path, fake_tippecanoe):
     src = _lonlat_points(tmp_path)
     out = tmp_path / "out.pmtiles"
     fake_tippecanoe["tiles"] = 1
-    result = _run("pmtiles", "create", src, out)
+    result = _run("pmtiles", "create", src, out, "--backend", "tippecanoe")
     assert result.exit_code == 0, result.output
     assert out.exists()
 
@@ -224,6 +207,6 @@ def test_an_empty_input_still_makes_an_empty_archive(tmp_path, fake_tippecanoe):
     src = write_with_geo(tmp_path / "empty.parquet", table, geo_block())
     out = tmp_path / "out.pmtiles"
     fake_tippecanoe["tiles"] = 0
-    result = _run("pmtiles", "create", src, out)
+    result = _run("pmtiles", "create", src, out, "--backend", "tippecanoe")
     assert result.exit_code == 0, result.output
     assert out.exists()

@@ -1,10 +1,5 @@
-"""A parquet-geo-only output types every secondary with its own CRS (#1277 review).
-
-parquet-geo-only writes no ``geo`` block, so the Parquet logical type is the only
-place a column's CRS lives. A type with no CRS reads as OGC:CRS84. A secondary
-whose CRS is unknown must therefore be typed ``srid:0``, and a named one must
-carry its CRS, on every write path, or ``check spec`` reads projected metres as
-lon/lat and fails the file gpio just wrote.
+"""A parquet-geo-only output types every secondary with its own CRS.
+The logical type is the only carrier, so an unknown CRS must be written as ``srid:0``.
 """
 
 from __future__ import annotations
@@ -109,9 +104,7 @@ def test_table_write_parquet_geo_only_types_each_secondary(strategy, secondary, 
 @pytest.mark.parametrize("strategy", STRATEGIES)
 def test_parquet_geo_only_secondary_crs_survives_a_1x_write(strategy, secondary, tmp_path):
     """Reading the type back into a 1.1 block keeps the secondary's CRS.
-
-    The type is the only carrier, so an unknown ``srid:0`` secondary must come
-    back as ``crs: null`` and never crash PROJ or drop to the OGC:CRS84 default.
+    An unknown ``srid:0`` comes back as ``crs: null``, never as the OGC:CRS84 default.
     """
     src = _write_two_geoms(tmp_path / "in.parquet", SECONDARY_CRS[secondary])
     native = str(tmp_path / "native.parquet")

@@ -15,10 +15,7 @@ from click.testing import CliRunner
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.bbox_structure import check_bbox_structure
 
-# ============================================================================
-# CENTRAL FORMAT REQUIREMENTS
-# Update these constants to change format requirements across all tests
-# ============================================================================
+# Update these constants to change format requirements across all tests.
 
 DEFAULT_GEOPARQUET_VERSION = "1.1.0"
 DEFAULT_COMPRESSION = "ZSTD"
@@ -26,32 +23,12 @@ REQUIRE_BBOX_METADATA_WHEN_COLUMN_EXISTS = True
 REQUIRE_PRIMARY_COLUMN_IN_METADATA = True
 
 
-# ============================================================================
-# COMMON VALIDATION FUNCTIONALITY
-# ============================================================================
-
-
 def validate_output_format(
     parquet_file, expected_compression=None, expect_bbox=None, custom_checks=None, verbose=False
 ):
-    """
-    Common validation function for all GeoParquet output tests.
+    """Assert the version, compression, bbox and metadata of an output file; return the results.
 
-    This is the single source of truth for what constitutes properly formatted output.
-    Update this function to change format requirements across all tests.
-
-    Args:
-        parquet_file: Path to the parquet file to validate
-        expected_compression: Override default compression expectation
-        expect_bbox: True = must have bbox, False = must not have bbox, None = don't check
-        custom_checks: Optional dict of additional checks to perform
-        verbose: Print detailed validation info
-
-    Returns:
-        Dict with validation results
-
-    Raises:
-        AssertionError: If any validation fails
+    ``expect_bbox``: True = must have one, False = must not, None = don't check.
     """
     # Use defaults if not specified
     if expected_compression is None:
@@ -69,10 +46,8 @@ def validate_output_format(
     # Check file exists
     assert os.path.exists(parquet_file), f"Output file not found: {parquet_file}"
 
-    # Get metadata using PyArrow directly (not DuckDB) to avoid duplicate key issues
-    # DuckDB's parquet_kv_metadata can return duplicate keys, with the old value
-    # overwriting the new value when converted to a Python dict. PyArrow returns
-    # only the most recent value for each key.
+    # Use PyArrow, not DuckDB: parquet_kv_metadata can return duplicate keys, and the old value can
+    # win when they become a dict.
     pf = pq.ParquetFile(parquet_file)
     schema = pf.schema_arrow
     metadata = schema.metadata or {}
@@ -80,9 +55,6 @@ def validate_output_format(
     if b"geo" in metadata:
         geo_meta = json.loads(metadata[b"geo"].decode("utf-8"))
 
-    # =========================
-    # 1. GEOPARQUET VERSION CHECK
-    # =========================
     if geo_meta:
         actual_version = geo_meta.get("version", "unknown")
         results["version"] = actual_version
@@ -98,9 +70,6 @@ def validate_output_format(
         results["errors"].append(error_msg)
         raise AssertionError(error_msg)
 
-    # =========================
-    # 2. COMPRESSION CHECK
-    # =========================
     pf = pq.ParquetFile(parquet_file)
     if pf.num_row_groups > 0:
         row_group = pf.metadata.row_group(0)
@@ -141,9 +110,6 @@ def validate_output_format(
                     results["errors"].append(error_msg)
                     raise AssertionError(error_msg)
 
-    # =========================
-    # 3. BBOX STRUCTURE CHECK
-    # =========================
     bbox_info = check_bbox_structure(parquet_file, verbose)
     results["bbox_status"] = bbox_info["status"]
 
@@ -171,9 +137,6 @@ def validate_output_format(
                 results["errors"].append(error_msg)
                 raise AssertionError(error_msg)
 
-    # =========================
-    # 4. METADATA STRUCTURE CHECK
-    # =========================
     if REQUIRE_PRIMARY_COLUMN_IN_METADATA and geo_meta and "columns" in geo_meta:
         primary_col = geo_meta.get("primary_column", "geometry")
         if primary_col not in geo_meta["columns"]:
@@ -181,9 +144,6 @@ def validate_output_format(
             results["errors"].append(error_msg)
             raise AssertionError(error_msg)
 
-    # =========================
-    # 5. VERSION-SPECIFIC CHECKS
-    # =========================
     if DEFAULT_GEOPARQUET_VERSION == "1.1.0" and geo_meta:
         required_fields = ["version", "primary_column", "columns"]
         for field in required_fields:
@@ -192,9 +152,6 @@ def validate_output_format(
                 results["errors"].append(error_msg)
                 raise AssertionError(error_msg)
 
-    # =========================
-    # 6. CUSTOM CHECKS
-    # =========================
     if custom_checks:
         for check_name, check_func in custom_checks.items():
             try:
@@ -216,18 +173,9 @@ def validate_output_format(
 def run_command_and_validate(
     cli_args, expected_compression=None, expect_bbox=None, custom_checks=None, skip_on_error=False
 ):
-    """
-    Helper to run a CLI command and validate its output.
+    """Run a CLI command and validate its output; return the validation results.
 
-    Args:
-        cli_args: List of CLI arguments
-        expected_compression: Expected compression (uses default if None)
-        expect_bbox: Whether to expect bbox column/metadata
-        custom_checks: Additional validation checks
-        skip_on_error: Skip test if command fails (for network-dependent tests)
-
-    Returns:
-        Validation results dict
+    ``skip_on_error`` skips the test if the command fails, for network-dependent tests.
     """
     runner = CliRunner()
 
@@ -257,11 +205,6 @@ def run_command_and_validate(
     )
 
 
-# ============================================================================
-# TEST FIXTURES
-# ============================================================================
-
-
 @pytest.fixture
 def sample_parquet():
     """Path to sample test parquet file."""
@@ -287,17 +230,8 @@ def temp_dir():
         yield tmpdir
 
 
-# ============================================================================
-# TESTS FOR EACH COMMAND
-# ============================================================================
-
-
 class TestHilbertSort:
-    """Test hilbert sort output format.
-
-    Default-format and custom-compression cases live in the parametrized
-    TestAllCommandsConsistency matrix (issue #666 item 9).
-    """
+    """Hilbert sort output format; common cases are in TestAllCommandsConsistency."""
 
     def test_with_bbox(self, sample_parquet, temp_output):
         """Test hilbert sort with bbox."""
@@ -315,12 +249,9 @@ class TestHilbertSort:
         )
 
     def test_row_groups(self, temp_dir, temp_output):
-        """Test hilbert sort with custom row groups.
+        """Hilbert sort with custom row groups.
 
-        Note: DuckDB's ROW_GROUP_SIZE is a hint, not a strict limit.
-        DuckDB only starts splitting into multiple row groups once the dataset
-        exceeds a certain size threshold (~5000 rows). We create a sufficiently
-        large synthetic file to reliably trigger multiple row groups.
+        DuckDB's ROW_GROUP_SIZE is a hint and only splits above ~5000 rows, so the file is larger.
         """
         # Create a synthetic file with enough rows to reliably split into multiple groups
         # DuckDB needs at least ~5000+ rows to actually create multiple row groups
@@ -374,11 +305,7 @@ class TestHilbertSort:
 
 
 class TestAddBbox:
-    """Test add bbox output format.
-
-    Default-format and custom-compression cases live in the parametrized
-    TestAllCommandsConsistency matrix (issue #666 item 9).
-    """
+    """Add bbox output format; common cases are in TestAllCommandsConsistency."""
 
     def test_custom_bbox_name(self, sample_parquet, temp_output):
         """Test add bbox with custom column name."""
@@ -498,11 +425,7 @@ class TestPartition:
 
 
 class TestExtractOutput:
-    """Test extract command output format compliance.
-
-    Default-format and custom-compression cases live in the parametrized
-    TestAllCommandsConsistency matrix (issue #666 item 9).
-    """
+    """Extract output format; common cases are in TestAllCommandsConsistency."""
 
     def test_with_bbox_filter(self, sample_parquet, temp_output):
         """Test extract with bbox filter produces valid output."""
@@ -602,13 +525,7 @@ class TestConvertOutput:
 
 
 class TestAllCommandsConsistency:
-    """Parametrized output-format matrix across all writing commands.
-
-    One case per command with granular failure IDs. This matrix also carries
-    the per-command default-format and custom-compression cases that used to be
-    duplicated in per-command classes (issue #666 item 9); sort column and
-    sort quadkey have no other output-format cases, so their classes are gone.
-    """
+    """Output-format matrix across all writing commands, one case per command."""
 
     @pytest.mark.parametrize(
         ("cmd_base", "positional_extra", "expect_bbox"),
@@ -729,10 +646,6 @@ class TestAllCommandsConsistency:
             expect_bbox=expect_bbox,
         )
 
-
-# ============================================================================
-# RUN AS SCRIPT
-# ============================================================================
 
 if __name__ == "__main__":
     # Run tests

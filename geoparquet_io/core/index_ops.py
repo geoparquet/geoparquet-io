@@ -1,8 +1,5 @@
 """Shared drivers for spatial index enrichment and partitioning.
-
-A5 cells are produced by the installed DuckDB community extension. Different
-DuckDB/extension builds can return different A5 IDs (#1361); the driver must
-never translate IDs to imitate another build. Golden tests pin each build.
+A5 IDs differ between DuckDB/extension builds; never translate them to imitate another build.
 """
 
 from __future__ import annotations
@@ -126,10 +123,7 @@ def validate_index_crs(spec, source, geom_col, source_crs, description, verbose=
 
 def _keys_from_bbox(spec, use_centroid, source_crs, edges) -> bool:
     """A stored bbox's midpoint keys the cell only for planar lon/lat input.
-
-    A bbox is in the input CRS, so not when the driver reprojects; and a planar
-    box's midpoint is not on a spherical shape, so not for non-planar edges
-    (#1293).
+    The bbox is in the input CRS, and a planar midpoint is not on a spherical shape.
     """
     return (
         spec.bbox_midpoint and not use_centroid and source_crs is None and not is_nonplanar(edges)
@@ -156,13 +150,8 @@ def load_index(con, spec, verbose=False, *, feature=None):
 
 
 def _bbox_midpoint_lon(qbox: str, source_crs) -> str:
-    """Longitude of a bbox row's midpoint, wrapped across the antimeridian.
-
-    A covering encodes a crossing as ``xmin > xmax`` (Fiji: 179.9 / -179.9),
-    whose plain midpoint lands near lon 0. A crossing row, by the one wrap rule
-    (``bbox_parse.crosses_antimeridian_sql``), takes the +360-shifted midpoint
-    wrapped back into (-180, 180]. Only a geographic CRS can encode a crossing,
-    so a projected one keeps the plain midpoint.
+    """Longitude of a bbox row's midpoint, wrapped into (-180, 180] across the antimeridian.
+    A crossing is ``xmin > xmax``, which only a geographic CRS can encode.
     """
     plain = f"({qbox}.xmin + {qbox}.xmax) / 2.0"
     if not is_geographic(source_crs):
@@ -174,14 +163,8 @@ def _bbox_midpoint_lon(qbox: str, source_crs) -> str:
 
 
 def index_point(geom_sql, source_crs=None, bbox_col=None, edges=None) -> str:
-    """The lon/lat POINT SQL every cell key takes: the driver, the probe, aggregate.
-
-    With ``bbox_col``, the bbox row's midpoint (antimeridian-aware, see
-    :func:`_bbox_midpoint_lon`), reprojected from ``source_crs`` like the
-    geometry it covers. Otherwise ``edges.representative_point_sql`` of
-    ``geom_sql`` (a GEOMETRY expression in the input CRS) reprojected to
-    lon/lat, with the column's ``edges``, which the caller read once per input
-    (#1293).
+    """The lon/lat POINT SQL every cell key takes, from ``bbox_col``'s midpoint when given.
+    ``geom_sql`` is a GEOMETRY expression in the input CRS; ``edges`` picks its point.
     """
     if bbox_col:
         qbox = quote_identifier(bbox_col)
@@ -198,14 +181,8 @@ def index_expression(spec, geom_col, resolution, source_crs=None, bbox_col=None,
 
 
 def file_key_inputs(spec, input_parquet, geom_col, source_crs, use_centroid=False, verbose=False):
-    """The driver's one read of how a file's cells are keyed: ``(edges, bbox_col, advice)``.
-
-    ``edges`` is the column's (``collect_nonplanar_edges``, which refuses a glob
-    whose files disagree); ``bbox_col`` the planar bbox column a quadkey keys
-    from, when :func:`_keys_from_bbox` allows one; ``advice`` the bbox advice
-    behind that answer (``None`` when no bbox was wanted), for the caller that
-    tells the user. ``add`` and the ``--auto`` probe both read it, so the probe
-    counts the cells the partition writes.
+    """How a file's cells are keyed: ``(edges, bbox_col, advice)``; advice None if no bbox wanted.
+    ``add`` and the ``--auto`` probe must both use it, so the probe counts the cells written.
     """
     edges = collect_nonplanar_edges(input_parquet).get(geom_col)
     if not _keys_from_bbox(spec, use_centroid, source_crs, edges):
@@ -356,8 +333,7 @@ def add_index_streaming(
         con.execute("SET geometry_always_xy = true;")
         load_index(con, spec, verbose=verbose and not should_stream_output(output_path))
         schema = query_schema(con, f"SELECT * FROM {source}")
-        # The owner over the source's typed columns and the carried block, as
-        # every streaming caller asks it (#1367).
+        # Resolve from the source's typed columns and the carried block.
         geom_col = require_geometry_column(
             primary_geometry_column(
                 describe_query(con, f"SELECT * FROM {source}"),
@@ -402,12 +378,7 @@ def add_index_streaming(
 
 def _index_from_clause(path: str, allow_schema_diff: bool, hive_input: bool | None) -> str:
     """The FROM target for the add, RAW path escaped exactly once by sql_path.
-
-    Options are attached only when a caller asked for them, so the ordinary
-    single-file add keeps reading through a bare path literal exactly as it
-    always has. `sort quadkey` is the caller that needs them: its auto-add step
-    is the FIRST read of a directory, so a union or a hive setting that only
-    reached the sort afterwards would arrive one read too late (#867).
+    The first read of a directory must already carry the union and hive options.
     """
     options = []
     if hive_input:

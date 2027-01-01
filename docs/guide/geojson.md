@@ -40,7 +40,7 @@ and cut the shapes into a planar representation. gpio does not yet provide that
 conversion. Removing the edge declaration alone changes the geometry's meaning.
 
 `gpio pmtiles create` and `ops.create_pmtiles()` require an inspectable file
-before starting tippecanoe. They reject `-` as input. First save an Arrow IPC
+before starting the tiler. They reject `-` as input. First save an Arrow IPC
 stream with `gpio extract geoparquet - saved.parquet`, then pass `saved.parquet`
 to PMTiles. GeoJSON conversion still accepts planar Arrow IPC input directly.
 
@@ -79,151 +79,153 @@ gpio convert geojson data.parquet --no-rs | some-other-tool
 
 ### Using gpio pmtiles (Built-in)
 
-For a simpler PMTiles workflow, use the built-in `gpio pmtiles` command. It provides integrated PMTiles generation with production-quality defaults and built-in CRS handling.
+`gpio pmtiles create` uses [tylertoo](https://github.com/geoparquet-io/tylertoo),
+installed with gpio. No separate tiler executable is needed. tylertoo is pre-1.0;
+please report tiling problems to [tylertoo issues](https://github.com/geoparquet-io/tylertoo/issues)
+and gpio integration problems to gpio.
 
-!!! note "Requires tippecanoe"
-    Install tippecanoe first: `brew install tippecanoe` (macOS) or `sudo apt install tippecanoe` (Ubuntu)
+The default layer name is the output filename without its extension. Attribution
+defaults to a link to geoparquet.io. A lon/lat file goes directly to tylertoo.
+Filters, column selection, an explicit `--src-crs`, a declared CRS other than
+WGS84 lon/lat, or a directory, glob or `key=value` path go through gpio into
+temporary GeoParquet, which is then tiled. This preserves DuckDB SQL support,
+partition keys as properties, and PROJ's datum/grid shifts; tylertoo's own
+reprojection does not apply grid shifts.
+
+`--bbox` and `--where` apply in the file's own CRS, so a file in metres takes a
+bbox in metres; the result is reprojected afterwards. With an explicit
+`--src-crs` the file is reprojected first and both see lon/lat. Coordinates that
+are not reprojected must lie within lon/lat range, or the run is refused with a
+hint to name the CRS with `--src-crs`.
+
+The archive's `name` is the output filename without its extension; change it
+with `-- --name "My map"`. When selecting columns, gpio keeps the
+`--layer-by-column` column too; tylertoo uses it for routing and omits it from
+feature properties.
 
 === "CLI"
 
-    <!-- doctest: needs-tippecanoe, menu -->
+    <!-- doctest: menu -->
     ```bash
-    # Basic usage
     gpio pmtiles create buildings.parquet buildings.pmtiles
-
-    # With CRS override (for incorrect metadata)
-    gpio pmtiles create data.parquet tiles.pmtiles --src-crs EPSG:3857
-
-    # Add layer metadata to the output PMTiles based on the values of column 'owner'
-    gpio pmtiles create --layer-by-column owner data.parquet tiles.pmtiles
-
-    # Zoom range and an attribution line for the map
-    gpio pmtiles create buildings.parquet buildings.pmtiles --min-zoom 4 --max-zoom 14 \
-      --attribution '&copy; OpenStreetMap contributors'
-    ```
-
-    <!-- doctest: skip="filters on 'population', a column the sample data does not have" -->
-    ```bash
-    # With filtering (no manual piping needed)
-    gpio pmtiles create data.parquet tiles.pmtiles \
-      --bbox "-122.5,37.5,-122.0,38.0" \
-      --where "population > 10000" \
-      --include-cols name,type,height
+    gpio pmtiles create buildings.parquet detail.pmtiles --min-zoom 4 --max-zoom 14
+    gpio pmtiles create data.parquet selected.pmtiles --where "name IS NOT NULL" --include-cols name
+    gpio pmtiles create data.parquet layers.pmtiles --where "name = 'Diare'" --layer-by-column address
+    gpio pmtiles create buildings.parquet credited.pmtiles --attribution '&copy; OpenStreetMap contributors'
+    gpio pmtiles create buildings.parquet buildings.pmtiles --force
+    gpio pmtiles create buildings.parquet native.pmtiles -- --verbatim --partition-wave=2
     ```
 
 === "Python"
 
-    <!-- doctest: skip="filters on 'population', a column the sample data does not have" -->
-    ```python
-    from geoparquet_io.api import ops
-
-    # Basic usage
-    ops.create_pmtiles(
-        input_path="buildings.parquet",
-        output_path="buildings.pmtiles"
-    )
-
-    # With filtering (no manual piping needed)
-    ops.create_pmtiles(
-        input_path="data.parquet",
-        output_path="tiles.pmtiles",
-        bbox="-122.5,37.5,-122.0,38.0",
-        where="population > 10000",
-        include_cols="name,type,height"
-    )
-
-    # With CRS override (for incorrect metadata)
-    ops.create_pmtiles(
-        input_path="data.parquet",
-        output_path="tiles.pmtiles",
-        src_crs="EPSG:3857"
-    )
-
-    # Add layer metadata to the output PMTiles based on the values of column 'owner'
-    ops.create_pmtiles(
-        input_path="data.parquet",
-        output_path="tiles.pmtiles",
-        layer_by_column="owner"
-    )
-    ```
-
-    The same options are methods on a `Table`, so tiling can end a chain. A
-    Table that is still a view of the file it was read from tiles that file;
-    one derived by an operation is written to a scratch file first, which is
-    removed afterwards.
-
-    <!-- doctest: needs-tippecanoe -->
     ```python
     import geoparquet_io as gpio
+    from geoparquet_io.api import ops
 
-    gpio.read("buildings.parquet").create_pmtiles("buildings.pmtiles", max_zoom=14)
-
-    # A derived table: tiled from a scratch copy of its rows
+    ops.create_pmtiles("buildings.parquet", "buildings.pmtiles")
+    ops.create_pmtiles("data.parquet", "selected.pmtiles",
+                      where="name IS NOT NULL", include_cols="name")
+    ops.create_pmtiles("buildings.parquet", "buildings.pmtiles", force=True,
+                      attribution="&copy; OpenStreetMap contributors")
+    ops.create_pmtiles("buildings.parquet", "native.pmtiles",
+                      tylertoo_args=["--verbatim", "--partition-wave=2"])
     gpio.read("data.parquet").head(50).create_pmtiles("sample.pmtiles", max_zoom=10)
     ```
 
-The command handles the entire pipeline internally (reprojection → filtering → conversion → tippecanoe) with optimal settings.
+A Table still viewing its source tiles that file; a derived Table writes its rows
+to a temporary GeoParquet first. File input is required: save stdin before tiling.
+Levelled overview files are refused; use `tylertoo export-pmtiles` to respect
+their levels. Empty input is an error. A failed or interrupted run preserves the
+previous archive and removes staged files; a killed run's stage is collected by a later run into
+the same directory once it is a day old. Use `--force` / `force=True` to replace
+an existing output. An output, or a native option's file, that is also an input
+is refused, and so is a native option's file that is the archive itself.
 
-#### Tuning tile generation (dense data)
+#### Defaults and tuning
 
-By default `gpio pmtiles create` runs tippecanoe with `--no-tile-size-limit` and `--drop-densest-as-needed`. This is a max-fidelity setting: nothing is dropped, so tiles can grow without bound. `--drop-densest-as-needed` only drops features to bring a tile back **under the size limit**, so while the limit is off it never fires.
+The backends produce different tiles. With no zoom or size options, tylertoo uses
+max zoom **14**, a **500 KiB gzip-compressed tile cap** and a **2 MiB raw MVT
+backstop**. Its native defaults thin features by zoom and reduce dense tiles
+using its size valve, which can merge lines/polygons and drop features. These
+are targets: some tiles can remain over the caps with warnings. Features dropped
+by the caps are always reported, for example `113187 tile feature(s) dropped by
+the size valve`; pass `--no-tile-size-limit` to lift both caps. Low zooms are
+still thinned; `-- --verbatim` disables thinning, simplification and density
+reduction, and removes the default caps. See `python -m tylertoo tiles --help`
+for the native controls.
 
-It also passes `--simplify-only-low-zooms` and `--no-simplification-of-shared-nodes`, which keeps the edges that neighbouring polygons share aligned after simplification. Each default has an opposite flag that turns it off: `--no-simplify-only-low-zooms`, `--simplification-of-shared-nodes`, and so on.
+`--maximum-tile-bytes` / `maximum_tile_bytes` sets the compressed cap in bytes.
+The 2 MiB raw cap still applies, so to raise the limit well above the default
+also pass `--no-tile-size-limit` / `no_tile_size_limit=True`; your
+compressed cap still applies. `--tile-size-limit` keeps native limits.
+`--no-simplification-of-shared-nodes` preserves shared polygon borders;
+`--simplification-of-shared-nodes` matches tylertoo's default. GPIO options left
+as `None` in Python use the chosen backend's defaults.
 
-For national- or global-overview maps over dense data, re-enable the size limit so feature dropping actually happens. Each flag is individually toggleable; the defaults reproduce the historical behavior.
+=== "CLI"
 
-!!! warning "`--no-tile-size-limit` defeats `--drop-densest-as-needed`"
-    These two ship on by default and interact: with no size limit, there is nothing for drop-densest to drop against. Pass `--tile-size-limit` (or set an explicit `--maximum-tile-bytes`) to make dropping take effect.
+    <!-- doctest: menu -->
+    ```bash
+    gpio pmtiles create dense.parquet tiles.pmtiles --no-tile-size-limit
+    gpio pmtiles create dense.parquet tiles.pmtiles --maximum-tile-bytes 1000000
+    ```
+
+=== "Python"
+
+    ```python
+    from geoparquet_io.api import ops
+
+    ops.create_pmtiles("dense.parquet", "uncapped.pmtiles", no_tile_size_limit=True)
+    ops.create_pmtiles("dense.parquet", "capped.pmtiles", maximum_tile_bytes=1_000_000)
+    ```
+
+Native options follow CLI `--`, or use `tylertoo_args=[...]` in Python. They are
+appended unchanged: duplicate flags and additional positional input/output paths
+are rejected by tylertoo. They are refused with the tippecanoe backend.
+
+`--precision`, `--no-repair-geometry`, either setting of
+`--simplify-only-low-zooms` or `--drop-densest-as-needed`, and `--chunks` require
+`--backend tippecanoe`. tylertoo repairs geometry itself; gpio does not translate
+these controls into approximate native settings.
+
+#### Returning to tippecanoe
+
+Install tippecanoe (`brew install tippecanoe` on macOS or
+`sudo apt install tippecanoe` on Ubuntu) and select it explicitly. This preserves
+the historical defaults: guessed maximum zoom, precision 6, geometry repair,
+`--simplify-only-low-zooms`, shared-node preservation, no tile size limit, and
+`--drop-densest-as-needed`. With no size limit, drop-densest has nothing to drop
+against; use `--tile-size-limit` or an explicit byte cap for dense data.
 
 === "CLI"
 
     <!-- doctest: needs-tippecanoe, menu -->
     ```bash
-    # Re-enable tippecanoe's size limit so drop-densest actually drops
-    gpio pmtiles create dense.parquet tiles.pmtiles \
-      --tile-size-limit \
-      --max-zoom 14
-
-    # Or set an explicit per-tile byte cap (takes precedence over
-    # --no-tile-size-limit)
-    gpio pmtiles create dense.parquet tiles.pmtiles \
-      --maximum-tile-bytes 500000
-
-    # Disable individual production-quality flags
-    gpio pmtiles create data.parquet tiles.pmtiles \
-      --no-simplify-only-low-zooms \
-      --no-drop-densest-as-needed
-
-    # Overwrite an existing output file
-    gpio pmtiles create data.parquet tiles.pmtiles --force
+    gpio pmtiles create buildings.parquet buildings.pmtiles --backend tippecanoe
+    gpio pmtiles create dense.parquet tiles.pmtiles --backend tippecanoe --tile-size-limit --max-zoom 14
+    # Each default has an opposite flag
+    gpio pmtiles create data.parquet tiles.pmtiles --backend tippecanoe \
+      --no-simplify-only-low-zooms --simplification-of-shared-nodes --no-drop-densest-as-needed
     ```
 
 === "Python"
 
-    <!-- doctest: skip="the lines are alternatives that write the same output file" -->
+    <!-- doctest: needs-tippecanoe -->
     ```python
     from geoparquet_io.api import ops
 
-    # Re-enable tippecanoe's size limit so drop-densest actually drops
-    ops.create_pmtiles(
-        input_path="dense.parquet",
-        output_path="tiles.pmtiles",
-        no_tile_size_limit=False,
-        max_zoom=14,
-    )
-
-    # Or set an explicit per-tile byte cap (takes precedence over
-    # no_tile_size_limit)
-    ops.create_pmtiles(
-        input_path="dense.parquet",
-        output_path="tiles.pmtiles",
-        maximum_tile_bytes=500000,
-    )
+    ops.create_pmtiles("buildings.parquet", "buildings.pmtiles", backend="tippecanoe")
+    ops.create_pmtiles("dense.parquet", "tiles.pmtiles", backend="tippecanoe",
+                      no_tile_size_limit=False, max_zoom=14)
     ```
+
+Tippecanoe uses the output stem as the tileset name and description. Its recorded
+command excludes the output directory, but may include other paths, such as its
+scratch directory. Check archive metadata before publishing.
 
 #### Chunking very large inputs (`--chunks`)
 
-`--temporary-directory` puts the scratch somewhere it fits. `--chunks` stops it
+`--chunks` is tippecanoe-only. `--temporary-directory` puts the scratch somewhere it fits. `--chunks` stops it
 being enormous in the first place: gpio splits the input into an `NxM` grid of
 disjoint spatial chunks, tiles each one, and merges them with `tile-join`, so
 peak scratch is bounded by the chunk rather than the dataset. `--max-zoom` is
@@ -233,7 +235,7 @@ required with it (see below).
 
     <!-- doctest: needs-tippecanoe -->
     ```bash
-    gpio pmtiles create buildings.parquet out.pmtiles --chunks 2x2 --max-zoom 14
+    gpio pmtiles create buildings.parquet out.pmtiles --backend tippecanoe --chunks 2x2 --max-zoom 14
     ```
 
 === "Python"
@@ -242,7 +244,7 @@ required with it (see below).
     ```python
     from geoparquet_io.api import ops
 
-    ops.create_pmtiles('buildings.parquet', 'out.pmtiles', chunks='2x2', max_zoom=14)
+    ops.create_pmtiles('buildings.parquet', 'out.pmtiles', backend='tippecanoe', chunks='2x2', max_zoom=14)
     ```
 
 **The input is split once, on disk.** One DuckDB pass — the same single-scan
@@ -297,12 +299,12 @@ scratch is **several times the input, not the output**. Tiling 168M polygons at
 
 By default it goes to the OS temp directory (`$TMPDIR`, or `/tmp` when that is
 unset) — on macOS the boot volume, which is usually not where your data lives.
-Point the run at an existing directory with room; tippecanoe's scratch and the
+Point the run at an existing directory with room; the tiler's scratch and the
 temp files of the `gpio` processes feeding it all follow:
 
 === "CLI"
 
-    <!-- doctest: needs-tippecanoe, setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```bash
     gpio pmtiles create buildings.parquet out.pmtiles --temporary-directory scratch
 
@@ -312,7 +314,7 @@ temp files of the `gpio` processes feeding it all follow:
 
 === "Python"
 
-    <!-- doctest: needs-tippecanoe, setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="mkdir -p scratch", setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```python
     from geoparquet_io.api import ops
 
@@ -325,7 +327,11 @@ temp files of the `gpio` processes feeding it all follow:
 Without the flag, `TMPDIR` is the knob — the same one every other gpio command
 follows, described under [Where Spilled Data Goes](write-strategies.md#where-spilled-data-goes).
 tippecanoe does not read that variable itself; gpio passes the resolved
-directory to it.
+directory to it. tylertoo receives `--spill-dir` and the child's `TMPDIR`.
+An explicit AWS profile sets the child's `AWS_PROFILE` and takes precedence over
+static environment credentials, while native providers can refresh credentials.
+Remote reads and spill behavior follow tylertoo's
+[documented behavior](https://geoparquet-io.github.io/tylertoo/reference/tuning/#memory).
 
 !!! warning "A full scratch volume is hard to diagnose"
 
@@ -334,14 +340,23 @@ directory to it.
     reclaim them. From outside, the disk simply fills with nothing visible
     consuming it, and only killing the process releases the space.
 
-    `tile-join`, used by `gpio pmtiles pyramid`, accepts no equivalent flag
-    upstream, so its own spill stays wherever it puts it.
+    `tile-join`, used by `--chunks` and by `gpio pmtiles pyramid --backend
+    tippecanoe`, accepts no equivalent flag upstream, so its own spill stays
+    wherever it puts it.
 
 ## PMTiles Pyramids
 
-A fine-grained aggregate (say A5 resolution 10 over billions of buildings) renders beautifully zoomed in but overflows tile limits at low zooms, forcing tippecanoe to drop the densest cells — exactly the hotspots you care about. `gpio pmtiles pyramid` fixes this by building a **banded archive**: coarser aggregate levels serve low zooms, finer levels take over as you zoom in, and (optionally) the raw features appear at the highest zooms.
+A fine-grained aggregate (say A5 resolution 10 over billions of buildings) renders beautifully zoomed in but overflows tile limits at low zooms, forcing the tiler to drop the densest cells — exactly the hotspots you care about. `gpio pmtiles pyramid` fixes this by building a **banded archive**: coarser aggregate levels serve low zooms, finer levels take over as you zoom in, and (optionally) the raw features appear at the highest zooms.
 
-Levels come from [`gpio process overview`](process-overview.md) — existing `_r*` siblings are reused, missing ones are built automatically — and each level is pinned to the zoom band where its worst tile fits `--max-tile-kb` (default 500 KB). One tippecanoe run per band, merged with `tile-join` (ships with tippecanoe), with the bands recorded in the archive metadata under `gpio:pyramid`.
+Levels come from [`gpio process overview`](process-overview.md) — existing `_r*` siblings are reused, missing ones are built automatically — and each level is pinned to the zoom band where its worst tile fits `--max-tile-kb` (default 500 KB). The bundled tylertoo tiler writes all bands in one run, and they are recorded in the archive metadata under `gpio:pyramid`.
+
+Aggregate bands have no tile-size cap and no thinning, so every cell large enough to draw at a zoom is in its tiles; a cell smaller than one step of the tile's 4096-unit grid is not. The features band has size caps, and is thinned as in `gpio pmtiles create` unless it holds only points.
+
+Without `--max-zoom`, the last aggregate band ends at a zoom that suits its cells: level + 4 for H3 (level 6 ends at zoom 10), the level itself for A5, and 10 for admin areas, or the zoom the band starts at if that is higher. Map clients keep drawing the last zoom's tiles beyond it, and cells stay sharp there. **Admin borders soften when a map is zoomed in much further, so a street-level map may need a higher `--max-zoom`.** The features band always ends at zoom 14, or at `--features-min-zoom` if that is higher.
+
+In the features band, a file of only points (or multipoints) keeps every point from the band's first zoom, up to the 500 KiB tile cap; gpio warns when the cap drops some. **Small polygons such as buildings are thinned heavily near the zoom where the band starts**: of 60,000 building-sized boxes, a band starting at zoom 7 shows 215 there, 16,273 at zoom 10 and all of them from about zoom 11 or 12, depending on building size. Start the band at a higher zoom if you need them all.
+
+`--backend tippecanoe` keeps the previous output: one tippecanoe run per band, merged with `tile-join` (ships with tippecanoe), and a top zoom that tippecanoe guesses. Differences of the default tiler: a `centroid` column (`--out-geometry both`) is not written as a property, a timestamp with time zone is written only when its zone is `UTC` or `+00:00` (gpio warns about the others, `Etc/UTC` included), and with `--layer-mode single` the output name must not contain `:`, `=` or a backslash.
 
 === "CLI"
 
@@ -362,6 +377,9 @@ Levels come from [`gpio process overview`](process-overview.md) — existing `_r
     gpio pmtiles pyramid by_region.parquet out.pmtiles \
         --include-features --features-source buildings.parquet --features-min-zoom 12 \
         --attribution '&copy; OpenStreetMap contributors'
+
+    # The previous tiler
+    gpio pmtiles pyramid cells.parquet cells.pmtiles --backend tippecanoe
     ```
 
 === "Python"
@@ -379,6 +397,9 @@ Levels come from [`gpio process overview`](process-overview.md) — existing `_r
         features_source='buildings.parquet',
         max_zoom=8,
     )
+
+    # The previous tiler
+    ops.create_pmtiles_pyramid('cells.parquet', 'previous.pmtiles', backend='tippecanoe')
     ```
 
 ### Memory
@@ -386,19 +407,19 @@ Levels come from [`gpio process overview`](process-overview.md) — existing `_r
 Band planning (the worst-tile probe) and any overview level built on the fly run
 in DuckDB under gpio's usual memory bound: half the memory ceiling (physical RAM,
 or the container or Slurm job cap when lower). `--write-memory` (`memory_limit=`
-in Python) sets that limit explicitly; the tippecanoe and tile-join runs are
-separate processes and are not bounded by it.
+in Python) sets that limit explicitly; the tiler is a separate process and is
+not bounded by it.
 
 === "CLI"
 
-    <!-- doctest: needs-tippecanoe, setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```bash
     gpio pmtiles pyramid cells.parquet cells.pmtiles --write-memory 8GB
     ```
 
 === "Python"
 
-    <!-- doctest: needs-tippecanoe, setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
+    <!-- doctest: setup="gpio process aggregate h3 input.parquet cells.parquet --resolution 5" -->
     ```python
     from geoparquet_io.api import ops
 

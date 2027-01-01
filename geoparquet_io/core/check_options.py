@@ -1,33 +1,4 @@
-"""The check-options object: what a check looks at and what its fix writes.
-
-The third per-concern options object (#1436), after
-:class:`~geoparquet_io.core.parquet_writer.WriteOptions` (#761, the write
-concern) and :class:`~geoparquet_io.core.remote.RemoteOptions` (the
-remote-access concern).
-
-The check concern is spread across three doors that are supposed to be one
-surface: the nine ``gpio check`` commands, the ``gpio.check_*`` path functions
-in :mod:`geoparquet_io.api.check`, and ``Table.fix``. Each door spelled the
-same facts for itself -- the size band to judge against, how many rows to
-sample, and which repairs to write where -- so they drifted: ``--sample-rows``
-and ``sample_rows=``, ``--random-sample-size`` and ``sample_size=``,
-``--fix-output`` and ``output=``, and four copies of the ``--fix`` /
-``--fix-output`` / ``--no-backup`` trio in the CLI alone. This module is the one
-owner of those facts, and of the default for each one.
-
-What it deliberately does **not** carry:
-
-* ``--verbose`` and ``--strict`` are output formatting and exit-status policy,
-  owned by ``cli/decorators.py``. The API returns a
-  :class:`~geoparquet_io.api.check.CheckResult` and the caller reads
-  ``verdict()``, so neither crosses to the Python side at all.
-* ``--all-files`` and ``--sample-files`` select which files of a partitioned
-  dataset to read. A ``Table`` is one table, so these have no API twin either.
-
-Both are recorded as one-sided classes in ``tests/parity_registry.py``
-(``cli_plumbing`` and ``multi_file_check``), which is the statement that they
-are CLI-only on purpose.
-"""
+"""The check-options object: what a check looks at and what its fix writes."""
 
 from __future__ import annotations
 
@@ -57,9 +28,8 @@ FIXABLE_CHECKS = ("bbox", "covering", "compression", "row_groups", "spatial")
 #: CLI parameter -> ``CheckOptions`` field, where the two spell it differently.
 _CLI_SPELLINGS = {"sample_size": "spec_sample_size"}
 
-#: The fields a Click ``is_flag=True`` option fills. An absent flag arrives as
-#: ``False``, which is "not asked", not a request -- so it must not beat a value
-#: set elsewhere, and must not read as a field named twice.
+#: Fields filled by a Click ``is_flag=True`` option. An absent flag arrives as ``False``,
+#: which means "not asked", so it must not beat a value set elsewhere.
 _FLAG_FIELDS = frozenset({"all_rows", "fix", "no_backup", "overwrite"})
 
 
@@ -67,58 +37,32 @@ _FLAG_FIELDS = frozenset({"all_rows", "fix", "no_backup", "overwrite"})
 class CheckOptions:
     """What a check looks at and what its fix writes, as one value (``gpio.CheckOptions``).
 
-    Every ``gpio check`` command builds exactly one from its flags
-    (:meth:`from_cli`, invoked by ``cli.decorators.pack_check_options``), and
-    the Python API takes the same object by name. A flag therefore cannot be
-    declared on a command and then forgotten in its body, which is how
-    ``--sample-rows`` and friends came to be accepted and dropped (#627, #663).
-
-    Every field defaults to ``None``, "not asked": the ``resolved_*`` methods
-    answer with this module's default, so there is one owner for each number
-    rather than a copy in the Click option, a copy in the ``ops`` signature and
-    a copy in core.
-
-    Attributes:
-        profile: Use-case band to judge against, as ``--profile``
-            (``CheckProfile.web``). Not an AWS profile -- that is ``remote``.
-        sample_rows: Rows whose bbox is compared against their geometry, as
-            ``check bbox --sample-rows``; 0 skips the comparison.
-        all_rows: Compare every row's bbox, as ``check bbox --all-rows``.
-        random_sample_size: Random pairs the spatial-order check compares, as
-            ``--random-sample-size``.
-        limit_rows: Rows the spatial-order check reads at most, as ``--limit-rows``.
-        spec_sample_size: Rows the spec check samples for data validation, as
-            ``check spec --sample-size``.
-        fix: Apply the repairs the check offers, as ``--fix``.
-        checks: Which repairs to apply, from :data:`FIXABLE_CHECKS`; None means
-            all of them. This is what ``Table.fix(checks=)`` takes; on the CLI
-            the selection is the command you ran, and ``check all --fix``
-            applies them all.
-        fix_output: Where the repaired file goes, as ``--fix-output`` (and
-            ``Table.fix(output=)``). None overwrites in place, with a backup
-            unless ``no_backup``.
-        no_backup: Skip the ``.bak`` backup when repairing in place, as
-            ``--no-backup``.
-        overwrite: Replace an existing ``fix_output``, as ``--overwrite``.
-        remote: How the file is reached, as one
-            :class:`~geoparquet_io.core.remote.RemoteOptions`. The check
-            concern does not restate an endpoint or a credential; it holds the
-            one object that owns them (#1436). Every API check runs inside its
-            ``activate()`` scope, as a ``gpio check`` command runs inside the
-            root group's (``cli._shared.activate_remote``).
+    ``None`` means "not asked"; ``resolved_*`` give defaults. ``profile`` is not an AWS profile.
     """
 
+    #: Use-case band to judge against (``CheckProfile.web``). Not an AWS profile: see ``remote``.
     profile: CheckProfile | None = None
+    #: Rows whose bbox is compared against their geometry; 0 skips the comparison.
     sample_rows: int | None = None
+    #: Compare every row's bbox.
     all_rows: bool | None = None
+    #: Random pairs the spatial-order check compares.
     random_sample_size: int | None = None
+    #: Most rows the spatial-order check reads.
     limit_rows: int | None = None
+    #: Rows the spec check samples for data validation.
     spec_sample_size: int | None = None
+    #: Apply the repairs the check offers.
     fix: bool | None = None
+    #: Which repairs to apply, from ``FIXABLE_CHECKS``; None means all.
     checks: tuple[str, ...] | None = None
+    #: Where the repaired file goes; None overwrites in place.
     fix_output: str | None = None
+    #: Skip the ``.bak`` backup when repairing in place.
     no_backup: bool | None = None
+    #: Replace an existing ``fix_output``.
     overwrite: bool | None = None
+    #: How the file is reached.
     remote: RemoteOptions = RemoteOptions()
 
     def __post_init__(self) -> None:
@@ -144,13 +88,7 @@ class CheckOptions:
     def from_cli(cls, **params: Any) -> CheckOptions:
         """The one ``CheckOptions`` a ``gpio check`` command builds from its Click parameters.
 
-        ``check spec --sample-size`` is ``spec_sample_size``, because the other
-        commands' ``sample_size`` on the API side means the spatial pair count.
-        An absent ``is_flag`` option arrives as ``False``, which is "not asked"
-        and leaves the field unset -- asking would make a command's own unset
-        flag beat a value set anywhere else. Every other parameter is ignored:
-        ``--verbose``, ``--strict``, ``--all-files`` and ``--sample-files``
-        above all (see this module's docstring for why).
+        A flag's ``False`` leaves its field unset. Parameters that match no field are ignored.
         """
         values: dict[str, Any] = {}
         for name, value in params.items():
@@ -205,28 +143,9 @@ def check_options_from_keywords(
     options: CheckOptions | None,
     **legacy: Any,
 ) -> CheckOptions:
-    """*options*, or one built from the deprecated per-keyword spellings.
+    """*options*, or one built from the deprecated keywords, warning once per process for each.
 
-    The migration path off the loose check keywords (#1436), the same shape
-    :func:`~geoparquet_io.core.remote.remote_options_from_keywords` gives the
-    remote concern. Each legacy keyword is folded into the returned
-    ``CheckOptions`` and warned about once per process, under the horizon
-    "removed in the next minor release". Naming a field both in *options* and as
-    a keyword is a ``TypeError``.
-
-    *legacy* is keyed by **field** name, not by the entry point's keyword, since
-    ``sample_size`` means the spatial pair count on ``check_all`` and the spec
-    row count on ``validate``. Each caller therefore names the field it means,
-    and ``_SPELLINGS_BY_ENTRY_POINT`` maps the field back to the keyword the
-    warning has to quote.
-
-    Args:
-        where: The entry point's name, for the warning and the error message.
-        options: The new spelling, or None.
-        **legacy: The old keywords, keyed by the field each one sets.
-
-    Returns:
-        The one ``CheckOptions`` the entry point should pass on.
+    *legacy* is keyed by field name. Naming a field in both places is a ``TypeError``.
     """
     asked = {name: value for name, value in legacy.items() if value is not None}
     base = options or CheckOptions()
@@ -235,9 +154,8 @@ def check_options_from_keywords(
 
     both = sorted(asked.keys() & base.asked())
     if both:
-        # Named as the caller wrote it: `validate(sample_size=)` sets
-        # `spec_sample_size`, and quoting the field sends them looking for a
-        # keyword their call does not have.
+        # Quote the keyword the caller wrote, not the field it sets:
+        # `validate(sample_size=)` sets `spec_sample_size`.
         keywords = _SPELLINGS_BY_ENTRY_POINT.get(where, {})
         named = ", ".join(keywords.get(field, field) for field in both)
         raise TypeError(

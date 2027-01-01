@@ -1,15 +1,6 @@
-"""A tabular source honours the requested geometry column name (#1176).
+"""A tabular source honours the requested geometry column name.
 
-``_tabular_geometry_to_arrow`` resolved the built geometry's name from a
-hard-coded ``"geometry"`` base and never saw ``read_spatial_to_arrow``'s
-``geometry_column`` argument, so the documented
-``gpio.convert('pts.csv', lat_column=..., lon_column=..., geometry_column='geom')``
-was a silent no-op: the Table came back with a column called ``geometry``.
-
-The contract across the two source kinds: the parameter is a *request*, and the
-returned Table carries the name actually used. A tabular source can honour it,
-because it aliases the geometry it builds; a spatial source cannot, because both
-of its reads hard-code ``ST_AsWKB(...) AS geometry``, so it reports that.
+A spatial source cannot (its reads hard-code ``AS geometry``); the Table reports the name used.
 """
 
 import json

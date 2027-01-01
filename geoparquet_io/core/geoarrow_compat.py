@@ -1,30 +1,6 @@
 """Keep a ``srid:N`` type crs readable once ``geoarrow.pyarrow`` is loaded.
 
-PyArrow maps a Parquet GEOMETRY typed ``srid:5070`` (or the ``srid:0`` gpio
-writes for an unknown CRS, #1276) to geoarrow extension metadata
-``{"crs": "5070", "crs_type": "srid"}``. geoarrow-types (0.3.0 to 0.4.1,
-geoarrow/geoarrow-python#73) ignores the
-``crs_type`` and holds the bare number as ``StringCrs("5070")``, whose
-``__geoarrow_crs_json_values__`` JSON-decodes the text into the integer
-``5070``. Re-parsing that metadata calls ``crs.create(5070)``, which raises,
-and PyArrow does not survive an exception out of ``__arrow_ext_deserialize__``.
-``pq.read_table`` segfaults.
-
-:func:`install` patches three places so the SRID keeps its meaning and stays text.
-
-* ``TypeSpec.from_extension_metadata`` reads ``crs_type: "srid"`` as the
-  Parquet spelling ``srid:<N>``, the same text DuckDB reports for the type.
-* ``StringCrs.__geoarrow_crs_json_values__`` embeds a decoded JSON object
-  (PROJJSON) or string as itself, which is what the upstream comment means
-  ("avoid escaping valid JSON into a JSON string"). A number stays text.
-* ``crs.create`` accepts a number by wrapping its text, for a file a buggy
-  writer already stored as ``{"crs": 5070}``.
-
-Every value geoarrow-types already handles goes through unchanged. Each
-patch is applied only while a probe still shows the bug, so a geoarrow-types
-release that fixes it is left alone. ``geoparquet_io.core`` installs it on
-import, so every gpio read path is covered whichever module imports
-``geoarrow.pyarrow`` first.
+Without it ``pq.read_table`` segfaults: https://github.com/geoarrow/geoarrow-python/issues/73
 """
 
 from __future__ import annotations
@@ -58,8 +34,7 @@ def _json_values(self) -> dict:
 def crs_round_trip_is_broken(gcrs) -> bool:
     """Whether ``crs.create`` cannot read back the JSON form of ``StringCrs("0")``.
 
-    That round trip is what ``__arrow_ext_deserialize__`` does with a srid type,
-    and where an exception kills the process.
+    ``__arrow_ext_deserialize__`` does that round trip, and an exception there kills the process.
     """
     try:
         gcrs.create(gcrs.create("0").__geoarrow_crs_json_values__()["crs"])

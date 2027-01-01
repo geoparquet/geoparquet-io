@@ -295,11 +295,7 @@ class TestGeometryColumnFromFields:
 
 
 class TestColumnNamesFromFields:
-    """The other half of the same ``fields`` block: the column names (#980).
-
-    ``--include-cols`` is checked against these, so the probe that decides
-    geometry-vs-tabular pays for both answers with one request.
-    """
+    """The probe's ``fields`` block also gives the names ``--include-cols`` is checked against."""
 
     def test_names_come_back_in_order(self):
         fields = {
@@ -366,14 +362,8 @@ class TestDetectTableShape:
         ids=["absent", "null", "not-a-mapping"],
     )
     def test_a_malformed_schema_block_decides_exactly_as_it_did_before(self, payload):
-        """A *succeeded* probe that carries no usable schema is still tabular.
-
-        ``_table_has_geometry`` returned False for all three of these on main,
-        because ``_geometry_column_from_fields`` returns None for a non-mapping
-        and "no geometry-typed column" means plain extraction. Only a *failed
-        request* has ever fallen back to assuming geometry. Splitting the
-        column names out of the same block must not move that line, so it is
-        asserted rather than argued.
+        """A *succeeded* probe that carries no usable schema is tabular.
+        Only a *failed request* falls back to assuming geometry.
         """
         with self._patch(self._payloads(payload)):
             assert _detect_table_shape("https://x.carto.com/api/v2/sql", "tbl") == (False, None)
@@ -443,10 +433,7 @@ class TestEmptyGeoparquetTable:
 
 
 class TestWhereClauseValidation:
-    """--where must be routed through validate_where_clause (gpio #612 parity).
-
-    A statement-separator injection must be rejected before any network call.
-    """
+    """--where goes through validate_where_clause, which rejects injection before any request."""
 
     INJECTION_WHERE = "1=1); COPY (SELECT 1) TO 's3://attacker/x'; --"
 
@@ -675,16 +662,13 @@ class TestCartoToTable:
         )
         assert has_geometry is True
         # The same probe carries the schema, which --include-cols is checked
-        # against without a second request (#980).
+        # against without a second request.
         assert columns is not None
         assert "the_geom" in columns
 
     def test_table_has_geometry_false_for_tabular(self):
         """A tabular table whose Carto the_geom is all-NULL is detected as plain.
-
-        Carto attaches an empty the_geom (type=geometry) to managed tabular
-        tables, so schema inspection alone is insufficient; the non-NULL probe
-        must classify hr_pay_range (0 non-null geometries) as plain.
+        Carto attaches an empty the_geom to managed tabular tables, so the schema is not enough.
         """
         has_geometry, columns = _detect_table_shape(
             "https://phl.carto.com/api/v2/sql", "hr_pay_range"
@@ -808,11 +792,7 @@ class TestCartoCli:
             assert b"geo" not in metadata
 
     def test_cli_autodetect_tabular_writes_plain_parquet(self):
-        """Auto-detect (no flags) on a real tabular table writes plain Parquet.
-
-        This is the issue #508 reprex: a geometry-less Carto table is extracted
-        to plain Parquet with no 'geo' metadata key.
-        """
+        """Auto-detect (no flags) on a real tabular table writes plain Parquet with no 'geo' key."""
         import pyarrow.parquet as pq
 
         runner = CliRunner()
@@ -918,24 +898,12 @@ class TestCartoCli:
 
 
 class TestCartoReadExpressionEscaping:
-    """core/carto.py: `_fetch_with_retry`'s read expression (#936).
-
-    The CSV branch already wrapped the URL with ``sql_path``; the GeoJSON
-    branch one line above hand-rolled ``f'ST_Read("{full_url}")'``. DuckDB
-    tolerates a double-quoted string in that position, so the bug was silent
-    until a URL contained a ``"`` -- which ``_validate_carto_url`` does not
-    reject -- at which point the quoting broke apart. ``--url`` is
-    operator-supplied, so this is primarily a correctness bug, but it is the
-    same "quote at the boundary, exactly once" rule as everywhere else, and a
-    URL that arrives from config or automation makes it an injection.
+    """Both branches of `_fetch_with_retry` wrap the URL with ``sql_path``.
+    ``_validate_carto_url`` does not reject a double quote, so hand-rolled quoting would break.
     """
 
-    # Carries the one character the old spelling could not survive, on a
-    # loopback port that refuses instantly. The first version used
-    # `https://ex"ample.carto.com/...`: since #1020 a failed fetch probes the
-    # URL for its status, and that hostname resolves (wildcard DNS) -- two
-    # fast-suite tests were opening real TLS connections to Carto's load
-    # balancer, and would block for 30 s each wherever DNS is blackholed.
+    # Loopback, on a port that refuses instantly: a failed fetch probes the URL for its status, and
+    # a carto.com host would open a real connection.
     HOSTILE_URL = 'http://127.0.0.1:1/ex"ample/api/v2/sql'
 
     def _captured_read_sql(self, monkeypatch, fmt):
@@ -956,9 +924,7 @@ class TestCartoReadExpressionEscaping:
         monkeypatch.setattr(
             carto_module, "get_duckdb_connection", lambda *a, **k: _RecordingConnection()
         )
-        # max_retries=1 keeps this to one attempt. The failure classification is
-        # not what is under test here, and since #1020 it no longer takes its cue
-        # from the exception message.
+        # max_retries=1 keeps this to one attempt.
         with pytest.raises(CartoError):
             carto_module._fetch_with_retry(
                 url=self.HOSTILE_URL,
@@ -996,16 +962,9 @@ class TestCartoReadExpressionEscaping:
         assert '"error":true' not in payload.replace(" ", ""), payload
 
 
-# =============================================================================
-# #1020: failures are classified by HTTP status, never by the exception message
-# =============================================================================
-
-
 class _AttemptCountingConnection:
     """A DuckDB connection stand-in that counts fetches and fails them all.
-
-    Only the ``SELECT * FROM ST_Read(...)`` / ``read_csv_auto(...)`` statement
-    is counted; the ``SET`` statements around it are not attempts.
+    ``SET`` statements are not counted as attempts.
     """
 
     def __init__(self, error: Exception):
@@ -1025,9 +984,7 @@ class _AttemptCountingConnection:
 @pytest.fixture
 def status_http_server():
     """Serve loopback HTTP with a caller-chosen status code.
-
-    Yields ``(base_url, state)``; set ``state["code"]`` to pick the status the
-    next request gets. Loopback only, so this is not a ``network`` test.
+    Yields ``(base_url, state)``; set ``state["code"]`` to pick the next request's status.
     """
     state = {"code": 404, "body": b'{"error": ["boom"]}', "headers": {}, "requests": []}
 
@@ -1092,19 +1049,11 @@ class TestFatalStatusError:
 
     @pytest.mark.parametrize("status", [None, 408, 429, 500, 502, 503, 504])
     def test_transient_and_absent_statuses_are_retryable(self, status):
-        """No status at all -- connection refused, DNS -- is the retryable class.
-
-        408 is the server asking the client to resend (RFC 9110); it sits with
-        429, not with the 4xx that no retry can change.
-        """
+        """No status at all (connection refused, DNS), 408 and 429 are the retryable class."""
         assert _fatal_status_error(self._status(status), "my_table", "GeoJSON", self._EXC) is None
 
     def test_a_2xx_probe_means_the_response_not_the_server_is_the_problem(self):
-        """The server is fine and the parse failed: retrying fetches the same bytes.
-
-        The first version retried this three times, warning ``Carto returned
-        HTTP 200 ... retrying`` each time -- a sentence no user can act on.
-        """
+        """A 2xx probe means the parse failed: a retry would fetch the same bytes."""
         error = _fatal_status_error(self._status(200), "my_table", "GeoJSON", self._EXC)
         assert error is not None
         assert "HTTP 200" in str(error)
@@ -1137,12 +1086,8 @@ class TestFatalStatusError:
 
 
 class TestFailureClassificationIgnoresTheUsersSql:
-    """#1020: digits in the user's own SQL must not decide the verdict.
-
-    Every row here is the same underlying failure -- connection refused against
-    a dead port, the canonical retryable class -- and differs only in the SQL,
-    which the old classifier saw because the request URL is embedded in the
-    DuckDB exception message.
+    """Digits in the user's own SQL must not decide the verdict.
+    Every row is one refused connection; only the SQL inside the exception message differs.
     """
 
     DEAD_URL = "http://127.0.0.1:1/api/v2/sql"
@@ -1159,13 +1104,7 @@ class TestFailureClassificationIgnoresTheUsersSql:
         ],
     )
     def test_the_sql_in_the_message_never_decides_the_verdict(self, monkeypatch, sql, note):
-        """The classifier's old input, verbatim, over the issue's whole table.
-
-        The exception carries the real ``ST_Read`` failure text, URL and all, so
-        the digits the old classifier matched on are present exactly as they
-        were. The port is still dead, so the status probe answers "no status" --
-        the retryable class -- for every row.
-        """
+        """A dead port is retryable for every SQL, though the message holds the URL's digits."""
         gdal_message = (
             f"IO Error: Could not open GDAL dataset at: "
             f"{self.DEAD_URL}?q={quote(sql)}&format=GeoJSON"
@@ -1191,10 +1130,8 @@ class TestFailureClassificationIgnoresTheUsersSql:
         assert "Access denied" not in message, note
 
     def test_a_real_dead_port_fetch_retries_end_to_end(self, monkeypatch):
-        """The issue's reproduction, with DuckDB and GDAL actually in the loop.
-
-        ``--limit 404`` used to cost every retry and report "Table 't' not
-        found" for what was only a connection failure.
+        """A connection refused under ``--limit 404`` is not reported as a missing table.
+        DuckDB and GDAL are really in the loop.
         """
         real_run_with_retry = carto_module.run_with_retry
 
@@ -1225,10 +1162,8 @@ class TestFailureClassificationIgnoresTheUsersSql:
             carto_module, "get_duckdb_connection", lambda *a, **k: _Counting(real_get_conn())
         )
 
-        # Windows takes about two seconds per refused connection. The fetch
-        # disables native retries so the three application attempts fit the
-        # fast lane's 60-second cap. Keep a per-attempt budget above refusal
-        # time so this still exercises a transport failure, not a timeout.
+        # Windows takes about two seconds per refused connection. Keep the per-attempt budget above
+        # that, so this exercises a transport failure, not a timeout.
         with pytest.raises(CartoError) as excinfo:
             _fetch_with_retry(
                 url=self.DEAD_URL,
@@ -1320,11 +1255,7 @@ class TestFailureClassificationUsesTheHttpStatus:
 
     def test_a_probe_that_times_out_is_no_status_not_a_timeout_verdict(self, monkeypatch):
         """A probe that cannot answer in time says nothing about the data request.
-
-        The first version read it as "the request timed out" and printed the
-        ``--limit`` hint. On Windows runners a SYN to a closed loopback port is
-        dropped rather than refused, so every dead-port test there reported a
-        timeout for a connection that was never made.
+        Windows runners drop a SYN to a closed loopback port instead of refusing it.
         """
         import httpx
 
@@ -1444,11 +1375,8 @@ class TestFailureClassificationUsesTheHttpStatus:
     def test_a_data_request_that_ran_out_the_clock_is_a_timeout_and_is_not_probed(
         self, monkeypatch
     ):
-        """S2-1 of the review: the --limit hint was lost whenever the server answered headers.
-
-        Known from the clock, not the message: an attempt that ran for the whole
-        ``--timeout`` before failing timed out. And it is not probed -- the probe
-        would re-run the query that was too heavy the first time.
+        """An attempt that ran for the whole ``--timeout`` is a timeout and keeps the --limit hint.
+        It is not probed, because the probe would re-run the query that was too heavy.
         """
 
         class _SlowConnection(_AttemptCountingConnection):
@@ -1578,11 +1506,8 @@ def _geo_crs(table) -> dict:
 
 
 class TestTableCrs:
-    """The output is tagged with the SRID ``the_geom`` really has (#1059).
-
-    Carto's GeoJSON format is ``ST_AsGeoJSON(the_geom)`` with no transform, so
-    a table stored in a projected SRID comes back in projected coordinates.
-    Tagging it OGC:CRS84 labelled easting/northing as lon/lat.
+    """The output is tagged with the SRID ``the_geom`` really has.
+    Carto's GeoJSON is ``ST_AsGeoJSON(the_geom)`` with no transform, so it may be projected.
     """
 
     URL = "https://x.carto.com/api/v2/sql"

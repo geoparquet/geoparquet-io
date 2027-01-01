@@ -1,46 +1,5 @@
-"""One owner for the auto-version decision -- and the CRS that travels with it.
-
-``tests/test_write_facade_contract.py`` pins the contracts the facade turned
-green. This file pins the three things review found *around* them, each a case
-where something other than the facade answered the facade's own question, or
-where the facade's answer reached an output the input never described.
-
-* **A stale second owner.** ``hilbert_order._advised_output_version`` decides
-  which version ``gpio sort hilbert`` and ``gpio sort str`` *say* they are
-  writing, and it made that decision with its own copy of the pre-facade rule.
-  On a native-geo-only input it said 1.1 and advised ``--geoparquet-version
-  2.0`` over a file it had just written as 2.0 -- #738's bug from the other
-  side, and the exact input class the facade exists to fix.
-* **A version resolved from a lossy intermediate.** ``gpio sort quadkey`` and
-  the five index-adding ``gpio partition`` drivers rewrite their input into a
-  scratch file first (to add the index column), and that scratch write did not
-  preserve native geo or the input's CRS. Resolving the *version* from the
-  user's real file while reading the *data* from the scratch file is how
-  ``sort quadkey`` came to stamp ``OGC:CRS84`` on an EPSG:5070 input. #993 made
-  the scratch write pass the same witness, so the intermediate is now lossless
-  and the two markers here were deleted with their assertions unchanged.
-* **A behaviour claimed wholesale.** Before #993 only ``partition string`` and
-  ``partition admin`` read the user's file directly, so only they delivered the
-  #600 fix.
-
-The gaps were marked ``xfail(strict=True)`` rather than left untested or
-asserted as correct: strict mode means whoever fixes the underlying scratch-file
-write has to come here and delete the marker, which is the signal. Certifying
-them green -- which the contract file's ``crs=<null>`` fixture does by
-omission -- is what let ``gpio check spec`` print
-``✓ valid inline PROJJSON CRS`` over the wrong CRS.
-
-The two assertions the markers guarded are kept exactly as they were written,
-so the deletion means what it is supposed to mean. They are *not* the evidence,
-though: ``source_crs_string`` reads the ``geo`` block, falls back to the Parquet
-logical type and returns the first answer, so it cannot report the two
-disagreeing -- which is a file's own way of being wrong. The tests below them
-add that oracle, reading each source separately and then asking
-``gpio check spec`` whether they agree.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/600
-Refs: https://github.com/geoparquet/geoparquet-io/issues/738
-Refs: https://github.com/geoparquet/geoparquet-io/issues/993
+"""The facade alone decides the output version, and the input's CRS travels with it.
+The ``geo`` block and the Parquet type are read separately, so a disagreement shows.
 """
 
 from __future__ import annotations
@@ -57,10 +16,8 @@ from geoparquet_io.core.crs_utils import source_crs_string
 from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 from tests.native_geo_probes import EPSG_5070, geo_block_crs_id, logical_crs_id, spec_problems
 
-#: A native-geo-only input whose CRS is *not* the default. The distinction the
-#: contract file's DuckDB-written fixture cannot make: it carries ``crs=<null>``,
-#: which already means OGC:CRS84, so a path that loses the CRS and a path that
-#: keeps it produce the same file and every assertion passes either way.
+#: A native-geo-only input whose CRS is *not* the default, so a path that loses the CRS writes
+#: a different file from one that keeps it.
 PROJECTED_PGO = Path(__file__).parent / "data" / "fields_pgo_5070_snappy.parquet"
 
 #: What ``PROJECTED_PGO`` declares, as gpio's own reader reports it.
@@ -100,10 +57,7 @@ def _is_native_geometry(path, column: str = "geometry") -> bool:
 @pytest.fixture(scope="module")
 def native_geo_only(tmp_path_factory):
     """A native-geo-only input with a low-cardinality column to partition on.
-
-    Same shape as the contract file's fixture, with coordinates a quadkey/H3/S2
-    index can actually bucket, and enough rows that a partition run produces
-    more than one file.
+    Its coordinates bucket under quadkey/H3/S2, with rows enough for more than one part file.
     """
     path = tmp_path_factory.mktemp("version_owner") / "pgo.parquet"
     con = get_duckdb_connection(load_spatial=True)
@@ -125,11 +79,6 @@ def native_geo_only(tmp_path_factory):
     return path
 
 
-# ---------------------------------------------------------------------------
-# The advisory's owner must be the facade, not a copy of the rule it replaced
-# ---------------------------------------------------------------------------
-
-
 def test_the_fixture_really_declares_a_projected_crs():
     """Non-vacuity: without this, every CRS assertion below could pass empty."""
     assert source_crs_string(str(PROJECTED_PGO), False) == PROJECTED_CRS
@@ -138,13 +87,7 @@ def test_the_fixture_really_declares_a_projected_crs():
 
 
 def test_the_sort_advisory_resolves_the_version_the_write_will_use(native_geo_only):
-    """``_advised_output_version`` must answer what the facade answers.
-
-    Its docstring claimed it "mirrors ``write_parquet_with_metadata``". After
-    the facade it did not: it read the carried ``geo`` key, which a
-    native-geo-only input does not have, and fell back to the 1.1 default while
-    the write resolved 2.0 from the file itself.
-    """
+    """``_advised_output_version`` must answer what the facade answers."""
     from geoparquet_io.core.sort_common import advised_output_version
 
     assert advised_output_version(str(native_geo_only), None, verbose=False) == "2.0"
@@ -152,12 +95,7 @@ def test_the_sort_advisory_resolves_the_version_the_write_will_use(native_geo_on
 
 @pytest.mark.parametrize("command", ["hilbert", "str"])
 def test_sort_does_not_advise_a_flag_that_would_change_nothing(command, native_geo_only, tmp_path):
-    """The #738 bug from the other side.
-
-    "Consider using --geoparquet-version 2.0" over a file being written as 2.0
-    is advice to pass a flag that changes nothing -- noise that hides the real
-    gaps the message exists to report.
-    """
+    """Sort must not advise ``--geoparquet-version 2.0`` over a file being written as 2.0."""
     out = tmp_path / f"{command}.parquet"
 
     output = _run_cli_output("sort", command, native_geo_only, out)
@@ -167,12 +105,8 @@ def test_sort_does_not_advise_a_flag_that_would_change_nothing(command, native_g
 
 
 def test_the_row_group_guidance_can_fire_for_a_native_geo_only_input(native_geo_only, tmp_path):
-    """The second consequence of the stale owner.
-
-    ``hilbert_order`` gates its "consider a smaller --row-group-size" note on
-    the effective version being 2.0 or parquet-geo-only. With the stale resolver
-    saying 1.1, the note could never fire for these inputs -- though the output
-    is exactly the 2.0 file the note is about.
+    """The "consider a smaller --row-group-size" note fires for a native-geo-only input.
+    It is gated on the effective version being 2.0 or parquet-geo-only.
     """
     out = tmp_path / "big_groups.parquet"
 
@@ -181,14 +115,8 @@ def test_the_row_group_guidance_can_fire_for_a_native_geo_only_input(native_geo_
     assert "For optimal spatial filter pushdown with Hilbert sorting" in output, output
 
 
-# ---------------------------------------------------------------------------
-# The version must not outrun what the path can carry: CRS
-# ---------------------------------------------------------------------------
-
-
 #: The paths that read the user's file directly. Each writes native 2.0 *and*
-#: keeps EPSG:5070, which is what makes the xfail below a real defect rather
-#: than an oracle nothing could satisfy.
+#: keeps EPSG:5070.
 DIRECT_READ_COMMANDS = [
     pytest.param(("sort", "hilbert"), (), id="sort-hilbert"),
     pytest.param(("sort", "column"), ("id",), id="sort-column"),
@@ -219,15 +147,8 @@ def test_sort_quadkey_keeps_the_input_crs(tmp_path):
 
 
 def test_sort_quadkey_does_not_leave_the_two_crs_sources_disagreeing(projected_conus, tmp_path):
-    """What the assertion above cannot see, and why it needed a second test.
-
-    ``source_crs_string`` returns the ``geo`` block's answer when there is one
-    and the Parquet logical type's otherwise, so it reports *an* answer for a
-    file that holds two. Passing ``input_file=`` alone made this exact output
-    native 2.0 with EPSG:5070 in the logical type and no ``crs`` key in the
-    ``geo`` block -- ``source_crs_string`` still said EPSG:5070, and
-    ``gpio check spec`` said ``✗ CRS in geo metadata must match CRS in Parquet
-    schema``.
+    """The ``geo`` block and the Parquet logical type name the same CRS.
+    ``source_crs_string`` returns the first answer it finds, so it cannot see them disagree.
     """
     out = tmp_path / "quadkey.parquet"
 
@@ -238,11 +159,6 @@ def test_sort_quadkey_does_not_leave_the_two_crs_sources_disagreeing(projected_c
     assert spec_problems(out) == []
 
 
-# ---------------------------------------------------------------------------
-# Which `partition` drivers actually deliver the #600 fix
-# ---------------------------------------------------------------------------
-
-
 def _partition_versions(out_dir) -> set[tuple[str | None, bool]]:
     written = sorted(Path(out_dir).rglob("*.parquet"))
     assert written, "partition wrote no files"
@@ -250,15 +166,8 @@ def _partition_versions(out_dir) -> set[tuple[str | None, bool]]:
 
 
 def test_every_partition_write_options_gets_an_already_resolved_version():
-    """``PartitionWriteOptions.geoparquet_version`` is documented as resolved.
-
-    A partition write sees only the staging file, and staging is always written
-    ``GEOPARQUET_VERSION 'NONE'``, so a write that resolved auto mode from what
-    it reads would call every input native-geo-only. ``staging.py`` therefore
-    states that the driver must resolve first -- and the PR that stated it left
-    ``admin_hierarchical`` passing the raw ``geoparquet_version`` straight
-    through. An invariant with an exempt construction site is a comment, so this
-    checks every site there is, including ones added later.
+    """Every ``PartitionWriteOptions`` site passes an already resolved version.
+    The staging file has no ``geo`` key, so resolving from it calls every input native-geo-only.
     """
     import ast
 
@@ -309,13 +218,8 @@ def test_index_partition_drivers_deliver_native_2_0(driver, native_geo_only, tmp
 def test_index_partition_drivers_keep_a_projected_crs_in_both_places(
     driver, projected_conus, tmp_path
 ):
-    """The version half is not the whole fix, and this fixture is what shows it.
-
-    ``native_geo_only`` above is written in lon/lat, where an absent ``crs``
-    already means the right thing -- so a driver that loses the CRS and one that
-    keeps it produce the same file and ``{("2.0.0", True)}`` passes either way.
-    Every part file here has to name EPSG:5070 in both places and survive
-    ``check spec``.
+    """Every part file names EPSG:5070 in both places and survives ``check spec``.
+    A lon/lat fixture could not show a lost CRS, because absent already means OGC:CRS84.
     """
     out_dir = tmp_path / driver
     extra = ["--auto"] if driver != "kdtree" else []
@@ -329,15 +233,8 @@ def test_index_partition_drivers_keep_a_projected_crs_in_both_places(
     assert [spec_problems(part) for part in parts] == [[]] * len(parts)
 
 
-# ---------------------------------------------------------------------------
-# A CRS the output has nothing to attach to
-# ---------------------------------------------------------------------------
-
-
-#: Both input shapes that reach the plain-COPY fast path with a CRS to resolve:
-#: a native-geo-only file whose CRS lives only in the Parquet logical type, and
-#: a 2.0 file that also has a ``geo`` block. Neither is in the default CRS, so
-#: the facade has a non-``None`` answer to give in both cases.
+#: Both input shapes that reach the plain-COPY fast path with a non-default CRS: a
+#: native-geo-only file, and a 2.0 file that also has a ``geo`` block.
 PROJECTED_INPUTS = [
     pytest.param(PROJECTED_PGO, id="native-geo-only"),
     pytest.param(Path(__file__).parent / "data" / "fields_gpq2_5070_brotli.parquet", id="gpq2"),
@@ -346,15 +243,7 @@ PROJECTED_INPUTS = [
 
 @pytest.mark.parametrize("source", PROJECTED_INPUTS)
 def test_a_projection_that_drops_the_geometry_column_still_writes(source, tmp_path):
-    """The output declares no CRS because it has no geometry to declare one for.
-
-    The facade answers "which CRS does the output describe its geometry with",
-    and a projection that drops the geometry column leaves that question with no
-    subject. Answering it anyway handed ``_wrap_query_with_crs`` a CRS and no
-    column to ``ST_SetCRS``, which raised ``ValueError: geometry_column is
-    required when input_crs is specified`` out of a command that worked before
-    #993 -- a traceback, not even an error line.
-    """
+    """The output declares no CRS because it has no geometry to declare one for."""
     out = tmp_path / "attributes.parquet"
 
     _run_cli("extract", "geoparquet", source, out, "--exclude-cols", "geometry")
@@ -366,13 +255,7 @@ def test_a_projection_that_drops_the_geometry_column_still_writes(source, tmp_pa
 
 
 def test_the_facade_states_no_crs_for_an_output_with_no_geometry_column():
-    """The gate, at the one place that owns the decision.
-
-    Stated here as well as through the CLI above because it is the whole rule:
-    the witness is only consulted for an output that has somewhere to put the
-    answer, and an explicitly named CRS gets the same treatment -- there is no
-    column for ``apply_output_crs`` to write it onto either.
-    """
+    """The facade states no CRS for a geometry-free output, even one named explicitly."""
     from geoparquet_io.core.parquet_writer import resolve_input_crs
 
     assert resolve_input_crs(None, input_file=str(PROJECTED_PGO), geometry_column=None) is None

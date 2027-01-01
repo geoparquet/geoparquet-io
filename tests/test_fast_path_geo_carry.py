@@ -1,15 +1,6 @@
-"""The 2.0 no-rewrite fast path must not thin out the ``geo`` block.
+"""The 2.0 fast path and the rewrite path write the same ``geo`` block for the same input.
 
-A 2.0 -> 2.0 write skips the metadata rewrite and lets DuckDB regenerate the
-``geo`` key from its own ``GEOPARQUET_VERSION 'V2'`` output. That generated block
-carries only ``version``, ``primary_column``, ``encoding``, ``geometry_types``
-and ``bbox``, so everything else the input declared was silently dropped:
-``epoch``, ``orientation``, and the ``covering`` the rewrite path would have
-derived for a conventional ``bbox`` column the output still carries (#772).
-
-The contract pinned here is parity: for the same input, the fast path and the
-rewrite path must produce the same ``geo`` block. The rewrite path already makes
-that claim, so matching it is consistency rather than a new assertion.
+DuckDB's own V2 block lacks ``epoch``, ``orientation`` and ``covering``, so they must be carried.
 """
 
 from __future__ import annotations
@@ -51,10 +42,7 @@ def _write_v2_input(
 ) -> str:
     """Write a native-geometry GeoParquet 2.0 file with a hand-built ``geo`` block.
 
-    ``bbox_expr`` picks the shape of the carried bbox column: the conventional
-    ``bbox`` struct, a struct under another name, a non-struct ``bbox``, or none.
-    ``offset`` shifts every geometry, which is how the multi-file cases below
-    build inputs whose extents are disjoint.
+    ``bbox_expr`` picks the shape of the bbox column; ``offset`` shifts every geometry.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
 
@@ -153,7 +141,7 @@ def v2_epoch_orientation_bbox(fields_v2_file, tmp_path):
 
 @pytest.fixture
 def v2_with_sidecar(fields_v2_file, tmp_path):
-    """The same input plus an unrelated footer key, which also takes the fast path (#756)."""
+    """The same input plus an unrelated footer key, which also takes the fast path."""
     return _write_v2_input(
         fields_v2_file,
         tmp_path / "in_sidecar.parquet",
@@ -248,7 +236,7 @@ class TestFastPathMatchesTheRewritePath:
 
 
 class TestTheCoveringGuardsAreKept:
-    """A covering asserts a relationship gpio cannot verify from a column name (#738)."""
+    """A covering asserts a relationship gpio cannot verify from a column name."""
 
     def test_a_bbox_shaped_column_under_another_name_is_not_declared(
         self, fields_v2_file, tmp_path
@@ -282,7 +270,7 @@ class TestTheCoveringGuardsAreKept:
         assert col["epoch"] == 2020.5
 
     def test_a_declared_covering_still_survives(self, fields_v2_file, tmp_path):
-        """#738: an explicitly declared covering is what this carry was built for."""
+        """An explicitly declared covering survives the carry."""
         geo = json.loads(json.dumps(BASE_GEO))
         geo["columns"]["geometry"]["covering"] = {
             "bbox": {axis: ["bbox", axis] for axis in ("xmin", "ymin", "xmax", "ymax")}
@@ -295,11 +283,9 @@ class TestTheCoveringGuardsAreKept:
 
 
 class TestMultiFileInputsDeclineTheCarry:
-    """``get_parquet_metadata`` reads the FIRST file's footer only (#793 review).
+    """A multi-file input declines the carry: ``get_parquet_metadata`` reads one footer.
 
-    Carrying it as the merged output's ``bbox``/``geometry_types`` under-covers
-    the result, which makes conformant readers skip data. Only the rewrite path
-    can recompute stats over every input, so the carry must decline.
+    Its bbox would under-cover the merged output, and conformant readers would skip data.
     """
 
     @pytest.fixture
@@ -334,11 +320,9 @@ class TestMultiFileInputsDeclineTheCarry:
 
 
 class TestTheCarriedBlockGoesThroughTheCrsRule:
-    """``apply_output_crs`` is the single source of truth for null-vs-default CRS.
+    """Both write paths send the carried block through ``apply_output_crs``.
 
-    The carried block once bypassed it, so the two paths disagreed on a
-    ``crs: null`` input. Both now go through it, and it keeps ``null`` (unknown)
-    while dropping an explicit default (#1276).
+    It keeps ``crs: null`` (unknown) and drops an explicit default.
     """
 
     @pytest.fixture
@@ -358,7 +342,7 @@ class TestTheCarriedBlockGoesThroughTheCrsRule:
         return _write_v2_input(fields_v2_file, tmp_path / "crs84.parquet", geo)
 
     def test_a_null_crs_is_kept_unknown(self, v2_crs_null, tmp_path):
-        """An unknown CRS must not be written as an absent one, which means CRS84 (#1276)."""
+        """An unknown CRS must not be written as an absent one, which means CRS84."""
         out = tmp_path / "crs_null_out.parquet"
         _sort(v2_crs_null, out)
 
@@ -386,14 +370,7 @@ class TestTheCarriedBlockGoesThroughTheCrsRule:
 
 
 class TestTheDecisionIsNotAskedWhenTheRewriteIsAlreadyDecided:
-    """The decision costs schema probes, and its answer is readable on the fast path only.
-
-    ``carried_geo_block`` is read inside the ``if not rewrite_needed:`` branch and
-    nowhere else, so a 1.x -> 2.0 write -- which always rewrites -- paid for the
-    decision's ``SELECT * FROM (query) LIMIT 0`` steps and threw the answer away.
-    Asking it only when it can still be used is the whole claim; what it costs
-    when it *is* asked belongs to the paths it calls.
-    """
+    """A 1.x -> 2.0 write always rewrites, so it skips the carry decision's probes."""
 
     @staticmethod
     def _decisions_for(monkeypatch, source, destination, output_version: str) -> int:
@@ -447,7 +424,7 @@ class TestTheDecisionIsNotAskedWhenTheRewriteIsAlreadyDecided:
 
 
 def test_a_carried_2_0_block_without_a_bbox_gets_one_measured(fields_v2_file, tmp_path):
-    """HANDOFFS row 69: a 2.0 block that says more than DuckDB's but has no file
+    """A 2.0 block that says more than DuckDB's but has no file
     ``bbox`` is not shipped without one; the rewrite measures it from the data."""
     import pyarrow.parquet as pq
 

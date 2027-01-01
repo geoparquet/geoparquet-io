@@ -1,41 +1,4 @@
-"""The ``edges`` field: one owner for its vocabulary, version gate and readers.
-
-GeoParquet's per-column ``edges`` says how to interpolate between two vertices:
-``planar`` (straight lines, the spec default, also spelled by leaving the key
-out), ``spherical`` (great circles), or -- in 2.0 and in a Parquet GEOGRAPHY
-type -- one of four ellipsoidal algorithms. Before #1367 the names were spelled
-out in five places, two readers recognised only ``spherical`` while two took all
-five, the 1.x pair was written twice, and the carried-metadata fallback counted a
-typo as non-planar where the file reader ignored it.
-
-This module owns:
-
-* the vocabulary (:data:`PLANAR`, :data:`SPHERICAL`, the ellipsoidal names, and
-  the tuples built from them, in parquet.thrift's enum order);
-* the version gate, :func:`edges_allowed` / :func:`edges_for_version` (what
-  a 1.x block may say; whether a version *is* 1.x is
-  ``geo_metadata.is_geoparquet_1x``, the version owners' answer);
-* the GeoArrow carrier: one reader for either shape of the extension
-  (:func:`geoarrow_type_edges`) and one writer (:func:`geoarrow_edge_type`);
-* the one precedence, :func:`detect_edges` -- an explicit request, then the
-  carried ``geo`` block, then the native type -- and its cross-file form,
-  :func:`agree_across_files`, for a glob that must describe one column;
-* the key's readers and writers on a column entry (:func:`edges_of`,
-  :func:`declared_edges`, :func:`declares_edges`, :func:`set_edges`, which
-  omits planar, :func:`state_edges` for a report, :func:`without_edges`) and the
-  strip a rewrite runs on a block (:func:`strip_edges`; the composer puts the
-  data's edges back);
-* the point a planar-only operation (a cell key) takes for non-planar
-  geometry (:func:`representative_point_sql`);
-* the refusal a planar-only *export* format owes non-planar geometry
-  (:func:`require_planar_export`).
-
-It is a leaf: it imports nothing from gpio but the exceptions and the logger,
-so every layer can ask it, from ``duckdb_utils`` up. Reading a file or a table
-to *gather* what each carrier says is the callers' job (``write_funnels``
-``collect_nonplanar_edges`` / ``table_nonplanar_edges``); deciding what the
-answers mean is this module's.
-"""
+"""The ``edges`` field: one owner for its vocabulary, version gate and readers."""
 
 from __future__ import annotations
 
@@ -59,9 +22,8 @@ KARNEY = "karney"
 #: The ellipsoidal algorithms, in parquet.thrift's order.
 ELLIPSOIDAL_ALGORITHMS = (VINCENTY, THOMAS, ANDOYER, KARNEY)
 
-#: The non-planar edge algorithms a Parquet GEOGRAPHY can name, in the order of
-#: parquet.thrift's ``EdgeInterpolationAlgorithm`` (the position is the enum
-#: value). GeoParquet 2.0's ``edges`` spells them the same, lowercase.
+#: The non-planar edge algorithms a Parquet GEOGRAPHY can name, in the enum order of
+#: parquet.thrift's ``EdgeInterpolationAlgorithm`` (the position is the enum value).
 GEOGRAPHY_EDGE_ALGORITHMS = (SPHERICAL, *ELLIPSOIDAL_ALGORITHMS)
 
 #: What a GeoParquet 1.x ``edges`` may say.
@@ -90,9 +52,8 @@ def is_ellipsoidal(edges: object) -> bool:
 def is_geodesic(edges: object) -> bool:
     """Whether ``edges`` says anything but planar (absent, ``None`` and ``""`` are planar).
 
-    Wider than :func:`is_nonplanar`: an unknown value counts. For the checks
-    that compare a bbox with a planar envelope, which must not claim a
-    planar comparison for a column that does not say it is planar."""
+    Wider than :func:`is_nonplanar`: an unknown value counts.
+    """
     return declared_edges({_KEY: edges}) != PLANAR
 
 
@@ -103,18 +64,15 @@ def requests_planar(edges: object) -> bool:
 
 
 def implied_orientation(edges: object) -> str | None:
-    """The ``orientation`` an ``edges=`` request implies: ``counterclockwise``
-    for spherical, per the GeoParquet spec; nothing for any other value. Keyed
-    off the request, so an ellipsoidal algorithm a 1.x block degrades to
-    spherical does not gain an orientation it never stated."""
+    """The ``orientation`` an ``edges=`` request implies: ``counterclockwise`` for spherical.
+
+    Pass the request, not the degraded value, so an ellipsoidal algorithm gains no orientation.
+    """
     return COUNTERCLOCKWISE if edges == SPHERICAL else None
 
 
 def normalized_edges(edges: object) -> object:
-    """``edges`` in the vocabulary's case: a string lowercased, anything else as is.
-
-    The one case fold, for carriers that spell the value in another case (a
-    GeoArrow ``EdgeType`` name, a hand-written block)."""
+    """``edges`` in the vocabulary's case: a string lowercased, anything else as is."""
     return edges.lower() if isinstance(edges, str) else edges
 
 
@@ -131,21 +89,14 @@ def requested_edges(edges: str | None) -> str | None:
 
 
 def edges_allowed(geoparquet_1x: bool) -> tuple[str, ...]:
-    """The edges values a block may state: the 1.x pair, or all of :data:`EDGES`.
-
-    ``geoparquet_1x`` is ``geo_metadata.is_geoparquet_1x(version)``: a missing
-    or unparsable version is not 1.x, so it gates nothing."""
+    """The edges values a block may state: the 1.x pair, or all of :data:`EDGES`."""
     return GEOPARQUET_1X_EDGES if geoparquet_1x else EDGES
 
 
 def edges_for_version(edges: str, geoparquet_1x: bool) -> str:
-    """Map an edges value to one the output's spec version can say.
+    """Map an edges value to one the output's spec version can say; an unknown value raises.
 
-    GeoParquet 1.x allows only ``planar`` and ``spherical``; an ellipsoidal
-    algorithm (from a 2.0 or native GEOGRAPHY input) degrades to ``spherical``
-    there, with a warning. 2.0, and a write with no block (no version), keep
-    the algorithm. ``geoparquet_1x`` is ``geo_metadata.is_geoparquet_1x`` of the
-    block's version. A value outside :data:`EDGES` is refused here, once.
+    1.x allows only ``planar`` and ``spherical``, so an ellipsoidal algorithm degrades and warns.
     """
     requested_edges(edges)
     if edges in edges_allowed(geoparquet_1x):
@@ -159,11 +110,10 @@ _ALGORITHM_PARAM_RE = re.compile(rf"algorithm=({'|'.join(EDGES)})", re.IGNORECAS
 
 
 def logical_type_algorithm(params: str) -> str | None:
-    """The edge algorithm a GEOGRAPHY logical type's parameter text names, lowercase.
+    """The edge algorithm a GEOGRAPHY logical type's parameter text names, lowercase, or None.
 
-    The full parquet.thrift vocabulary, not just the 1.x pair: an ellipsoidal
-    algorithm read as "no algorithm" degraded to spherical in every caller's
-    fallback (#1272). ``None`` when the text names none."""
+    Reads the full parquet.thrift vocabulary, not just the 1.x pair.
+    """
     match = _ALGORITHM_PARAM_RE.search(params)
     return match.group(1).lower() if match else None
 
@@ -171,21 +121,15 @@ def logical_type_algorithm(params: str) -> str | None:
 def logical_type_edges(parsed: Mapping | None) -> str:
     """The edges a parsed Parquet GEOGRAPHY logical type declares.
 
-    The type's algorithm, or ``spherical``, the Parquet default when a
-    GEOGRAPHY names none. ``parsed`` is ``duckdb_metadata.parse_geometry_logical_type``'s
-    answer for a GEOGRAPHY column.
+    Defaults to ``spherical``, the Parquet default, when the type names no algorithm.
     """
     return (parsed or {}).get("algorithm") or SPHERICAL
 
 
 def geoarrow_type_edges(arrow_type, extension_metadata: Mapping | None = None) -> str | None:
-    """The edges a GeoArrow column declares, lowercase, in either carrier.
+    """The edges a GeoArrow column declares, lowercase, or None if it is not GeoArrow.
 
-    pyarrow resolves the type when ``geoarrow.pyarrow`` is imported: its
-    ``edge_type`` answers. Otherwise the field holds storage plus the
-    extension's JSON, whose parsed ``extension_metadata`` answers; planar is
-    GeoArrow's default there, so a planar column says ``None``. ``None`` too
-    for a field that is not GeoArrow.
+    Without ``geoarrow.pyarrow`` imported it reads the extension's JSON, where planar is None.
     """
     name = getattr(getattr(arrow_type, "edge_type", None), "name", "")
     if name:
@@ -195,10 +139,9 @@ def geoarrow_type_edges(arrow_type, extension_metadata: Mapping | None = None) -
 
 
 def geoarrow_edge_type(edges: object):
-    """The ``geoarrow.pyarrow.EdgeType`` for an edges value, the one writer.
+    """The ``geoarrow.pyarrow.EdgeType`` for an edges value.
 
-    Every GeoParquet algorithm has its own member; planar, ``None`` and a
-    value outside the vocabulary (a typo says nothing) are ``PLANAR``.
+    Planar, ``None`` and a value outside the vocabulary are all ``PLANAR``.
     """
     import geoarrow.pyarrow as ga
 
@@ -206,25 +149,16 @@ def geoarrow_edge_type(edges: object):
     return ga.EdgeType[edges.upper()] if is_nonplanar(edges) else ga.EdgeType.PLANAR
 
 
-# ---------------------------------------------------------------------------
-# The key on a column entry (a geo block column, a GeoArrow extension's JSON)
-# ---------------------------------------------------------------------------
-
-
 def edges_of(entry: object) -> object:
-    """The ``edges`` value ``entry`` states, as written; ``None`` when it states none.
-
-    ``entry`` is a ``geo`` column entry, a GeoArrow extension's metadata, or
-    any mapping that carries the key; anything else states nothing.
-    """
+    """The ``edges`` value ``entry`` states, as written; ``None`` when it states none."""
     return entry.get(_KEY) if isinstance(entry, Mapping) else None
 
 
 def declared_edges(entry: object) -> object:
     """What ``entry`` states, ``planar`` when it states nothing (absent, null, empty).
 
-    A value outside the vocabulary is returned as written, for the checks that
-    report it."""
+    A value outside the vocabulary is returned as written.
+    """
     return edges_of(entry) or PLANAR
 
 
@@ -234,11 +168,7 @@ def declares_edges(entry: object) -> bool:
 
 
 def set_edges(entry: MutableMapping, edges: object) -> None:
-    """Set ``entry``'s ``edges`` to ``edges``, omitting planar.
-
-    The one spell-or-omit rule for a written column entry (a ``geo`` block
-    column, a GeoArrow extension's JSON): planar is the spec default, so it is
-    said by leaving the key out, and ``None`` or ``planar`` removes it."""
+    """Set ``entry``'s ``edges`` to ``edges``; ``None`` or ``planar`` removes the key."""
     if edges is None or edges == PLANAR:
         entry.pop(_KEY, None)
     else:
@@ -248,8 +178,8 @@ def set_edges(entry: MutableMapping, edges: object) -> None:
 def state_edges(report: MutableMapping, edges: object) -> None:
     """Put ``edges`` on a report (an inspect or check result), as given.
 
-    A report always carries the key, ``None`` and ``planar`` included: it
-    says what was read, not what a file should store."""
+    Always writes the key, ``None`` and ``planar`` included, unlike :func:`set_edges`.
+    """
     report[_KEY] = edges
 
 
@@ -259,23 +189,18 @@ def without_edges(entry: Mapping) -> dict:
 
 
 def block_edges(geo: Mapping | None) -> dict[str, object]:
-    """``{column: edges}`` for every column a decoded ``geo`` block gives ``edges``.
+    """``{column: edges}`` for every column a sanitized ``geo`` block gives ``edges``.
 
-    A column whose entry has no key is left out: it says nothing. ``geo`` is a
-    block already decoded and sanitized (``geo_metadata.sanitized_carried_geo``).
+    A column whose entry has no key is left out.
     """
     columns = (geo or {}).get("columns") or {}
     return {name: edges_of(entry) for name, entry in columns.items() if declares_edges(entry)}
 
 
 def strip_edges(geo: dict, columns: Collection[str] | None = None) -> dict:
-    """Remove every non-planar ``edges`` from the decoded block ``geo``, in place.
+    """Remove every non-planar ``edges`` from the decoded block ``geo``, in place; return ``geo``.
 
-    A rewrite that invalidates the edge interpretation (reprojecting into a
-    projected CRS, #601) must not carry a declaration it cannot vouch for: the
-    key's absence -- planar, the spec default -- is then the truthful answer.
-    An explicit ``planar`` is left as it is. ``columns`` limits the strip to
-    those column entries (``None``: every column). Returns ``geo``.
+    For a rewrite that invalidates the edges, such as reprojecting. ``columns`` limits the strip.
     """
     for name, entry in (geo.get("columns") or {}).items():
         if columns is not None and name not in columns:
@@ -290,11 +215,7 @@ def carry_edges(
 ) -> Mapping | None:
     """Rewrite the decoded block ``geo``'s ``edges`` as a writer says them, in place.
 
-    The carry rule for a block a writer passes through: a non-planar value
-    stays; ``planar`` is said by leaving the key out (:func:`set_edges`); a
-    value outside the vocabulary says nothing (#1288), so it is not carried.
-    Then each ``edges_by_col`` value (already mapped to the block's version) is
-    set on the column of that name the block describes. Returns ``geo``.
+    Planar and unknown values are dropped. ``edges_by_col`` must already fit the block's version.
     """
     columns = (geo or {}).get("columns") or {}
     edges_by_col = edges_by_col or {}
@@ -309,32 +230,15 @@ def carry_edges(
     return geo
 
 
-# ---------------------------------------------------------------------------
-# The one precedence
-# ---------------------------------------------------------------------------
-
-
 def detect_edges(
     native: Mapping[str, object] | None = None,
     block: Mapping[str, object] | None = None,
     explicit: str | None = None,
     primary: str | None = None,
 ) -> dict[str, str]:
-    """``{column: edges}`` for every column with non-planar edges, from three carriers.
+    """``{column: edges}`` for every column with non-planar edges; planar columns are left out.
 
-    One precedence, lowest first:
-
-    1. ``native`` -- what each column's type says (a Parquet GEOGRAPHY's
-       algorithm, a GeoArrow field's edge type). Only a non-planar algorithm
-       counts;
-    2. ``block`` -- what the carried ``geo`` block states
-       (:func:`block_edges`). ``planar`` wins over the type; a non-planar
-       algorithm replaces it; any other value (a typo) says nothing, so the
-       type decides (#1288);
-    3. ``explicit`` -- the caller's request for ``primary``. ``planar`` drops
-       the column; any other known value sets it; an unknown one is refused.
-
-    A planar column is left out: the answer is what a write must carry.
+    Precedence, lowest first: ``native`` type, carried ``block`` (unknowns ignored), ``explicit``.
     """
     edges_by_col: dict[str, str] = {
         name: edges for name, edges in (native or {}).items() if is_nonplanar(edges)
@@ -354,13 +258,9 @@ def detect_edges(
 
 
 def agree_across_files(per_file: Mapping[str, Mapping[str, str]]) -> dict[str, str]:
-    """The one ``{column: edges}`` the files of a dataset declare, or an error.
+    """The one ``{column: edges}`` the files of a dataset declare.
 
-    ``per_file`` maps each file to its :func:`detect_edges` answer (planar
-    columns absent). A glob or directory is read as one column per name, so
-    its files must agree: reading the first file only repaired a spherical
-    file's rings as planar, or relabelled a planar file spherical (#1289).
-    Raises :class:`EdgesConflictError` naming a file for each value.
+    A glob reads as one column per name, so a mismatch raises :class:`EdgesConflictError`.
     """
     answers = list(per_file.items())
     if not answers:
@@ -380,38 +280,15 @@ def agree_across_files(per_file: Mapping[str, Mapping[str, str]]) -> dict[str, s
     return dict(answers[0][1])
 
 
-# ---------------------------------------------------------------------------
-# Planar-only export formats
-# ---------------------------------------------------------------------------
-
-
-#: The planar-only export targets whose command offers a geometry-repair
-#: opt-out (``gpio convert geojson --no-repair-geometry``, and ``gpio pmtiles``
-#: through it). Skipping the repair leaves the planar reinterpretation exactly
-#: where it was, so the refusal says so wherever the flag exists -- and stays
-#: quiet for GeoPackage, FlatGeobuf, Shapefile and CSV, which have no such flag.
+#: The planar-only export targets whose command offers ``--no-repair-geometry``. The
+#: refusal tells their users that skipping the repair does not make the export safe.
 _REPAIR_OPT_OUT_TARGETS = frozenset({"GeoJSON"})
 
 
 def require_planar_export(target: str, column: str, edges: object) -> None:
     """Refuse an export to the planar-only format ``target`` for a non-planar column.
 
-    GeoJSON (RFC 7946 3.1.1), GeoPackage, FlatGeobuf, Shapefile and a WKT CSV
-    all give the segment between two vertices straight Cartesian
-    interpretation, and none of them has a place to say otherwise. Writing one
-    of them therefore drops the declaration and silently changes what the same
-    coordinates mean -- a pole-enclosing ring stops being the polar region and
-    becomes a degenerate collinear one -- so the export is refused instead
-    (#1289; GeoJSON first, in #1297).
-
-    Only a GeoParquet edge algorithm counts (:func:`is_nonplanar`): a typo, a
-    number or an explicit ``planar`` is no declaration gpio can honor and
-    exports as before. The declaration alone decides, including for point-only,
-    null and empty data, and skipping the planar geometry repair does not make
-    the conversion safe -- which the message says for the targets whose command
-    has that option (:data:`_REPAIR_OPT_OUT_TARGETS`). ``target`` names the
-    format in the message, as a user spells it; ``column`` is the geometry
-    column being exported.
+    The format would read each segment as straight, silently changing the shape even without repair.
     """
     if not is_nonplanar(edges):
         return
@@ -427,11 +304,6 @@ def require_planar_export(target: str, column: str, edges: object) -> None:
         "geodesic-aware tool to densify and cut the shapes into a planar "
         f"representation before exporting.{repair}"
     )
-
-
-# ---------------------------------------------------------------------------
-# A representative point for planar-only operations
-# ---------------------------------------------------------------------------
 
 
 def _unit_vector_sql(point: str) -> str:
@@ -453,17 +325,9 @@ def _weighted_midpoints_sql() -> str:
 
 
 def representative_point_sql(geom: str, edges: object) -> str:
-    """The SQL point a planar-only operation (a cell key) takes for ``geom``.
+    """The SQL point a planar-only operation (a cell key) takes for a lon/lat GEOMETRY ``geom``.
 
-    Planar edges: ``ST_Centroid``, as before. Non-planar edges: a point on the
-    sphere (#1293) -- the direction of the sum of unit vectors, each segment
-    contributing its great-circle midpoint weighted by its length; a polygon
-    contributes its exterior rings, points themselves. So a line's point is
-    its great-circle midpoint, a polar cap's is the pole and a line across the
-    antimeridian stays on it, none of which a planar centroid gets. Ellipsoidal
-    algorithms take the same spherical point (a cell is far coarser than the
-    difference). Empty geometry gives NULL. ``geom`` is a SQL expression for a
-    lon/lat GEOMETRY, evaluated once.
+    Planar edges use ``ST_Centroid``, others a point on the sphere. Empty geometry gives NULL.
     """
     if not is_nonplanar(edges):
         return f"ST_Centroid({geom})"

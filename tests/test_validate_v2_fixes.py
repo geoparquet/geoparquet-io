@@ -1,11 +1,4 @@
-"""Unit tests for validator bugs surfaced by the geoparquet-testing corpus.
-
-Covers gpio issues:
-- #581: V2-2/V2-3 must treat explicit-CRS84 metadata + absent native CRS as valid
-- #582: edges vocabulary includes the 2.0 ellipsoidal values
-- #584: empty geometries excluded from stats/bbox containment
-- #585: validator reports FAILED instead of crashing on corrupt metadata
-"""
+"""Validator verdicts on 2.0 CRS defaults, edges values, empty geometries and corrupt metadata."""
 
 import json
 
@@ -48,7 +41,7 @@ def _column_meta(crs) -> ColumnMeta:
 
 
 class TestV2CrsDefaultEquivalence:
-    """#581: explicit CRS84-equivalent metadata + absent native CRS is spec-valid."""
+    """Explicit CRS84-equivalent metadata + absent native CRS is spec-valid."""
 
     @pytest.mark.parametrize("crs", [CRS84_PROJJSON, EPSG_4326_PROJJSON])
     def test_crs_in_parquet_type_passes_for_default_equivalent(self, crs):
@@ -86,7 +79,7 @@ class TestV2CrsDefaultEquivalence:
 
 
 class TestEdgesVocabulary:
-    """#582: GeoParquet 2.0 allows the four ellipsoidal-geodesic edges values."""
+    """GeoParquet 2.0 allows the four ellipsoidal-geodesic edges values."""
 
     @pytest.mark.parametrize("edges", ["vincenty", "thomas", "andoyer", "karney"])
     def test_ellipsoidal_edges_valid_for_v2(self, edges):
@@ -137,7 +130,7 @@ def native_file_with_empty_point(tmp_path):
 
 
 class TestEmptyGeometryContainment:
-    """#584: empties have no extent and must not count as outside the stats bbox."""
+    """Empties have no extent and must not count as outside the stats bbox."""
 
     def test_native_stats_containment_ignores_empty(self, native_file_with_empty_point):
         con = get_duckdb_connection(load_spatial=True)
@@ -154,11 +147,7 @@ class TestEmptyGeometryContainment:
 
 class TestSchemaInfoRegistrationIndependent:
     """Schema info must not change when geoarrow extension types get registered.
-
-    Importing geoarrow.pyarrow anywhere in the process registers extension
-    types globally, after which pyarrow reads native-GEOMETRY columns as
-    extension fields. get_schema_info must keep reporting the storage type so
-    checks like geometry_byte_array don't fail depending on test order.
+    Registration is process-global, so checks could otherwise fail depending on test order.
     """
 
     def test_native_geometry_type_stable_after_geoarrow_import(self, native_file_with_empty_point):
@@ -180,7 +169,7 @@ class TestSchemaInfoRegistrationIndependent:
 
 
 class TestValidatorNeverCrashes:
-    """#585: corrupt metadata must produce FAILED checks, not exceptions."""
+    """Corrupt metadata must produce FAILED checks, not exceptions."""
 
     def _write_with_geo_bytes(self, tmp_path, geo_bytes):
         table = pa.table({"a": [1], "geometry": [b"\x01\x01" + b"\x00" * 20]})

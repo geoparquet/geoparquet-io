@@ -1,11 +1,6 @@
-"""Guard CI lane policy for the integration marker (#667, #1402).
+"""Guard the CI lane policy for the integration marker.
 
-Integration tests run in the fast lane unless also marked slow/network (meta
-checks have their own lane). Whole-pipeline checks in test_journeys,
-test_pipe_integration, and test_geoparquet_corpus are slow by policy (#1402),
-keeping the fast matrix within its twenty-minute budget. The existing fast,
-slow, and network selections route the tests. This lightweight wiring guard
-stays in the fast lane.
+Integration tests run in the fast lane unless also marked slow or network.
 """
 
 from __future__ import annotations
@@ -36,11 +31,7 @@ _SELECTION = re.compile(r"-m\s+(?:\"([^\"]+)\"|'([^']+)'|(?!-)(\S+))")
 
 
 def _selections() -> list[str]:
-    """Distinct pytest marker selections used by tests.yml.
-
-    Deduplicated: each job repeats its selection once per OS branch (xdist
-    flags differ), and those repeats are the same lane.
-    """
+    """Distinct pytest marker selections in tests.yml."""
     text = WORKFLOW.read_text(encoding="utf-8")
     found = list(
         dict.fromkeys(double or single or bare for double, single, bare in _SELECTION.findall(text))
@@ -62,12 +53,9 @@ _ALLOWED_NODES = (
 
 
 def selects(expression: str, marks: set[str]) -> bool:
-    """Evaluate a pytest ``-m`` expression against a set of marker names.
+    """Evaluate a pytest ``-m`` expression against a set of marker names, without ``eval``.
 
-    Walks the parsed expression instead of calling ``eval``: marker expressions
-    are only names combined with and/or/not, so a tiny evaluator covers them,
-    and nothing in this guard can execute whatever a future edit puts in
-    tests.yml. Anything outside that grammar raises rather than being guessed at.
+    Raises on anything other than names combined with and/or/not.
     """
     tree = ast.parse(expression, mode="eval")
     for node in ast.walk(tree):
@@ -132,12 +120,7 @@ def test_no_ci_selection_excludes_integration_tests():
 def test_each_journey_lands_in_exactly_one_ci_job():
     """Every journey is selected by exactly one of the fast / slow / network jobs.
 
-    Scope caveat: this counts marker SELECTIONS, not whether the job that owns
-    the selection actually gates a PR. The network job is `continue-on-error`
-    and does not run on pull requests, and the slow job runs on merge/schedule
-    or behind the `run-slow-tests` label -- so "selected" is not "blocking".
-    Adding `network` to a journey moves it from a blocking lane to an advisory
-    one while this test stays green (that is why journey 8 is `slow` only).
+    Counts selections only: the network job is `continue-on-error` and does not gate a PR.
     """
     selections = _selections()
     for name, marks in _journeys().items():
@@ -149,7 +132,7 @@ def test_each_journey_lands_in_exactly_one_ci_job():
 
 @pytest.mark.parametrize("module", SLOW_INTEGRATION_MODULES.values())
 def test_whole_pipeline_modules_run_in_slow_lane(module):
-    """Whole-pipeline checks are slow to bound the fast matrix (#1402)."""
+    """Whole-pipeline checks are slow, to bound the fast matrix."""
     marks = module.pytestmark
     if not isinstance(marks, list):
         marks = [marks]

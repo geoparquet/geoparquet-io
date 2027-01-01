@@ -1,9 +1,4 @@
-"""
-Tests for the list_layers() function.
-
-Tests verify that multi-layer formats (GeoPackage, FileGDB) have their layers
-enumerated correctly, and that single-layer formats return None.
-"""
+"""list_layers() enumerates multi-layer formats and returns None for single-layer ones."""
 
 import os
 import sqlite3
@@ -380,10 +375,8 @@ class TestListLayersEdgeCases:
 
     def test_relative_path_normalized(self, multilayer_gpkg):
         """Relative paths should be handled correctly."""
-        # Exercise relative-path handling WITHOUT changing the process CWD.
-        # xdist workers share one process CWD per worker, so a test that
-        # changes it leaks into every test that runs after it on that worker
-        # (see the no-cwd-change-in-tests hook in .pre-commit-config.yaml).
+        # Exercise relative paths WITHOUT changing the process CWD: that would leak into every
+        # later test on the same xdist worker.
         relative_path = os.path.relpath(multilayer_gpkg)
         assert not os.path.isabs(relative_path)
         result = list_layers_core(relative_path)

@@ -1,17 +1,6 @@
-"""Concept 7 of #1367: one primary-geometry-column resolver, one read expression.
+"""One primary-geometry-column resolver and one read expression for every kind of source.
 
-``geometry_detection.primary_geometry_column(source)`` answers "which column is
-the primary geometry" for every kind of source a caller holds -- a file, an
-Arrow table or schema, a list of column names, or a described ``(name, type)``
-schema -- with one rule: the block's primary when the schema has it, else the
-first standard geometry name (priority order, case-insensitive, the schema's
-own spelling), else the first native geometry column, else ``None``. Never the
-literal ``"geometry"``: a schema with no geometry-like column answers ``None``.
-
-``geometry_detection.resolve_geometry_read`` is the one place that turns a
-column's DuckDB type into SQL that reads it as GEOMETRY (WKB BLOB, native
-GEOMETRY/GEOGRAPHY, GeoArrow struct). The table below pins its answer on both
-DuckDB majors.
+A schema with no geometry-like column answers ``None``, never the literal ``"geometry"``.
 """
 
 from __future__ import annotations
@@ -58,15 +47,8 @@ def _block(primary) -> dict | list:
 
 _ABSENT = object()
 
-#: (case id, block primary -- or a legacy list block, or None for no ``geo`` key --,
-#:  schema column names (each a WKB binary column unless named ``id``/``value``),
-#:  expected primary)
-#:
-#: Most rows are pins: the case-insensitive, priority-ordered name step and the
-#: block-first step existed before #1367 and these rows pass on the old
-#: resolvers too. The rows that discriminate are the ones answering ``None``
-#: (never the literal ``"geometry"``) and the block naming a column the schema
-#: lacks (the block no longer stands on its own when the schema can be read).
+#: (case id, block primary -- a legacy list block, or None for no ``geo`` key --, schema column
+#: names (WKB binary unless named ``id``/``value``), expected primary)
 RESOLVER_TABLE = [
     ("block-primary-present", "geom2", ["geometry", "geom2"], "geom2"),
     ("no-block-geometry", None, ["id", "geometry"], "geometry"),
@@ -112,11 +94,8 @@ def _table(names: list[str], geo) -> pa.Table:
 _SANITIZED_AWAY = {"legacy-list-block": "geometry"}
 
 
-#: Every case on each distinct read step -- a file (``path``), an Arrow table
-#: (the sanitized carried decoder) and bare names (the rule itself). ``str`` is
-#: the same file read as ``path`` and ``schema`` the same decoder as ``table``,
-#: so each is run on the discriminating cases only: the block naming a column
-#: the schema lacks and a schema with no geometry-like column (#1402).
+#: ``str`` reads the same file as ``path``, and ``schema`` the same decoder as ``table``, so each
+#: runs on these discriminating cases only.
 _ALIAS_CASES = {"block-names-missing-column", "no-block-no-geometry", "legacy-list-block"}
 RESOLVER_CASES = [
     pytest.param(kind, *row, id=f"{kind}-{row[0]}")
@@ -195,10 +174,6 @@ def test_the_shared_not_found_error_names_the_source():
     assert isinstance(error, GeometryError)
 
 
-# ---------------------------------------------------------------------------
-# The read expression
-# ---------------------------------------------------------------------------
-
 _WKB_EXPR = (
     '(CASE WHEN (octet_length("g") > 0 AND TRY(ST_GeomFromWKB(list_extract(["g"], 1))) '
     'IS NOT NULL) THEN ST_GeomFromWKB(list_extract(["g"], 1)) END)'
@@ -247,7 +222,7 @@ def test_resolve_geometry_read_over_a_relation():
 
 
 def test_resolve_geometry_read_of_a_zero_row_file_without_geo_key(tmp_path):
-    """#1359's file: DuckDB writes no ``geo`` key with no rows, so the column reads as BLOB."""
+    """DuckDB writes no ``geo`` key with no rows, so the column reads as BLOB."""
     path = tmp_path / "zero.parquet"
     con = get_duckdb_connection(load_spatial=True)
     try:
@@ -288,11 +263,6 @@ def test_wkb_sql_primitives_live_in_duckdb_utils():
     assert geom_from_wkb_sql('"g"') == 'ST_GeomFromWKB("g")'
 
 
-# ---------------------------------------------------------------------------
-# Hand-off (T3b): the degenerate-geometry policy holds before any repair
-# ---------------------------------------------------------------------------
-
-
 def _bowtie_with_an_infinite_coordinate(path) -> None:
     inf = float("inf")
     ring = [(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (inf, 1.0), (0.0, 0.0)]
@@ -308,9 +278,9 @@ def _bowtie_with_an_infinite_coordinate(path) -> None:
 
 
 def test_skip_hilbert_refuses_an_infinite_coordinate_before_repair(tmp_path):
-    """``--skip-hilbert`` skips the bounds step, so the repair reached ST_MakeValid
-    first and GEOS failed (``orientationIndex encountered NaN/Inf``). The bounds
-    owner's refusal (``GeometryError`` naming the column) now runs before any repair.
+    """``--skip-hilbert`` skips the bounds step, but an infinite coordinate is still refused.
+
+    The ``GeometryError`` names the column before ST_MakeValid runs.
     """
     from click.testing import CliRunner
 
@@ -344,11 +314,6 @@ def test_repair_query_geometry_refuses_an_infinite_coordinate(tmp_path):
         assert repair_query_geometry(con, query, "geometry", repair=False) == query
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# One names list: a source's extras go through the resolver
-# ---------------------------------------------------------------------------
 
 
 def test_extra_names_come_after_the_standard_names():
@@ -423,8 +388,10 @@ def test_derive_v2_geo_metadata_picks_its_primary_through_the_resolver(
 @pytest.mark.parametrize("sort", ["hilbert", "str"])
 @pytest.mark.parametrize("output", ["-", "out.parquet"])
 def test_an_explicit_missing_geometry_column_errors_on_every_sort_path(sort, output, tmp_path):
-    """Only a *block* primary falls through to the schema (#1367 audit); a
-    column the user named is the answer or an error, file and stream alike."""
+    """Only a block primary falls through to the schema, for file and stream alike.
+
+    A column the user named is the answer or an error.
+    """
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli
@@ -438,8 +405,7 @@ def test_an_explicit_missing_geometry_column_errors_on_every_sort_path(sort, out
 
 
 def test_convert_geojson_reads_the_declared_primary_not_a_standard_named_secondary(tmp_path):
-    """#1367 audit S1: the direct GeoJSON path described the file without its
-    ``geo`` block, so a ``geometry`` secondary beat the declared ``footprint``."""
+    """A ``geometry`` secondary does not beat the declared ``footprint`` primary."""
     from geoparquet_io.core.geojson_stream import convert_to_geojson_stream
 
     con = duckdb.connect()
@@ -486,8 +452,7 @@ def _api_table_paths():
 
 @pytest.mark.parametrize("path", ["hilbert", "str", "bbox", "kdtree", "extract"])
 def test_a_named_missing_column_errors_on_the_table_paths_too(path):
-    """#1367 audit S4/S5: ``resolve_geometry_column`` is the one front door; a
-    named column the table lacks is refused, never swapped or bound late."""
+    """``resolve_geometry_column`` refuses a named column the table lacks, never swapping it."""
     from geoparquet_io.core.exceptions import InvalidParameterError
 
     src = Path(__file__).parent / "data" / "places_test.parquet"
@@ -497,7 +462,7 @@ def test_a_named_missing_column_errors_on_the_table_paths_too(path):
 
 
 def test_resolve_geometry_column_takes_a_file_source(tmp_path):
-    """#1367 audit S6: the front door takes every source the resolver takes."""
+    """``resolve_geometry_column`` takes every source the resolver takes."""
     from geoparquet_io.core.exceptions import InvalidParameterError
     from geoparquet_io.core.geometry_detection import resolve_geometry_column
 

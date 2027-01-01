@@ -1,23 +1,5 @@
-"""GeoParquet 2.0 outputs must keep their spatial access metadata.
-
-GeoParquet 2.0 gets row-group bounds for free from the native Parquet
-GEOMETRY/GEOGRAPHY geospatial statistics. ``covering`` is not in the 2.0 spec
-text (introduced in 1.1, dropped in 2.0), but unknown fields are tolerated and
-opengeospatial/geoparquet#302 proposes reinstating it, so a carried covering
-stays meaningful for page-level pruning. Writes that
-took the 2.0 "no metadata rewrite needed" fast path let DuckDB regenerate the
-``geo`` key from scratch, which silently dropped the covering — a bbox column
-that costs bytes and tells readers nothing (issue #738).
-
-These tests pin both halves of the contract:
-
-- a bbox column in a 2.0 output is always described by a ``covering`` entry
-- a 2.0 output always carries native geospatial statistics
-
-Which column may be declared is the composer's (``compose_geo_block`` and the
-exact ``SELF_EVIDENT_BBOX_COLUMN`` name); a family here runs one representative
-per branch of that rule and each write command or strategy that once dropped
-the covering on its own.
+"""GeoParquet 2.0 outputs describe their bbox column with a covering and carry native geo stats.
+``covering`` is not in the 2.0 text; an open upstream proposal would reinstate it.
 """
 
 from __future__ import annotations
@@ -115,13 +97,8 @@ def _run(*args) -> None:
     assert result.exit_code == 0, result.output
 
 
-# ---------------------------------------------------------------------------
-# covering is written for a bbox column the command itself adds
-# ---------------------------------------------------------------------------
-
-
 def test_sort_hilbert_add_bbox_writes_covering_at_v2(tmp_path):
-    """#738: --add-bbox on a 2.0 input must describe the bbox column it adds."""
+    """--add-bbox on a 2.0 input must describe the bbox column it adds."""
     src = _write_v2_wkb(tmp_path / "in.parquet")
     out = tmp_path / "out.parquet"
 
@@ -143,12 +120,7 @@ def test_every_write_strategy_declares_the_bbox_column_at_v2(tmp_path, strategy)
     assert _geometry_column_meta(out)["covering"] == {"bbox": BBOX_COVERING}
 
 
-# ---------------------------------------------------------------------------
-# covering carried on the input survives a 2.0 -> 2.0 rewrite
-# ---------------------------------------------------------------------------
-
-
-# ``sort hilbert`` carries the block through the same composer; its #1225
+# ``sort hilbert`` carries the block through the same composer; other
 # cells below run it on a v2 input with a covering.
 @pytest.mark.parametrize(
     "command",
@@ -164,22 +136,14 @@ def test_existing_covering_survives_v2_roundtrip(tmp_path, command):
     _run(*command, src, out)
 
     assert "bbox" in pq.ParquetFile(str(out)).schema_arrow.names
-    # The bbox entry survives unchanged. Asserting the whole dict would pin a
-    # command's *other* coverings out of existence: `sort quadkey` legitimately
-    # adds a `quadkey` entry alongside this one.
+    # Assert the bbox entry only: a command may legitimately add its own entry beside it, as
+    # `sort quadkey` does.
     assert _geometry_column_meta(out)["covering"]["bbox"] == BBOX_COVERING
 
 
 def test_a_conventional_bbox_column_is_declared_at_v2(tmp_path):
-    """The one covering gpio derives: a struct column literally named ``bbox``.
-
-    ``bbox``, as a struct of xmin/ymin/xmax/ymax, is the universal GeoParquet
-    convention and is what every 1.0-era writer emitted before ``covering``
-    existed, so a writer may vouch for it; broader names may not (#738, and
-    ``test_unrelated_bbox_shaped_column_never_becomes_a_covering`` below). The
-    rewrite path has always declared it — a 2.0 output used to miss out purely
-    because it took the no-rewrite fast path, which is the path difference #772
-    closed.
+    """A struct column literally named ``bbox`` is the one covering gpio derives on its own.
+    That name is the universal GeoParquet convention; broader names are not evidence.
     """
     src = _write_v2_wkb(tmp_path / "in.parquet", with_bbox_column=True, with_covering=False)
     out = tmp_path / "out.parquet"
@@ -191,10 +155,7 @@ def test_a_conventional_bbox_column_is_declared_at_v2(tmp_path):
 
 def test_unrelated_bbox_shaped_column_never_becomes_a_covering(tmp_path):
     """A struct column that merely looks like a bbox is not declared.
-
-    Regression test for the review finding: a ``tile_bounds`` column of zeros
-    was being declared as the geometry's covering, so a reader pruning on it
-    returned no rows at all for a query over the data's own extent.
+    A reader pruning on it would return no rows for a query over the data's own extent.
     """
     src = _write_v2_wkb(
         tmp_path / "in.parquet", with_bbox_column=True, with_covering=False, bbox_name="tile_bounds"
@@ -204,11 +165,6 @@ def test_unrelated_bbox_shaped_column_never_becomes_a_covering(tmp_path):
     _run("extract", "geoparquet", src, out)
 
     assert "covering" not in _geometry_column_meta(out)
-
-
-# ---------------------------------------------------------------------------
-# spatial statistics on every 2.0 output
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("add_bbox", [True, False])
@@ -235,11 +191,6 @@ def test_explicit_v2_output_has_native_geo_statistics(tmp_path):
     assert _geometry_column_meta(out)["covering"] == {"bbox": BBOX_COVERING}
 
 
-# ---------------------------------------------------------------------------
-# parquet-geo-only must stay metadata-free
-# ---------------------------------------------------------------------------
-
-
 def test_parquet_geo_only_output_gains_no_geo_metadata(tmp_path):
     """A bbox column must not talk gpio into writing a 'geo' key for pgo output."""
     src = _write_v2_wkb(tmp_path / "in.parquet", with_bbox_column=True, with_covering=True)
@@ -251,13 +202,8 @@ def test_parquet_geo_only_output_gains_no_geo_metadata(tmp_path):
     assert b"geo" not in metadata
 
 
-# ---------------------------------------------------------------------------
-# auto mode must not advise a version the output already has
-# ---------------------------------------------------------------------------
-
-
 def test_auto_mode_on_v2_input_does_not_advise_upgrading_to_v2(tmp_path):
-    """#738: the v1.1 pushdown warning fired on 2.0 output, hiding the real gap."""
+    """The v1.1 pushdown warning must not fire on 2.0 output."""
     from unittest.mock import patch
 
     src = _write_v2_wkb(tmp_path / "in.parquet")
@@ -271,11 +217,6 @@ def test_auto_mode_on_v2_input_does_not_advise_upgrading_to_v2(tmp_path):
     assert get_geo_metadata(str(out))["version"] == "2.0.0"
     for call in mock_warn.call_args_list:
         assert "no spatial filter pushdown" not in str(call)
-
-
-# ---------------------------------------------------------------------------
-# `gpio check` must not fight the covering it now writes
-# ---------------------------------------------------------------------------
 
 
 def _check_bbox(path) -> dict:
@@ -299,7 +240,7 @@ def test_check_accepts_a_declared_bbox_covering_at_v2(tmp_path):
 
 
 def test_check_flags_an_undeclared_bbox_column_at_v2(tmp_path):
-    """The #738 shape: bytes on disk that no covering points at."""
+    """A bbox column that no covering points at is flagged."""
     src = _write_v2_wkb(tmp_path / "in.parquet", with_bbox_column=True, with_covering=False)
 
     result = _check_bbox(src)
@@ -318,11 +259,6 @@ def test_sort_hilbert_add_bbox_output_passes_check_at_v2(tmp_path):
     _run("sort", "hilbert", src, out, "--add-bbox")
 
     assert _check_bbox(out)["passed"] is True
-
-
-# ---------------------------------------------------------------------------
-# a covering must name a column that is really there
-# ---------------------------------------------------------------------------
 
 
 def _write_v2_with_covering_named(path, referenced_column: str, bbox_name: str = "bbox") -> str:
@@ -347,12 +283,7 @@ def _write_v2_with_covering_named(path, referenced_column: str, bbox_name: str =
 
 
 def test_check_flags_a_covering_that_names_a_missing_column(tmp_path):
-    """A dangling covering is not a declaration.
-
-    ``has_bbox_metadata`` used to mean "some structurally valid covering exists
-    somewhere", so a covering pointing at a column that is not in the file made
-    `check` pass and print a success line naming a *different* column (#738).
-    """
+    """A covering that names a column missing from the file is not a declaration."""
     src = _write_v2_with_covering_named(tmp_path / "dangling.parquet", "ghost")
 
     result = CliRunner().invoke(cli, ["check", "bbox", src])
@@ -370,11 +301,7 @@ def test_check_accepts_a_covering_that_names_the_real_column(tmp_path):
 
 
 def test_check_spec_validates_coverings_at_v2(tmp_path):
-    """The covering checks are gated at 1.1+, not "1.1 only".
-
-    They were skipped entirely for 2.0, so gpio validated a dangling covering
-    at 1.1 and waved the identical file through at 2.0 (#738).
-    """
+    """The covering checks run at 1.1 and above, so a dangling covering also fails at 2.0."""
     src = _write_v2_with_covering_named(tmp_path / "dangling.parquet", "ghost")
 
     result = CliRunner().invoke(cli, ["check", "spec", src])
@@ -382,17 +309,9 @@ def test_check_spec_validates_coverings_at_v2(tmp_path):
     assert 'bbox column "ghost" is not at the schema root' in result.output
 
 
-# ---------------------------------------------------------------------------
-# a covering is never inferred from a column name alone
-# ---------------------------------------------------------------------------
-
-
 def test_non_struct_column_named_bbox_never_becomes_a_covering(tmp_path):
-    """The struct-type guard is load-bearing: a covering must point at a struct.
-
-    Exercised at 1.1, where a write still derives the covering from the output
-    schema. Without the guard gpio emits a covering whose four paths resolve to
-    a string column, i.e. to nothing a reader can prune on.
+    """A covering must point at a struct, never at a string column named ``bbox``.
+    Exercised at 1.1, where a write derives the covering from the output schema.
     """
     table = _points_table()
     table = table.append_column("bbox", pa.array(["not-a-struct"] * table.num_rows, pa.string()))
@@ -421,9 +340,7 @@ def test_non_struct_column_named_bbox_never_becomes_a_covering(tmp_path):
 @pytest.mark.parametrize("bbox_name", ["tile_bounds"])
 def test_bbox_shaped_columns_gpio_did_not_compute_stay_undeclared(tmp_path, bbox_name):
     """Names that merely end in bbox/bounds/extent are not evidence of anything.
-
-    ``tile_bounds`` holding tile extents was being declared as the geometry's
-    covering, so a reader pruning on it dropped rows that genuinely matched.
+    A reader pruning on a wrongly declared column drops rows that match.
     """
     src = _write_v2_wkb(
         tmp_path / "in.parquet",
@@ -438,13 +355,8 @@ def test_bbox_shaped_columns_gpio_did_not_compute_stay_undeclared(tmp_path, bbox
     assert "covering" not in _geometry_column_meta(out)
 
 
-# ---------------------------------------------------------------------------
-# resolution helpers: stay silent rather than guess
-# ---------------------------------------------------------------------------
-
-
 def test_advised_output_version_only_claims_a_known_version(tmp_path):
-    """Stdin and failed reads are unknown; an explicit version is authoritative (#738)."""
+    """Stdin and failed reads are unknown; an explicit version is authoritative."""
     from geoparquet_io.core.sort_common import advised_output_version
 
     assert advised_output_version("-", None, verbose=False) is None
@@ -453,11 +365,7 @@ def test_advised_output_version_only_claims_a_known_version(tmp_path):
 
 
 def test_a_non_bbox_covering_survives_a_write_that_adds_a_bbox_covering(tmp_path):
-    """`covering` is a dict of entries, not just `bbox`.
-
-    Assigning a fresh dict destroyed an `h3` covering the input declared, on a
-    write that was only meant to add the `bbox` entry beside it.
-    """
+    """Adding a `bbox` covering keeps an `h3` entry the input declared beside it."""
     table = _points_table()
     table = table.append_column("bbox", _bbox_struct(table))
     table = table.append_column("h3", pa.array(["8928308280fffff"] * table.num_rows, pa.string()))
@@ -495,14 +403,8 @@ def test_convert_to_1_1_declares_the_bbox_column_it_computes(tmp_path):
 
 
 def test_convert_to_1_1_leaves_a_carried_undeclared_bbox_column_undeclared(tmp_path):
-    """A carried bbox column gpio did not compute gains no covering.
-
-    Convert passes it through untouched; nothing established that its values
-    bound the geometry, so gpio does not assert that they do. It is also not
-    taken for *the* bbox column, so convert computes its own `bbox` beside it
-    and declares that one -- the column it can vouch for (#1171). Before that,
-    the name alone made `bounds` "the" bbox column, which both suppressed the
-    computed one and left a 1.1 output with no covering at all.
+    """A carried bbox-like column gpio did not compute gains no covering.
+    Convert computes its own `bbox` beside it and declares that one.
     """
     src = _write_v2_wkb(
         tmp_path / "in.parquet", with_bbox_column=True, with_covering=False, bbox_name="bounds"
@@ -520,12 +422,7 @@ def test_convert_to_1_1_leaves_a_carried_undeclared_bbox_column_undeclared(tmp_p
 @pytest.mark.parametrize("bbox_name", ["tile_bounds", "geom_bbox"])
 def test_only_a_column_named_bbox_is_self_evident_at_1_1(tmp_path, bbox_name):
     """The 1.0 -> 1.1 upgrade declares a carried `bbox`, and nothing else.
-
-    `bbox` as a struct of xmin/ymin/xmax/ymax is the universal GeoParquet
-    convention and is what every 1.0-era writer emitted before `covering`
-    existed, so upgrading declares it. Any other name -- including the
-    `tile_bounds` that made readers prune away matching rows -- needs a caller
-    that can vouch for it (#738).
+    Any other name needs a caller that can vouch for it.
     """
     src = _write_v2_wkb(
         tmp_path / "in.parquet",
@@ -549,14 +446,8 @@ def test_a_carried_conventional_bbox_column_is_declared_at_1_1(tmp_path):
     assert _geometry_column_meta(out)["covering"]["bbox"] == BBOX_COVERING
 
 
-# ---------------------------------------------------------------------------
-# exactly one `geo` key: a carried block must not sit beside DuckDB's own
-# ---------------------------------------------------------------------------
-#
-# DuckDB's COPY with GEOPARQUET_VERSION 'V2' and a `geo` key in KV_METADATA
-# writes the supplied entry and then appends its own generated one. Only
-# 'NONE' writes the supplied entry alone, and on a native GEOMETRY column it
-# keeps the logical type and the geospatial statistics (#1225).
+# DuckDB's COPY with GEOPARQUET_VERSION 'V2' appends its own `geo` entry after one supplied in
+# KV_METADATA. 'NONE' writes one entry and keeps a native column's logical type and stats.
 
 
 def _geo_kv_entries(path) -> list[dict]:
@@ -600,9 +491,8 @@ def _write_native_v2(path, srid: str) -> str:
     return str(path)
 
 
-# Two cells cover each axis once: both sort commands, the explicit and the auto
-# version (the owner answers 2.0 for both on this input), and both CRS spellings
-# (the default signalled by omitting ``crs``, #815, and an explicit one).
+# Two cells cover each axis once: both sort commands, the explicit and the auto version, and
+# both CRS spellings (omitted ``crs`` and an explicit one).
 @pytest.mark.parametrize(
     "srid, expected_crs_id, version_args, command",
     [
@@ -625,7 +515,7 @@ def _write_native_v2(path, srid: str) -> str:
 def test_sort_add_bbox_at_v2_writes_one_geo_entry(
     tmp_path, command, version_args, srid, expected_crs_id
 ):
-    """#1225: the carried block replaces DuckDB's, it does not sit beside it."""
+    """The carried block replaces DuckDB's, it does not sit beside it."""
     src = _write_native_v2(tmp_path / "in.parquet", srid)
     out = tmp_path / "out.parquet"
 
@@ -724,7 +614,7 @@ def test_geoparquet_copy_options_refuses_a_geo_block_beside_a_v1_writer(duckdb_v
     ids=["extract", "sort-column"],
 )
 def test_a_carried_covering_on_a_v2_input_stays_one_geo_entry(tmp_path, command):
-    """#1225 reached every fast-path write that carries the input's block, not only --add-bbox."""
+    """Every fast-path write that carries the input's block writes one geo entry."""
     src = _write_native_v2(tmp_path / "raw.parquet", "EPSG:3857")
     staged = tmp_path / "in.parquet"
     _run("sort", "str", src, staged, "--add-bbox")

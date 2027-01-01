@@ -71,9 +71,7 @@ class TestWeightedSkipRate:
     def test_disjoint_strips_skip_most(self):
         """Ten disjoint strips, window 10% of the strip it lands in.
 
-        A window from strip i (width 10, so half-window 0.5) overlaps the own
-        strip always and a neighbour when the centre is within 0.5 of the
-        shared edge: 0.5/10 per adjacent side.
+        A window overlaps its own strip, and a neighbour within 0.5 of the shared edge: 0.5/10.
         """
         rg_bboxes = [
             {"row_group_id": i, "xmin": i * 10.0, "ymin": 0.0, "xmax": (i + 1) * 10.0, "ymax": 10.0}

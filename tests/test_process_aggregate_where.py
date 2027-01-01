@@ -1,8 +1,4 @@
-"""Tests for --where row filtering on `gpio process aggregate` (issue #568).
-
-The clause must apply to the source scan feeding keying, metrics, breakdowns,
-and --auto resolution sizing, mirroring `gpio extract --where` semantics.
-"""
+"""--where on `gpio process aggregate` filters keying, metrics, breakdowns and --auto sizing."""
 
 from dataclasses import replace
 
@@ -56,11 +52,6 @@ def _points_arrow_table():
     return tbl
 
 
-# ---------------------------------------------------------------------------
-# SQL construction units (no grid extension, no network)
-# ---------------------------------------------------------------------------
-
-
 def test_read_grid_source_sql_appends_where(tmp_path):
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from geoparquet_io.core.process.aggregate.grid_common import read_grid_source_sql
@@ -70,8 +61,8 @@ def test_read_grid_source_sql_appends_where(tmp_path):
     con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
     try:
         sql = read_grid_source_sql(con, str(src), "geometry", where="area > 3")
-        # The clause is closed on its own line so a trailing `--` comment in it
-        # cannot swallow the paren (#612).
+        # The clause is closed on its own line, so a trailing `--` comment in it cannot swallow the
+        # paren.
         assert "WHERE (area > 3\n)" in sql
         count = fetch_one(con.execute(f"SELECT COUNT(*) FROM ({sql})"))[0]
         assert count == 2  # areas 4.0 and 6.0
@@ -157,11 +148,6 @@ def test_table_where_validation_rejects_dangerous_keywords():
         aggregate_a5_table(tbl, resolution=5, options=AggregateOptions(where="TRUNCATE x"))
 
 
-# ---------------------------------------------------------------------------
-# --auto integration: the filter must drive resolution sizing
-# ---------------------------------------------------------------------------
-
-
 def test_auto_row_count_respects_where(tmp_path):
     from geoparquet_io.core.partition.auto_resolution import _get_total_row_count
 
@@ -172,7 +158,7 @@ def test_auto_row_count_respects_where(tmp_path):
 
 
 def test_aggregate_auto_threads_where_to_auto_resolution(tmp_path, monkeypatch):
-    """aggregate --auto must size the grid on the *filtered* row count (#568)."""
+    """aggregate --auto must size the grid on the filtered row count."""
     import geoparquet_io.core.partition.auto_resolution as auto_res
 
     src = tmp_path / "f.parquet"
@@ -195,7 +181,7 @@ def test_aggregate_auto_threads_where_to_auto_resolution(tmp_path, monkeypatch):
 
 
 def test_count_query_nests_where_in_subquery():
-    """The clause must never trail a top-level statement (#612 injection)."""
+    """The clause must never trail a top-level statement, where it could inject SQL."""
     from geoparquet_io.core.partition.auto_resolution import _count_query
 
     sql = _count_query("f.parquet", "area > 3")
@@ -205,7 +191,7 @@ def test_count_query_nests_where_in_subquery():
 
 
 def test_auto_resolution_rejects_statement_separator(tmp_path):
-    """A ``;`` payload must be refused before any SQL runs (#612)."""
+    """A ``;`` payload must be refused before any SQL runs."""
     from geoparquet_io.core.partition.auto_resolution import calculate_auto_resolution
 
     src = tmp_path / "f.parquet"
@@ -218,7 +204,7 @@ def test_auto_resolution_rejects_statement_separator(tmp_path):
 
 
 def test_cli_auto_where_injection_writes_no_file(tmp_path):
-    """End-to-end: --auto --where cannot be used to run a second statement (#612)."""
+    """End-to-end: --auto --where cannot run a second statement."""
     src = tmp_path / "f.parquet"
     _write_points_geoparquet(src, FOUR_POINTS)
     pwned = tmp_path / "pwned_cli.csv"
@@ -241,7 +227,7 @@ def test_cli_auto_where_injection_writes_no_file(tmp_path):
 
 
 def test_auto_empty_filter_result_names_the_filter(tmp_path):
-    """An empty filter result must blame the filter, not the file (#612)."""
+    """An empty filter result must blame the filter, not the file."""
     from geoparquet_io.core.partition.auto_resolution import calculate_auto_resolution
 
     src = tmp_path / "f.parquet"
@@ -277,11 +263,9 @@ def test_probe_distinct_cell_counts_respects_where(tmp_path):
 
 
 def test_probe_filters_beneath_the_sample(tmp_path):
-    """The sample must be drawn from the *filtered* rows, not filtered afterwards.
+    """The sample must be drawn from the filtered rows, not filtered afterwards.
 
-    DuckDB puts the FILTER above RESERVOIR_SAMPLE when the clause sits next to
-    ``USING SAMPLE``, so a selective filter left only a fraction of the sample
-    and --auto over-resolved (#612).
+    DuckDB applies a WHERE beside ``USING SAMPLE`` after sampling, so --auto would over-resolve.
     """
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from geoparquet_io.core.index_ops import get_index_spec, index_point, load_index
@@ -314,7 +298,7 @@ def test_probe_filters_beneath_the_sample(tmp_path):
 
 
 def test_read_grid_source_sql_tolerates_trailing_sql_comment(tmp_path):
-    """A trailing ``--`` comment must not swallow what follows the clause (#612)."""
+    """A trailing ``--`` comment must not swallow what follows the clause."""
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from geoparquet_io.core.process.aggregate.grid_common import read_grid_source_sql
 
@@ -329,7 +313,7 @@ def test_read_grid_source_sql_tolerates_trailing_sql_comment(tmp_path):
 
 
 def test_where_error_message_names_the_where_option():
-    """An invalid clause must point at --where, not dump the generated SQL (#612)."""
+    """An invalid clause must point at --where, not dump the generated SQL."""
     import duckdb as _duckdb
 
     from geoparquet_io.cli.commands.process import _where_hint
@@ -345,11 +329,6 @@ def test_where_error_message_names_the_where_option():
     assert "LINE 1" not in str(err)
     # Non-DuckDB errors pass through untouched.
     assert str(click_error_for(ValueError("plain"), hint=_where_hint("yr = 2025"))) == "plain"
-
-
-# ---------------------------------------------------------------------------
-# Hive-partitioned input: --where must be able to filter on partition columns
-# ---------------------------------------------------------------------------
 
 
 def _write_hive_points(root):
@@ -438,11 +417,6 @@ def test_admin_joined_sql_can_filter_on_hive_partition_column(tmp_path):
         assert fetch_one(con.execute(f"SELECT COUNT(*) FROM ({sql})"))[0] == 1
     finally:
         con.close()
-
-
-# ---------------------------------------------------------------------------
-# End-to-end per scheme (needs grid community extensions)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.slow

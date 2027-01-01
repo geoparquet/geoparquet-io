@@ -1,4 +1,4 @@
-"""Detect identical test bodies with the same execution context (#1402)."""
+"""Detect identical test bodies with the same execution context."""
 
 import ast
 import json

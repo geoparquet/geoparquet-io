@@ -1,25 +1,6 @@
-"""Secondary geometry columns are described and their emptied stats recomputed.
+"""Secondary geometry columns are described, each with its own CRS, never the primary's.
 
-Two halves of the same blind spot (#1000, #952) — the write path only really
-knew about the PRIMARY geometry column:
-
-* **#1000**: `add *` (and every caller that passes no ``geometry_info``) never
-  told the strategy block builder (now ``compose_geo_block``) a secondary existed, so a secondary NATIVE
-  geometry column was left out of ``geo.columns`` entirely — which GeoParquet
-  2.0 requires for every geometry column in the file. The funnel now derives
-  ``geometry_info`` from the ``input_file`` witness itself
-  (:func:`geoparquet_io.core.derive_geo_from_file.derive_secondary_geometry_info`),
-  each secondary with its OWN CRS read from its logical type — never the
-  primary's/file-level CRS (pinned by
-  ``test_add_attaches_the_witness_crs_to_the_primary_column_only``).
-
-* **#952**: a merge/partition write that could not carry a secondary's stats
-  writes the spec's "not known" sentinel ``geometry_types: []`` — and
-  ``duckdb_kv._compute_missing_metadata`` gated its recompute on the key being
-  absent, so the sentinel was sticky: no file → file command ever replaced it.
-  The gate now mirrors ``backfill_derived_stats``: an empty list is a gap,
-  computed once, for every declared geometry column; a genuinely empty result
-  writes ``[]`` again without a warning and without another pass.
+An empty ``geometry_types`` list is a gap, recomputed once for every declared geometry column.
 """
 
 import json
@@ -86,12 +67,9 @@ def _run_cli(*args) -> None:
 
 
 def _write_two_geometry_file(path, rows: bool = True, geometry_types=None) -> None:
-    """Two WKB geometry columns; ``geometry_types`` values land verbatim.
+    """Two WKB geometry columns; ``geometry_types`` lands verbatim, None writes the real lists.
 
-    ``geometry_types=None`` writes the real lists; ``[]`` writes the #952
-    sentinel on both columns. ``rows=False`` writes a zero-row table, built
-    with ``from_pydict`` (never ``from_batches([])``: geoarrow aborts on
-    zero-chunk arrays).
+    ``rows=False`` uses ``from_pydict``, because geoarrow aborts on zero-chunk arrays.
     """
     import duckdb
 
@@ -128,14 +106,9 @@ def _write_two_geometry_file(path, rows: bool = True, geometry_types=None) -> No
     pq.write_table(table, str(path))
 
 
-# ---------------------------------------------------------------------------
-# #952: the emptied sentinel is a gap, not a value
-# ---------------------------------------------------------------------------
-
-
 class TestEmptiedGeometryTypesAreRecomputed:
     def test_convert_geoparquet_restores_the_real_list_on_both_columns(self, tmp_path):
-        """The #952 repro: before, geometry came back ['Point'] but boundary stayed []."""
+        """Converting restores the real ``geometry_types`` list on both columns."""
         input_file = tmp_path / "in.parquet"
         output_file = tmp_path / "out.parquet"
         _write_two_geometry_file(input_file, geometry_types=[])
@@ -218,11 +191,6 @@ class TestEmptiedGeometryTypesAreRecomputed:
         assert _geo(output)["columns"]["geometry"]["geometry_types"] == ["Point"]
 
 
-# ---------------------------------------------------------------------------
-# #1000: geometry_info derived from the input-file witness
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="module")
 def two_native_columns(tmp_path_factory):
     """``geometry`` EPSG:5070 + ``centroid`` EPSG:3857, native types, no geo key."""
@@ -275,9 +243,10 @@ class TestDeriveSecondaryGeometryInfo:
         assert info is None
 
     def test_declared_secondaries_are_named_without_stale_stats(self, tmp_path):
-        """A geo-block secondary is listed, but its derived metadata carries no
-        bbox/geometry_types: those flow through original_metadata, where the
-        caller's invalidation (#934) has already had its say."""
+        """A geo-block secondary is listed, but its derived metadata carries no bbox/geometry_types.
+
+        Those flow through original_metadata, after the caller's invalidation.
+        """
         input_file = tmp_path / "declared.parquet"
         _write_two_geometry_file(input_file)
 
@@ -291,11 +260,6 @@ class TestDeriveSecondaryGeometryInfo:
     def test_an_unreadable_input_derives_nothing(self, tmp_path):
         missing = tmp_path / "nope.parquet"
         assert derive_secondary_geometry_info(str(missing), "geometry") is None
-
-
-# ---------------------------------------------------------------------------
-# Review regressions (#1170): every strategy, odd schemas, odd CRSs
-# ---------------------------------------------------------------------------
 
 
 class TestDerivedSecondariesOnEveryStrategy:

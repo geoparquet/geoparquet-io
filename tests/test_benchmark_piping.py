@@ -1,11 +1,4 @@
-"""
-Performance benchmarks comparing file-based vs piped workflows.
-
-These tests measure and compare:
-1. File-based workflow (multiple intermediate files)
-2. Piped workflow (Arrow IPC streaming, no intermediate files)
-3. Python API workflow (in-memory Arrow tables)
-
+"""Benchmarks comparing file-based, piped (Arrow IPC) and in-memory Python API workflows.
 Run with: pytest tests/test_benchmark_piping.py -v -s
 """
 
@@ -54,13 +47,7 @@ def temp_dir():
 
 
 def _run_file_based_workflow(temp_dir: Path) -> float:
-    """
-    Run file-based workflow and return total elapsed time.
-
-    gpio add bbox input tmp1.parquet
-    gpio add quadkey tmp1.parquet tmp2.parquet
-    gpio sort hilbert tmp2.parquet output.parquet
-    """
+    """Run add bbox, add quadkey and sort hilbert through files and return total elapsed time."""
     tmp1 = temp_dir / "tmp1.parquet"
     tmp2 = temp_dir / "tmp2.parquet"
     output = temp_dir / "output_file.parquet"

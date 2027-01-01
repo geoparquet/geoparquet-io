@@ -1,20 +1,6 @@
 """Does this file carry a bbox covering column, and does its metadata say so?
 
-Two questions that must be answered together: a bbox struct column in the
-schema is only *declared* when the ``geo`` block's ``covering.bbox`` points at
-that same column, and a covering pointing somewhere else is a dangling
-reference rather than a declaration (#738). ``check_bbox_structure`` answers
-both; ``get_bbox_advice`` turns the answer, plus the file's type, into the
-recommendation a command gives the user.
-
-Both answers are about the PRIMARY geometry column, because that is what every
-caller does with them -- pre-filter on, declare a covering over, regenerate
-after a reprojection. A secondary geometry column's bbox struct is the
-*secondary*'s envelope, so neither its name nor its own ``covering`` may put it
-here (#1171); the rule is the one
-:func:`~geoparquet_io.core.geo_metadata.bbox_column_to_declare` applies on the
-write side (#953), and its two halves are imported from there rather than spelt
-again.
+Both answers are about the PRIMARY geometry column, never a secondary's envelope.
 """
 
 import json
@@ -45,8 +31,7 @@ from geoparquet_io.core.parquet_schema import (
 def covering_bbox_refs(col_info) -> dict | None:
     """One column's validated ``covering.bbox`` refs, or ``None``.
 
-    All four bounds must be present and every ref must be a well-formed
-    covering path; a partial or dangling covering is not a declaration (#738).
+    All four bounds must be present and every ref must be a well-formed covering path.
     """
     if not isinstance(col_info, dict):
         return None
@@ -62,34 +47,20 @@ def covering_bbox_refs(col_info) -> dict | None:
 
 
 def _bbox_column_from_covering(geo_meta) -> str | None:
-    """Return the bbox column the PRIMARY column's ``covering.bbox`` references.
+    """The bbox column the PRIMARY column's own ``covering.bbox`` references.
 
-    The covering metadata is the authoritative pointer to the primary
-    geometry's bbox column (its name need not follow any convention), but only
-    the primary column's *own* entry speaks for the primary. The lookup used to
-    take the first well-formed ``covering.bbox`` of ANY column, so a
-    multi-geometry file whose secondary ``boundary`` declares a
-    ``boundary_bbox`` handed that struct to every caller as the primary's bbox:
-    a Point column filtered, declared and regenerated on a Polygon column's
-    extents (#1171, the #953 shape in this second detector). Returns ``None``
-    when absent or malformed.
+    Returns ``None`` when absent or malformed. Another column's covering never counts.
     """
     if _declared_bbox_column(geo_meta) is None:
         return None
-    # Non-None means the walk above found the primary's entry, its ``covering``
-    # and a ``bbox`` inside it, all objects; the shape of the four axis paths is
-    # what is still open, and only a complete, well-formed one is a pointer.
+    # Non-None means the primary's entry, its ``covering`` and the ``bbox`` inside it are
+    # all objects with four complete, well-formed axis paths.
     refs = covering_bbox_refs(geo_meta["columns"][geo_meta["primary_column"]])
     return cast("str", refs["xmin"][0]) if refs is not None else None
 
 
 def bbox_covering_column_for(geo_meta, geometry_column: str) -> str | None:
-    """The bbox column ``geometry_column``'s ``covering.bbox`` declares, or ``None``.
-
-    The column-scoped counterpart of :func:`_bbox_column_from_covering`, with
-    the same validation, for callers that rewrite one geometry column and must
-    only touch a covering that column actually declares.
-    """
+    """The bbox column ``geometry_column``'s own ``covering.bbox`` declares, or ``None``."""
     if not isinstance(geo_meta, dict):
         return None
     columns = geo_meta.get("columns", {})
@@ -102,11 +73,9 @@ def bbox_covering_column_for(geo_meta, geometry_column: str) -> str | None:
 def _schema_struct_children(
     schema_info: list[dict], column_name: str
 ) -> tuple[list[str], list[str]] | None:
-    """``(field names, field types)`` of struct column ``column_name``, in schema order.
+    """``(field names, field types)`` of a struct's direct children, or None if not a struct.
 
-    None if the column is absent or not a struct. Direct children only: the
-    flat ``parquet_schema()`` listing is depth-first, so a nested child's own
-    children must not be read as siblings.
+    ``parquet_schema()`` is a flat depth-first listing: skip a nested child's own children.
     """
     index = root_schema_index(schema_info, column_name)
     if index is None or (schema_info[index].get("num_children") or 0) < 1:
@@ -124,14 +93,7 @@ def _schema_struct_child_field_names(schema_info, column_name) -> list[str] | No
 def bbox_shaped_struct_columns(schema_info: list[dict]) -> list[str]:
     """Every root-level struct column that *looks* like a bbox covering column.
 
-    Shape alone: a root column whose direct children cover
-    :func:`~geoparquet_io.core.geo_metadata.bbox_struct_child_names_match`, whatever it is called and whatever the ``geo``
-    block says about it. It is deliberately NOT a detector -- answering "which
-    column is the primary geometry's bbox" from shape would reopen #1171 the way
-    name matching did. It exists so a command can *mention* a struct it is about
-    to leave alone: ``convert reproject`` regenerates only the primary's
-    declared (or self-evidently named) column, so any other bbox-shaped struct
-    comes out of a reprojection still holding source-CRS numbers.
+    NOT a detector: shape does not say which geometry a struct bounds. Use it only for messages.
     """
     names = []
     for column in root_schema_columns(schema_info):
@@ -143,30 +105,9 @@ def bbox_shaped_struct_columns(schema_info: list[dict]) -> list[str]:
 
 
 def _find_bbox_column_in_schema(schema_info, verbose, geo_meta=None):
-    """The one column name that is self-evidently the PRIMARY geometry's bbox.
+    """The one conventionally named bbox column, for a primary that declares no ``covering``.
 
-    The fallback for a file whose primary declares no ``covering``: with no
-    provenance, only the exact conventional name
-    (:data:`~geoparquet_io.core.geo_metadata.SELF_EVIDENT_BBOX_COLUMN`) may be
-    read as the primary geometry's envelope -- the #738 policy -- and not even
-    that when another column's own ``covering`` already claims it. The broader
-    read-side names (``bounds``, ``extent``, and any ``*_bbox`` suffix) used to
-    match here, so a multi-geometry file's ``boundary_bbox`` -- the SECONDARY
-    ``boundary`` column's envelope -- was reported as the primary's bbox column,
-    and callers then pre-filtered, declared and regenerated on it (#1171, the
-    #953 shape in this second detector).
-
-    Args:
-        schema_info: List of column dicts from get_schema_info()
-        verbose: Whether to print verbose output
-        geo_meta: The file's parsed ``geo`` block, consulted only to see whether
-            a non-primary column's ``covering`` already names the candidate.
-
-    Note:
-        DuckDB's parquet_schema() returns nested struct fields without parent prefix.
-        For a struct column 'bbox' with fields xmin/ymin/xmax/ymax:
-        - bbox appears with num_children=4
-        - Child fields appear as 'xmin', 'ymin', 'xmax', 'ymax' (not 'bbox.xmin')
+    Not even that name counts when another column's ``covering`` in ``geo_meta`` claims it.
     """
     children = _schema_struct_child_field_names(schema_info, SELF_EVIDENT_BBOX_COLUMN)
     if not children or not bbox_struct_child_names_match(children):
@@ -186,16 +127,7 @@ def _find_bbox_column_in_schema(schema_info, verbose, geo_meta=None):
 def _check_bbox_metadata_covering(geo_meta, has_bbox_column, verbose, bbox_column_name=None):
     """Check if geo metadata contains proper bbox covering.
 
-    Args:
-        geo_meta: Parsed geo metadata dict (``raw_geo_of_file(...).block``)
-        has_bbox_column: Whether a bbox column was found in schema
-        verbose: Whether to print verbose output
-        bbox_column_name: The bbox column actually present in the file. A
-            covering only counts as declaring *this* file's bbox column when it
-            names it; a covering pointing at some other (or absent) column is a
-            dangling reference, and treating it as "declared" let a broken file
-            pass `check` while the success message named a different column
-            entirely (#738).
+    A covering that does not name ``bbox_column_name`` is a dangling reference, not a declaration.
     """
     if not (geo_meta and has_bbox_column):
         return False
@@ -204,12 +136,8 @@ def _check_bbox_metadata_covering(geo_meta, has_bbox_column, verbose, bbox_colum
         debug("\nParsed geo metadata:")
         debug(json.dumps(geo_meta, indent=2))
 
-    # Validation-shared, so the block stays as the file really holds it (#883's
-    # line) and this guards instead of sanitizing: `gpio check bbox` and `check
-    # all` report through here. A `columns` that is not an object, or a
-    # `covering` that is not one, simply declares no covering -- the truthful
-    # answer, where iterating it raised an `AttributeError` from someone else's
-    # file (#947).
+    # The block is as the file holds it, unsanitized, so guard here: a `columns` or
+    # `covering` that is not an object declares no covering.
     columns = geo_meta.get("columns")
     if isinstance(columns, dict):
         for _col_name, col_info in columns.items():
@@ -242,8 +170,7 @@ def _determine_bbox_status(
 ) -> tuple[Literal["optimal", "suboptimal", "poor"], str]:
     """Determine bbox status and message."""
     if has_bbox_column and covering_problem:
-        # Before "optimal": a covering over this struct is one `check spec`
-        # rejects, whether the file declares it already or would get it (#1035).
+        # Must come before "optimal": `check spec` rejects a covering over this struct.
         verb = "declares a" if has_bbox_metadata else "cannot get a"
         return (
             "suboptimal",
@@ -266,23 +193,16 @@ class BboxInfo(TypedDict, total=False):
     has_bbox_column: bool
     bbox_column_name: str | None
     has_bbox_metadata: bool
-    #: Why no 1.1 ``covering`` may point at that column, or None when one may (#1035).
+    #: Why no 1.1 ``covering`` may point at that column, or None when one may.
     covering_problem: str | None
     status: Literal["optimal", "suboptimal", "poor", "native"]
     message: str
 
 
 def check_bbox_structure(parquet_file, verbose=False, con=None) -> BboxInfo:
-    """
-    Check bbox structure and metadata coverage in a GeoParquet file.
+    """Check bbox structure and metadata coverage in a GeoParquet file.
 
-    Returns:
-        dict: Results including:
-            - has_bbox_column (bool): Whether a valid bbox struct column exists
-            - bbox_column_name (str): Name of the bbox column if found
-            - has_bbox_metadata (bool): Whether bbox covering is specified in metadata
-            - status (str): "optimal", "suboptimal", or "poor"
-            - message (str): Human readable description
+    ``status`` in the result is "optimal", "suboptimal" or "poor".
     """
     # Get schema info using DuckDB
     schema_info = get_schema_info(parquet_file, con=con)
@@ -301,9 +221,8 @@ def bbox_structure_from_metadata(schema_info, geo_meta, verbose=False) -> BboxIn
             if name:  # Skip empty names
                 debug(f"  {name}: {col_type}")
 
-    # Find the primary's bbox column: the authoritative covering metadata on its
-    # own entry first (spec-valid files may use non-conventional names), then the
-    # one self-evident conventional name as the no-provenance fallback (#1171).
+    # The primary's own covering decides first (its name may be unconventional), then
+    # the one self-evident conventional name.
     bbox_column_name = None
     covering_column = _bbox_column_from_covering(geo_meta)
     if covering_column:
@@ -353,29 +272,9 @@ def bbox_structure_from_metadata(schema_info, geo_meta, verbose=False) -> BboxIn
 
 
 def resolve_bbox_name(column_names, geoparquet_version, requested="bbox", announce=True) -> str:
-    """The name a computed bbox column may take beside ``column_names``.
+    """``requested`` if free in ``column_names`` (what the query emits), else a free ``bbox_<n>``.
 
-    ``requested`` when it is free, otherwise the first free ``bbox_<n>`` -- with
-    a warning naming the column that took it, as spelled. This is the other half
-    of :func:`check_bbox_structure`: when the file has no bbox column gpio can
-    use but does have a column of that *name* (a string tile id, a label), the
-    computed struct has to move aside or DuckDB renames it silently and the
-    ``covering`` ends up pointing at the wrong column (#1079). Every path that
-    computes one shares this decision so a collision means one thing across
-    ``gpio convert``, ``gpio add bbox`` and ``Table.add_bbox`` (#1176).
-
-    Args:
-        column_names: The names the computed column is emitted beside (what the
-            query emits, not the raw source's: a CSV's WKT or lat/lon columns
-            are consumed and cannot collide)
-        geoparquet_version: Output version, which decides whether the warning may
-            promise a ``covering``; None reads as the writer's 1.1 default
-        requested: The name asked for, ``--bbox-name``'s value where there is one
-        announce: False to stay quiet, for a retry that resolves the name again
-
-    Returns:
-        The free name, which the caller must use for both the SQL alias and the
-        covering it declares
+    The caller must use the returned name for both the SQL alias and the covering it declares.
     """
     bbox_name = unique_name(requested, column_names)
     if bbox_name == requested or not announce:
@@ -397,45 +296,15 @@ def get_bbox_advice(
     operation: str,
     verbose: bool = False,
 ) -> dict:
-    """
-    Get version-aware bbox optimization advice.
+    """Get version-aware bbox advice for "spatial_filtering", "bounds_calculation" or "check".
 
-    Provides context-aware recommendations based on file type and operation:
-    - For GeoParquet 2.0/parquet-geo with spatial_filtering: No bbox pre-filter
-      needed -- a bare ST_Intersects ON clause lets DuckDB's SPATIAL_JOIN operator
-      engage, which is dramatically faster than a bbox-overlap NL join (issue #538).
-    - For GeoParquet 2.0/parquet-geo with bounds_calculation: bbox still recommended (faster)
-    - For GeoParquet 1.x without bbox: Suggest adding bbox OR upgrading to 2.0
-
-    Args:
-        parquet_file: Path to the parquet file
-        operation: One of:
-            - "spatial_filtering": For ST_Intersects, spatial joins, etc.
-            - "bounds_calculation": For centroid, extent, quadkey, etc.
-            - "check": For validation/inspection
-        verbose: Whether to print verbose output
-
-    Returns:
-        dict with:
-            - needs_warning: bool - Whether to show a warning to the user
-            - skip_bbox_prefilter: bool - Whether to skip bbox pre-filtering in queries.
-              Only True for spatial_filtering with native geometry. There a bare
-              ST_Intersects ON clause is recognized by DuckDB's SPATIAL_JOIN operator
-              and is much faster than ANDing a bbox-overlap test in front of it, which
-              defeats SPATIAL_JOIN and forces a BLOCKWISE_NL_JOIN (issue #538). For
-              bounds_calculation, always False since the bbox column provides
-              pre-computed values that are faster than geometry stats.
-            - has_native_geometry: bool - Whether file uses native Parquet geometry types
-            - message: str - User-facing message (if needs_warning)
-            - suggestions: list[str] - Suggested actions for the user
+    ``skip_bbox_prefilter`` means a bbox test would defeat DuckDB's SPATIAL_JOIN operator.
     """
     file_info = detect_geoparquet_file_type(parquet_file, verbose)
     bbox_info = check_bbox_structure(parquet_file, verbose)
 
-    # Read native-geometry capability directly rather than inferring from file_type:
-    # a 1.1-geoarrow file carries native geometry columns but is labelled
-    # "geoparquet_v1" (version starts with "1."), so a file_type membership check
-    # would misclassify it as non-native. .get() also avoids a KeyError.
+    # Read native-geometry capability directly, not from file_type: a 1.1-geoarrow file
+    # has native geometry columns but is labelled "geoparquet_v1".
     has_native_geo = file_info.get("has_native_geo_types", False)
     has_bbox = bbox_info["has_bbox_column"]
 
@@ -455,8 +324,7 @@ def get_bbox_advice(
 
     if operation == "spatial_filtering":
         if has_native_geo:
-            # Native geometry -> bare ST_Intersects ON clause engages DuckDB's
-            # SPATIAL_JOIN operator (the fast path, issue #538) - no warning needed.
+            # A bare ST_Intersects ON clause engages DuckDB's SPATIAL_JOIN operator.
             if verbose:
                 debug("Native geometry: bare ST_Intersects engages DuckDB SPATIAL_JOIN")
         elif not has_bbox:
@@ -497,15 +365,7 @@ def get_bbox_advice(
 def dataset_bounds(parquet_file, geometry_column=None, verbose=False, *, advise=True):
     """``(xmin, ymin, xmax, ymax)`` of a Parquet file's geometry, or None.
 
-    Reads the primary geometry's bbox covering column when the file has one
-    (:func:`check_bbox_structure`), else measures the geometry; either way
-    through the one bounds owner, :func:`~geoparquet_io.core.geo_metadata.bounds_of`,
-    and its degenerate-geometry policy. None for nothing to measure (no rows,
-    every geometry NULL or EMPTY) or an unreadable file; an infinite coordinate
-    raises :class:`~geoparquet_io.core.exceptions.GeometryError`.
-
-    ``advise=False`` drops the "no bbox column, add one" advice, for a caller
-    whose bounds only feed its own diagnostics.
+    None for nothing to measure or an unreadable file; an infinite coordinate raises GeometryError.
     """
     from geoparquet_io.core.exceptions import GeometryError
     from geoparquet_io.core.file_utils import resolve_file_url

@@ -1,9 +1,4 @@
-"""``AggregateOptions``: the ten aggregation options as one object (#1367, HANDOFFS row 59).
-
-The CLI packs them once (``grid_aggregate_options``), ``ops`` and ``Table`` build
-the same object from their keywords, and the grid engine reads it. These tests
-pin the object itself and each of those three ways of getting one.
-"""
+"""``AggregateOptions``: the object itself, and the CLI, ``ops`` and ``Table`` ways to build it."""
 
 from __future__ import annotations
 

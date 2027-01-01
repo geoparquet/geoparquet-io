@@ -1,4 +1,4 @@
-"""Ratchets for fast collection and explicit timeout exceptions (#1402)."""
+"""Ratchets for fast collection and explicit timeout exceptions."""
 
 import ast
 import os
@@ -31,8 +31,7 @@ def assert_budget(count, maximum):
 def timeout_marks(root):
     """Count literal pytest.mark.timeout calls in Python files under root.
 
-    The budget scans tests/ only, including the docs-example collector; each
-    source call counts once, regardless of how many test items receive it.
+    Each source call counts once, however many test items receive it.
     """
     count = 0
     for path in root.rglob("*.py"):
@@ -79,13 +78,11 @@ def test_default_timeout_is_pinned():
     ]["ini_options"]
     assert options["timeout"] == 60
     assert "timeout" not in str(options.get("addopts", "")).lower()
-    # Unset, pytest-timeout uses SIGALRM where it exists (an expiry is a failing
-    # test with a traceback) and the thread method only on Windows. "thread"
+    # Unset, pytest-timeout uses SIGALRM where it exists and the thread method on Windows. "thread"
     # everywhere reads as a dead xdist worker; "signal" breaks Windows.
     assert "timeout_method" not in options
-    # The whole-pipeline lanes' 600 s cap is the job's, not a per-module mark: a
-    # slow test the marks missed hit the 60 s default and killed its worker
-    # (run 41245796685).
+    # The 600 s cap is the job's, not a per-module mark: a slow test without a mark would hit the 60
+    # s default and kill its worker.
     for job_id in ("slow-tests", "docs-examples"):
         for line in _job_pytest_lines(job_id):
             assert "--timeout=600" in line, f"{job_id}: {line}"

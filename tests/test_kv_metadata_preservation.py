@@ -1,20 +1,5 @@
-"""
-Regression tests for issue #690 — non-geo key/value metadata must survive a write.
-
-A GeoParquet file's file-level KV metadata carries sidecar payloads (``fiboa``,
-``vecorel``, STAC fragments, collection records). ``write_parquet_with_metadata``
-already merges those keys into the output, but the two highest-level entry
-points did not reach that merge:
-
-1. ``gpio convert geoparquet`` hardcoded ``original_metadata=None`` and passed
-   no KV metadata at all, so every strategy dropped the keys.
-2. ``api.Table.write`` calls the strategy's ``write_from_table`` directly. The
-   Arrow strategies preserved the table's schema metadata incidentally, while
-   the DuckDB COPY paths (``duckdb-kv`` — the default — and ``disk-rewrite``)
-   rebuilt the KV block from scratch and dropped them.
-
-These tests assert preservation on the DEFAULT path for both entry points, and
-consistency across all four write strategies.
+"""Non-geo key/value metadata (``fiboa``, ``vecorel``, STAC fragments) must survive a write.
+Checked on ``gpio convert geoparquet``, ``Table.write`` and all four write strategies.
 """
 
 import json
@@ -217,19 +202,8 @@ class TestConvertPreservesKv:
         ids=["v2_fast_path", "bbox_covering"],
     )
     def test_sidecar_keys_do_not_change_geo_metadata(self, request, tmp_path, fixture_name):
-        """KV keys force the metadata-rewrite path; geo output must be identical.
-
-        Two inputs, two things being pinned:
-
-        - ``fields_v2_file`` (GeoParquet 2.0, no bbox column) normally takes the
-          no-rewrite fast path. Sidecar keys send it down the rewrite path
-          instead, so the geo metadata that path produces has to match what the
-          fast path wrote — otherwise preservation would silently trade one kind
-          of metadata for another.
-        - ``austria_bbox_covering_file`` carries a bbox column and a ``covering``
-          block, so the rewrite path runs the composer's bbox-covering step. That
-          is the assignment #694 is about; this pins that carrying sidecar keys
-          does not cost the output its covering.
+        """Sidecar keys must not change the geo metadata, with or without a bbox covering.
+        Neither a 2.0 file nor one with a bbox covering may lose anything because it carries them.
         """
         source_file = request.getfixturevalue(fixture_name)
         with_kv = tmp_path / "source_with_kv.parquet"
@@ -295,11 +269,7 @@ class TestTableWritePreservesKv:
 
 
 class TestApiConvertWritePreservesKv:
-    """``api.convert(path).write(...)`` keeps the source's non-geo keys (#1268).
-
-    ``convert()`` builds its table from a DuckDB query, which hands back no
-    schema metadata, so every key but the regenerated ``geo`` was lost.
-    """
+    """``api.convert(path).write(...)`` keeps the source's non-geo keys."""
 
     @pytest.mark.parametrize("strategy", WRITE_STRATEGIES)
     def test_convert_then_write_keeps_non_geo_keys(self, kv_source, tmp_path, strategy):
@@ -371,14 +341,7 @@ def nongeo_kv_source(tmp_path):
 
 
 class TestNonGeoTablePreservesKv:
-    """#708: preservation must not depend on there being a geometry column.
-
-    #690 fixed this for GeoParquet writes. ``duckdb-kv`` -- the default -- routes
-    a table with no geometry column to ``_write_plain_parquet_from_table``, which
-    built its COPY options inline with no ``KV_METADATA`` and never received the
-    keys #690 plumbed in. The other three strategies write through PyArrow, which
-    carries schema metadata along for free.
-    """
+    """KV preservation must not depend on there being a geometry column."""
 
     @pytest.mark.parametrize("strategy", WRITE_STRATEGIES)
     def test_every_strategy_preserves_keys_without_geometry(
@@ -406,7 +369,7 @@ class TestNonGeoTablePreservesKv:
         assert "geo" not in kv_keys(out)
 
     def test_convert_without_geometry_keeps_keys(self, nongeo_kv_source, tmp_path):
-        """``convert()`` reads a geometry-less Parquet as a plain table (#1268)."""
+        """``convert()`` reads a geometry-less Parquet as a plain table."""
         out = tmp_path / "nongeo_convert.parquet"
         api.convert(str(nongeo_kv_source)).write(str(out))
 
@@ -462,13 +425,7 @@ class TestNonGeoTablePreservesKv:
 
 
 class TestSidecarKeysRideTheFastPath:
-    """#709: an unrelated sidecar key must not cost a full metadata rewrite.
-
-    ``extra_kv_metadata`` used to set ``rewrite_needed = True`` unconditionally,
-    so a 2.0 -> 2.0 copy that would otherwise take the no-rewrite ``_plain_copy_to``
-    path paid for an extra scan of the geometry column purely because the file
-    carried a fiboa or vecorel payload.
-    """
+    """An unrelated sidecar key must not cost a 2.0 -> 2.0 copy a full metadata rewrite."""
 
     FAST_PATH_MARKER = "using plain COPY TO"
 

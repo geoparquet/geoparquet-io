@@ -1,34 +1,13 @@
 """Walking the flat Parquet schema listing returned by ``get_schema_info()``.
 
-The listing is depth first: a struct's children follow their parent, so telling
-a root-level column from a nested field means skipping whole subtrees rather
-than pattern-matching names. Nothing in either listing shape renders a dotted
-path, which is why a ``"." not in name`` filter silently kept every struct child.
-
-Two shapes reach these helpers. DuckDB's ``parquet_schema()`` prefixes the
-listing with the file's root group element -- every row carries a ``file_name``
-and the root alone has no ``type`` -- while the pyarrow fast path starts straight
-at the first column and always renders a ``type`` string.
-
-Both shapes must keep one invariant: an entry's ``num_children`` counts the rows
-the listing goes on to emit for it, not the fields its type declares. Skipping a
-subtree by a count the rows do not back up consumes the parent's next *sibling*,
-which is how root-level list and map columns hid the column after them (#931).
-
-This module deliberately imports nothing from the rest of the package: it sits
-below ``duckdb_metadata``, ``duckdb_utils``, ``metadata_utils`` and ``validate``,
-all of which share it.
+It is depth first and ``num_children`` counts emitted rows. Imports nothing from the package.
 """
 
 
 def _is_leaf_entry(entry: dict) -> bool:
     """True when the entry's own type rules out any subtree beneath it.
 
-    Both shapes make a leaf recognisable. DuckDB renders a physical type on
-    leaves only (``BYTE_ARRAY``, ``INT64``...) and leaves a group's ``type`` at
-    ``None``; pyarrow renders every field-bearing type with a ``<``
-    (``struct<...>``, ``list<...>``, ``map<...>``) that no primitive spelling
-    carries.
+    DuckDB leaves a group's ``type`` at ``None``; pyarrow renders a nested type with a ``<``.
     """
     entry_type = entry.get("type")
     return isinstance(entry_type, str) and "<" not in entry_type
@@ -37,8 +16,7 @@ def _is_leaf_entry(entry: dict) -> bool:
 def schema_entry_is_group(entry: dict) -> bool:
     """True when ``entry`` is a nested (group) field rather than a leaf.
 
-    ``num_children`` alone does not answer this: the pyarrow fast path renders
-    no child rows for a list or map, so a nested column there declares none.
+    ``num_children`` is not enough: the pyarrow path emits no child rows for a list or map.
     """
     return not _is_leaf_entry(entry)
 
@@ -46,9 +24,7 @@ def schema_entry_is_group(entry: dict) -> bool:
 def _declared_children(entry: dict) -> int:
     """How many following rows ``entry`` may claim as its children.
 
-    Belt and braces around a malformed listing: a leaf can never own a subtree,
-    so a leaf entry's ``num_children`` is ignored rather than allowed to eat the
-    columns after it.
+    A leaf's ``num_children`` is ignored, or a malformed listing would hide the columns after it.
     """
     if _is_leaf_entry(entry):
         return 0
@@ -79,8 +55,7 @@ def schema_root_offset(schema_info: list) -> int:
 def root_schema_columns(schema_info: list) -> list[dict]:
     """Root-level schema entries, struct children and the root group excluded.
 
-    Entries with an empty name are dropped: the schema root element renders that
-    way in some listings and is never a user-facing column.
+    Entries with an empty name are dropped: some listings render the schema root that way.
     """
     columns = []
     index = schema_root_offset(schema_info)
@@ -110,10 +85,7 @@ def schema_name_indexes(schema_info: list) -> tuple[dict, dict]:
 def root_schema_index(schema_info: list, name: str) -> int | None:
     """Index of the root-level schema entry called ``name``, else ``None``.
 
-    Scanning the listing for the first entry of a given name can return a
-    *nested* field (say ``meta.bbox``) and shadow the real root column of the
-    same name. Skipping whole subtrees is also what enforces the GeoParquet
-    v1.1.0 rule that the covering bbox column is at the root of the schema.
+    Do not scan by name: a nested field such as ``meta.bbox`` can shadow the root column.
     """
     index = schema_root_offset(schema_info)
     while index < len(schema_info):
@@ -124,11 +96,7 @@ def root_schema_index(schema_info: list, name: str) -> int | None:
 
 
 def nested_schema_index(schema_info: list, name: str) -> int | None:
-    """Index of the first *non-root* schema entry called ``name``, else ``None``.
-
-    The other half of :func:`root_schema_index`: the answer to "the file has a
-    field of that name, but only inside a struct".
-    """
+    """Index of the first *non-root* schema entry called ``name``, else ``None``."""
     roots = set()
     index = schema_root_offset(schema_info)
     while index < len(schema_info):

@@ -1,17 +1,6 @@
-"""The XYM/XYZM 2.0 geo repair must patch the footer, not re-encode the file.
+"""The XYM/XYZM 2.0 geo repair patches the footer and leaves the data bytes untouched.
 
-DuckDB 1.5.4's V2 writer omits the ``geo`` key for geometries with an M
-dimension, so gpio rebuilds it from the file's own geospatial statistics and
-attaches it (#589). Attaching it used to mean a full pyarrow rewrite of a file
-the COPY had just finished writing -- every page decoded and re-encoded with a
-different writer's defaults to add one footer key (#1177, item 2).
-
-``core/parquet_footer._patch_footer_file`` copies every byte below the footer
-verbatim, so the codec, the compression level, the encodings, the row-group
-boundaries and the row order are kept by construction rather than by
-re-derivation. These tests hold that: the data bytes are untouched, the layout
-matches the same COPY with no repair at all, and the result is still a file
-pyarrow and ``gpio check spec`` accept.
+DuckDB 1.5.4's V2 writer omits the ``geo`` key for geometries with an M dimension.
 """
 
 import json
@@ -91,10 +80,9 @@ def test_the_repair_leaves_every_data_byte_alone(xym_source, tmp_path):
 
 
 def test_the_repaired_output_matches_the_copy_it_repairs(xym_source, tmp_path):
-    """An XYM 2.0 convert must cost no more bytes than the COPY plus a footer key.
+    """An XYM 2.0 convert costs no more bytes than the COPY plus a footer key.
 
-    ``parquet-geo-only`` is the same COPY of the same rows with no repair at
-    all, so it is the reference the repaired output has to match.
+    ``parquet-geo-only`` is the same COPY with no repair, so it is the reference.
     """
     repaired = tmp_path / "repaired.parquet"
     reference = tmp_path / "reference.parquet"
@@ -115,7 +103,7 @@ def test_the_repaired_output_matches_the_copy_it_repairs(xym_source, tmp_path):
 
 
 def test_an_xym_output_has_the_same_layout_as_an_xy_one(xym_source, xy_source, tmp_path):
-    """Same command, same row count, same row-group boundaries -- M or not (#1177)."""
+    """Same command, same row count, same row-group boundaries, with M or without."""
     xym_out = tmp_path / "xym_out.parquet"
     xy_out = tmp_path / "xy_out.parquet"
     for src, out in ((xym_source, xym_out), (xy_source, xy_out)):
@@ -148,11 +136,9 @@ def test_the_repaired_file_is_readable_and_valid(xym_source, tmp_path):
 
 
 def test_the_repair_keeps_the_compression_level_the_copy_used(xym_source, tmp_path):
-    """A rewrite could not carry the level; a footer patch cannot lose it.
+    """The repair keeps the compression level the COPY used.
 
-    Parquet records the codec but not the *level*, which is why the old rewrite
-    came back bigger. Measured against the same COPY at the same level with no
-    repair.
+    Parquet records the codec but not the level, so a rewrite could not carry it.
     """
     repaired = tmp_path / "repaired.parquet"
     reference = tmp_path / "reference.parquet"
@@ -186,8 +172,10 @@ def test_an_unpatchable_footer_still_gets_its_geo_metadata(xym_source, monkeypat
 
 
 def test_a_raced_footer_patch_propagates_instead_of_rewriting(xym_source, monkeypatch):
-    """A concurrency refusal must not be answered by re-encoding whatever
-    arrived: the derived block describes the bytes that have gone (#1177)."""
+    """A concurrency refusal is not answered by a rewrite.
+
+    The derived block describes bytes that have been replaced.
+    """
     from geoparquet_io.core import write_funnels
     from geoparquet_io.core.parquet_footer import FooterPatchRaced
 

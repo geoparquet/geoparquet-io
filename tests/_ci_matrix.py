@@ -1,14 +1,5 @@
 """Expand a tests.yml job matrix into the cells GitHub schedules for an event.
-
-A job-level `if:` cannot read `matrix`, so tests.yml picks a matrix list per
-event with one expression form:
-
-    ${{ fromJSON(<condition> && '<json if true>' || '<json if false>') }}
-
-where `<condition>` is one or more `github.event_name == '<event>'` terms
-joined by `||`, optionally in parentheses. `cells()` evaluates that form for a
-given event and expands the matrix the way GitHub does, so the meta-tests can
-assert which cells run on a pull request and which run after merge.
+Matrix form: ``fromJSON(<condition> && '<json>' || '<json>')``, with ``||``-joined event names.
 """
 
 from __future__ import annotations

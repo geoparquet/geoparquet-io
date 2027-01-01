@@ -1,21 +1,5 @@
-"""A ``covering.bbox`` is only declared over a struct that may legally be one (#1035).
-
-GeoParquet 1.1 fixes a bbox column's field order (``xmin, ymin, xmax, ymax``, or
-the six-field Z form) and types (FLOAT/DOUBLE). Overture writes ``xmin, xmax,
-ymin, ymax``: a legal column, and at 1.0 a valid file. Every gpio write that
-invents a covering used to test the struct by membership, so rewriting such a
-file at 1.1 declared a covering gpio's own ``check spec`` rejects.
-
-The rule pinned here, at the one gate every writer now goes through: a struct
-in a legal shape is declared; one that is not is carried through undeclared
-and said so, once per process; a covering the *input* declared over an illegal
-struct is dropped, and said so. The column itself is never reordered behind the
-user -- ``gpio add bbox --force`` is the command that does that.
-
-The gate and the drop are pinned on the owner (``TestTheGate``, the Arrow
-funnel tests); each write path is held to the Overture-order cell (it asks the
-gate: valid output, no covering, the warning), the control runs on one path per
-writer family, and the input-declared drop on the two #1172 strategies.
+"""A ``covering.bbox`` is only declared over a struct whose field order and types 1.1 allows.
+An illegal struct is carried undeclared with a warning; the column is never reordered.
 """
 
 from __future__ import annotations
@@ -131,11 +115,8 @@ HONDURAS_ROWS = 1350
 
 @pytest.fixture(scope="module")
 def declared_illegal_v1_1(_inputs_dir) -> Path:
-    """A 1.1 file that already *declares* a covering over an Overture-order struct.
-
-    ``tests/data/country_partition/Honduras.parquet`` is that shape as shipped
-    (written by an earlier gpio) and ``check spec`` rejects it; rewritten here
-    with every other defect too, so each fix has work to do.
+    """A 1.1 file declaring a covering over an Overture-order struct, which ``check spec`` rejects.
+    It has every other defect too, so each fix has work to do.
     """
     table = pq.read_table("tests/data/country_partition/Honduras.parquet")
     order = np.random.RandomState(0).permutation(table.num_rows)
@@ -150,11 +131,6 @@ def declared_illegal_v1_1(_inputs_dir) -> Path:
 def _fresh_warnings():
     """The gate warns once per process; each test starts from none."""
     _note_undeclarable_bbox_column.cache_clear()
-
-
-# ---------------------------------------------------------------------------
-# The gate
-# ---------------------------------------------------------------------------
 
 
 class TestTheGate:
@@ -206,13 +182,8 @@ class TestTheGate:
         assert "gpio add bbox --force" in caplog.text
 
     def test_a_name_the_schema_holds_twice_is_not_declarable(self):
-        """Parquet allows one name twice, and ``Schema.field(name)`` then raises.
-
-        ``name in schema.names`` is True either way, so the gate asked pyarrow
-        for a field it could not resolve and the write died with
-        ``KeyError: 'Column bbox does not exist in schema'`` instead of declining
-        to declare. A name that resolves to two columns says nothing about which
-        one a covering would mean, so it is no more declarable than an absent one.
+        """A name the schema holds twice is not declarable, because it is ambiguous.
+        ``Schema.field(name)`` raises on it although ``name in schema.names`` is True.
         """
         struct = pa.struct([(n, pa.float64()) for n in SPEC_ORDER])
         duplicated = pa.schema([("bbox", struct), ("bbox", struct)])
@@ -220,11 +191,7 @@ class TestTheGate:
         assert bbox_column_to_declare(duplicated) is None
 
     def test_a_covering_over_a_name_the_schema_holds_twice_is_left_alone(self):
-        """The drop half of the rule answers "is this struct legal?", and here it cannot.
-
-        Unresolvable is not the same as illegal: the entry is left for
-        ``prune_geo_metadata_to_columns``, whose question an ambiguous name is.
-        """
+        """A covering over an ambiguous name is left to ``prune_geo_metadata_to_columns``."""
         from geoparquet_io.core.geo_metadata import (
             build_bbox_covering,
             strip_illegal_bbox_covering,
@@ -255,10 +222,6 @@ class TestTheGate:
         assert (tmp_path / "funnel.parquet").exists()
         assert (tmp_path / "streamed.parquet").exists()
 
-
-# ---------------------------------------------------------------------------
-# Every write path, on a defective input: valid out, covering only where legal
-# ---------------------------------------------------------------------------
 
 #: ``(id, command line factory)``. Each writes *source* to *out* through a different route to the gate.
 WRITE_PATHS = [
@@ -328,9 +291,8 @@ def _cells(shape: str, keep: set[str]):
 #: The control (a legal struct is declared) is the gate's answer
 #: (``TestTheGate``); one path per writer family shows a path keeps it.
 SPEC_ORDER_PATHS = {"convert-1.1", "check-row-group"}
-#: A covering the input declared is dropped inside ``compose_geo_block``, the
-#: same call the overture cell shows each path makes. #1172's failure was the
-#: two Arrow strategies, so they keep the end-to-end drop.
+#: The two Arrow strategies keep the end-to-end drop test; the drop itself happens inside
+#: ``compose_geo_block``, which every path calls.
 DECLARED_ILLEGAL_PATHS = {"extract-in-memory", "extract-disk-rewrite"}
 
 
@@ -378,16 +340,7 @@ class TestEveryWritePath:
     def test_a_covering_the_input_declared_over_an_illegal_struct_is_dropped_and_said(
         self, declared_illegal_v1_1, path_id, argv, tmp_path, caplog
     ):
-        """Every write facade agrees: gpio does not carry a covering its validator rejects.
-
-        This ran over the first six paths only. The two Arrow strategies warned
-        "so it is not written" and then wrote it anyway, because the gate they
-        ask -- ``bbox_column_to_declare`` -- answers "do not declare this
-        column" and nothing dropped the entry the input had already declared
-        (#1172). The drop now lives in ``compose_geo_block`` beside the gate,
-        which every path's overture cell above shows it reaches; these two are
-        the #1172 pin.
-        """
+        """A covering the input declared over an illegal struct is dropped, with a warning."""
         out = tmp_path / f"{path_id}.parquet"
 
         with caplog.at_level("WARNING", logger="geoparquet_io"):
@@ -467,11 +420,6 @@ class TestEveryWritePath:
             assert spec_failures(written) == {}
 
 
-# ---------------------------------------------------------------------------
-# The paths that report or refuse rather than write
-# ---------------------------------------------------------------------------
-
-
 class TestCheckBbox:
     def test_an_undeclarable_column_is_the_issue_not_a_missing_covering(self, overture_v1_1):
         from geoparquet_io.core.check_parquet_structure import check_metadata_and_bbox
@@ -496,7 +444,7 @@ class TestCheckBbox:
         output = invoked.output
         structure = check_bbox_structure(str(declared_illegal_v1_1))
 
-        # A covering the file declares and the spec rejects is a failure (#1241).
+        # A covering the file declares and the spec rejects is a failure.
         assert invoked.exit_code == 1, output
         assert result["severity"] == "failure"
 

@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 
-"""
-Add admin division columns from multiple datasets.
-
-The one "which admin region is this feature in" implementation: every admin
-dataset, with hierarchical level support.
-"""
+"""Add admin division columns from multiple datasets, with hierarchical levels."""
 
 from dataclasses import dataclass, field
 
@@ -96,9 +91,7 @@ def _print_dry_run_header(
 ):
     """Print dry-run mode header.
 
-    ``input_path`` is RAW: this is prose for a human, and showing the SQL-escaped
-    ``o''brien/data.parquet`` for ``o'brien/data.parquet`` is confusing to read
-    and wrong to copy-paste (#802).
+    ``input_path`` is RAW, not SQL-escaped: a human reads and copies it.
     """
     warn("\n=== DRY RUN MODE - SQL Commands that would be executed ===\n")
     display_input = display_path(input_path)
@@ -149,8 +142,7 @@ def _setup_dataset_and_columns(
 ):
     """Setup dataset and get column information."""
 
-    # --write-memory also bounds the dataset's cache downloads (#1156), the
-    # first of which may run right here.
+    # --write-memory also bounds the dataset's cache downloads, the first of which may run here.
     dataset, partition_columns, admin_source = resolve_admin_dataset(
         dataset_name,
         levels,
@@ -161,8 +153,7 @@ def _setup_dataset_and_columns(
         verbose=verbose,
     )
 
-    # RAW path: it is shown in the dry-run header, and run_admin_join puts it
-    # through sql_path at the SQL boundary (#802).
+    # RAW path: it is shown in the dry-run header, and run_admin_join escapes it with sql_path.
     input_path = resolve_file_url(input_parquet, verbose)
 
     input_geom_col = require_geometry_column(
@@ -199,17 +190,9 @@ def _setup_dataset_and_columns(
 def _report_join_strategy(
     has_native_geometry, input_bbox_col, admin_bbox_col, verbose, input_geom_rewritten=False
 ):
-    """Print a status line describing which spatial-join strategy will run.
+    """Print which spatial-join strategy will run.
 
-    Native-geometry inputs take the bare-ST_Intersects SPATIAL_JOIN fast path, so
-    the old "No bbox columns available, using full geometry intersection..." line
-    misreported them as a degraded fallback (issue #538). Only 1.x files that
-    genuinely lack a bbox column get that warning now.
-
-    A reprojected (non-CRS84) input also gets a bare ST_Intersects — its stored
-    bbox is in the source CRS and is dropped from the predicate (#525) — so
-    ``input_geom_rewritten`` keeps the message from claiming a bbox pre-filter
-    that the emitted SQL does not contain.
+    Native-geometry and reprojected inputs join on a bare ST_Intersects, with no bbox pre-filter.
     """
     strategy = spatial_join_strategy(
         has_native_geometry, input_bbox_col, admin_bbox_col, input_geom_rewritten
@@ -333,31 +316,13 @@ def add_admin_divisions_multi(
     vecorel: bool = False,
     memory_limit: str | None = None,
 ):
-    """
-    Add admin division columns from a multi-level admin dataset.
+    """Add admin division columns from a multi-level admin dataset.
 
-    Args:
-        input_parquet: Input GeoParquet file (local or remote URL)
-        output_parquet: Output GeoParquet file (local or remote URL)
-        dataset_name: Name of admin dataset ("current", "gaul", "overture")
-        levels: List of hierarchical levels to add as columns
-        dataset_source: Optional custom path/URL to admin dataset
-        add_bbox_flag: Automatically add bbox column if missing
-        dry_run: Show SQL without executing
-        verbose: Enable verbose output
-        compression: Compression type
-        compression_level: Compression level
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name (S3 only, optional)
-        prefix: Optional column name prefix (default: dataset name, use "admin" for admin: format)
-        no_cache: Skip local cache and use remote dataset directly
-        memory_limit: DuckDB memory limit for the write (e.g. '2GB')
+    ``prefix`` defaults to the dataset name; ``dataset_source`` overrides the dataset's path or URL.
     """
     # When vecorel mode is active, override prefix to use Vecorel column names
     effective_prefix = "vecorel" if vecorel else prefix
 
-    # Check if output file exists and handle overwrite (fixes issue #278)
     handle_output_overwrite(output_parquet, overwrite, input_parquet)
 
     # Check for partition input (not supported)
@@ -384,8 +349,8 @@ def add_admin_divisions_multi(
         memory_limit=memory_limit,
     )
 
-    # Admin boundaries are OGC:CRS84; reproject a non-CRS84 input before the join
-    # (otherwise ST_Intersects errors on the CRS mismatch or matches nothing, #525).
+    # Admin boundaries are OGC:CRS84. Reproject any other input before the join, or
+    # ST_Intersects errors on the CRS mismatch or matches nothing.
     source_crs = source_crs_string(input_parquet, verbose, input_geom_col)
 
     # Get metadata before processing (skip in dry-run)
@@ -400,8 +365,7 @@ def add_admin_divisions_multi(
         if verbose:
             debug(f"Using geometry columns: {input_geom_col} (input), {admin_geom_col} (admin)")
 
-    # Native-geometry inputs take the bare-ST_Intersects SPATIAL_JOIN fast path
-    # (issue #538); _setup_dataset_and_columns flags them via status == "native".
+    # Native-geometry inputs take the bare-ST_Intersects SPATIAL_JOIN fast path.
     has_native_geometry = input_bbox_info.get("status") == "native"
 
     run = _AdminAddRun(
@@ -420,10 +384,8 @@ def add_admin_divisions_multi(
         funnel_extras={
             "original_metadata": metadata,
             "verbose": verbose,
-            # The join is `SELECT a.*` plus admin columns at every level, so
-            # the geometry reaching the output is the input's own -- the
-            # witness auto mode needs to keep a native-geo-only input native
-            # rather than rewriting it as 1.1 WKB (#993).
+            # The output geometry is the input's own, so auto mode reads this file to
+            # keep a native-geo-only input native.
             "input_file": input_path,
         },
     )

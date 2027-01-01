@@ -1,11 +1,6 @@
-"""The row-group sizing arithmetic of the Arrow-table write (``core/parquet_writer.py``).
+"""Row-group sizing of the Arrow-table write (``core/parquet_writer.py``).
 
-``estimate_row_size`` has three answers -- pyarrow's buffer total, ``nbytes``,
-or a default -- and ``write_arrow_table`` turns a ``--row-group-size-mb``
-into a row count with it. The fallbacks were never exercised: a real
-``pyarrow.Table`` always has ``get_total_buffer_size``, so the ``nbytes`` and
-default branches only run for something that is not one. These pin them with
-stand-ins, and pin the MB-to-rows conversion on a real table.
+Pins ``estimate_row_size``'s fallbacks with stand-ins, and MB-to-rows on a real table.
 """
 
 from __future__ import annotations
@@ -36,9 +31,7 @@ class _BufferSizeRaises:
 class _NothingAnswers:
     """Neither accessor gives a usable number.
 
-    ``nbytes`` is zero rather than raising: ``hasattr`` evaluates the attribute
-    and only swallows ``AttributeError``, so a raising ``nbytes`` never reaches
-    the ``try`` -- it propagates out of the ``hasattr`` guard first.
+    ``nbytes`` is zero because a raising one would propagate out of the ``hasattr`` guard.
     """
 
     num_rows = 3

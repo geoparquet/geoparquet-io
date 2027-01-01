@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 
-"""
-Add geometry metrics (area and perimeter) to GeoParquet files.
+"""Add geodesic area (m²) and perimeter (m) columns to GeoParquet files.
 
-Calculates geodesic area (m²) and perimeter (m) using DuckDB's spheroid
-functions, following the Vecorel geometry-metrics extension specification.
-
-The spheroid functions read lon/lat degrees. Input in any other CRS is
-transformed to OGC:CRS84 first: handed projected metres they return NaN, which
-the command used to write without a word (#1193).
+DuckDB's spheroid functions need lon/lat degrees and return NaN for projected metres.
 """
 
 from __future__ import annotations
@@ -75,31 +69,9 @@ def add_geometry_metrics(
     show_sql: bool = False,
     memory_limit: str | None = None,
 ) -> None:
-    """
-    Add geometry metrics (area and perimeter) to a GeoParquet file.
+    """Add geodesic area (m²) and perimeter (m) columns to a GeoParquet file.
 
-    Calculates geodesic area (m²) and perimeter (m) for each geometry
-    using spheroid-based calculations. The primary geometry's CRS is read from
-    the input and a non-default one is transformed to OGC:CRS84 first; an
-    explicit ``crs: null`` (unknown) warns and is measured as lon/lat.
-
-    Uses add_computed_column for each metric — two passes over the data.
-
-    Args:
-        input_parquet: Path to the input parquet file
-        output_parquet: Path to output file
-        vecorel: Add Vecorel schema metadata (default True)
-        dry_run: Print SQL without executing
-        verbose: Print verbose output
-        compression: Compression type
-        compression_level: Compression level
-        row_group_size_mb: Target row group size in MB
-        row_group_rows: Exact number of rows per row group
-        profile: AWS profile name
-        geoparquet_version: GeoParquet version to write
-        overwrite: Overwrite existing output file
-        show_sql: Print SQL statements
-        memory_limit: DuckDB memory limit for the write (e.g. '2GB')
+    A non-default CRS is transformed to OGC:CRS84 first; ``crs: null`` warns and reads as lon/lat.
     """
     is_streaming = is_stdin(input_parquet) or should_stream_output(output_parquet)
 
@@ -192,7 +164,7 @@ def _add_metrics_file_based(
         primary_geometry_column(input_parquet, verbose=verbose), input_parquet
     )
 
-    # RAW path: crs_of escapes its own argument (#718).
+    # RAW path: crs_of escapes its own argument.
     source_crs = crs_of(input_parquet, verbose, geometry_column=geom_col)
     area_expr, perimeter_expr = _metric_exprs(
         transform_geom_sql(quote_identifier(geom_col), source_crs)
@@ -206,10 +178,8 @@ def _add_metrics_file_based(
         info(f"  {PERIMETER_COLUMN}: {perimeter_expr}")
         return
 
-    # Pass 1 writes the area column to a scratch copy; pass 2 the perimeter
-    # into the staged output, which the Vecorel steps finish before it is
-    # published (file_utils.atomic_write): a failure leaves the destination as
-    # it was and no copy behind.
+    # Pass 1 writes area to a scratch copy, pass 2 perimeter into the staged output. The
+    # Vecorel steps finish before publishing, so a failure leaves the destination as it was.
     with scratch_file() as temp_file, atomic_write(output_parquet) as staged:
         add_computed_column(
             input_parquet,
@@ -228,11 +198,8 @@ def _add_metrics_file_based(
             **write.funnel_kwargs(),
         )
 
-        # Add Vecorel metadata and ensure required columns. These rewrite the
-        # file in place, so they must keep writing at the caller's resolved
-        # settings -- left to their own defaults they undid the level of
-        # everything above (DuckDB's 3 for the id column, pyarrow's 1 for the
-        # schema fix, before both resolved through `compression.resolve_codec`).
+        # These rewrite the file in place, so they must be handed the caller's resolved
+        # write settings: their own defaults would undo its codec and level.
         if vecorel:
             from geoparquet_io.core.constants import ensure_vecorel_columns
 
@@ -250,11 +217,7 @@ def _add_metrics_file_based(
 def _add_vecorel_metadata_to_file(parquet_file: str, verbose: bool, write: WriteOptions) -> None:
     """Add the Vecorel ``collection`` key to the file this command just wrote.
 
-    One footer key: a footer patch, every page kept as the command wrote it.
-    A footer that cannot be patched falls back to the funnel's rewrite
-    (``patch_or_rewrite``), handed every write fact the command was given --
-    codec, level, row groups -- so a GZIP output is not re-encoded as ZSTD
-    (#1335) and ``--row-group-size`` is not dropped on that fallback.
+    A footer that cannot be patched is rewritten, so ``write`` must carry the codec and row groups.
     """
     metadata, _ = get_parquet_metadata(parquet_file, verbose=False)
     extra_kv = _build_vecorel_metadata(metadata)

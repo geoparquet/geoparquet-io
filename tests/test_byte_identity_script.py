@@ -1,14 +1,5 @@
-"""``scripts/byte_identity.py``: the per-track byte-identity harness (#1367).
-
-Two properties make the harness evidence: a tree compared with itself is
-all-identical (so a difference it reports is not noise), and a real change on
-one side is reported as differing, with a footer diff that names it. The second
-is shown with the script's own test hook, ``GPIO_BYTE_IDENTITY_FAULT``, which
-adds ``--compression-level 9`` on the branch side and is honoured only under
-pytest.
-
-Both run this checkout against itself, through its own ``.venv``, so they need
-no second worktree. Slow: every case is two ``uv run`` subprocesses.
+"""``scripts/byte_identity.py``: self-comparison is all-identical, and a planted change is named.
+Slow: every case runs this checkout against itself in two ``uv run`` subprocesses.
 """
 
 from __future__ import annotations
@@ -78,8 +69,8 @@ def test_an_injected_compression_level_is_reported_with_its_footer_diff(tmp_path
     proc, report = _run(
         tmp_path,
         "convert_parquet_default,table_write_in-memory_places,to_geojson_places",
-        # 9, not 3: an unset level on the DuckDB COPY paths already *is* 3
-        # (#1335), so a level-3 fault leaves `convert` byte-identical.
+        # 9, not 3: an unset level on the DuckDB COPY paths already *is* 3, so a level-3 fault
+        # leaves `convert` byte-identical.
         GPIO_BYTE_IDENTITY_FAULT="compression_level:9",
     )
     verdicts = _verdicts(report)

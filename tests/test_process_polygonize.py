@@ -1,10 +1,5 @@
 """Tests for gpio process polygonize (core/process/raster/polygonize.py).
-
-The output-finalization tests are dependency-free (a hand-built table shaped
-like contourrs output) and run on every CI leg; the rest skip where the
-``raster`` extra is not installed. The cross-validation tests against
-rasterio's GDAL reference implementation double as an upstream regression
-signal for contourrs (ADR-0007).
+All but the output-finalization tests skip without the ``raster`` extra.
 """
 
 import json

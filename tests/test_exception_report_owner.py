@@ -1,17 +1,6 @@
-"""Caught-exception text reaches the user only through the sanitizing owners (#1367, #1034).
+"""Caught-exception text reaches the user only through the sanitizing owners.
 
-An ``except ... as e`` handler (or a function handed an exception) that formats
-the exception straight into ``click.echo``, ``print``, a ``ClickException`` or
-``could_not_run`` prints text nobody cleaned: httpx, OWSLib and DuckDB all embed
-the request URL, query string and credentials included. The owners are
-``core.exceptions.clean_error_text`` (inside ``GeoParquetError`` and
-``logging_config.CLIFormatter``) and ``cli.exception_handler.error_text`` /
-``click_error_for``
-
-A site is flagged when it calls a reporter with an argument that mentions the
-exception and is not wrapped in one of those. ``warn``/``error`` are not
-reporters here: the logging layer cleans once. The AST guard and its exemptions
-live in tests/test_owner_guards.py and scripts/owner_exemptions.toml.
+httpx, OWSLib and DuckDB messages embed the request URL, credentials included.
 """
 
 from __future__ import annotations

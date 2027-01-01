@@ -1,24 +1,5 @@
-"""Every DuckDB connection gpio opens is memory-bounded, and no write loosens a
-stricter caller limit (#1174).
-
-#1156 (fixed by #1166) bounded the direct ``COPY ... TO`` sites. The DuckDB work
-*around* those statements still ran at DuckDB's own default of 80% of host RAM, blind
-to a Slurm job cgroup: ``gpio partition admin``'s enrichment join (measured at
-14.3 GiB / 12 threads under ``--write-memory 700MB``), the same join behind
-``gpio add admin-divisions``, ``disk-rewrite``'s first-phase COPY and the format
-exports behind ``gpio convert csv``/``flatgeobuf``/...
-
-And duckdb-kv did the opposite of the documented contract: it SET the
-percentage default unconditionally, so a Python API caller who had set
-``memory_limit = '300MB'`` on their own connection had it *raised* for the
-duration of the write.
-
-These tests pin: the ceiling-based default on every connection
-``get_duckdb_connection`` opens, with the thread cap that default affords (a
-limit spread over every core makes DuckDB raise instead of spill), an explicit
-value still winning, the admin joins honouring ``--write-memory``, the remaining
-COPY sites running inside the shared scope, and a stricter caller limit
-surviving a duckdb-kv write.
+"""Every DuckDB connection gpio opens is memory-bounded, with the threads that limit affords.
+An explicit value wins, and no write loosens a stricter caller limit.
 """
 
 from __future__ import annotations
@@ -60,10 +41,7 @@ def con():
 @contextmanager
 def _recording_scope(monkeypatch, module, record):
     """Record ``(memory_limit_arg, limit_during, threads_during)`` per scope entered.
-
-    Wraps the real ``scoped_write_memory_limit`` as the module sees it, so the
-    assertions are about what DuckDB actually had in force while the wrapped
-    statement ran.
+    Wraps the real ``scoped_write_memory_limit``, so it sees what DuckDB had in force.
     """
     real = module.scoped_write_memory_limit
 
@@ -137,13 +115,7 @@ class TestConnectionDefault:
 
     def test_threads_come_down_with_the_default_limit(self, monkeypatch):
         """The limit comes with the thread cap it affords, or DuckDB raises.
-
-        A limit spread over every core leaves each thread too little to spill
-        with: measured on a 24M-row ``ST_Hilbert`` scan, a 244MB limit raised
-        ``OutOfMemoryException`` on 64 threads and spilled successfully on one.
-        The bounded statements cap threads for exactly that reason (#1153); the
-        connection default, which is the only bound on work no statement wraps,
-        has to carry the same cap or it turns a spill into a failure.
+        A limit spread over every core leaves each thread too little memory to spill with.
         """
         monkeypatch.setattr(memory_limits, "memory_ceiling", lambda: GIB)
         _limit, cap = memory_limits._connection_limit(None)
@@ -211,7 +183,7 @@ class TestDuckDBKvRespectsTheCaller:
         assert _setting(con, "memory_limit") == before
 
     def test_the_write_still_runs_single_threaded_and_restores_threads(self, tmp_path, con):
-        """``threads = 1`` is pinned for memory control (DuckDB #8270)."""
+        """``threads = 1`` is pinned for memory control during the write."""
         con.execute("SET threads = 3")
         query = _points_parquet(con, str(tmp_path / "src.parquet"))
         spy = _CopySpy(con, "COPY", key="threads")

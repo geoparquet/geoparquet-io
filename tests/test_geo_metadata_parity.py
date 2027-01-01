@@ -1,37 +1,5 @@
-"""Characterization suite: the geo-metadata readers must agree (#664, suite 2).
-
-`gpio` parsed the GeoParquet ``geo`` key-value metadata in five places when
-#664 inventoried them. #1367 (concept 3) consolidated them: the raw decoder is
-``core/geo_metadata.py::read_raw_geo`` (bytes or str keys, never raises), and
-``crs_utils.parse_geo_metadata_from_schema`` and its ``add/quadkey.py`` alias are
-gone. The readers left, which must agree:
-
-1. ``core/geo_metadata.py::read_raw_geo`` — the raw diagnostic decoder
-2. ``core/geo_metadata.py::raw_geo_of_file`` — pyarrow fast path / DuckDB remote
-   (decodes through reader 1)
-3. ``core/common.py::get_parquet_metadata`` — the kv leg of the returned tuple,
-   decoded here with reader 1
-
-Reader 1 takes an Arrow schema metadata dict; readers 2 and 3 take a path.
-``READERS`` adapts both families to one ``(path, schema_metadata)`` signature so
-a single parametrized test can compare them.
-
-The edge-case matrix (``test_edge_case_verdicts``) pins reader 1's verdict on
-the shapes the five used to disagree about; the divergence #664 recorded
-(str keys invisible to one reader) is resolved by adopting reader-2 semantics.
-
-The CRS-equality pair (``crs_equal`` / ``_is_crs84_equivalent``) used to be a
-trio with ``_crs_equal``, and the other exception. #699 fixed the
-disagreement and #1367 (concept 8) made the two binaries one function: the
-helpers take :data:`~geoparquet_io.core.crs_utils.CRS_ABSENT` for an omitted
-``crs`` key (the OGC:CRS84 default) and ``None`` for an explicit ``"crs": null``
-(unknown CRS), and both binaries treat OGC:CRS84 and EPSG:4326 as the same CRS
-because GeoParquet fixes the stored coordinate order to (x, y). The three cells
-that this suite carried as ``xfail(strict=True)`` spec violations are plain
-assertions, and ``UNARY_DECISIONS`` is empty. It is kept as an (empty)
-inventory because the guard that checks it recomputes the disagreement set by
-*calling* the helpers, so any fresh divergence fails loudly instead of
-accumulating silently.
+"""The ``geo`` metadata readers must agree, and so must the CRS-equality helpers.
+Readers: ``read_raw_geo``, ``raw_geo_of_file`` and the kv leg of ``get_parquet_metadata``.
 """
 
 import json
@@ -55,18 +23,8 @@ DATA = Path(__file__).parent / "data"
 CORPUS = DATA / "geoparquet-testing"
 
 
-# =============================================================================
-# Reader adapters
-# =============================================================================
-
-
 def _read_common_kv(path: Path, _metadata: dict | None) -> dict | None:
-    """Reader 4: parse the ``geo`` entry out of ``get_parquet_metadata``'s kv leg.
-
-    ``get_parquet_metadata`` returns raw kv bytes rather than a parsed dict, so
-    the JSON decode that the other four readers do internally happens here. That
-    decode is part of what the consolidation would absorb.
-    """
+    """Parse the ``geo`` entry out of the raw kv bytes ``get_parquet_metadata`` returns."""
     kv, _schema = get_parquet_metadata(str(path))
     return read_raw_geo(kv).value
 
@@ -88,22 +46,8 @@ def _schema_metadata(path: Path) -> dict | None:
 
 
 def _assert_geo_key_sources_agree(path: Path) -> None:
-    """Guard: the harness's two metadata *sources* must carry the same ``geo``.
-
-    This suite feeds readers 1, 2 and 5 from ``schema_arrow.metadata`` while
-    readers 3 and 4 go to the parquet footer key-value block themselves. Those
-    are not the same dict. When a file carries an ``ARROW:schema`` footer key,
-    pyarrow rebuilds ``schema_arrow.metadata`` by deserializing that key rather
-    than by reading the footer kv, so a footer entry written *after*
-    ``ARROW:schema`` is invisible to ``schema_arrow.metadata``. Most local
-    fixtures carry ``ARROW:schema``.
-
-    Without this guard a mismatch between the two sources would surface as a
-    "readers disagree" failure and send the reader implementations, not the
-    file, to the debugger. It also protects ``_has_geo_key`` (which asks only
-    ``schema_arrow.metadata``): a file whose ``geo`` lives solely in the footer
-    would be misfiled into ``NON_GEO_FIXTURES`` and fail there with an equally
-    misleading message.
+    """Guard: ``schema_arrow.metadata`` and the footer kv must carry the same ``geo``.
+    pyarrow rebuilds the former from ``ARROW:schema``, which can hide a footer entry.
     """
     pf = pq.ParquetFile(path)
     from_schema = (pf.schema_arrow.metadata or {}).get(b"geo")
@@ -128,19 +72,9 @@ def _assert_readers_agree(path: Path) -> None:
     )
 
 
-# =============================================================================
-# Fixture enumeration (at collection time)
-# =============================================================================
-
-
 def _has_geo_key(path: Path) -> bool:
     """Whether ``path`` carries a ``geo`` kv key. Runs at COLLECTION time.
-
-    An unreadable/corrupt parquet is treated as non-geo rather than allowed to
-    raise: a raise here happens during collection and would take down the whole
-    module. Routing it to NON_GEO_FIXTURES instead means the bad file surfaces as
-    one failing case in ``test_readers_agree_on_non_geo_fixtures`` (where a reader
-    will raise on it), which is a far more useful signal than a collection error.
+    A corrupt file counts as non-geo, so it fails one test instead of the whole collection.
     """
     try:
         metadata = _schema_metadata(path)
@@ -157,10 +91,8 @@ def _local_fixtures() -> list[Path]:
 GEO_FIXTURES = [p for p in _local_fixtures() if _has_geo_key(p)]
 NON_GEO_FIXTURES = [p for p in _local_fixtures() if not _has_geo_key(p)]
 
-# Representative corpus slice: one file per corpus dimension that could plausibly
-# change how the ``geo`` blob is written (bbox covering, each CRS spelling, edge
-# interpolation, native logical types, coordinate epoch, geometry collections,
-# multiple geometry columns, ZM, and a real-world sample).
+# Representative corpus slice: one file per corpus dimension that could plausibly change how
+# the ``geo`` blob is written.
 CORPUS_SAMPLE = [
     "data/bbox/bbox-present.parquet",
     "data/crs/crs-default.parquet",
@@ -175,14 +107,11 @@ CORPUS_SAMPLE = [
     "samples/us-states.parquet",
 ]
 
-# Floor just under the current count (16 geo fixtures). An emptied or moved
-# tests/data would otherwise make rglob return [] and pytest's empty-parameter-set
-# default would silently SKIP the whole parity test instead of failing.
+# Floor just under the fixture count: an empty parameter set would silently SKIP the parity
+# test instead of failing it.
 MIN_GEO_FIXTURES = 14
 
-# Same guard for the non-geo half (7 today). Without it, a change that made
-# _has_geo_key wrongly report True for everything would empty this list and
-# silently skip the whole absent-key test rather than failing.
+# Same guard for the non-geo half, in case _has_geo_key wrongly reports True for everything.
 MIN_NON_GEO_FIXTURES = 5
 
 
@@ -202,11 +131,6 @@ def test_non_geo_fixture_inventory_is_populated():
     )
 
 
-# =============================================================================
-# 1. Reader parity
-# =============================================================================
-
-
 @pytest.mark.parametrize("fixture", GEO_FIXTURES, ids=lambda p: p.name)
 def test_readers_agree_on_local_fixtures(fixture):
     """All five readers parse every geo fixture to the identical dict."""
@@ -215,15 +139,9 @@ def test_readers_agree_on_local_fixtures(fixture):
 
 @pytest.mark.parametrize("fixture", NON_GEO_FIXTURES, ids=lambda p: p.name)
 def test_readers_agree_on_non_geo_fixtures(fixture):
-    """Files with no ``geo`` key: every reader returns None, none of them raise.
-
-    These are parquet-geo-native and plain-parquet fixtures. This is the
-    file-backed half of the "absent geo key" edge case, and it is the only place
-    readers 3 and 4 (path-based) can be exercised against absence at all.
-    """
-    # Run first: if the file actually has a footer ``geo`` that
-    # ``schema_arrow.metadata`` hides, it was misfiled into this list and the
-    # source guard says so instead of "reader X returned non-None".
+    """Files with no ``geo`` key: every reader returns None, none of them raise."""
+    # Run first: a file whose footer ``geo`` is hidden from ``schema_arrow.metadata`` was misfiled
+    # into this list, and the source guard says so.
     _assert_geo_key_sources_agree(fixture)
     metadata = _schema_metadata(fixture)
     for name, reader in READERS.items():
@@ -242,19 +160,14 @@ def test_readers_agree_on_corpus_files(relative_path):
     _assert_readers_agree(path)
 
 
-# =============================================================================
-# 2. Edge cases — the readers legitimately DIVERGE here
-# =============================================================================
-
-# Reader 1's verdict on each shape the five readers of #664 handled differently.
-# ``None`` means "no value" (absent or undecodable); a dict means "parsed to that
-# dict". Readers 2 and 3 are path-based and decode through reader 1.
+# Reader 1's verdict on each unusual shape. ``None`` means "no value" (absent or undecodable);
+# a dict means "parsed to that dict".
 STR_KEY_META = {"geo": '{"version": "1.1.0", "columns": {}}'}
 PARSED_STR_KEY = {"version": "1.1.0", "columns": {}}
 
 EDGE_CASES = {
     # name: (metadata_in, expected value)
-    # #664's headline divergence, resolved: str keys are read like bytes keys.
+    # str keys are read like bytes keys.
     "str_key_str_value": (STR_KEY_META, PARSED_STR_KEY),
     "bytes_key_invalid_json": ({b"geo": b"{not valid json"}, None),
     "str_key_invalid_json": ({"geo": "{not valid json"}, None),
@@ -274,13 +187,8 @@ def test_edge_case_verdicts(case_name):
     assert got == want, f"{case_name}: read_raw_geo returned {got!r}, pinned {want!r}"
 
 
-# =============================================================================
-# 3. CRS-equality trio
-# =============================================================================
-
-# Compact but structurally valid PROJJSON. Each carries an ``id`` member, so the
-# helpers take their authority:code fast paths rather than pyproj's semantic
-# comparison — that keeps the pinned matrices stable across pyproj versions.
+# Compact but valid PROJJSON. Each has an ``id``, so the helpers take their authority:code
+# fast path and the pinned matrices stay stable across pyproj versions.
 CRS84_PROJJSON = {
     "type": "GeographicCRS",
     "name": "WGS 84 (CRS84)",
@@ -422,14 +330,8 @@ EPSG5070_PROJJSON = {
     "id": {"authority": "EPSG", "code": 5070},
 }
 
-# The five matrix inputs, expressed as the geo *column* metadata a caller holds.
-# "absent" and "null" are distinct in the file — per the spec an absent ``crs``
-# means the OGC:CRS84 default while an explicit ``null`` means an unknown /
-# engineering CRS. They used to collapse into the same ``None`` at the helper
-# boundary because every call site extracted the value with
-# ``col_meta.get("crs")``; since #699 the extraction goes through
-# ``crs_from_column_meta``, which yields ``CRS_ABSENT`` for the first shape.
-# ``test_absent_and_explicit_null_survive_the_helper_boundary`` pins that.
+# The matrix inputs as the geo *column* metadata a caller holds. An absent ``crs`` means the
+# OGC:CRS84 default; an explicit ``null`` means an unknown CRS.
 CRS_COLUMN_META = {
     "absent": {},
     "null": {"crs": None},
@@ -441,27 +343,12 @@ CRS_NAMES = ["absent", "null", "crs84", "epsg4326", "epsg5070"]
 
 
 def crs_value(name: str):
-    """Extract a CRS the way every call site does: ``crs_from_column_meta``.
-
-    Before #699 this was ``col_meta.get("crs")``, which returned ``None`` for
-    both the "absent" and "null" shapes and made every ("absent", x) cell below
-    a byte-identical duplicate of the ("null", x) cell — while the spec demands
-    opposite answers of them. ``crs_from_column_meta`` yields ``CRS_ABSENT`` for
-    the omitted key, so the two rows are now genuinely different calls.
-    """
+    """Extract a CRS the way every call site does: ``crs_from_column_meta``."""
     return crs_from_column_meta(CRS_COLUMN_META[name])
 
 
-# Generated by running each helper over the matrix once and hardcoding the
-# result (regenerated 2026-09-02 for #699; pyproj as pinned in uv.lock). To
-# regenerate after an intentional change, print
-# `{a: {b: fn(crs_value(a), crs_value(b))}}` for each helper and paste the
-# result back here — do not relax an assertion to make a surprise pass.
-#
-# The spec rules these encode:
-#   - absent  => the OGC:CRS84 default (a known CRS)
-#   - null    => the CRS is unknown; equal only to another unknown
-#   - OGC:CRS84 == EPSG:4326, because GeoParquet fixes coordinate order to (x, y)
+# Generated by running each helper over the matrix. Absent is the OGC:CRS84 default, null
+# equals only another unknown, and OGC:CRS84 == EPSG:4326. Never relax a cell to pass.
 
 IS_CRS84_EQUIVALENT = {
     "absent": True,
@@ -486,19 +373,9 @@ CRS_EQUALS = {
 }
 
 
-# The largest split used to be between the unary helper and the binaries:
-# ``_is_crs84_equivalent(x)`` asks "is x the CRS84 default?" while
-# ``crs_equal(x, crs84)`` asks "is x equal to the CRS84 value?" Those are the
-# same question, and #699 made them answer alike for all five inputs. ``test_unary_vs_binary_disagreement_inventory_is_exact``
-# recomputes the split by CALLING the helpers, so this dict is never the source
-# the guard checks itself against.
+# Inputs where ``_is_crs84_equivalent(x)`` and ``crs_equal(x, crs84)`` may differ: none. The
+# guard recomputes the split by CALLING the helpers.
 UNARY_DECISIONS: dict[str, str] = {}
-
-# ``crs_equal`` falls back to pyproj when a PROJJSON pair carries no ``id``, and
-# passes ``ignore_axis_order=True`` there, for the same spec reason the
-# fast path recognizes OGC:CRS84 == EPSG:4326. The 5x5 matrix cannot reach that
-# path — every value in it carries a complete ``id`` — so
-# ``test_id_less_projjson_axis_order_agrees`` covers it with id-less PROJJSON.
 
 
 def _param_id_pair(name_a: str, name_b: str) -> str:
@@ -516,11 +393,7 @@ CRS_UNARY_PARAMS = [pytest.param(name, id=name) for name in CRS_NAMES]
 @pytest.mark.parametrize("name", CRS_UNARY_PARAMS)
 def test_is_crs84_equivalent_matrix(name):
     """Pin ``validate._is_crs84_equivalent`` (unary) over the five CRS values.
-
-    Note this helper takes ONE argument, so it contributes a 5-cell vector to the
-    matrix rather than a 5x5 grid. The "absent" and "null" cells are the pair
-    #699 was about: absent is the OGC:CRS84 default (True), while an explicit
-    null means the CRS is unknown (False).
+    Absent is the OGC:CRS84 default (True); an explicit null is unknown (False).
     """
     assert _is_crs84_equivalent(crs_value(name)) is IS_CRS84_EQUIVALENT[name]
 
@@ -532,13 +405,7 @@ def test_crs_equal_matrix(name_a, name_b):
 
 
 def test_unary_vs_binary_disagreement_inventory_is_exact():
-    """ "Is x CRS84?" and "does x equal CRS84?" must give the same answer.
-
-    Empty since #699, so this asserts the unary helper and the binary agree
-    for every input. ``observed`` comes from CALLING the helpers, so a
-    regression forces an explicit update to UNARY_DECISIONS instead of passing
-    silently over stale literals.
-    """
+    """Asking "is x CRS84?" and "does x equal CRS84?" must give the same answer."""
     crs84 = crs_value("crs84")
     observed = {
         name
@@ -554,23 +421,7 @@ def test_unary_vs_binary_disagreement_inventory_is_exact():
 
 def test_absent_and_explicit_null_survive_the_helper_boundary():
     """An absent ``crs`` and an explicit ``"crs": null`` must stay distinguishable.
-
-    The spec gives them different meanings (absent => OGC:CRS84 default;
-    null => unknown/engineering CRS). ``validate._check_crs_valid`` always
-    preserved the distinction, by testing membership *before* extracting::
-
-        if "crs" not in col_meta:      # -> defaults to OGC:CRS84
-            ...
-        crs = col_meta.get("crs")      # -> None for BOTH shapes
-
-    Every CRS *equality* call site used only the second idiom, so the
-    distinction was gone by the time the trio was called — the #699 defect.
-    ``crs_from_column_meta`` is the fixed extraction: it yields ``CRS_ABSENT``
-    for the omitted key and ``None`` only for the explicit null.
-
-    The ``_check_crs_valid`` PASSED-vs-WARNING half is unchanged and still the
-    pin on production behavior; the extraction half now asserts the two shapes
-    come out different rather than identical.
+    ``crs_from_column_meta`` yields ``CRS_ABSENT`` for the first and ``None`` for the second.
     """
     absent_col = CRS_COLUMN_META["absent"]
     null_col = CRS_COLUMN_META["null"]
@@ -599,21 +450,8 @@ def test_absent_and_explicit_null_survive_the_helper_boundary():
 
 
 def test_id_less_projjson_axis_order_agrees():
-    """The pyproj fallback ignores axis order.
-
-    The 5x5 matrix cannot reach the pyproj fallback: every matrix value carries
-    a complete ``id``, so ``crs_equal`` returns from its id path and pyproj is
-    never called. Strip the ``id`` and the fallback runs. The two copies it
-    replaced used to split on it (one ignored axis order, one did not); #699
-    gave both ``ignore_axis_order=True``, for the same spec reason the id
-    fast path treats OGC:CRS84 and EPSG:4326 as one CRS: GeoParquet fixes the
-    stored coordinate order to (x, y), so a lon/lat and a lat/lon declaration of
-    WGS 84 describe the same coordinates.
-
-    The PROJJSON is generated by pyproj rather than hand-written because a
-    hand-trimmed datum ensemble is not parseable ("ensemble should have at least
-    2 datums"), which would send BOTH helpers down their ``except -> False``
-    path and produce spurious agreement.
+    """The pyproj fallback, reached only by PROJJSON without an ``id``, ignores axis order.
+    pyproj generates the input, because a hand-trimmed datum ensemble does not parse.
     """
     from pyproj import CRS as PyprojCRS
 
@@ -630,11 +468,6 @@ def test_id_less_projjson_axis_order_agrees():
     assert PyprojCRS.from_json_dict(lon_lat) and PyprojCRS.from_json_dict(lat_lon)
 
     assert crs_equal(lon_lat, lat_lon) is True
-
-
-# =============================================================================
-# 4. Version gating
-# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -665,10 +498,5 @@ def test_id_less_projjson_axis_order_agrees():
     ],
 )
 def test_version_at_least_boundary(version, major, minor, expected):
-    """Pin ``validate._version_at_least``, which gates version-specific geo checks.
-
-    It decides which ``geo`` metadata rules apply (covering requires >= 1.1,
-    the 2.0 branch changes the encoding vocabulary), so an off-by-one here
-    silently applies the wrong spec version to a file's metadata.
-    """
+    """Pin ``validate._version_at_least``, which picks the spec version whose rules apply."""
     assert _version_at_least(version, major, minor) is expected

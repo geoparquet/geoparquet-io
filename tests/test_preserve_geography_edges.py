@@ -1,10 +1,5 @@
-"""Rewrites must not silently drop non-planar edges semantics (gpio #588).
-
-DuckDB has no GEOGRAPHY type, so its rewrites demote a native GEOGRAPHY to
-GEOMETRY and drop `edges` from the geo metadata. The `edges` declaration
-(spherical/ellipsoidal edge interpretation) must survive in the geo metadata,
-or consumers will read great-circle edges as planar; at 2.0 the column is also
-retyped back to GEOGRAPHY (#999, tests/test_geography_stays_geography.py).
+"""Rewrites must not silently drop non-planar edges semantics.
+DuckDB has no GEOGRAPHY type, so its rewrites demote the column and drop `edges`.
 """
 
 import json
@@ -19,10 +14,7 @@ from tests.conftest import get_geo_metadata
 
 def _make_edges_input(tmp_path, edges):
     """A 2.0 file whose geo metadata declares the given edges value.
-
-    (Native GEOGRAPHY logical types can't be written locally — only sedonadb
-    does that — so this simulates the metadata half of a geography input; the
-    corpus suite covers the logical-type half.)
+    Metadata only: the column's logical type is not a native GEOGRAPHY.
     """
     path = tmp_path / "src.parquet"
     con = get_duckdb_connection(load_spatial=True)
@@ -85,7 +77,7 @@ def test_auto_rewrite_preserves_spherical_edges(spherical_input, tmp_path):
 
 
 def test_v1_1_maps_ellipsoidal_edges_to_spherical(vincenty_input, tmp_path):
-    """1.x only allows planar/spherical; ellipsoidal algorithms map to spherical (todo 039)."""
+    """1.x only allows planar/spherical; ellipsoidal algorithms map to spherical."""
     from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
 
     out = tmp_path / "out.parquet"
@@ -112,7 +104,7 @@ def test_v2_keeps_ellipsoidal_edges_verbatim(vincenty_input, tmp_path):
     assert geo["columns"]["geometry"].get("edges") == "vincenty", geo["columns"]["geometry"]
 
 
-# --- Edges preservation must cover every rewrite path, not just convert (todo 037) ---
+# --- Edges preservation must cover every rewrite path, not just convert ---
 
 
 def test_extract_preserves_spherical_edges(spherical_input, tmp_path):
@@ -144,9 +136,7 @@ def test_sort_by_column_preserves_spherical_edges(spherical_input, tmp_path):
 
 def test_reproject_to_geographic_crs_preserves_spherical_edges(spherical_input, tmp_path):
     """A datum shift keeps great-circle semantics, so the declaration stands.
-
-    Reprojecting to a *projected* CRS drops it instead (#601) — see
-    tests/test_reproject_spherical_edges.py.
+    Reprojecting to a *projected* CRS drops it instead.
     """
     from geoparquet_io.core.reproject import reproject
 
@@ -184,7 +174,7 @@ def test_remote_output_preserves_spherical_edges(spherical_input, tmp_path, monk
     assert geo["columns"]["geometry"].get("edges") == "spherical", geo["columns"]["geometry"]
 
 
-# --- Geography edges synthesis in metadata repair (todo 047-C7) ---
+# --- Geography edges synthesis in metadata repair ---
 
 
 class TestGeographyEdgesFromLogical:
@@ -272,7 +262,7 @@ def test_malformed_geo_block_keeps_known_native_edges(tmp_path, columns, caplog)
     pq.write_table(table, source)
     assert collect_nonplanar_edges(str(source)) == {"geometry": "spherical"}
     # The sanitized carried reader drops the malformed `columns` with its own
-    # warning (#1367), so the native type answers without a read failure.
+    # warning, so the native type answers without a read failure.
     assert "Ignoring malformed 'geo' metadata" in caplog.text
 
 

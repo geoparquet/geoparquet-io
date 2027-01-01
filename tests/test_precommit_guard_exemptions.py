@@ -1,46 +1,6 @@
-"""Self-tests for the ``no-click-echo`` guard, whose exemption used to be
-unanchored (#970), and for ``forbid-bespoke-schema-reconciliation``, which had the
-same hole before it became the AST-based owner-only-defs check (#1367, G2).
+"""Self-tests for the ``no-click-echo`` guard's exemption and the schema guard's hand-over.
 
-Both filtered their own output with a bare substring match::
-
-    grep -rn "click\\.echo" geoparquet_io/core/ --include="*.py" | grep -v "logging_config.py"
-    grep -rnE 'def _(align|unify|reconcile)[a-zA-Z_]*schema' ... | grep -v "common.py"
-
-``grep -v`` sees the whole ``path:line:text`` line, not just the path field, so
-each exempted strictly more than the one module it named:
-
-1. **A comment silenced the guard.** ``def _align_schema(a, b):  # mirrors
-   common.py`` was not flagged, and neither was ``click.echo("hi")  # migrate to
-   logging_config.py later``. Anyone could switch a guard off, in the same line
-   the guard exists to catch, by naming the exempt module in a comment.
-2. **``common.py`` matched four modules.** As a substring of the path it also
-   covered ``core/partition/common.py``, ``core/process/aggregate/common.py``
-   and ``core/process/aggregate/grid_common.py`` -- three real modules silently
-   outside the guard.
-
-Both now use the anchored form #964 settled on for the ``duckdb-antipatterns``
-manual-quote arm, ``grep -v '^<path>:'``, which pins the match to the path field
-and so fixes both consequences in one change.
-
-The structural tests pin each guard's pipeline stage by stage rather than
-recognising known bad spellings, for the reason spelled out in
-``tests/test_duckdb_antipatterns_hook.py``: a blacklist is only as good as its
-list, and a whole-module exemption has many shapes (``grep -v`` without the
-``^``, a double-quoted path, an ``awk`` regex match, an ``--exclude=`` on the
-search, the path in a shell variable). Pinning the stages fails all of them.
-
-The schema guard is no longer a grep pipeline: since #1367 the hook runs
-``scripts/check_owner_defs.py``, whose exemptions are ``(path, name)`` pairs in
-``scripts/owner_exemptions.toml`` and which never reads comments, so neither
-consequence above can happen to it. ``tests/test_owner_guards.py`` runs that
-script on synthetic trees, including both #970 reproductions; the
-``TestSchemaGuardIsTheOwnerDefsCheck`` class below pins the hand-over.
-
-``no-click-echo`` has no match in the tree today -- anchoring newly exempted
-nothing and newly flagged nothing -- so these tests are the only thing standing
-between the guards and a hole nobody would notice. That is what happened to
-``duckdb-antipatterns`` in #946.
+An exemption must be ``grep -v '^<path>:'``; unanchored, a comment naming the module matches.
 """
 
 from __future__ import annotations
@@ -74,8 +34,7 @@ class _GuardCase:
         self.exempt_path = exempt_path
         #: Source the guard must flag.
         self.violation = violation
-        #: The same violation with the exempt module named in a trailing
-        #: comment -- reproduction 1, which used to pass.
+        #: The same violation with the exempt module named in a trailing comment.
         self.comment_bypass = comment_bypass
         #: Source the guard must not flag, so a failure means the violation.
         self.clean = clean
@@ -121,16 +80,13 @@ class TestGuardsFlagWhatTheyClaimTo:
         assert result.returncode == 0, result.stdout + result.stderr
 
     def test_the_exempt_module_is_still_exempt(self, guard, tmp_path):
-        """Anchoring narrows the exemption; it does not remove it. Each guard
-        points at the module that implements the thing it wants used, and that
-        module necessarily spells out what the rule forbids everywhere else."""
+        """Each guard still exempts the module that implements what it wants used."""
         result = _run(guard, tmp_path, {guard.basename: guard.violation})
 
         assert result.returncode == 0, result.stdout + result.stderr
 
     def test_a_comment_naming_the_exempt_module_does_not_silence_it(self, guard, tmp_path):
-        """#970 reproduction 1. Under the unanchored ``grep -v`` this passed:
-        the filter matched the comment text on the ``path:line:text`` line."""
+        """A comment naming the exempt module does not silence the guard."""
         result = _run(guard, tmp_path, {"some_module.py": guard.comment_bypass})
 
         assert result.returncode != 0, (
@@ -140,10 +96,7 @@ class TestGuardsFlagWhatTheyClaimTo:
         )
 
     def test_a_nested_module_of_the_same_name_is_not_exempt(self, guard, tmp_path):
-        """#970 reproduction 2. The exemption names one path, not every file
-        with that basename: ``grep -v "common.py"`` also covered
-        core/partition/common.py, core/process/aggregate/common.py and
-        core/process/aggregate/grid_common.py."""
+        """The exemption names one path, not every file with that basename."""
         result = _run(guard, tmp_path, {f"partition/{guard.basename}": guard.violation})
 
         assert result.returncode != 0, (
@@ -178,12 +131,8 @@ class TestGuardExemptionsStayAnchored:
 
     EXEMPT_PATHS = {CLICK_ECHO_HOOK: CLICK_ECHO_EXEMPT}
 
-    #: ``if`` where a shell statement can begin. A bare ``"if "`` substring
-    #: count -- which is what this used to do -- also matches ``elif``, a
-    #: comment mentioning "if ", and a grep pattern that happens to contain it:
-    #: spelling-sensitivity inside a module whose whole thesis is not to depend
-    #: on spellings. It failed loudly rather than silently, but that is a reason
-    #: to fix it, not to keep it.
+    #: ``if`` where a shell statement can begin; a bare ``"if "`` substring also matches ``elif``,
+    #: comments and grep patterns.
     _IF_STATEMENT = re.compile(r"(?m)^[ \t]*if[ \t]")
 
     @classmethod
@@ -222,13 +171,7 @@ class TestGuardExemptionsStayAnchored:
 
     @pytest.mark.parametrize("hook_id", sorted(EXPECTED_STAGES))
     def test_every_filter_that_names_a_module_anchors_it_to_the_path_field(self, hook_id):
-        """Stated as the property #970 is about, so a failure names it.
-
-        An exemption spelled ``grep -v "common.py"`` matches the whole
-        ``path:line:text`` line: a comment mentioning the module switches the
-        guard off, and every sibling path containing that substring is exempt
-        too. ``'^<path>:'`` matches the path field alone.
-        """
+        """Every filter that names a module matches the path field alone, as ``'^<path>:'``."""
         exempt = self.EXEMPT_PATHS[hook_id]
         unanchored = [
             stage
@@ -245,10 +188,10 @@ class TestGuardExemptionsStayAnchored:
 
     @pytest.mark.parametrize("hook_id", sorted(EXPECTED_STAGES))
     def test_the_hook_is_not_narrowed_by_a_files_or_exclude_key(self, hook_id):
-        """A ``files:``/``exclude:`` key would silence the guard above its
-        script. Both scan ``geoparquet_io/core/`` themselves
-        (``pass_filenames: false``), so a ``files`` pattern that matches nothing
-        turns the whole hook into a skip rather than narrowing it."""
+        """A ``files:``/``exclude:`` key that matches nothing would skip the whole hook.
+
+        Both scan ``geoparquet_io/core/`` themselves (``pass_filenames: false``).
+        """
         hook = hook_entry(hook_id)
 
         narrowing = {key: hook[key] for key in ("files", "exclude") if key in hook}
@@ -257,14 +200,7 @@ class TestGuardExemptionsStayAnchored:
 
 
 class TestTheAnchoredGuardsStillHaveNothingToReport:
-    """Why anchoring was safe to land on its own.
-
-    #970 asked whether the three newly un-exempted modules contain matches. They
-    do not, and neither does anything else in ``core/``: both guards report zero
-    hits before and after. The only occurrences of ``click.echo`` anywhere in
-    ``core/`` are prose in ``logging_config.py``'s own docstrings, which is why
-    that module keeps its (now path-scoped) exemption.
-    """
+    """Both guards report zero hits on the real tree."""
 
     @needs_bash
     @pytest.mark.parametrize("guard", GUARDS, ids=lambda g: g.hook_id)
@@ -275,11 +211,7 @@ class TestTheAnchoredGuardsStillHaveNothingToReport:
 
 
 class TestSchemaGuardIsTheOwnerDefsCheck:
-    """The schema rule moved from a grep into ``scripts/check_owner_defs.py``.
-
-    These pin that the move kept the rule and both #970 fixes; the script's own
-    behaviour is tested in ``tests/test_owner_guards.py``.
-    """
+    """The schema rule lives in ``scripts/check_owner_defs.py``, tested in test_owner_guards.py."""
 
     def test_the_hook_runs_the_ast_check_not_a_grep(self):
         hook = hook_entry(SCHEMA_HOOK)

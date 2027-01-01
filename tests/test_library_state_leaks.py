@@ -1,21 +1,5 @@
-"""Regression tests for library-mode state leaks.
-
-Global side effects that make gpio unsafe to embed in a host application:
-
-- F1: ``write_parquet_with_metadata`` mutated the caller-supplied
-  ``extra_kv_metadata`` dict in place, so a dict reused across writes
-  accumulated preserved keys from prior files.
-- F2: the S3 write/upload paths set ``AWS_PROFILE`` in the process
-  environment and never restored it, so a single ``.write(profile=...)``
-  bled the profile into every later, unrelated call. The profile is passed
-  explicitly to :func:`geoparquet_io.core.upload.upload` instead, so no
-  process-wide environment mutation is needed at all.
-- F3: ``configure_verbose()`` stamped a level onto the shared
-  ``geoparquet_io`` logger, clobbering a level the host application chose
-  and truncating an outer ``--verbose`` run from nested default calls.
-- F4: the first library call bootstrapped ``setup_cli_logging()``, attaching
-  a stream handler to a logger that still propagates, so every gpio message
-  appeared twice in a host application that had configured logging itself.
+"""Library calls must not leak state that makes gpio unsafe to embed in a host application.
+Covers the caller's kv dict, ``AWS_PROFILE``, the logger level and duplicate log handlers.
 """
 
 import io
@@ -37,12 +21,7 @@ S3_DEST = "s3://fake-bucket/out.parquet"
 
 @pytest.fixture(autouse=True)
 def restore_logging_state():
-    """Snapshot and restore every logger this file touches.
-
-    Several tests here call ``setup_cli_logging()``, which clears and replaces
-    the handlers on the shared ``geoparquet_io`` logger. Without this fixture
-    the state-leak test file would itself leak state into later tests.
-    """
+    """Snapshot and restore every logger this file touches."""
     root = logging.getLogger()
     saved_level = gpio_logger.level
     saved_handlers = list(gpio_logger.handlers)
@@ -57,11 +36,6 @@ def restore_logging_state():
         gpio_logger.propagate = saved_propagate
         root.setLevel(saved_root_level)
         root.handlers[:] = saved_root_handlers
-
-
-# ---------------------------------------------------------------------------
-# F1 - write_parquet_with_metadata must not mutate the caller's dict
-# ---------------------------------------------------------------------------
 
 
 def test_write_does_not_mutate_caller_extra_kv_dict(buildings_test_file, tmp_path):
@@ -108,11 +82,7 @@ def test_write_does_not_mutate_caller_extra_kv_dict(buildings_test_file, tmp_pat
 
 
 def test_caller_extra_kv_wins_over_preserved_key(buildings_test_file, tmp_path):
-    """A caller-supplied key must beat a same-named key preserved from the input.
-
-    This pins the merge *precedence*, not just the absence of mutation: with the
-    merge order flipped, the preserved input value would overwrite the caller's.
-    """
+    """A caller-supplied key must beat a same-named key preserved from the input."""
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection
     from geoparquet_io.core.write_funnels import write_parquet_with_metadata
 
@@ -142,11 +112,6 @@ def test_caller_extra_kv_wins_over_preserved_key(buildings_test_file, tmp_path):
     assert meta[b"shared"] == b"from-caller", "preserved input key overwrote the caller's"
     assert meta[b"caller_only"] == b"kept"
     assert meta[b"input_only"] == b"preserved"
-
-
-# ---------------------------------------------------------------------------
-# F2 - the S3 write/upload paths must not touch AWS_PROFILE at all
-# ---------------------------------------------------------------------------
 
 
 def _recording_upload(seen: list):
@@ -233,11 +198,6 @@ def test_no_opt_in_aws_profile_scope_helper():
     )
 
 
-# ---------------------------------------------------------------------------
-# F3 - configure_verbose must not stamp a level on the shared logger
-# ---------------------------------------------------------------------------
-
-
 def test_configure_verbose_false_keeps_host_chosen_level():
     """A default (verbose=False) library call must not clobber the host's level."""
     from geoparquet_io.core.logging_config import (
@@ -292,12 +252,7 @@ def test_first_library_call_keeps_host_chosen_level():
 
 def test_first_library_call_does_not_duplicate_host_configured_output():
     """When the host has configured logging, gpio must not add a second handler.
-
-    ``setup_cli_logging()`` attaches a stream handler and leaves ``propagate``
-    True, so bootstrapping it inside a host application that already called
-    ``logging.basicConfig()`` emitted every gpio message twice: once through
-    gpio's handler and once through the host's. Library convention is a
-    ``NullHandler`` plus propagation.
+    gpio's logger still propagates, so its own handler would print every message twice.
     """
     from geoparquet_io.core.logging_config import configure_verbose, get_logger, info
 
@@ -341,12 +296,7 @@ def test_gpio_call_does_not_reconfigure_the_root_logger(buildings_test_file, tmp
 
 
 def test_cli_verbose_output_survives_nested_default_calls(buildings_test_file, tmp_path):
-    """An end-to-end --verbose run must keep emitting debug after spec validation.
-
-    ``gpio check all --fix`` runs the spec validator (a nested verbose=False
-    call) before the fix stage. When the shared logger's level was lowered by
-    that nested call, every later debug() line in the command vanished.
-    """
+    """An end-to-end --verbose run must keep emitting debug after nested verbose=False calls."""
     import shutil
 
     target = tmp_path / "b.parquet"
@@ -359,23 +309,12 @@ def test_cli_verbose_output_survives_nested_default_calls(buildings_test_file, t
     for expected in ("Adding column 'bbox'...", "Creating column 'bbox'...", "Schema fields:"):
         assert expected in combined, f"verbose line lost after spec validation: {expected!r}"
 
-    # This test is about the logger, but it ran a real `check all --fix` over a
-    # real file, so it is also a place the WP-1 oracle (#1018) costs nothing.
     assert_buildings_output_is_sound(target)
-
-
-# ---------------------------------------------------------------------------
-# Bootstrap when NOTHING has configured logging (a bare script importing gpio)
-# ---------------------------------------------------------------------------
 
 
 def test_bootstrap_installs_a_real_handler_when_nothing_configured_logging():
     """With an unconfigured root logger, gpio must still emit output.
-
-    The duplicate-output fix short-circuits to a NullHandler whenever the host
-    already has root handlers. Under pytest that is always true, so the other
-    branch -- a bare script that imports gpio and configures nothing -- needs
-    the root handlers cleared to be reachable at all.
+    pytest always configures root handlers, so the test clears them to reach this branch.
     """
     root = logging.getLogger()
     root.handlers[:] = []

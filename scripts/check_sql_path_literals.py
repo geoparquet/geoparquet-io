@@ -1,33 +1,6 @@
 #!/usr/bin/env python3
-"""No hand-written ``FROM '{path}'`` SQL interpolations.
-
-Writing the quotes by hand is what let ``gpio add admin-divisions`` interpolate
-an unescaped CLI argument and die with a ``ParserException`` on an output path
-containing an apostrophe -- after it had already written the file (issue #718).
-The fix is :func:`geoparquet_io.core.duckdb_utils.sql_path`, which returns a
-complete, quoted, escaped literal::
-
-    FROM {sql_path(path)}          # good -- one escape, no hand-written quotes
-    FROM '{path}'                  # bad  -- the escape is the author's problem
-
-This started as a **ratchet**: 118 existing sites across 34 files were correct
-but hand-written (they interpolated an already-escaped ``safe_file_url``
-result), and rewriting them in one go would have been an unreviewable diff, so
-each file's count was recorded in the baseline and the check failed only when a
-count went up. Issue #802 finished the migration, so the baseline is now empty
-and the mechanism is a flat ban: any occurrence at all fails. The per-file
-machinery stays because a stalled migration is the normal way this file gets
-reused, and ``--update`` still records one -- but a non-empty baseline is a
-deliberate exception that needs saying out loud in review, not a default.
-
-Only real call sites are counted: comments and docstrings are skipped, so a
-file's baseline is not a budget that a reworded docstring can free up for a
-genuine new violation.
-
-Usage::
-
-    uv run python scripts/check_sql_path_literals.py            # check
-    uv run python scripts/check_sql_path_literals.py --update   # rewrite baseline
+"""Ban hand-written ``FROM '{path}'`` SQL; use ``FROM {sql_path(path)}``, which escapes.
+Usage: python scripts/check_sql_path_literals.py [--update] (--update rewrites the baseline)
 """
 
 from __future__ import annotations
@@ -76,12 +49,7 @@ def source_files() -> list[Path]:
 
 
 def docstring_lines(text: str) -> set[int]:
-    """Line numbers covered by a docstring.
-
-    Prose is not a call site, and counting it made each file's baseline a budget
-    that documentation could free up: shortening the docstring that quotes the
-    bad form would pay for a real new interpolation with no change in the count.
-    """
+    """Line numbers covered by a docstring, which are prose and not call sites."""
     try:
         tree = ast.parse(text)
     except SyntaxError:

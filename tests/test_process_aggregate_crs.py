@@ -1,9 +1,4 @@
-"""CRS-awareness for `gpio process aggregate` (#525 follow-up).
-
-Grid keying (a5/h3) needs lon/lat, and the admin join compares against OGC:CRS84
-boundaries, so a non-CRS84 input must be reprojected first. These exercise the
-projected (EPSG:5070) test fixture.
-"""
+"""`gpio process aggregate` reprojects non-CRS84 input before grid keying and the admin join."""
 
 import duckdb
 import pyarrow.parquet as pq

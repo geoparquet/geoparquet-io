@@ -1,8 +1,4 @@
-"""Callers of the T1c type and schema owners whose answer this round changed or pinned.
-
-Each test names the caller and the owner it now reads (#1367 concepts 10 and 17,
-second T1c audit F1-F3, F7, F8 and the ``allow_crs`` aside).
-"""
+"""Callers of the type and schema owners; each test names the caller and the owner it reads."""
 
 from __future__ import annotations
 

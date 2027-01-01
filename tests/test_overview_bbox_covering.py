@@ -1,11 +1,4 @@
-"""#1121: an overview of an aggregate with a bbox column keeps the column and its covering.
-
-``process aggregate h3`` -> ``add bbox`` -> ``process overview --overview-out``
-wrote a levelled file whose rollup had dropped the bbox struct, so its ``geo``
-block declared no covering although every other write of the same data does.
-The rollup now rebuilds the input's bbox column over the parent cells, and the
-composer declares it on every level and on the levelled file.
-"""
+"""An overview of an aggregate with a bbox column keeps the column and its covering."""
 
 from __future__ import annotations
 

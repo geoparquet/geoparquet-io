@@ -1,9 +1,4 @@
-"""Tests for import-linter architecture contracts.
-
-Tests are split into two categories:
-- Unit tests that verify configuration via the Python API (fast, contribute to coverage)
-- Integration tests that run lint-imports as a subprocess (slow, marked accordingly)
-"""
+"""Tests for import-linter contracts: fast ones read the config, slow ones run lint-imports."""
 
 from __future__ import annotations
 
@@ -95,18 +90,15 @@ class TestImportLinterConfiguration:
         contracts = {c["id"]: c for c in config["contracts_options"]}
         contract = contracts["core-no-click"]
         ignore_imports = contract.get("ignore_imports", [])
-        # After PR #364, Click was removed from core entirely.
-        # Only transitive imports (e.g., benchmark_suite -> package root) may remain.
-        # No direct core.* -> click ignores should be needed anymore.
+        # Core imports no Click, so only transitive ones (e.g. benchmark_suite -> package root) may
+        # be ignored here.
         assert not any("-> click" in imp for imp in ignore_imports), (
             f"Direct click ignores should no longer be needed, found: {ignore_imports}"
         )
 
     def test_common_split_layers_contract_configured(self, config):
-        """The split's layering (#1083): common on top, the owners in order below.
-
-        The type-code tables' owner, ``geo_metadata``, must sit below both of
-        its consumers, and the two geo-block builders must be independent.
+        """The common.py split's layering: common on top, the owners in order below.
+        ``geo_metadata`` sits below both its consumers, and the geo-block builders are independent.
         """
         contracts = {c["id"]: c for c in config["contracts_options"]}
         assert "core-common-split-layers" in contracts, "Missing core-common-split-layers"
@@ -132,10 +124,7 @@ class TestImportLinterConfiguration:
         )
 
     def test_common_split_layers_ignores_only_residue_back_edges(self, config):
-        """Every ignored edge is a deferred import *into* common.py, and a stale
-        one fails the build: the list is meant to shrink as stage C empties
-        common.py, never to grow.
-        """
+        """Every ignored edge is a deferred import *into* common.py; the list may only shrink."""
         contracts = {c["id"]: c for c in config["contracts_options"]}
         contract = contracts["core-common-split-layers"]
         assert contract["unmatched_ignore_imports_alerting"] == "error"

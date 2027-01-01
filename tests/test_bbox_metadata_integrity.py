@@ -1,19 +1,4 @@
-"""`gpio add bbox-metadata` must stay metadata-only and refuse plain Parquet.
-
-Two defects found during the #686 review, fixed together because both live in
-`core/add/bbox_metadata.py` and both end in "reports success, writes a file its
-own validator rejects":
-
-- #712: on a 1.x WKB input the rewrite silently re-materialized the geometry
-  column as a native Parquet GEOMETRY logical type while leaving the declared
-  version at 1.1.0.
-- #713: on plain Parquet with a bbox column it invented a 1.1.0 `geo` block
-  containing only `covering` -- no `encoding`, no `geometry_types`.
-
-Review round 2 widened both: #712 was fixed for the primary geometry column only,
-so a file with a second declared geometry column still went in valid and came out
-invalid; and the Python API still carried the skeleton the core had dropped.
-"""
+"""`gpio add bbox-metadata` stays metadata-only and refuses plain Parquet."""
 
 import json
 import struct
@@ -37,8 +22,7 @@ POINTS = "(1, ST_GeomFromText('POINT (30 10)')), (2, ST_GeomFromText('POINT (40 
 def _write(path, geo=None, native=False):
     """Write a two-point file with a bbox struct column.
 
-    ``native`` writes a native Parquet GEOMETRY column (2.0); otherwise the
-    geometry is a plain BLOB carrying WKB, as a 1.x file must have.
+    ``native`` writes a native Parquet GEOMETRY column (2.0); otherwise the geometry is a WKB BLOB.
     """
     kv = f", KV_METADATA {{geo: '{geo}'}}" if geo else ""
     geometry_expr = "geom" if native else "ST_AsWKB(geom)::BLOB"
@@ -187,7 +171,7 @@ def plain_parquet_with_bbox(tmp_path):
 
 
 class TestKeepsTheGeometryColumnPhysicalType:
-    """#712: a metadata-only command must not re-type the geometry column."""
+    """A metadata-only command must not re-type the geometry column."""
 
     def test_v11_wkb_stays_wkb(self, v11_wkb_with_bbox):
         add_bbox_metadata(str(v11_wkb_with_bbox))
@@ -229,13 +213,7 @@ class TestKeepsTheGeometryColumnPhysicalType:
 
 
 class TestKeepsEveryDeclaredGeometryColumn:
-    """#712, round 2: the fix must cover every geometry column, not just one.
-
-    ``_wrap_query_with_blob_conversion`` casts the column it is handed, so a file
-    carrying ``geometry`` *and* ``centroid`` -- both declared WKB in
-    ``geo.columns`` -- still went in valid and came out declaring 1.1.0 while
-    ``centroid`` carried a native Parquet GEOMETRY logical type.
-    """
+    """Every geometry column in ``geo.columns``, not just the primary, keeps its type."""
 
     def test_both_geometry_columns_stay_wkb(self, v11_two_geometry_columns):
         add_bbox_metadata(str(v11_two_geometry_columns))
@@ -262,12 +240,9 @@ class TestKeepsEveryDeclaredGeometryColumn:
         assert after == before
 
     def test_a_non_geometry_typed_column_is_left_alone(self, tmp_path):
-        """`geo.columns` names columns by declaration, not by DuckDB type.
+        """Only columns DuckDB typed GEOMETRY are cast; `geo.columns` may name GeoArrow STRUCTs.
 
-        GeoParquet 1.1 also permits GeoArrow encodings, which DuckDB reads as a
-        STRUCT rather than as GEOMETRY. Casting one of those would put
-        ST_AsWKB(STRUCT) into the query and abort the whole write, so only
-        columns DuckDB actually typed GEOMETRY may be cast.
+        ST_AsWKB(STRUCT) would abort the whole write.
         """
         geo = json.dumps(
             {
@@ -311,11 +286,7 @@ class TestKeepsEveryDeclaredGeometryColumn:
 
 
 class TestRefusesNonObjectGeoMetadata:
-    """A `geo` key holding valid JSON that is not an object is not metadata.
-
-    `not geo_meta` is False for a non-empty string, so the predicate fell through
-    and `geo_meta.get("version", "")` raised a bare AttributeError.
-    """
+    """A `geo` key holding valid JSON that is not an object is not metadata."""
 
     def test_string_geo_is_refused_like_a_missing_one(self, tmp_path):
         path = _write(tmp_path / "scalar_geo.parquet", geo='"1.1.0"')
@@ -331,11 +302,7 @@ class TestRefusesNonObjectGeoMetadata:
 
 
 class TestRefusesAFileWithNoBboxColumn:
-    """The sibling "reports failure, exits 0" path in the same function.
-
-    There is no covering to write without a bbox column, so this must fail the
-    way the #713 branch fails rather than printing an error and returning 0.
-    """
+    """Without a bbox column there is no covering to write, so the command fails."""
 
     @pytest.fixture
     def v11_without_bbox_column(self, tmp_path):
@@ -376,7 +343,7 @@ class TestRefusesAFileWithNoBboxColumn:
 
 
 class TestRefusesPlainParquet:
-    """#713: don't invent a `geo` block that fails five of its own spec checks."""
+    """Plain Parquet is refused, because an invented `geo` block fails its own spec checks."""
 
     def test_raises_instead_of_reporting_success(self, plain_parquet_with_bbox):
         with pytest.raises(GeoParquetError, match="no GeoParquet metadata"):
@@ -413,14 +380,7 @@ class TestRefusesPlainParquet:
 
 
 class TestPythonApiRefusesWhatTheCliRefuses:
-    """#713, round 2: the CLI refused plain Parquet, the Python API did not.
-
-    `Table.add_bbox_metadata` still carried the skeleton the core had dropped, so
-    `gpio.read('plain.parquet').add_bbox_metadata()` succeeded where the CLI
-    raised -- and `ops.add_bbox_metadata` did not exist at all, against the rule
-    that every CLI command has a Python API in both `api/table.py` and
-    `api/ops.py`.
-    """
+    """`Table.add_bbox_metadata` and its `ops` twin refuse plain Parquet as the CLI does."""
 
     @staticmethod
     def _cli_message(path):
@@ -447,12 +407,7 @@ class TestPythonApiRefusesWhatTheCliRefuses:
             ops.add_bbox_metadata(arrow_table)
 
     def test_api_and_cli_give_the_same_explanation(self, plain_parquet_with_bbox):
-        """One guard, one message: only the named subject differs (file vs table).
-
-        The file path is a copy-pasteable `gpio convert geoparquet <path>` for the
-        CLI; an in-memory table has no path, so it names itself, exactly as the
-        1.0 gate says "this file" / "this table".
-        """
+        """One guard, one message: only the named subject differs (file path or table)."""
         from geoparquet_io.api import ops
 
         cli_output = self._cli_message(plain_parquet_with_bbox)
@@ -528,12 +483,7 @@ def _arrow_table(geo=None, *, with_geometry=True, with_bbox=True):
 
 
 class TestTableEntryPointDefensivePaths:
-    """`add_bbox_metadata_table` guards a caller-supplied table, not a file.
-
-    A table handed in by a library caller has been through none of the file
-    path's checks, so each of these is reachable from ordinary API use rather
-    than being unreachable defensive code.
-    """
+    """`add_bbox_metadata_table` guards a caller's table, which had no file-path checks."""
 
     def test_a_table_with_no_geometry_column_is_refused(self):
         """Detection returns None rather than guessing a column."""
@@ -596,14 +546,9 @@ class TestBlobConversionWrapperDefensivePaths:
 
 
 def test_the_patched_block_is_a_written_block_not_a_description(tmp_path):
-    """``add bbox-metadata`` writes the block, so it takes the repair-policy version.
+    """``add bbox-metadata`` writes the block the composer writes, at the repair-policy version.
 
-    A file declaring ``1.1`` with a projected CRS and spherical edges: the
-    patched footer must be exactly what the composer writes for that file at
-    ``resolve_output_geoparquet_version(None, original_metadata=…,
-    preserve_input=True)`` -- the version in its metadata form, the CRS and
-    edges kept -- not a description that keeps the declared spelling (T3e
-    audit pass 3, finding 1).
+    A file that declares ``1.1`` with a projected CRS and spherical edges keeps both.
     """
     import json
     import struct

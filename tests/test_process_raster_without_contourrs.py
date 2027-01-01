@@ -1,22 +1,5 @@
-"""Raster polygonize/contour tests that do not need contourrs installed.
-
-contourrs ships no wheels below Python 3.12, so on the 3.11 leg — the one leg
-that enforces the coverage floor and the changed-lines gate — every
-contourrs-gated test skips and the code around the library reads as dead.
-What gpio actually owns there is everything *around* the call: column renames
-and collisions, the ``values`` filter, band pairing, level resolution, the
-output's ``geo`` block, the file write, and the CLI's error translation.
-
-:func:`~geoparquet_io.core.optional_deps.require_contourrs` imports the module
-on every call, so a ``sys.modules`` entry installed by ``monkeypatch`` decides
-what the raster code sees — deterministically, whether or not the real library
-is installed. The stand-in returns a table shaped exactly like contourrs'
-``*_arrow`` output (a ``geoarrow.wkb``-annotated binary ``geometry`` column, a
-float64 ``value`` column, and its own ``geo`` schema metadata) and records its
-keyword arguments, which is what lets the pass-through assertions bite.
-
-The numeric agreement with GDAL stays in tests/test_process_polygonize.py and
-tests/test_process_contour.py, which do need the real library.
+"""Raster polygonize/contour tests against a stand-in contourrs, so they run on Python 3.11.
+They cover what gpio does around the call; agreement with GDAL needs the real library.
 """
 
 import json
@@ -84,12 +67,7 @@ def _contourrs_shaped_table(values):
 
 @pytest.fixture
 def fake_contourrs(monkeypatch):
-    """A stand-in contourrs, installed only for the duration of one test.
-
-    ``monkeypatch.setitem`` restores the real module (where there is one)
-    afterwards, so this never leaks into the tests that cross-validate
-    against GDAL.
-    """
+    """A stand-in contourrs, installed only for the duration of one test."""
     module = types.ModuleType("contourrs")
     module.calls = []
     module.shapes_values = [0.0, 1.0, 3.0]

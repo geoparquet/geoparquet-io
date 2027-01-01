@@ -55,9 +55,7 @@ def load_results(path) -> dict:
 
 def validate_outputs(base: dict, head: dict):
     """Reject changed comparable bytes before reporting timing improvements.
-
-    Only #1111 PIVOT and #1123 rollup have approved behavioral changes.
-    Raw hashes remain in summaries for auditing known nondeterministic fields.
+    Only the PIVOT and rollup behavioral changes are approved; summaries keep the raw hashes.
     """
     if base.get("measurement") != "seeded-profile-v1":
         return  # Legacy archives contain no output hashes.
@@ -140,14 +138,8 @@ def compare_results(file1: str, file2: str):
 
 
 def analyze_trends(baseline_files: list[str], degradation_threshold: float = 0.05) -> dict:
-    """Analyze performance trends across multiple baseline files.
-
-    Args:
-        baseline_files: List of baseline JSON files, ordered from oldest to newest
-        degradation_threshold: Threshold for detecting degradation (default 5% = 0.05)
-
-    Returns:
-        Dictionary with trend analysis results including warnings and statistics
+    """Return trend warnings and statistics for baseline JSON files, ordered oldest to newest.
+    ``degradation_threshold`` is a fraction (0.05 is 5%).
     """
     if len(baseline_files) < 2:
         return {

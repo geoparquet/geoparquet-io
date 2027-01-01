@@ -1,9 +1,5 @@
 """Tests for `gpio partition admin --vecorel`.
-
-Vecorel mode mirrors `gpio add admin-divisions --vecorel`: it forces the
-Overture dataset with country,region levels, names the admin columns with
-Vecorel-compliant names, includes those columns in each output partition,
-and writes Vecorel collection metadata.
+It forces Overture country,region levels and Vecorel column names and metadata.
 """
 
 import json
@@ -111,10 +107,8 @@ class TestVecorelPartitionLocalIntegration:
         input_file = os.path.join(temp_output_dir, "input.parquet")
         out_dir = os.path.join(temp_output_dir, "out")
 
-        # Overture-shaped admin file. Per-level joins read each level's own
-        # polygons, so the country level needs a country-subtype polygon (real
-        # Overture has these; region rows alone are not enough). One country
-        # polygon covering both regions, plus the two region polygons.
+        # Overture-shaped admin file. Per-level joins read each level's own polygons, so it needs a
+        # country-subtype polygon as well as the two region polygons.
         _write_geoparquet(
             con,
             """
@@ -168,7 +162,7 @@ class TestVecorelPartitionLocalIntegration:
         assert len(files) == 2
 
         # No row multiplication: per-level chaining must emit one row per input
-        # feature, not one per (country × region) polygon match (PR #474).
+        # feature, not one per (country × region) polygon match.
         total_rows = sum(pq.ParquetFile(str(f)).metadata.num_rows for f in files)
         assert total_rows == 2
 
@@ -192,10 +186,7 @@ class TestVecorelPartitionLocalIntegration:
 @pytest.mark.integration
 class TestNonVecorelPartitionLocalIntegration:
     """End-to-end NON-vecorel admin partitioning against a local admin file.
-
-    Pins the single-pass invariants for the admin path (the new file only covered
-    partition_by_column): exactly one PARTITION_BY scan, row reconciliation with
-    no multiplication, admin columns dropped from output, nested layout.
+    One PARTITION_BY scan, no row multiplication, admin columns dropped, nested layout.
     """
 
     def test_single_scan_reconciliation_and_dropped_admin_columns(

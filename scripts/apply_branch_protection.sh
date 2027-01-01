@@ -50,6 +50,14 @@ set -euo pipefail
 #   repo write access, at the cost of covering every repo your account can
 #   reach. Either way, store it with:
 #       gh secret set BOT_PR_TOKEN --repo geoparquet/geoparquet-io
+#
+#   Renovate (.github/workflows/renovate.yml) needs a second token, stored as
+#   RENOVATE_TOKEN. It has to edit workflow files, which BOT_PR_TOKEN cannot.
+#   Fine-grained, this repository only:
+#       - Contents, Pull requests, Issues, Commit statuses, Workflows:
+#         Read and write
+#   A classic PAT with the `repo` and `workflow` scopes also works, but it
+#   reaches every repository its owner can write to.
 # =============================================================================
 
 REPO="geoparquet/geoparquet-io"
@@ -202,8 +210,8 @@ RULESET_A_PAYLOAD="$(
 #     a "merge without waiting for requirements" click, which is a step
 #     rather than a second opinion.
 #
-#     Neither bot nor draft PRs depended on it. Dependabot auto-merge is
-#     controlled by .github/workflows/dependabot-automerge.yml, and GitHub
+#     Neither bot nor draft PRs depended on it. Renovate auto-merge is
+#     controlled by .github/renovate.json5, and GitHub
 #     refuses to enable auto-merge on a draft PR at all.
 #
 #     To reinstate a review requirement, build a second payload here, call

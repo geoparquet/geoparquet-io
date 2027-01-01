@@ -50,8 +50,10 @@ git submodule update --init
 ```
 
 Without it those tests skip with a hint. The pin is a specific upstream commit;
-bump it deliberately (fixture changes can alter expected results — see the
-adjudication notes in `test_geoparquet_corpus.py`).
+bump it deliberately, because fixture changes can alter expected results. Judge
+each discrepancy against the spec text. In `test_geoparquet_corpus.py`, record a
+confirmed gpio bug in `KNOWN_VALIDATION_BUGS` and a corpus bug in
+`CORPUS_BUG_FILES`.
 
 ## Running Tests
 

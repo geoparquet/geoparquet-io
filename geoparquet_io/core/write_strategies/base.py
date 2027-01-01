@@ -1,10 +1,4 @@
-"""
-Base classes and types for write strategy implementations.
-
-This module provides the Strategy Pattern foundation for GeoParquet write operations.
-Each strategy encapsulates a different approach to writing GeoParquet files with
-varying memory and performance characteristics.
-"""
+"""Base classes and types for write strategy implementations."""
 
 from __future__ import annotations
 
@@ -53,17 +47,8 @@ def resolve_geometry_columns(
     geometry_info: dict | None = None,
     geo_meta: dict | None = None,
 ) -> set[str]:
-    """Every column the write must treat as geometry, not just the primary.
-
-    A file may declare more than one geometry column: `geo["columns"]` carries a
-    `primary_column` plus secondaries, and gpio threads those through
-    `geometry_info["secondary"]`. Validation applies the same per-version
-    requirements to *every* column in `geo["columns"]`, so every strategy has to
-    make the same per-version carrier decision for all of them (#706).
-
-    The secondary names must be taken from `geometry_info` and not recovered from
-    `geo_meta` alone: `parquet-geo-only` writes no geo metadata at all, so by
-    schema-build time there is nothing left to name them by.
+    """Every column the write must treat as geometry, not only the primary.
+    Take secondary names from `geometry_info`: `parquet-geo-only` writes no geo metadata.
     """
     columns = {geometry_column}
     if geometry_info:
@@ -81,32 +66,8 @@ def native_geometry_crs(
     geometry_column: str,
     geometry_info: dict | None = None,
 ) -> dict[str, dict | None]:
-    """Geometry columns needing a native Parquet GEOMETRY type, each with its CRS.
-
-    Empty below 2.0, where geometry is plain BYTE_ARRAY WKB and the CRS lives in
-    the ``geo`` block alone.
-
-    EVERY declared geometry column, not just the primary: 2.0 validation applies
-    the same requirement to each column in ``geo["columns"]``, and under
-    parquet-geo-only -- which writes no ``geo`` block at all -- the logical type
-    is a column's only geometry identity (#706).
-
-    Each CRS is read back out of the metadata just built for the file, so the
-    type and the block cannot disagree (``v2_crs_consistency``). A column the
-    block gives no ``crs`` is the spec default, and carries none in its type. A
-    column whose ``crs`` is null (unknown) is typed ``srid:0`` (#1276).
-
-    ``geo_meta`` is therefore the *output's* block, after ``apply_output_crs``
-    has resolved a requested ``input_crs`` against what the source declared --
-    never the source's own. Callers that write no block (parquet-geo-only) still
-    build one and key the types off it, because the alternative is what #848 was:
-    the primary column typed from an ``input_crs`` that is ``None`` on every
-    write except a reprojection, and so left bare beside a block declaring
-    EPSG:3857.
-
-    One definition, shared by every strategy: the streaming writer's output
-    schema, the disk-rewrite writer's, and the in-memory path in
-    ``arrow_geo_metadata._apply_geoparquet_metadata``.
+    """Every geometry column needing a native Parquet GEOMETRY type, with its CRS; empty below 2.0.
+    ``geo_meta`` must be the *output's* block, never the source's, so type and block agree.
     """
     if geoparquet_version not in NATIVE_GEOMETRY_VERSIONS:
         return {}
@@ -119,12 +80,8 @@ def native_geometry_crs(
 
 
 def type_crs_for(col_meta: dict | None) -> dict | str | None:
-    """The type CRS for one column's block entry: ``srid:0`` for an unknown CRS.
-
-    Unknown is an explicit null or an empty value (#1267). The type's unset CRS
-    means OGC:CRS84, so a column the block calls unknown would read as lon/lat
-    if its type carried nothing (#1276). Every write path types its geometry
-    columns through this, the primary and each secondary alike.
+    """The type CRS for one column's block entry: ``srid:0`` for an unknown (null or empty) CRS.
+    A type with no CRS means OGC:CRS84, so unknown must be spelled out.
     """
     if entry_crs_is_unknown(col_meta):
         return PARQUET_UNKNOWN_CRS
@@ -152,13 +109,7 @@ def wrap_query_with_secondary_crs(
     con, query: str, geo_columns: dict | None, primary: str | None, geoparquet_version: str | None
 ) -> str:
     """Type each secondary GEOMETRY column with its own CRS in a 2.0 or parquet-geo-only output.
-
-    DuckDB reads a secondary's CRS from no ``geo`` entry: a GeoParquet input
-    hands its secondaries over as bare GEOMETRY, which a 2.0 type then calls
-    OGC:CRS84. The primary gets its CRS from ``_wrap_query_with_crs``, and this does
-    the same for the rest, ``srid:0`` for an unknown one (#1277 review). Only
-    columns the query already types GEOMETRY are touched, as ``ST_SetCRS``
-    takes nothing else.
+    DuckDB reads no secondary CRS from ``geo``. Only GEOMETRY columns, as ``ST_SetCRS`` requires.
     """
     if geoparquet_version not in NATIVE_GEOMETRY_VERSIONS:
         return query
@@ -179,14 +130,7 @@ def wrap_query_with_secondary_crs(
 
 def wkb_export_query(con, query: str, geometry_column: str | None) -> str:
     """``query`` with ``geometry_column`` exported as WKB, unless it has none to export.
-
-    DuckDB's Arrow export hands a GEOMETRY over in its own format, so a write
-    that crosses into Arrow converts it with ``ST_AsWKB``
-    (``duckdb_utils._wrap_query_with_wkb_conversion``). Only a column the owner
-    reads as a GEOMETRY type has one to convert: a GeoArrow coordinate struct
-    crosses as itself, ``ST_AsWKB`` does not take one, and handing it over
-    anyway was a binder error on every native input (#1438). The same decision
-    duckdb-kv makes about ``ST_GeomFromWKB`` in the other direction (#1437).
+    A GeoArrow coordinate struct crosses as itself: ``ST_AsWKB`` on one is a binder error.
     """
     from geoparquet_io.core.duckdb_utils import _wrap_query_with_wkb_conversion
 
@@ -207,15 +151,7 @@ def query_geoarrow_encoding(
     geometry_info: dict | None = None,
 ) -> str | None:
     """The native GeoArrow encoding the query's geometry column holds, else None.
-
-    Two witnesses, and both are needed. The owner's read kind
-    (``GeometryRead.kind``) says *whether* the column is a coordinate struct --
-    DESCRIBE alone, no scan: ``STRUCT(x DOUBLE, y DOUBLE)[][]`` for a polygon is
-    ``geoarrow``, while GEOMETRY, BLOB, VARCHAR and any other nested shape are
-    not (#1176, #1367). It cannot say *which* of the six encodings it is, since
-    ``multipoint`` and ``linestring`` are both ``STRUCT(x, y)[]``; the input's
-    own declaration answers that -- ``convert``'s ``geometry_info``, else the
-    carried ``geo`` block, else the ambiguous depth reading as a last resort.
+    The type shows it is a struct; only the input's declaration tells multipoint from linestring.
     """
     if not geometry_column:
         return None
@@ -235,14 +171,7 @@ def geoarrow_encoding_of(
     schema: pa.Schema, geometry_column: str | None, carried_geo: dict | None
 ) -> str | None:
     """The native GeoArrow encoding ``geometry_column`` holds in ``schema``, else None.
-
-    Two witnesses, as on the query side (``write_funnels._query_geoarrow_encoding``).
-    ``carried_geo`` -- read before any pass that may drop the ``geo`` key -- names
-    which of the six encodings the column is, because the Arrow type cannot:
-    ``multipoint`` and ``linestring`` are both ``list<struct<x, y>>``. The type
-    says whether the column really holds a coordinate struct, so a stale
-    declaration over WKB bytes (what a transform leaves behind) does not make a
-    write pass them through as native (#1438).
+    Read ``carried_geo`` before ``geo`` is dropped; a stale one over WKB bytes does not count.
     """
     if not geometry_column or geometry_column not in schema.names:
         return None
@@ -258,12 +187,7 @@ def with_declared_primary_encoding(
     geometry_info: dict | None, geometry_column: str | None, encoding: str | None
 ) -> dict | None:
     """``geometry_info`` naming ``encoding`` as the primary column's, for the composer.
-
-    At 1.1-geoarrow the primary passes through untouched, so the encoding the
-    write produces is the one the input declares. The composer reads it from
-    ``geometry_info`` (``geo_metadata._primary_encoding``, step 3) because the
-    carried block reaching a write has had its step keys stripped; without it
-    the block said ``WKB`` over a coordinate struct (#1437, #1438).
+    Without it a 1.1-geoarrow block would say ``WKB`` over a coordinate struct.
     """
     if not encoding or not geometry_column:
         return geometry_info
@@ -277,11 +201,8 @@ def with_declared_primary_encoding(
 
 
 def written_block_encoding(geoparquet_version: str) -> str | None:
-    """The primary's encoding a DuckDB-written file actually has, for the composer.
-
-    DuckDB writes the geometry as WKB (a BLOB for 1.x, native Parquet GEOMETRY
-    for 2.0), so that is the writer's answer; for 1.1-geoarrow it keeps the
-    input's native encoding and leaves the composer's step 3 to name it.
+    """The primary's encoding a DuckDB-written file has, for the composer: WKB.
+    None at 1.1-geoarrow, where the input's native encoding is kept.
     """
     return None if geoparquet_version == "1.1-geoarrow" else "WKB"
 
@@ -313,12 +234,7 @@ _TABLE_WRITE_FORWARDED = (
 
 
 class BaseWriteStrategy(ABC):
-    """
-    Base class for write strategy implementations.
-
-    Each strategy must implement write_from_query() and write_from_table()
-    to handle both DuckDB query results and Arrow tables as input.
-    """
+    """Base class for write strategies, over DuckDB query results and Arrow tables."""
 
     name: str
     description: str
@@ -345,28 +261,8 @@ class BaseWriteStrategy(ABC):
         extra_kv_metadata: dict[str, str] | None = None,
         memory_limit: str | None = None,
     ) -> None:
-        """
-        Write query results to GeoParquet file.
-
-        Args:
-            con: DuckDB connection with spatial extension loaded
-            query: SQL SELECT query to execute
-            output_path: Path to output file
-            geometry_column: Name of geometry column
-            original_metadata: Metadata dict from input file
-            geoparquet_version: Target GeoParquet version
-            compression: Compression codec
-            compression_level: Compression level
-            row_group_size_mb: Target row group size in MB
-            row_group_rows: Exact number of rows per row group
-            input_crs: CRS dict from input file
-            verbose: Enable verbose logging
-            custom_metadata: Optional dict with custom metadata (e.g., H3 covering info)
-            geometry_info: Multi-geometry column info from input file
-            extra_kv_metadata: Additional Parquet KV metadata (e.g., Vecorel collection info)
-            memory_limit: DuckDB memory cap for every statement this write runs
-                on ``con`` (``scoped_write_memory_limit``); None applies gpio's
-                default. Each strategy's docstring says which stage that is.
+        """Write query results to GeoParquet file.
+        ``memory_limit`` caps every statement run on ``con``; None applies gpio's default.
         """
         ...
 
@@ -388,40 +284,15 @@ class BaseWriteStrategy(ABC):
         original_metadata: dict | None = None,
         memory_limit: str | None = None,
     ) -> None:
-        """
-        Write Arrow table to GeoParquet file.
-
-        Args:
-            table: Arrow table to write
-            output_path: Path to output file
-            geometry_column: Name of geometry column
-            geoparquet_version: Target GeoParquet version
-            compression: Compression codec
-            compression_level: Compression level
-            row_group_size_mb: Target row group size in MB
-            row_group_rows: Exact number of rows per row group
-            verbose: Enable verbose logging
-            input_crs: CRS dict to apply to geometry column
-            custom_metadata: Optional dict with custom metadata (e.g., H3 covering info)
-            extra_kv_metadata: Additional Parquet file-level KV metadata as
-                {key: json_string}, written alongside 'geo'. Callers pass the
-                input's preserved non-geo keys here so sidecar payloads
-                (fiboa, vecorel, STAC) survive on every strategy (#690).
-            memory_limit: DuckDB memory cap for a strategy that writes the
-                table through DuckDB; a pure-Arrow writer runs no DuckDB and
-                has nothing for it to bound.
+        """Write Arrow table to GeoParquet file.
+        ``extra_kv_metadata`` must carry the input's non-geo keys, or sidecar payloads are lost.
         """
         ...
 
     def _write_table_query(
         self, con, query: str, table_args: dict, *, geoparquet_version: str, geometry_info
     ) -> None:
-        """:meth:`write_from_query` over a query on a registered table.
-
-        ``table_args`` is the caller's :meth:`write_from_table` arguments; the
-        ones a query write takes are forwarded under their own names, so each
-        strategy's table entry point does not restate the list.
-        """
+        """:meth:`write_from_query` over a query on a registered table."""
         forwarded = {name: table_args[name] for name in _TABLE_WRITE_FORWARDED}
         self.write_from_query(
             con=con,
@@ -433,17 +304,7 @@ class BaseWriteStrategy(ABC):
         )
 
     def _validate_output_path(self, output_path: str) -> None:
-        """
-        Validate output path for security concerns.
-
-        Prevents path traversal attacks, symlink attacks, and SQL injection vectors.
-
-        Args:
-            output_path: Path to validate
-
-        Raises:
-            ValueError: If path contains security concerns
-        """
+        """Validate output path against traversal, symlinks and SQL injection; raises ValueError."""
         # Check for dangerous characters that could break SQL or cause issues
         if re.search(r"[;\x00]", output_path):
             raise ValueError(f"Invalid characters in output path: {output_path}")
@@ -465,20 +326,7 @@ def needs_metadata_rewrite(
     original_metadata: dict | None,
     operation: str = "default",
 ) -> bool:
-    """
-    Determine if metadata rewrite is needed for this operation.
-
-    Some operations can skip metadata rewriting when the output format
-    already has sufficient metadata or doesn't require geo metadata.
-
-    Args:
-        geoparquet_version: Target GeoParquet version
-        original_metadata: Metadata from input file
-        operation: Type of operation (columns_only, sort, default)
-
-    Returns:
-        True if metadata rewrite is needed
-    """
+    """Determine if metadata rewrite is needed for this operation."""
 
     version_config = GEOPARQUET_VERSIONS[geoparquet_version]
 
@@ -490,10 +338,8 @@ def needs_metadata_rewrite(
     if geoparquet_version == "2.0":
         if operation in ("columns_only", "sort"):
             return False
-        # For 2.0 output, check if input has different version that needs updating
-        # A carried block needs the rewrite unless it already vouches for a 2.x
-        # version. An undecodable or non-object one reads as `{}` and so cannot
-        # vouch (a raw json.loads here once aborted the write instead).
+        # A carried block needs the rewrite unless it already vouches for a 2.x version. An
+        # undecodable or non-object one reads as `{}`, so it cannot vouch.
         if carried_geoparquet_version(original_metadata) == "2.0":
             return False
         return read_raw_geo(original_metadata).present

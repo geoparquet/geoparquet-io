@@ -1,13 +1,4 @@
-"""Lazy import shims for the optional feature dependencies (ADR-0007).
-
-The ``simplify`` and ``raster`` extras back ``gpio process simplify`` /
-``polygonize`` / ``contour``. Each ``require_*`` function imports the package
-on first need and raises :class:`OptionalDependencyError` with the exact
-install commands when it is missing, so ``import geoparquet_io`` never touches
-these packages and every other command works without them.
-
-Docs: docs/guide/process-simplify.md, docs/guide/process-raster.md
-"""
+"""Lazy import shims for the optional feature dependencies."""
 
 from __future__ import annotations
 
@@ -38,16 +29,8 @@ def _require(name: str, purpose: str, extra: str, note: str = "") -> ModuleType:
 
 
 def load_module(name: str) -> ModuleType:
-    """Import an always-present runtime dependency dynamically.
-
-    Exists for numpy (and shapely, which imports it): numpy >= 2.3 ships
-    stubs using PEP 695 ``type`` statements, which mypy's
-    ``python_version = "3.11"`` target refuses to parse — a literal
-    ``import numpy`` anywhere in the package fails the whole mypy run on
-    numpy's own files. The dynamic import keeps those stubs out of mypy's
-    reach and types the module as ``Any``, like any unstubbed dependency.
-    Unlike the ``require_*`` shims, a missing module here is a bug, not a
-    missing extra, so the ImportError propagates raw.
+    """Import an always-present runtime dependency (numpy, shapely) dynamically.
+    A literal import fails mypy, whose 3.11 target cannot parse numpy's PEP 695 stubs.
     """
     return importlib.import_module(name)
 

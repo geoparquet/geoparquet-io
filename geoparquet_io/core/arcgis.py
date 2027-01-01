@@ -1,9 +1,4 @@
-"""
-ArcGIS Feature Service to GeoParquet conversion.
-
-This module provides functionality to download features from ArcGIS REST API
-endpoints (FeatureServer/MapServer) and convert them to GeoParquet format.
-"""
+"""ArcGIS Feature Service to GeoParquet conversion."""
 
 from __future__ import annotations
 
@@ -106,14 +101,8 @@ class ArcGISLayerInfo:
 # Adaptive batch size fallback sequence
 BATCH_SIZE_FALLBACKS = [1000, 500, 100, 50, 10, 1]
 
-# The ArcGIS REST error envelopes that mean "this query failed on the server"
-# and nothing more specific. On a *paged* feature query - issued only after the
-# layer metadata and the feature count for the same where/bbox/token have come
-# back fine, so what the page adds is the geometry and the requested outFields/
-# outSR - that is how a page too heavy to serialize is reported (#1134).
-# Compared after lower-casing, collapsing whitespace and dropping the trailing
-# period: the live Wallonia envelope has no period, the issue's example does.
-# Anything else with code 500 stays fatal; the message then names --batch-size.
+# ArcGIS error messages for a page too heavy to serialize. Compared lower-cased, with
+# whitespace collapsed and the trailing period dropped. Any other code 500 is fatal.
 _PAGE_PRESSURE_CODE = 500
 _PAGE_PRESSURE_MESSAGES = frozenset(
     {
@@ -147,11 +136,7 @@ def _is_generic_query_failure(text: object) -> bool:
 def _is_page_pressure_error(error: dict) -> bool:
     """Whether an ArcGIS JSON ``error`` envelope is the generic "query failed".
 
-    Narrow on purpose: exactly code 500, one of the known query-failure
-    messages, and no ``details`` beyond those same phrases. Authentication
-    (498/499), bad parameters (400), an unsupported operation (501) and an
-    unavailable service (503) are not a page-size problem, and a 500 whose
-    message or details say what went wrong is reported as what it says.
+    Only code 500 with a known message and no other ``details``; any other error is not page size.
     """
     if error.get("code") != _PAGE_PRESSURE_CODE:
         return False
@@ -162,19 +147,9 @@ def _is_page_pressure_error(error: dict) -> bool:
 
 @contextmanager
 def _gdal_geojson_size_limit_lifted():
-    """Lift GDAL's per-feature GeoJSON object size limit around an ST_Read.
+    """Lift GDAL's 200 MB per-feature GeoJSON limit (``OGR_GEOJSON_MAX_OBJ_SIZE``) around ST_Read.
 
-    GDAL's GeoJSON/ESRIJSON drivers cap a single feature object at 200 MB by
-    default (``OGR_GEOJSON_MAX_OBJ_SIZE``, in megabytes) and raise an
-    ``IOException`` ("GeoJSON object too complex/large") when a feature exceeds
-    it. Large, complex polygon layers — e.g. national admin boundaries with
-    detailed coastlines — blow past this even at ``batch_size=1``, so the
-    batch-size fallback ladder cannot recover. GDAL reads the option from the
-    process environment; "0" removes the limit. See issue #517.
-
-    Scoped rather than set once: this is a process-global environment variable,
-    and permanently lifting GDAL's safety cap for an embedding application (or
-    for every later, unrelated gpio call) is not ours to do.
+    Scoped because the environment variable is process-global.
     """
     previous = os.environ.get("OGR_GEOJSON_MAX_OBJ_SIZE")
     os.environ["OGR_GEOJSON_MAX_OBJ_SIZE"] = "0"
@@ -190,11 +165,9 @@ def _gdal_geojson_size_limit_lifted():
 def _warn_batch_reduced(
     failed_batch: int, offset: int, new_batch: int, reason: str, restart_from: int
 ) -> None:
-    """The one line a user sees each time the ladder descends a rung.
+    """Warn that the batch size was reduced.
 
-    ``restart_from`` is the offset the download resumes at: the refused offset
-    itself on the sequential path, the start of the window on the parallel path
-    (whose sibling pages are re-fetched at the new size).
+    ``restart_from`` is the refused offset, or the window start on the parallel path.
     """
     warn(
         f"Server returned an error for batch_size={failed_batch} at offset {offset} "
@@ -221,8 +194,7 @@ ABSENT_MAX_RECORD_COUNT = 1000
 def _server_int(value: object) -> int | None:
     """A whole number a server sent as an int, an integral float or a digit string.
 
-    None for anything else, booleans included (``True`` is an ``int`` in Python
-    but never a count).
+    None for anything else, booleans included.
     """
     if isinstance(value, bool):
         return None
@@ -239,7 +211,7 @@ def _server_int(value: object) -> int | None:
 
 
 def _checked_max_record_count(data: dict) -> int:
-    """The layer's ``maxRecordCount``, or a safe page size when it is unusable (#1053)."""
+    """The layer's ``maxRecordCount``, or a safe page size when it is unusable."""
     if "maxRecordCount" not in data:
         return ABSENT_MAX_RECORD_COUNT
     raw = data["maxRecordCount"]
@@ -254,7 +226,7 @@ def _checked_max_record_count(data: dict) -> int:
 
 
 def _checked_feature_count(data: dict, query_url: str) -> int:
-    """The ``count`` of a returnCountOnly reply, refused when it is not a count (#1053)."""
+    """The ``count`` of a returnCountOnly reply, refused when it is not a count."""
     if "count" not in data:
         return 0
     raw = data["count"]
@@ -267,15 +239,7 @@ def _checked_feature_count(data: dict, query_url: str) -> int:
 
 
 def _get_reduced_batch_size(current_batch: int) -> int | None:
-    """
-    Get the next smaller batch size from the fallback sequence.
-
-    Args:
-        current_batch: Current batch size that failed
-
-    Returns:
-        Next smaller batch size, or None if already at minimum (1)
-    """
+    """Return the next smaller fallback batch size, or None when already at 1."""
     if current_batch <= 1:
         return None
 
@@ -289,10 +253,9 @@ def _get_reduced_batch_size(current_batch: int) -> int | None:
 
 
 def _handle_arcgis_response(data: dict, context: str, hint: str = "") -> dict:
-    """Handle ArcGIS REST API response and check for errors.
+    """Return an ArcGIS REST response, raising if it is an error envelope.
 
-    ``hint`` is appended to a non-auth error, for a caller that knows a lever
-    the user could still pull (a paged query names ``--batch-size``).
+    ``hint`` is appended to a non-auth error, to name an option the user can change.
     """
     if "error" in data:
         error = _error_envelope(data)
@@ -315,21 +278,9 @@ def generate_token(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> str:
-    """
-    Generate authentication token via ArcGIS REST API.
+    """Generate an authentication token via the ArcGIS REST API.
 
-    Args:
-        username: ArcGIS username
-        password: ArcGIS password
-        portal_url: Enterprise portal URL (default: ArcGIS Online)
-        verbose: Whether to print debug output
-        timeout: Request timeout in seconds
-
-    Returns:
-        Authentication token string
-
-    Raises:
-        GeoParquetError: If token generation fails
+    ``portal_url`` defaults to ArcGIS Online. Raises GeoParquetError on failure.
     """
     token_url = portal_url or ARCGIS_ONLINE_TOKEN_URL
 
@@ -367,22 +318,9 @@ def resolve_token(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> str | None:
-    """
-    Resolve authentication token from various sources.
+    """Resolve a token from the token parameter, then the token file, then username/password.
 
-    Priority:
-    1. Direct token parameter
-    2. Token file (read from file path)
-    3. Username/password (generate token via ArcGIS REST API)
-
-    Args:
-        auth: ArcGISAuth configuration
-        service_url: Service URL (used to detect enterprise portal)
-        verbose: Whether to print debug output
-        timeout: Request timeout in seconds (used for token generation)
-
-    Returns:
-        Token string, or None if no auth provided
+    Returns None if no auth is provided. ``service_url`` is read to detect an enterprise portal.
     """
     # Priority 1: Direct token
     if auth.token:
@@ -430,21 +368,9 @@ def _add_token_to_params(params: dict, token: str | None) -> dict:
 
 
 def validate_arcgis_url(url: str) -> tuple[str, int | None]:
-    """
-    Validate and parse ArcGIS Feature Service URL.
+    """Parse a FeatureServer/MapServer URL into ``(base_url, layer_id)``.
 
-    Expected formats:
-    - https://services.arcgis.com/.../FeatureServer/0
-    - https://server.example.com/arcgis/rest/services/.../MapServer/0
-
-    Args:
-        url: ArcGIS service URL
-
-    Returns:
-        Tuple of (base_url, layer_id) where layer_id may be None
-
-    Raises:
-        InvalidParameterError: If URL is invalid
+    ``layer_id`` may be None. Raises InvalidParameterError if the URL is invalid.
     """
     import re
 
@@ -489,20 +415,7 @@ def get_layer_info(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> ArcGISLayerInfo:
-    """
-    Fetch layer metadata from ArcGIS REST service.
-
-    Args:
-        service_url: Full layer URL (e.g., .../FeatureServer/0)
-        token: Optional authentication token
-        where: SQL WHERE clause for counting features (default: "1=1" = all)
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in WGS84
-        verbose: Whether to print debug output
-        timeout: Request timeout in seconds
-
-    Returns:
-        ArcGISLayerInfo with layer metadata
-    """
+    """Fetch layer metadata, and the feature count for ``where`` and a WGS84 ``bbox``."""
     if verbose:
         debug(f"Fetching layer info from {service_url}")
 
@@ -520,10 +433,8 @@ def get_layer_info(
         service_url, where=where, bbox=bbox, token=token, verbose=verbose, timeout=timeout
     )
 
-    # Servers advertise the layer SR in different places: top-level
-    # spatialReference, extent.spatialReference, or sourceSpatialReference.
-    # An empty dict (not a silent 4326 default) marks "no advertised SR" so
-    # --output-crs native can fail honestly instead of resolving to the wrong CRS.
+    # Servers advertise the layer SR in different places. An empty dict, not a 4326
+    # default, marks "no advertised SR" so --output-crs native can refuse.
     spatial_reference = (
         data.get("spatialReference")
         or data.get("extent", {}).get("spatialReference")
@@ -549,20 +460,7 @@ def get_feature_count(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> int:
-    """
-    Get total feature count from ArcGIS service.
-
-    Args:
-        service_url: Full layer URL
-        where: WHERE clause filter
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in WGS84
-        token: Optional authentication token
-        verbose: Whether to print debug output
-        timeout: Request timeout in seconds
-
-    Returns:
-        Feature count
-    """
+    """Get the number of features matching ``where`` and a WGS84 ``bbox``."""
     query_url = f"{service_url}/query"
     params = {
         "where": where,
@@ -608,28 +506,9 @@ def fetch_features_page(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> dict:
-    """
-    Fetch a single page of features as GeoJSON.
+    """Fetch one page of features as GeoJSON, or as EsriJSON when ``output_wkid`` is set.
 
-    Args:
-        service_url: Full layer URL
-        offset: Starting position for results (0-based)
-        limit: Number of records to return
-        where: WHERE clause filter
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in WGS84
-        out_fields: Comma-separated field names or "*" for all
-        token: Optional authentication token
-        output_wkid: Optional output WKID (e.g. 25830). When set, requests
-            EsriJSON (f=json) with outSR so the server reprojects before delivery.
-        max_allowable_offset: Optional server-side geometry generalization
-            tolerance, in the units of the output CRS (degrees on the default
-            WGS84 path). Reduces vertices per feature for very large geometries.
-        verbose: Whether to print debug output
-        timeout: Request timeout in seconds. Raise for layers whose large or
-            complex geometries take the server minutes to serialize per page.
-
-    Returns:
-        GeoJSON FeatureCollection dict, or EsriJSON dict when output_wkid is set
+    ``max_allowable_offset`` is in output CRS units: degrees on the default WGS84 path.
     """
     query_url = f"{service_url}/query"
     params = {
@@ -641,11 +520,8 @@ def fetch_features_page(
         "resultRecordCount": str(limit),
     }
 
-    # Server-side geometry generalization (Douglas-Peucker). Honored on both the
-    # GeoJSON and EsriJSON paths. ArcGIS measures the tolerance in outSR units and
-    # falls back to the layer's source units when outSR is unset, so anchor outSR
-    # (to 4326 on the default GeoJSON path) to keep the unit well-defined. The
-    # output_wkid branch below overrides this with the requested SR when present.
+    # ArcGIS measures the tolerance in outSR units, or the layer's own units when outSR is
+    # unset, so set outSR here. The output_wkid branch below overrides it.
     if max_allowable_offset is not None:
         params["maxAllowableOffset"] = str(max_allowable_offset)
         params.setdefault("outSR", "4326")
@@ -677,11 +553,8 @@ def fetch_features_page(
         ),
     )
 
-    # A successful page has no "error" key in either GeoJSON or EsriJSON. ArcGIS
-    # reports a page it could not serialize as HTTP 200 + a JSON error envelope
-    # (code 500, "Error performing query operation") on the EsriJSON path, so
-    # that envelope has to reach the batch-size ladder exactly like the HTML
-    # error page the GeoJSON path gets for the same failure (#1134).
+    # ArcGIS reports a page it could not serialize as HTTP 200 with a JSON error envelope
+    # (code 500). It must reach the batch-size ladder just like an HTML error page.
     if "error" in data:
         error = _error_envelope(data)
         if _is_page_pressure_error(error):
@@ -719,26 +592,9 @@ def fetch_all_features(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> Generator[dict, None, None]:
-    """
-    Generator that yields pages of GeoJSON features.
+    """Yield pages of features as GeoJSON FeatureCollection dicts.
 
-    Handles pagination using resultOffset/resultRecordCount.
-
-    Args:
-        service_url: Full layer URL
-        layer_info: Layer metadata
-        where: WHERE clause filter
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in WGS84
-        out_fields: Comma-separated field names or "*" for all
-        max_features: Maximum total features to return (limit)
-        token: Optional authentication token
-        batch_size: Custom batch size (default: server's maxRecordCount)
-        max_workers: Number of concurrent requests (1 = sequential, 2-3 recommended)
-        verbose: Whether to print debug output
-        timeout: Per-request timeout in seconds
-
-    Yields:
-        GeoJSON FeatureCollection dicts for each page
+    ``batch_size`` defaults to the server's maxRecordCount; ``max_workers`` of 1 is sequential.
     """
     # Validate max_workers
     if max_workers < 1:
@@ -980,8 +836,7 @@ def _parse_crs_to_wkid(value: str) -> int:
 def _projjson_from_wkid(wkid: int) -> dict | None:
     """PROJJSON for an ArcGIS WKID under the EPSG then the ESRI authority, or None.
 
-    Many layers advertise Esri-authority codes (102039) that are not EPSG codes;
-    tagging those as EPSG would write a CRS no consumer can resolve.
+    Esri-authority codes such as 102039 are not EPSG codes and must not be tagged as such.
     """
     code = canonical_crs_code(wkid)
     for authority in ("EPSG", "ESRI"):
@@ -995,9 +850,7 @@ def _projjson_from_wkid(wkid: int) -> dict | None:
 def _coerce_wkid(raw: object) -> int | None:
     """An integer code out of what a service sent, or None.
 
-    Services quote codes (``"26918"``) and occasionally send floats; ``bool``
-    is an ``int`` subclass and never a code. Anything ``int()`` rejects -- a
-    superscript digit, a 5,000-digit string -- is not a code either.
+    Accepts quoted codes and floats; rejects ``bool``, which is an ``int`` subclass.
     """
     if raw is None or isinstance(raw, bool):
         return None
@@ -1023,12 +876,9 @@ def _wkid_candidates(spatial_ref: dict) -> list[int]:
 
 
 def _extract_crs_from_spatial_reference(spatial_ref: dict) -> dict | None:
-    """Resolve an ArcGIS spatial reference to PROJJSON.
+    """Resolve an ArcGIS spatial reference to PROJJSON, or None if gpio cannot write it down.
 
-    Tries ``latestWkid``, ``wkid``, then ``wkt2``/``wkt``: any carrier that
-    resolves is enough. None means the service described a CRS gpio cannot
-    write down -- not "no CRS". Callers refuse rather than omit the key,
-    because GeoParquet reads an absent ``crs`` as OGC:CRS84 (#1039).
+    Callers must refuse on None: GeoParquet reads an absent ``crs`` as OGC:CRS84.
     """
     if not spatial_ref:
         # ArcGIS's own default when a service says nothing is WGS84.
@@ -1047,9 +897,7 @@ def _extract_crs_from_spatial_reference(spatial_ref: dict) -> dict | None:
 def _resolve_native_wkid(spatial_ref: dict) -> int:
     """The code to send as ``outSR`` for ``--output-crs native``.
 
-    The advertised spatial reference has to resolve, and to carry an authority
-    code the service can be asked for; a WKT-only definition is matched to one
-    through pyproj.
+    Raises unless the SR resolves to an authority code; a WKT-only one is matched through pyproj.
     """
     if not spatial_ref:
         raise GeoParquetError(
@@ -1105,9 +953,8 @@ def _tag_output_crs(
 ) -> pa.Table:
     """Attach the ``geo`` block: CRS84 on the GeoJSON path, the server's SR on the outSR path."""
     if BUILT_GEOMETRY_COLUMN not in table.column_names:
-        # --exclude-cols dropped the geometry: an attribute table, with no CRS
-        # to resolve (or warn about) and no geo block to attach. Any carried
-        # block goes through the same pruner `gpio extract geoparquet` uses (#966).
+        # --exclude-cols dropped the geometry: an attribute table has no CRS to resolve
+        # and no geo block to attach, so any carried block is pruned.
         warn(
             "The geometry column was excluded, so the result is an attribute "
             "table with no geo metadata."
@@ -1132,7 +979,7 @@ def _tag_output_crs(
             )
         crs = _extract_crs_from_spatial_reference(returned_sr)
         if crs is None:
-            # Never a geo block with no `crs` key: that spells OGC:CRS84 (#1039).
+            # Never write a geo block with no `crs` key: that spells OGC:CRS84.
             raise GeoParquetError(
                 "The service returned a spatial reference gpio cannot describe: "
                 + _unresolvable_crs_message(returned_sr)
@@ -1161,18 +1008,9 @@ def _resolve_field_selection(
     include_list: list[str] | None,
     exclude_list: list[str] | None,
 ) -> tuple[list[str] | None, list[str] | None]:
-    """Check the requested field names against the layer's advertised fields.
+    """Check the requested names against the layer's fields; return them in its spelling.
 
-    ``include_list`` becomes ``outFields`` and so names *service* fields;
-    ``exclude_list`` is applied to the downloaded table, whose columns are
-    ``geometry`` plus those same fields (see
-    :func:`_build_schema_from_layer_info`) — hence the extra allowed name.
-
-    ``*`` is ArcGIS's own spelling for "every field" in ``outFields`` and passes
-    through untouched; it is not a field name, so there is nothing to resolve.
-
-    Returns:
-        Both lists in the layer's own spelling of each name.
+    ``exclude_list`` may also name ``geometry``. ``*`` means every field and passes through.
     """
     field_names = [str(field["name"]) for field in layer_info.fields]
     if include_list != ["*"]:
@@ -1184,17 +1022,9 @@ def _resolve_field_selection(
 
 
 def _build_schema_from_layer_info(layer_info: ArcGISLayerInfo) -> pa.Schema:
-    """
-    Build a fixed PyArrow schema from ArcGIS layer metadata.
+    """Build a fixed PyArrow schema, geometry plus fields, from ArcGIS layer metadata.
 
-    This prevents schema mismatches when different batches infer different
-    types for the same field (e.g., nulls in batch 1 vs actual values in batch 2).
-
-    Args:
-        layer_info: ArcGIS layer metadata containing field definitions
-
-    Returns:
-        PyArrow schema with geometry column + attribute fields
+    Fixed so that batches cannot infer different types for the same field.
     """
     # Map esriFieldType to PyArrow types
     # Reference: https://developers.arcgis.com/rest/services-reference/enterprise/fields/
@@ -1247,8 +1077,7 @@ def _build_schema_from_layer_info(layer_info: ArcGISLayerInfo) -> pa.Schema:
 def _target_schema(layer_info: ArcGISLayerInfo, out_fields: str) -> pa.Schema:
     """The downloaded table's schema: ``geometry`` plus the ``outFields`` requested.
 
-    ``out_fields`` is ``*`` or a comma-separated field list; geometry is always
-    kept, and field names match case-insensitively, as the server does.
+    ``out_fields`` is ``*`` or a comma-separated list, matched case-insensitively as servers do.
     """
     schema = _build_schema_from_layer_info(layer_info)
     if out_fields == "*":
@@ -1274,20 +1103,9 @@ def _exclude_columns(table: pa.Table, exclude_list: list[str] | None) -> pa.Tabl
 
 
 def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Table:
-    """Write a JSON document to a temp file and convert it via DuckDB ST_Read.
+    """Convert a GeoJSON or EsriJSON document to a WKB table via a temp file and ST_Read.
 
-    Shared mechanics for the GeoJSON and EsriJSON page converters.
-
-    Args:
-        doc: JSON-serializable document (GeoJSON FeatureCollection or raw
-            EsriJSON page)
-        exclude: Comma-separated columns for the SQL EXCLUDE clause
-        suffix: Temp file suffix (controls GDAL driver detection)
-        con: Optional DuckDB connection to reuse across pages; a fresh one is
-            created and closed when omitted.
-
-    Returns:
-        PyArrow Table with WKB geometry column
+    ``suffix`` controls GDAL driver detection. ``con`` is reused when given, else opened and closed.
     """
     owns_con = con is None
     if owns_con:
@@ -1305,8 +1123,7 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
             FROM ST_Read({sql_path(temp_file)})
         """
 
-        # Allow arbitrarily large/complex single features through GDAL's parser
-        # (issue #517) — must be in effect while ST_Read reads the temp file.
+        # Must be in effect while ST_Read reads the temp file.
         with _gdal_geojson_size_limit_lifted():
             return con.sql(query).arrow().read_all()
 
@@ -1317,20 +1134,7 @@ def _json_doc_to_table(doc: dict, exclude: str, suffix: str, con=None) -> pa.Tab
 
 
 def _geojson_page_to_table(features: list[dict], con=None) -> pa.Table | None:
-    """
-    Convert a page of GeoJSON features to PyArrow Table with WKB geometry.
-
-    Uses DuckDB's spatial extension for geometry conversion.
-    This function is designed to handle a single page (~2000 features)
-    to keep memory usage low.
-
-    Args:
-        features: List of GeoJSON feature dicts (typically one page)
-        con: Optional DuckDB connection to reuse
-
-    Returns:
-        PyArrow Table with WKB geometry column, or None if no features
-    """
+    """Convert one page of GeoJSON features to a WKB table, or None if there are no features."""
     if not features:
         return None
 
@@ -1344,18 +1148,9 @@ def _geojson_page_to_table(features: list[dict], con=None) -> pa.Table | None:
 
 
 def _prepare_esrijson_for_gdal(page: dict) -> dict:
-    """Return a shallow copy of an EsriJSON page with `features` moved last.
+    """Return a shallow copy of an EsriJSON page with `geometryType` first and `features` last.
 
-    GDAL identifies the format from the beginning of the file. When a large
-    `features` array comes before `geometryType`, it picks the GeoJSON driver
-    and fails to read the Esri-shaped features (issue #501).
-
-    `geometryType` goes first, `features` goes last, and every other member
-    keeps its original order. Which members GDAL treats as ESRIJSON markers is
-    GDAL's business (`fields` and `fieldAliases` count too), so none of them is
-    moved ahead of another: apart from the few bytes `geometryType` adds in
-    front, no member other than `features` starts later than it did in `page`.
-    Values are shared with `page`, which is left unchanged.
+    GDAL picks its driver from the start of the file; a large `features` array hides the marker.
     """
     prepared = {"geometryType": page["geometryType"]} if "geometryType" in page else {}
     prepared.update(page)
@@ -1365,16 +1160,9 @@ def _prepare_esrijson_for_gdal(page: dict) -> dict:
 
 
 def _esrijson_page_to_table(page: dict, con=None) -> pa.Table | None:
-    """Convert a page of EsriJSON features to a PyArrow Table with WKB geometry.
+    """Convert a page of EsriJSON features to a WKB table, or None if there are no features.
 
-    Unlike GeoJSON, GDAL's ESRIJSON driver needs the whole response object
-    (geometryType / spatialReference / fields / features), so the page is
-    written whole, with `geometryType` first and `features` last so GDAL
-    recognizes it whatever order the server used. `attributes` are flattened
-    to columns by the driver. GDAL may or may not add OGC_FID for EsriJSON;
-    extra columns are kept here and dropped later by _cast_table_to_schema.
-
-    Returns a PyArrow Table with WKB geometry column, or None if no features.
+    GDAL's driver needs the whole response object. Extra columns such as OGC_FID may remain.
     """
     if not page.get("features"):
         return None
@@ -1400,36 +1188,11 @@ def _stream_features_to_parquet(
     verbose: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> tuple[int, dict | None]:
+    """Stream features to a raw Parquet file, holding one page in memory at a time.
+
+    Returns the feature count and the server's spatialReference (None without ``output_wkid``).
     """
-    Stream features from ArcGIS to a Parquet file page by page.
-
-    This is memory-efficient as it only keeps one page (~2000 features)
-    in memory at a time. The output is a raw parquet file without
-    Hilbert ordering or bbox column (those are applied in a second pass).
-
-    Args:
-        service_url: ArcGIS Feature Service URL
-        layer_info: Layer metadata
-        output_path: Path to write the parquet file
-        where: SQL WHERE clause filter
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in WGS84
-        out_fields: Comma-separated field names or "*" for all
-        max_features: Maximum total features to return (limit)
-        token: Optional authentication token
-        batch_size: Custom batch size for pagination
-        max_workers: Number of concurrent requests (1 = sequential, 2-3 recommended)
-        output_wkid: Preserve native CRS. When set (e.g. 25830), fetches
-            EsriJSON (f=json) with outSR; default None fetches GeoJSON in WGS84.
-        verbose: Whether to print debug output
-        timeout: Per-request timeout in seconds
-
-    Returns:
-        Tuple of (number of features written, the server's returned
-        spatialReference dict or None). The spatialReference is only populated
-        on the EsriJSON path (output_wkid set).
-    """
-    # Build fixed schema from layer metadata upfront to prevent type mismatches
-    # between batches (issue #290)
+    # A fixed schema from layer metadata prevents type mismatches between batches.
     target_schema = _target_schema(layer_info, out_fields)
 
     debug(f"Built schema from layer metadata: {len(target_schema)} fields")
@@ -1463,9 +1226,8 @@ def _stream_features_to_parquet(
             if not features:
                 continue
 
-            # Capture the server-returned spatial reference once (output_wkid path),
-            # and stop right here if it is one gpio cannot write down: the rest
-            # of the download would only be thrown away (#1039).
+            # Stop at the first page if the returned spatial reference is one gpio cannot
+            # write down: the rest of the download would be thrown away.
             if output_wkid is not None and detected_sr is None:
                 detected_sr = page.get("spatialReference")
                 if detected_sr and _extract_crs_from_spatial_reference(detected_sr) is None:
@@ -1484,13 +1246,8 @@ def _stream_features_to_parquet(
 
             page_count += 1
 
-            # Reconcile this page to the authoritative metadata schema using the
-            # shared helper from core/common.py (same code path as the WFS extractor):
-            # it reorders columns, fills missing fields with typed nulls, drops extras,
-            # and casts each column to the metadata type with page context in errors.
-            # The metadata schema stays authoritative (e.g. int32 declared fields are
-            # narrowed back from DuckDB's int64 inference); promotion is intentionally
-            # NOT used here because, unlike WFS, ArcGIS has an authoritative schema.
+            # The layer metadata schema is authoritative: columns are cast to it (DuckDB's int64
+            # inference is narrowed to a declared int32), never promoted.
             try:
                 page_table = _cast_table_to_schema(
                     page_table, target_schema, page_info=f"batch {page_count}"
@@ -1503,11 +1260,8 @@ def _stream_features_to_parquet(
                     f"layer's declared field types. {e}"
                 ) from e
 
-            # Initialize writer on first page using the reconciled page's schema.
-            # _cast_table_to_schema produces nullable columns (it rebuilds the table),
-            # so we seed the writer from the reconciled table rather than the metadata
-            # schema to avoid a nullability mismatch. Column types still match metadata;
-            # geo metadata is (re)derived in the second pass, not from this writer.
+            # Seed the writer from the reconciled table, whose columns are all nullable;
+            # the metadata schema would cause a nullability mismatch.
             if writer is None:
                 writer = pq.ParquetWriter(output_path, page_table.schema)
 
@@ -1528,42 +1282,11 @@ def _stream_features_to_parquet(
 
 
 def _resolve_geometry_types(table: pa.Table, esri_geometry_type: str, verbose: bool) -> list[str]:
-    """Geometry types for the geo block, read from the fetched WKB (#928).
+    """Geometry types for the geo block, read from the fetched WKB; ``[]`` when unknown.
 
-    The layer's advertised ``geometryType`` does not describe the file. It is
-    coarser than the data (Esri's ``esriGeometryPolyline`` covers both
-    LineString and MultiLineString, and says nothing about Z/M), it does not
-    cover every Esri type, and it used to fall back to ``"Geometry"`` -- which the
-    GeoParquet schema does not allow, so unmapped layers wrote files that
-    failed validation on their own metadata.
-
-    Computing from the data instead is what every gpio write path does, gives
-    the spec's " Z"/" M"/" ZM" suffixes for free, and keeps the declaration
-    consistent with the statistics a reader checks it against.
-
-    The declared type is no longer a fallback either (#962). Falling back
-    whenever the compute came back empty put the invented value straight back on
-    three reachable paths, because an empty result does not mean "the data was
-    fine and said nothing": ``unique_geometry_types`` is all-or-nothing, so one
-    malformed row empties the answer for a whole column of good geometry; an
-    all-NULL column has nothing to describe; and ``--exclude-cols geometry``
-    leaves no column to read. In each case the layer's coarse advertisement
-    (``esriGeometryPolygon`` -> MultiPolygon, over data holding a single
-    Polygon or no geometry at all) named a type the file does not contain.
-    ``[]`` -- the spec's way of saying the types are not known -- is the honest
-    answer wherever the data does not supply one, and gpio's own
-    geometry_types-vs-statistics check would flag the guess anyway. (An
-    excluded geometry column no longer reaches this function: since #966 the
-    result is an attribute table with no geo block at all.)
-
-    The two ways of arriving at ``[]`` are still worth telling apart for the
-    user: unreadable geometry is a data-quality problem worth chasing, an empty
-    column is not. They cannot be told apart by catching, because
-    ``geometry_types_of`` swallows the geoarrow error itself, so the
-    non-NULL geometries are counted first.
+    Never the layer's ``geometryType``, which is coarser than the data and says nothing of Z/M.
     """
-    # Only reached with a geometry column: an excluded one (--exclude-cols) never
-    # gets a geo block at all (#966, see _tag_output_crs).
+    # Only reached with a geometry column: without one there is no geo block.
     geometry = table.column(BUILT_GEOMETRY_COLUMN)
     if len(geometry) == 0:
         # An empty layer or filter result: already reported, nothing to describe.
@@ -1597,45 +1320,9 @@ def arcgis_to_table(
     repair_geometry: bool = True,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> pa.Table:
-    """
-    Convert ArcGIS Feature Service to PyArrow Table.
+    """Convert an ArcGIS Feature Service layer to a WKB table, via a temp Parquet file.
 
-    Uses a memory-efficient two-pass approach:
-    1. Stream features page-by-page to a temp parquet file
-    2. Read the parquet file back as an Arrow table
-
-    This keeps memory usage low during download (only one page at a time),
-    while still producing a complete Arrow table for further processing.
-
-    Server-side filtering is applied to minimize data transfer:
-    - where: SQL WHERE clause pushed to server
-    - bbox: Spatial filter pushed to server
-    - include_cols: Field selection pushed to server (outFields)
-    - limit: Row limit applied during pagination
-
-    Args:
-        service_url: ArcGIS Feature Service URL (with layer ID)
-        auth: Optional authentication configuration
-        where: SQL WHERE clause filter
-        bbox: Bounding box filter (xmin, ymin, xmax, ymax) in WGS84
-        include_cols: Comma-separated column names to include (server-side)
-        exclude_cols: Comma-separated column names to exclude (client-side after download)
-        limit: Maximum number of features to return
-        batch_size: Custom batch size for pagination
-        max_workers: Number of concurrent requests (1 = sequential, 2-3 recommended)
-        output_crs: Preserve native CRS instead of reprojecting to WGS84. Use
-            "native" for the layer's advertised SR, or an EPSG code (e.g.
-            "EPSG:25830"). Default None fetches GeoJSON in WGS84 (CRS84).
-        max_allowable_offset: Server-side geometry generalization tolerance, in
-            the units of the output CRS (degrees on the default WGS84 path).
-            Reduces vertices per feature for very large geometries.
-        verbose: Whether to print debug output
-        timeout: Per-request HTTP timeout in seconds (default 60). Increase for
-            FeatureServer layers whose large/complex geometries take the server
-            minutes to serialize a single page.
-
-    Returns:
-        PyArrow Table with WKB geometry column
+    ``exclude_cols`` is applied after download; ``output_crs`` of None fetches WGS84 GeoJSON.
     """
     configure_verbose(verbose)
     # The one bbox verdict (bbox_parse), before any request. An Esri envelope
@@ -1643,8 +1330,7 @@ def arcgis_to_table(
     if bbox is not None:
         bbox = refuse_wrap(parse_bbox(bbox), "ArcGIS")
 
-    # Resolve and validate the requested output CRS before any network work
-    # so a bad value fails fast with a clean error. "native" needs the layer
+    # Validate the output CRS before any network work. "native" needs the layer
     # metadata and is resolved after get_layer_info below.
     output_wkid: int | None = None
     if output_crs is not None and output_crs != "native":
@@ -1652,8 +1338,7 @@ def arcgis_to_table(
             output_wkid = canonical_crs_code(_parse_crs_to_wkid(output_crs))
         except ValueError as e:
             raise InvalidParameterError("output_crs", str(e)) from e
-        # Parseable is not resolvable; checked before any request so a large
-        # download is not spent to reach the refusal (#1039).
+        # Parseable is not resolvable, so check before spending a download.
         if _projjson_from_wkid(output_wkid) is None:
             raise InvalidParameterError(
                 "output_crs", _unresolvable_crs_message({"wkid": output_wkid})
@@ -1666,20 +1351,15 @@ def arcgis_to_table(
             "max_allowable_offset", "must be a positive number (units of the output CRS)."
         )
 
-    # The CLI's IntRange(1, 5000) never runs for the Python API, and
-    # fetch_all_features used to swap a non-positive value for the default page
-    # size -- the very page the caller was trying to escape -- or raise
-    # TypeError on a string after the metadata and count probes had gone out.
-    # Refuse here so every door fails fast, before any request.
+    # The CLI's IntRange(1, 5000) never runs for the Python API, so refuse here,
+    # before any request.
     if batch_size is not None and (
         isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1
     ):
         raise InvalidParameterError("batch_size", "must be a positive integer (features per page).")
 
-    # Split the column lists before any network work. A blank entry is rejected
-    # here, not only by the Click callback: the Python API never goes through
-    # Click, and ``include_cols="name,,pop"`` went to the server verbatim as
-    # ``outFields=name,,pop``, with no local error at all (#980).
+    # Rejects a blank entry before any network work: the Python API never goes
+    # through the Click callback.
     include_list = split_column_list(include_cols, "--include-cols")
     exclude_list = split_column_list(exclude_cols, "--exclude-cols")
 
@@ -1697,11 +1377,8 @@ def arcgis_to_table(
     debug(f"Geometry type: {layer_info.geometry_type}")
     debug(f"Total features matching filter: {layer_info.total_count}")
 
-    # Check the requested names against the layer metadata just fetched, so a
-    # typo fails here rather than being handed to the server (--include-cols) or
-    # silently excluding nothing (--exclude-cols). ``_build_schema_from_layer_info``
-    # builds the downloaded table as "geometry" plus these fields, which is why
-    # --exclude-cols is checked against that column too.
+    # Check names against the layer metadata, so a typo fails here rather than
+    # reaching the server or silently excluding nothing.
     include_list, exclude_list = _resolve_field_selection(layer_info, include_list, exclude_list)
 
     # Resolve "native" to the layer's advertised SR
@@ -1726,10 +1403,8 @@ def arcgis_to_table(
             warn(f"No features match filter: {', '.join(filter_desc)}")
         else:
             warn("Layer has no features")
-        # The same columns and geo block a non-empty fetch returns, so a filter
-        # that matches nothing neither changes the output's schema nor writes a
-        # geometry column --exclude-cols dropped (#966). from_pydict, not
-        # from_batches([]): each column keeps one (empty) chunk.
+        # An empty result keeps the schema and geo block of a non-empty fetch.
+        # from_pydict, not from_batches([]): each column keeps one (empty) chunk.
         schema = _target_schema(layer_info, out_fields)
         empty = pa.Table.from_pydict({name: [] for name in schema.names}, schema=schema)
         return _tag_output_crs(
@@ -1775,11 +1450,8 @@ def arcgis_to_table(
         # Apply client-side column exclusion if specified
         table = _exclude_columns(table, exclude_list)
 
-        # Repair invalid geometry (issue #506) before the geo block is built:
-        # ST_MakeValid can change a geometry's type (a bowtie Polygon comes back
-        # as a MultiPolygon), so the types have to be read off the repaired data
-        # that is actually written. The helper preserves schema metadata, so it
-        # is equally safe on either side of the block.
+        # Repair before building the geo block: ST_MakeValid can change a geometry's
+        # type (a bowtie Polygon becomes a MultiPolygon).
         if table.num_rows > 0:
             table, _ = repair_arrow_table_geometry(
                 table, BUILT_GEOMETRY_COLUMN, repair=repair_geometry
@@ -1827,48 +1499,9 @@ def convert_arcgis_to_geoparquet(
     repair_geometry: bool = True,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> None:
-    """
-    Convert ArcGIS Feature Service to GeoParquet file.
+    """Convert an ArcGIS Feature Service layer to a GeoParquet file.
 
-    Main CLI entry point for ArcGIS to GeoParquet conversion.
-
-    Server-side filtering options (pushed to ArcGIS for efficiency):
-    - where: SQL WHERE clause
-    - bbox: Spatial bounding box filter
-    - include_cols: Select specific fields to download
-    - limit: Maximum number of features to download
-
-    Args:
-        service_url: ArcGIS Feature Service URL
-        output_file: Output file path (local or remote)
-        token: Direct authentication token
-        token_file: Path to file containing token
-        username: ArcGIS username (requires password)
-        password: ArcGIS password (requires username)
-        portal_url: Enterprise portal URL for token generation
-        where: SQL WHERE clause filter (pushed to server)
-        bbox: Bounding box filter (xmin,ymin,xmax,ymax in WGS84, pushed to server)
-        include_cols: Comma-separated columns to include (pushed to server)
-        exclude_cols: Comma-separated columns to exclude (applied client-side)
-        limit: Maximum number of features to return
-        output_crs: Preserve native CRS. "native" uses the layer's advertised SR;
-            or pass an EPSG code (e.g. "EPSG:25830"). Default None -> WGS84 (f=geojson).
-        max_allowable_offset: Server-side geometry generalization tolerance, in
-            output-CRS units (degrees on the default WGS84 path).
-        skip_hilbert: Skip Hilbert spatial ordering
-        skip_bbox: Skip adding bbox column for spatial query optimization
-        max_workers: Number of concurrent requests (1 = sequential, 2-3 recommended)
-        batch_size: Features per request (default: server's maxRecordCount, auto-reduces on error)
-        compression: Compression codec (ZSTD, GZIP, etc.)
-        compression_level: Compression level
-        verbose: Whether to print verbose output
-        geoparquet_version: GeoParquet version to write
-        profile: AWS profile for S3 output
-        row_group_size_mb: Row group size in MB (mutually exclusive with row_group_rows)
-        row_group_rows: Row group size in number of rows (mutually exclusive with row_group_size_mb)
-        timeout: Per-request HTTP timeout in seconds (default 60). Increase for
-            layers with very large/complex geometries that the server is slow to
-            serialize.
+    ``max_allowable_offset`` is in output CRS units; ``timeout`` is per request, in seconds.
     """
     configure_verbose(verbose)
 
@@ -1903,8 +1536,7 @@ def convert_arcgis_to_geoparquet(
         timeout=timeout,
     )
 
-    # --exclude-cols geometry leaves an attribute table: nothing to Hilbert-sort
-    # or bbox, and the write below is plain Parquet with no geo block (#966).
+    # Without geometry there is nothing to Hilbert-sort or bbox: write plain Parquet.
     has_geometry = BUILT_GEOMETRY_COLUMN in table.column_names
 
     # Apply Hilbert ordering if not skipped

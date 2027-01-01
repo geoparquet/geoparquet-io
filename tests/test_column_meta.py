@@ -1,8 +1,6 @@
-"""``geo_metadata.parse_column_meta`` and ``bbox_xy_or_none``: the read model (#1089).
+"""``geo_metadata.parse_column_meta`` and ``bbox_xy_or_none``: the read model.
 
-A ``geo`` column entry is parsed once; a wrong-typed value is recorded as a
-problem (the FAILED text for the check that owns the key) and never handed to a
-check as if it were well-typed.
+A wrong-typed value is recorded as a problem and never handed to a check as well-typed.
 """
 
 from __future__ import annotations

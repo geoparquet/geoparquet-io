@@ -20,15 +20,12 @@ from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.geometry_detection import resolve_geometry_read
 from geoparquet_io.core.logging_config import warn
 
-# Plain SQL aggregates: a metric named this way is `FUNC(column)`, and the
-# output column `<func>_<column>` rolls up to a coarser overview level by the
-# same name (see `overview/detect._classify_columns`).
+# Plain SQL aggregates, output as `<func>_<column>`: `_classify_columns` in
+# `overview/detect` rolls a column up by that name.
 VALID_METRIC_FUNCS = {"sum", "avg", "min", "max"}
 
-# Percent of the bucket's own area covered by a per-feature area column (#1181).
-# Not a SQL aggregate: it is `100 * SUM(column) / <cell area>`, so it needs a
-# denominator only a grid scheme can supply, and its output column is
-# `pct_<column>` rather than `pct_cell_<column>`.
+# Percent of the bucket's own area covered by a per-feature area column: not a SQL
+# aggregate, but `100 * SUM(column) / <cell area>`. Its output column is `pct_<column>`.
 PCT_CELL_FUNC = "pct_cell"
 PCT_CELL_PREFIX = "pct_"
 
@@ -44,35 +41,17 @@ _NAN_TOKEN_RE = re.compile(r"^[+-]?nan$", re.IGNORECASE | re.ASCII)
 
 
 def aggregate_source_relation(input_url: str) -> str:
-    """``read_parquet`` expression for the input scan of an aggregation.
+    """``read_parquet`` expression for the input scan; ``input_url`` is RAW and escaped here.
 
-    ``input_url`` is a RAW path or URL; ``sql_path`` quotes and escapes it here,
-    so callers must not pre-escape it (#802).
-
-    Hive partitioning is left to DuckDB's auto-detection (the default) rather
-    than forced off, so ``--where "year = 2025"`` can filter on a partition
-    column of a hive-style glob/directory -- the documented use case, which the
-    forced ``hive_partitioning=false`` broke with a Binder error while the
-    ``--auto`` row-count path (a bare ``FROM 'url'``, auto-detecting) accepted
-    it (gpio #612).
-
-    Partition columns cannot leak into the output: every aggregation projects a
-    fixed column list (bucket id, count, metrics, breakdown pivots, geometry),
-    so a passthrough column added by the scan is dropped by the GROUP BY.
+    Leave hive partitioning on auto-detect, so ``--where`` can filter on a partition column.
     """
     return f"read_parquet({sql_path(input_url)}, union_by_name=true)"
 
 
 def geometry_to_geom_expr(con, relation: str, geom_col: str) -> str:
-    """Return a SQL expression yielding a GEOMETRY for ``geom_col`` in ``relation``.
+    """Return a SQL expression yielding a GEOMETRY for ``geom_col``, decoding WKB if needed.
 
-    DuckDB 1.5 reads a GeoParquet geometry column as a ``GEOMETRY`` type, so it can
-    be used directly. In-memory Arrow tables and plain WKB-blob Parquet expose the
-    column as ``BLOB``, which must be decoded with ``ST_GeomFromWKB``. This inspects
-    the actual column type so callers get a GEOMETRY either way.
-
-    ``relation`` must be usable in a FROM clause (e.g. ``read_parquet('...')`` or a
-    registered relation name). ``con`` must have the spatial extension loaded.
+    ``relation`` must be usable in a FROM clause, and ``con`` must have spatial loaded.
     """
     # The owner's read: a malformed WKB value is NULL (-> unassigned bucket)
     # instead of aborting the whole aggregation.
@@ -89,16 +68,9 @@ class MetricSpec:
 
 
 def parse_metrics(metric_str: str | None, param: str = "metric") -> list[MetricSpec]:
-    """Parse a --metric string into MetricSpec entries.
+    """Parse comma-separated ``func:column`` pairs; a bare ``column`` means ``sum``.
 
-    Accepts comma-separated ``func:column`` pairs. A bare ``column`` with no
-    ``func:`` prefix defaults to ``sum`` (a total is the common viz intent).
     ``param`` names the flag in error messages.
-
-    ``pct_cell`` is the one entry that is not a SQL aggregate: it names a
-    per-feature area column and its output is ``pct_<column>``, the percentage
-    of the bucket's own area that column adds up to (#1181). Only the metric
-    builder knows the denominator, so the spec carries just the column.
     """
     if not metric_str:
         return []
@@ -129,32 +101,16 @@ def parse_metrics(metric_str: str | None, param: str = "metric") -> list[MetricS
 
 
 def metric_output_name(func: str, column: str) -> str:
-    """The output column one metric writes.
-
-    ``<func>_<column>`` for the SQL aggregates, ``pct_<column>`` for
-    ``pct_cell`` -- the name a reader sees is what the number means, and
-    ``pct_cell_area`` would read as a column called ``cell_area``.
-    """
+    """The column one metric writes: ``<func>_<column>``, or ``pct_<column>`` for pct_cell."""
     if func == PCT_CELL_FUNC:
         return f"{PCT_CELL_PREFIX}{column}"
     return f"{func}_{column}"
 
 
 def expand_pct_cell_metrics(metrics: list[MetricSpec]) -> list[MetricSpec]:
-    """Add the ``sum_<column>`` every ``pct_cell:<column>`` needs behind it.
+    """Add the ``sum_<column>`` every ``pct_cell:<column>`` needs, just before it.
 
-    A percentage cannot be rolled up to a coarser overview level on its own:
-    averaging children's percentages is wrong whenever they hold different
-    totals, and the right answer -- the parent's total over the *parent's* cell
-    area -- needs the total. Rather than reject a ``pct_cell`` request that
-    forgot ``sum:``, the sum is emitted alongside it: it costs one DOUBLE per
-    cell over a column already being read, it is the number a consumer wants
-    anyway, and it makes every gpio aggregate rollable by construction
-    (``overview/detect`` drops a ``pct_`` column that has no sum behind it).
-
-    The sum is inserted immediately before its percentage, so the output reads
-    ``sum_area, pct_area``, and it reuses the percentage's own spelling of the
-    column so the two are one read rather than two.
+    A percentage cannot roll up to a coarser level without its total over the parent's area.
     """
     out: list[MetricSpec] = []
     have = {(fold(m.column), m.func) for m in metrics}
@@ -173,14 +129,9 @@ def expand_pct_cell_metrics(metrics: list[MetricSpec]) -> list[MetricSpec]:
 
 
 def parse_breakdown_metric(spec_str: str | None) -> MetricSpec | None:
-    """Parse a --breakdown-metric string into the spec each pivot column carries.
+    """Parse --breakdown-metric; None, empty or ``count`` returns None, for a count pivot.
 
-    None, empty, or the literal ``count`` is the default: the pivot stays
-    ``COUNT(*)`` and its columns ``count_<value>``. Otherwise one ``func:column``
-    (a bare column is ``sum``, as for --metric) with ``func`` in sum, min, max.
-    ``avg`` is refused because a per-category mean cannot be rolled up to a
-    coarser overview level without the category's own count, which the output
-    does not carry (#1100).
+    ``avg`` is refused: it cannot roll up without the category's own count.
     """
     if spec_str is None or not spec_str.strip() or spec_str.strip().lower() == "count":
         return None
@@ -222,37 +173,17 @@ def validate_breakdown_metric(breakdown: str | None, spec: MetricSpec | None) ->
 
 
 def breakdown_prefix(spec: MetricSpec | None) -> str:
-    """Column-name prefix every pivot column of a breakdown shares.
+    """Name prefix every pivot column of a breakdown shares, such as ``count`` or ``sum_peak``.
 
-    ``count`` for a plain count, else the metric's output name (``sum_peak``),
-    so a pivot is ``<func>_<col>_<value>`` and its remainder ``<func>_<col>_other``.
-
-    The output column name is the contract with ``gpio process overview`` and
-    ``gpio pmtiles pyramid``: ``overview/detect.py`` recognises roll-up
-    behaviour by the ``sum_``/``min_``/``max_``/``avg_``/``count_`` head of the
-    name and drops what it does not recognise, so any other prefix would
-    survive the base band and vanish from every overview. Accepted with it:
-    the grammar is not invertible (``<col>`` and ``<value>`` may both carry
-    underscores, so a consumer may read the func off the head and nothing
-    else); collisions are resolved by suffix, never by merging; and ``avg`` is
-    refused as a breakdown metric because its rollup needs the *category's*
-    count, which a metric pivot replaces rather than sits beside. A per-file
-    manifest that would let the rollup stop parsing names, with this grammar
-    as the fallback, is #1110.
+    It must start with a ``VALID_METRIC_FUNCS`` name or ``count``, or overviews drop the column.
     """
     return spec.output_name if spec is not None else "count"
 
 
 def parse_metric_nodata(nodata_str: str | None) -> list[str]:
-    """Parse a --metric-nodata string into validated numeric literals.
+    """Parse --metric-nodata into validated numeric literals, or the token ``nan``.
 
-    Accepts comma-separated finite numbers (e.g. ``"-999"`` or ``"-999,-9999"``)
-    plus the special token ``nan`` (a common float nodata encoding), which is
-    normalized to lowercase ``"nan"`` and rendered as a typed NaN literal at SQL
-    build time. Numeric tokens are validated against a strict ASCII literal
-    pattern (``float()`` alone also accepts Unicode digits, underscores and
-    inf/Infinity, none of which are safe to splice into SQL) and preserved
-    verbatim so integer sentinels stay integer literals.
+    The strict ASCII pattern is a safety check: ``float()`` accepts text unsafe to put in SQL.
     """
     if nodata_str is None:
         return []
@@ -286,18 +217,9 @@ def validate_metric_nodata(
     metric_nodata: str | None,
     breakdown_metric: MetricSpec | None = None,
 ) -> tuple[list[MetricSpec], list[str]]:
-    """Parse and cross-validate the metric and metric-nodata parameters together.
+    """Validate metrics and sentinels together; returns ``(metrics, nodata_values)``.
 
-    Shared by the grid and admin aggregation paths (CLI and Python API), so the
-    wording stays flag-neutral. Returns ``(metrics, nodata_values)``.
-
-    Sentinels also apply to a ``--breakdown-metric`` column, so that counts as a
-    metric for the "sentinels need something to affect" check (#1100).
-
-    This is the one choke point both aggregation engines take their metric list
-    from, so it is also where a ``pct_cell`` request grows the ``sum`` behind it
-    (see :func:`expand_pct_cell_metrics`) -- column validation, the narrowed
-    source projection (#1179) and the SELECT builder then all see it.
+    Both engines must take their metrics from here: it adds the ``sum`` behind each ``pct_cell``.
     """
     metrics = expand_pct_cell_metrics(parse_metrics(metric))
     nodata_values = parse_metric_nodata(metric_nodata)
@@ -310,16 +232,9 @@ def validate_metric_nodata(
 
 
 def resolve_metric_column_types(con, select_sql: str, metrics: list[MetricSpec]) -> dict[str, str]:
-    """Resolve the DuckDB type of each metric column via a cheap DESCRIBE bind.
+    """Return ``{column: TYPE}`` (uppercase), keyed by the metric's *own* spelling of the name.
 
-    ``select_sql`` must be a SELECT statement exposing the metric columns.
-    Returns ``{column: TYPE}`` (uppercase) keyed by the metric's *own* spelling
-    of the name: DESCRIBE reports the physical spelling (``Height`` for a
-    ``sum:HEIGHT`` request, which :func:`validate_agg_columns` accepts), and a
-    lookup by the requested spelling would then miss the REAL cast and the
-    non-numeric rejection (#613, #1104). Resolution failures (e.g. a missing
-    column) return empty info so the original error surfaces from the real
-    query instead of an opaque bind error here.
+    A failed bind returns empty info, so the real query reports the error.
     """
     if not metrics:
         return {}
@@ -336,13 +251,7 @@ def resolve_metric_column_types(con, select_sql: str, metrics: list[MetricSpec])
 def _nodata_literal(token: str, col_type: str | None) -> str:
     """Render one validated sentinel token as a SQL literal matched to ``col_type``.
 
-    - ``nan`` becomes a typed NaN cast (DuckDB evaluates ``NaN = NaN`` as TRUE,
-      so NULLIF/IN work).
-    - For REAL (float32) columns, the literal is cast to REAL so the comparison
-      happens at float32 precision; a bare DOUBLE literal like -3.4028235e+38
-      would never equal the widened REAL value (#613).
-    - Everything else keeps the validated token verbatim (integer sentinels stay
-      integer literals; fractional sentinels never round onto integer columns).
+    A REAL column needs a REAL literal: a DOUBLE one never equals the widened float32 value.
     """
     is_real = col_type in ("FLOAT", "REAL")
     if token == "nan":
@@ -369,13 +278,7 @@ def _aggregated_column_expr(
     nodata_values: list[str] | None,
     column_types: dict[str, str] | None,
 ) -> str:
-    """The expression an aggregate reads ``column`` through.
-
-    Bare quoted identifier, or -- when sentinels are configured -- the column
-    with its sentinel values mapped to NULL so sum/avg/min/max ignore them
-    (#566). Shared by the per-cell metrics and the per-category breakdown pivots
-    so both honour ``--metric-nodata`` the same way.
-    """
+    """The expression an aggregate reads ``column`` through, with sentinel values mapped to NULL."""
     if not nodata_values:
         return quote_identifier(column)
     col_type = (column_types or {}).get(column)
@@ -398,11 +301,7 @@ _PCT_CELL_NO_AREA = (
 
 
 def reject_pct_cell_metrics(metrics: list[MetricSpec]) -> None:
-    """Refuse ``pct_cell`` for a bucketing with no cell area, before any setup.
-
-    The SELECT builder refuses it too, but only once the admin boundary dataset
-    has been resolved; this lets the admin engine fail on the flag alone.
-    """
+    """Refuse ``pct_cell`` for a bucketing with no cell area, before any setup."""
     for m in metrics:
         if m.func == PCT_CELL_FUNC:
             raise InvalidParameterError(
@@ -416,13 +315,9 @@ def _pct_cell_expr(
     cell_area_expr: str | None,
     column_types: dict[str, str] | None,
 ) -> str:
-    """``100 * SUM(column) / <cell area>`` for one ``pct_cell`` metric.
+    """``100 * SUM(column) / <cell area>``, with the column and area both in square metres.
 
-    ``cell_area_expr`` is the bucket's area in the same unit the column is in
-    (square metres, by the flag's documented contract) -- a resolution constant
-    for an equal-area grid, the cell's own measured area otherwise. None means
-    the bucketing has no cell area at all, which ``pct_cell`` cannot be defined
-    against; ``NULLIF(..., 0)`` keeps a zero or NULL denominator from raising.
+    ``cell_area_expr`` of None means the bucketing has no cell area, which is refused.
     """
     if cell_area_expr is None:
         reject_pct_cell_metrics([m])
@@ -444,18 +339,7 @@ def build_metric_select(
 ) -> str:
     """Build the comma-joined aggregate expressions for the SELECT (no leading comma).
 
-    When ``nodata_values`` is given, each metric column is wrapped so sentinel
-    values become NULL before aggregation (#566) -- sum/avg/min/max then ignore
-    them, while the separate ``COUNT(*)`` still counts every feature.
-
-    ``column_types`` (from :func:`resolve_metric_column_types`) lets sentinel
-    literals be cast to the column's actual type and rejects sentinel use on
-    non-numeric metric columns up-front instead of mid-query.
-
-    ``cell_area_expr`` is what a ``pct_cell`` metric divides by (see
-    :func:`geoparquet_io.core.process.aggregate.grid_common.cell_area_expr`);
-    it may reference the GROUP BY key. Leaving it None refuses ``pct_cell``,
-    which is what the admin engine wants.
+    Without ``cell_area_expr``, ``pct_cell`` is refused; sentinels need a numeric column.
     """
     parts = []
     for m in metrics:
@@ -469,12 +353,7 @@ def build_metric_select(
 
 
 def _format_available(available: set[str]) -> str:
-    """Render the column list for an error message.
-
-    The internal ``__``-prefixed aliases the aggregation adds to its source
-    relation (``__geom`` and friends) are not columns a user can request, so
-    they are left out.
-    """
+    """Render the column list for an error message, without the internal ``__`` aliases."""
     names = sorted(c for c in available if not c.startswith("__"))
     return ", ".join(names) if names else "(none)"
 
@@ -485,16 +364,9 @@ def validate_agg_columns(
     breakdown: str | None,
     breakdown_metric: MetricSpec | None = None,
 ) -> None:
-    """Check that requested metric/breakdown columns exist in the input.
+    """Raise InvalidParameterError if a requested metric or breakdown column is missing.
 
-    Raises a clear InvalidParameterError instead of letting the generated SQL
-    fail with a DuckDB binder error. The common trap is ``--metric count``:
-    ``count`` is emitted automatically for every bucket, so a missing literal
-    ``count`` column gets a dedicated explanation. A file that really has a
-    ``count`` column (e.g. re-aggregating an aggregate) is still accepted.
-
-    Names are matched the way DuckDB matches them, so ``sum:HEIGHT`` is a valid
-    request against a ``Height`` column.
+    Names match case-insensitively, as DuckDB matches them.
     """
     for m in metrics:
         if find_column(m.column, available, option_name="metric") is not None:
@@ -550,12 +422,7 @@ def build_breakdown_column_names(
 ) -> list[tuple[object, str]]:
     """Map each raw value to a unique ``<prefix>_<sanitized>`` column name.
 
-    ``prefix`` is :func:`breakdown_prefix`. Collisions (distinct values that
-    sanitize to the same fragment, or that hit a name in ``reserved``) get a
-    numeric suffix, so two categories are never merged into one column and a
-    pivot never lands on a ``--metric`` output name (#1100). The remainder
-    bucket is reserved here too, so ``--breakdown-limit`` cannot merge it with
-    a category called ``other``.
+    Collisions, with ``reserved`` and the remainder column too, get a suffix and never merge.
     """
     used = set(reserved or set()) | {f"{prefix}_other"}
     mapping: list[tuple[object, str]] = []
@@ -578,12 +445,9 @@ def breakdown_other_name(colmap: list[tuple[object, str]], reserved: set[str], p
 
 
 def resolve_breakdown_values(con, source_sql: str, column: str, limit: int) -> tuple[list, bool]:
-    """Find the top-N most frequent values of ``column`` in the source.
+    """Return ``(top_values, has_other)`` for the most frequent values of ``column``; NULL counts.
 
-    Returns (top_values, has_other). NULL is treated as its own value here; it is
-    rolled into the remainder bucket by build_breakdown_pivot unless it makes
-    the cut. A column whose values cannot be spelled as a SQL literal (BLOB,
-    STRUCT, LIST, MAP) is refused: its pivots would silently match no rows.
+    A BLOB or nested column is refused: with no SQL literal its pivots would match no rows.
     """
     if limit < 1:
         raise InvalidParameterError("breakdown-limit", f"must be at least 1, got {limit}")
@@ -632,10 +496,7 @@ def build_breakdown_pivot(
 ) -> str:
     """Attach a category pivot to the grid/admin aggregates at their group key.
 
-    DuckDB groups categories before its wide pivot for high cardinalities,
-    avoiding one boolean per category per feature.
-    A typed lookup keeps NULL and non-string scalar categories distinct without
-    converting values to names; only the final projection uses public names.
+    The typed lookup keeps NULL and non-string categories distinct; only the end uses names.
     """
     reserved = {m.output_name for m in metrics} | {key_column, "count"}
     prefix = breakdown_prefix(spec)

@@ -1,44 +1,6 @@
 """Do a bbox column's four numbers actually cover the geometry beside them?
 
-``bbox_structure`` answers whether the column is *there* and whether the ``geo``
-block *declares* it. Neither question touches the numbers, so a file whose bbox
-column was left behind by an operation that rewrote geometry -- a simplify, a
-reprojection, a repair -- passes both while describing geometry it no longer
-has. This module asks the remaining question, row by row: is each row's bbox an
-envelope that contains that row's geometry?
-
-The ways to be wrong are not equally bad, and each finding carries its own
-severity (:mod:`~geoparquet_io.core.check_verdict`) rather than treating
-"mismatch" as one finding:
-
-* **Undersized is a failure.** A covering exists so a reader can prune row
-  groups and pages without decoding geometry. A bbox smaller than its geometry
-  makes that pruning drop rows that genuinely intersect the query window, and
-  nothing anywhere raises: the reader returns less data than the file holds.
-* **A NULL bbox, a bbox with a NULL or NaN field, and a geometry value that is
-  not WKB are failures** for the same reason: every comparison against NULL or
-  NaN is false, so a covering-based filter drops the row, and a value that does
-  not parse is one no reader can use.
-* **Oversized is a warning.** The reader over-fetches and re-filters on the real
-  geometry, so the answer stays right. So is a bbox beside a NULL or empty
-  geometry: there is nothing for it to describe.
-
-An antimeridian-crossing bbox (xmin > xmax) on a geographic CRS is read the way
-``gpio check spec`` reads the file-level ``bbox`` (RFC 7946, 5.2): longitudes in
-[xmin, 180] or [-180, xmax] are inside it, judged per vertex. On a projected CRS
-xmin > xmax is simply wrong, and is reported as undersized.
-
-Cost. Comparing means decoding geometry, and a 7-million-row file is ordinary,
-so the default is a sample (:data:`DEFAULT_BBOX_SAMPLE_ROWS`) drawn across the
-whole file rather than its first rows -- the realistic corruptions are spread
-through the file, and a head-of-file sample would miss a partition whose tail
-was rewritten. The sample bounds the *decode* cost, not the I/O: drawing rows
-from across the file means reading the geometry and bbox columns of every row
-group, so on a remote file the sampled check still transfers both columns
-whole. The sample is seeded, so the same file gets the same verdict every run;
-a passing sample is evidence, not a guarantee -- ``all_rows=True`` is the
-exhaustive form, named after the ``--sample-files``/``--all-files`` pair that
-already scopes partitioned checks.
+An undersized, NULL or NaN bbox makes readers drop rows and fails; an oversized one only warns.
 """
 
 from __future__ import annotations
@@ -87,14 +49,8 @@ from geoparquet_io.core.parquet_schema import (
 )
 from geoparquet_io.core.remote import needs_httpfs
 
-#: Rows compared when the caller does not say otherwise.
-#:
-#: Large enough that a corruption affecting even a low single-digit percentage
-#: of rows is seen with near-certainty (a 1%-corrupt file hides from a 5,000-row
-#: sample with probability 0.99**5000, far below 1e-21), small enough that the
-#: geometry decoding and envelope arithmetic stay a fixed cost however large the
-#: file is. Reading is not fixed: the sample is drawn from every row group, so
-#: the geometry and bbox columns are read in full.
+#: Rows compared by default. It bounds geometry decoding, not reading: the sample is
+#: drawn from every row group, so both columns are read in full.
 DEFAULT_BBOX_SAMPLE_ROWS = 5000
 
 #: The sample's seed, so the same file gets the same verdict on every run.
@@ -107,22 +63,12 @@ MAX_BBOX_EXAMPLES = 5
 #: The name the comparison is reported under when it could not run.
 BBOX_VALUES_CHECK = "Bbox value comparison"
 
-#: Relative slack allowed when the bbox struct is stored as float64.
-#:
-#: Four ULP of double precision. A bbox computed from the same float64
-#: coordinates the geometry holds should agree exactly; the four ULP cover an
-#: intermediate rounding (a reprojection, a bounds aggregation) without
-#: admitting anything a reader would notice.
+#: Relative slack for a float64 bbox struct: four ULP of double precision, which
+#: covers an intermediate rounding such as a reprojection.
 _FLOAT64_RELATIVE_TOLERANCE = 4 * sys.float_info.epsilon
 
-#: Relative slack allowed when the bbox struct is stored as float32.
-#:
-#: Four ULP of single precision. The GeoParquet spec lets a covering be stored
-#: as float32 and asks writers to round outward so the box still covers; many
-#: do not, and round to nearest instead, which puts a bound up to half an ULP
-#: *inside* the geometry. That is an artefact of the column's own storage, not a
-#: wrong bbox, so the slack has to be the storage type's -- the alternative is
-#: failing every float32 covering ever written.
+#: Relative slack for a float32 bbox struct: four ULP of single precision. Many writers
+#: round to nearest, not outward, which puts a bound slightly inside the geometry.
 _FLOAT32_RELATIVE_TOLERANCE = 4 * 1.1920928955078125e-07
 
 #: Absolute slack for coordinates at or near zero, where a relative tolerance
@@ -151,8 +97,7 @@ _LOOK_UP = object()
 class BboxValueReport(TypedDict, total=False):
     """What :func:`check_bbox_covers_geometry` found.
 
-    ``passed`` is False for any finding, a warning included; ``severity`` says
-    how bad, and ``issue_severity`` labels each issue (see ``check_verdict``).
+    ``passed`` is False for any finding, a warning included; ``severity`` says how bad it is.
     """
 
     passed: bool
@@ -248,20 +193,15 @@ def _bbox_field_types(schema_info, bbox_column: str) -> set[str]:
 def _relative_tolerance(field_types: set[str]) -> float:
     """The slack the bbox column's own storage type forces.
 
-    A float32 covering cannot name a float64 coordinate, so comparing it at
-    double precision would fail every file that stores one. Anything that is
-    not float32 is held to the double-precision figure.
+    Anything that is not float32 is held to the double-precision figure.
     """
     return _FLOAT32_RELATIVE_TOLERANCE if "float" in field_types else _FLOAT64_RELATIVE_TOLERANCE
 
 
 def _picked_rows(source: str, row_expr: str, geom: str, bbox: str, sample_clause: str) -> str:
-    """Each row's number, raw geometry and bbox -- numbered *before* the sample.
+    """Each row's file row number, raw geometry and bbox, numbered *before* the sample.
 
-    The geometry keeps its own column name so :class:`GeometryRead`'s
-    expressions apply to it unchanged. Numbering in an inner query means a
-    sampled row still carries its position in the file, whichever way the row
-    number is computed.
+    The geometry must keep its column name, so :class:`GeometryRead`'s expressions apply to it.
     """
     return f"""
         SELECT * FROM (
@@ -273,15 +213,7 @@ def _picked_rows(source: str, row_expr: str, geom: str, bbox: str, sample_clause
 def _x_extent_sql(wrapped: str) -> tuple[str, str]:
     """(x shortfall, x excess) for one row, antimeridian-aware.
 
-    An ordinary bbox is compared with the geometry's envelope. A wrapped one
-    (xmin > xmax on a geographic CRS) covers [xmin, 180] and [-180, xmax], the
-    reading ``check spec`` gives the file-level ``bbox``
-    (``validate._x_within_sql``): the shortfall is how far the worst vertex
-    lies outside both, and the excess is measured on the vertices shifted onto
-    one continuous range, [xmin, xmax + 360]. A segment whose interior bulges
-    across the gap between two in-range vertices is undecidable from its
-    vertices; RFC 7946 tells producers to cut such geometries at the
-    antimeridian.
+    A wrapped bbox (xmin > xmax) covers [xmin, 180] and [-180, xmax], judged per vertex.
     """
     xs = "[ST_X(p.geom) FOR p IN ST_Dump(ST_Points(geom))]"
     wrapped_short = (
@@ -300,17 +232,9 @@ def _x_extent_sql(wrapped: str) -> tuple[str, str]:
 
 
 def _classified_rows(read: GeometryRead, geographic: bool) -> str:
-    """Per-row categories over ``picked``: which rows are comparable, and which are findings.
+    """Classify each row of ``picked`` as comparable or as one exclusive finding.
 
-    A bbox is read as wrapped only on a geographic CRS and only when both of
-    its x bounds are longitudes; anything else with xmin > xmax is undersized.
-
-    The categories are exclusive, in this order: a geometry value that is not
-    WKB; no geometry (NULL or empty); a NULL bbox (the struct or any field); a
-    NaN in the bbox; and the rows that can be compared. ``read`` supplies the
-    one safe way to decode the column (#1256): a bad value -- zero-length,
-    unparsable, or the one bad entry of a dictionary-encoded page -- is NULL in
-    ``geom`` and TRUE in ``bad``, and every other row is still read.
+    A bbox reads as wrapped only on a geographic CRS with both x bounds valid longitudes.
     """
     box = _BOX
     fields = [f"{box}.{name}" for name in ("xmin", "ymin", "xmax", "ymax")]
@@ -347,10 +271,7 @@ def _comparison_query(
 ) -> str:
     """The one query the whole check runs: per-row deltas, aggregated in DuckDB.
 
-    Aggregated server-side rather than fetched row by row so ``all_rows=True``
-    on a 7-million-row file stays a fixed amount of client memory. The offending
-    rows come back through ``arg_max``, which keeps only the worst
-    ``max_examples`` -- the rows most worth looking at, and a bounded list.
+    Client memory stays fixed: only the worst ``max_examples`` rows come back.
     """
     tol = f"{relative_tolerance!r}::DOUBLE"
     floor = f"{_ABSOLUTE_TOLERANCE_FLOOR!r}::DOUBLE"
@@ -609,27 +530,7 @@ def check_bbox_covers_geometry(
 ) -> BboxValueReport:
     """Compare each row's bbox against its geometry's real envelope.
 
-    Args:
-        parquet_file: Path to the parquet file
-        sample_rows: Rows to compare; 0 skips the comparison entirely. Ignored
-            when ``all_rows`` is set, and ignored for a file that has fewer
-            rows than this, which is compared whole. Bounds the geometry
-            decoding, not the read: see the module docstring.
-        all_rows: Compare every row rather than a sample
-        max_examples: Offending rows to name per category
-        verbose: Print additional diagnostics
-        quiet: Suppress all output (for multi-file batch mode)
-        bbox_column: The bbox column, when the caller already found it (None
-            for "the file has none"); looked up when not given
-        geo_meta: The file's parsed ``geo`` block, when the caller already read
-            it -- names the primary geometry column and its ``edges``
-
-    Returns:
-        A :class:`BboxValueReport`. A file with no bbox column, no geometry
-        column, or nothing requested comes back ``checked=False, passed=True``:
-        the absence of a bbox column is a verdict ``check_bbox_structure``
-        already reaches, and this check must not double-report it. A
-        comparison that could not run is a failure carrying the reason.
+    ``sample_rows=0`` skips it. With nothing to compare it returns ``checked=False, passed=True``.
     """
     report = _check(
         parquet_file,
@@ -678,8 +579,8 @@ def _check(
     raw_url = resolve_file_url(parquet_file, verbose)
     con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(parquet_file))
     try:
-        # The stored bytes, not DuckDB's lazy GEOMETRY view of them: a bad
-        # value is then a row to count, not an error mid-scan (#1082).
+        # Read the stored bytes, not DuckDB's lazy GEOMETRY view: a bad value is then a row
+        # to count, not an error mid-scan.
         disable_geoparquet_conversion(con)
         report = _run_comparison(
             con,
@@ -707,11 +608,7 @@ def _check(
 def _row_source(schema_info, raw_url: str) -> tuple[str, str]:
     """``(table expression, row-index expression)`` for numbering the file's rows.
 
-    ``file_row_number`` is the cheap answer -- the reader already knows it --
-    but DuckDB refuses the option on a file that has a column of that name, so
-    such a file is numbered with a window function instead. That is a
-    materializing scan; it is also the only way to name a row in a file that
-    took the name.
+    DuckDB refuses ``file_row_number`` on a file with a column of that name; that uses a window.
     """
     path = sql_path(raw_url)
     root_names = [column["name"] for column in root_schema_columns(schema_info)]

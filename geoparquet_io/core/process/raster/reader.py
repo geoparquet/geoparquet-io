@@ -1,13 +1,4 @@
-"""Read one raster band for the contourrs-backed commands.
-
-rasterio is the only raster reader gpio touches and it stays behind the
-``raster`` extra's lazy shim (ADR-0007). What comes back is exactly what
-contourrs consumes: the 2D array, a True-is-valid mask (only when the raster
-actually masks something), the effective nodata value, the affine transform
-as a 6-tuple, and the CRS as PROJJSON for the output's ``geo`` block.
-
-Docs: docs/guide/process-raster.md
-"""
+"""Read one raster band for the contourrs-backed commands."""
 
 from __future__ import annotations
 
@@ -36,13 +27,8 @@ def read_band(
     nodata: float | None = None,
     use_mask: bool = True,
 ) -> RasterBand:
-    """Read ``band`` of ``raster_path``; ``nodata`` overrides the file's own.
-
-    An explicit ``nodata`` REPLACES the file's tag: when the raster's mask
-    derives solely from that tag, the mask is dropped too, so the tag's
-    pixels become data again instead of being excluded behind the override's
-    back. A mask with other sources (alpha band, sidecar/internal mask) is
-    kept as-is.
+    """Read ``band`` of ``raster_path``; ``nodata`` REPLACES the file's own tag.
+    A mask derived solely from that tag is dropped too; one with other sources is kept.
     """
     rasterio = require_rasterio()
     try:

@@ -1,9 +1,6 @@
 """Tests for the raster band reader (core/process/raster/reader.py).
 
-These gate on rasterio alone, never on contourrs. contourrs publishes no
-wheels below Python 3.12, so a reader test skipped on contourrs would leave
-``read_band`` — mask policy, nodata override, CRS extraction — unmeasured on
-the 3.11 coverage leg, which is the leg that enforces the gates.
+They gate on rasterio alone: contourrs has no wheels below Python 3.12, the coverage leg's side.
 """
 
 from importlib.util import find_spec

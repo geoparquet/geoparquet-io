@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 
-"""
-Auto-resolution calculation for spatial partitioning.
-
-This module provides utilities to automatically calculate optimal spatial index
-resolutions based on target partition sizes and constraints.
-"""
+"""Auto-resolution calculation for spatial partitioning."""
 
 from __future__ import annotations
 
@@ -34,10 +29,8 @@ from geoparquet_io.core.index_ops import (
 from geoparquet_io.core.logging_config import debug, info, warn
 from geoparquet_io.core.remote import needs_httpfs
 
-# Tuning for the extent-aware probe (issue #524). Sampling a multiple of the
-# target partition count keeps cells near the target resolution well-populated,
-# so the sampled distinct-cell count is a good estimate of the true non-empty
-# count. The floor stabilizes coarse counts; the ceiling bounds probe cost.
+# Sampling a multiple of the target partition count keeps cells well-populated, so the
+# sampled cell count is a good estimate. The ceiling bounds the probe's cost.
 _PROBE_OVERSAMPLE = 100
 _PROBE_MIN_SAMPLE = 50_000
 _PROBE_MAX_SAMPLE = 500_000
@@ -46,11 +39,7 @@ _PROBE_MAX_SAMPLE = 500_000
 def _count_query(url: str, where: str | None) -> str:
     """``COUNT(*)`` over ``url``, with any WHERE clause nested in a subquery.
 
-    The nesting is a safety boundary, not cosmetics: interpolated into a
-    top-level statement the clause sits at the end of the string, where a
-    separator could start a second statement (DuckDB's ``execute()`` runs
-    multi-statement strings). Inside the subquery it cannot reach the top level.
-    :func:`validate_where_clause` rejects separators as well (gpio #612).
+    The nesting is a safety boundary: DuckDB's ``execute()`` runs multi-statement strings.
     """
     if not where:
         return f"SELECT COUNT(*) FROM {sql_path(url)}"
@@ -67,19 +56,7 @@ def _get_total_row_count(
     profile: str | None = None,
     where: str | None = None,
 ) -> int:
-    """
-    Get total row count from parquet file.
-
-    Args:
-        input_parquet: Input file path
-        verbose: Print debug messages
-        profile: AWS profile name for S3 authentication (optional)
-        where: Optional WHERE clause; the count then reflects only matching rows
-            so auto-resolution sizes the grid on the filtered data (#568)
-
-    Returns:
-        Total number of rows
-    """
+    """Get the number of rows in a Parquet file that match ``where``."""
 
     input_url = resolve_file_url(input_parquet, verbose)
 
@@ -98,8 +75,7 @@ def _get_total_row_count(
 def _geom_sql(con, url: str, geom_col: str) -> str:
     """Return a GEOMETRY-typed SQL expression for ``geom_col`` in ``url``.
 
-    DuckDB reads a GeoParquet geometry column as GEOMETRY; WKB-blob columns come
-    back as BLOB and are decoded (the owner's read: a malformed value is NULL).
+    A WKB column is decoded, and a malformed value is NULL.
     """
     return resolve_geometry_read(con, sql_path(url), geom_col, relation=True).shape_expr
 
@@ -115,33 +91,14 @@ def _probe_distinct_cell_counts(
 ) -> list[int]:
     """Count distinct non-empty cells per resolution over a bounded sample.
 
-    ``sample_clause`` is reservoir sampling (``USING SAMPLE n ROWS``) or empty
-    when the whole file fits the budget. Reservoir is deliberate: it draws a
-    uniform random sample regardless of row order. Block/percentage sampling
-    (``TABLESAMPLE``) would be cheaper but, on spatially-sorted data, would only
-    see a contiguous slice of the extent and badly underestimate the non-empty
-    cell count -- the exact failure mode this probe exists to prevent (#524).
-
-    ``point`` is the lon/lat POINT SQL from ``index_ops.index_point``, the one
-    the IndexSpec driver keys each row from (a planar bbox column's midpoint for
-    a quadkey, otherwise the reprojected geometry's representative point for its
-    edges, #1293), so the probe counts the cells the partition writes. It is
-    computed once per sampled row and reused for lon and lat.
-
-    ``where`` restricts the probe to the rows the aggregation will see. The
-    filter is nested *beneath* the sample: a WHERE sitting next to ``USING
-    SAMPLE`` is planned as a FILTER *above* RESERVOIR_SAMPLE, so a selective
-    clause would leave only a fraction of the sample budget and the probe would
-    over-resolve (gpio #612). Nesting also keeps the clause away from the top
-    level of the statement, where it could otherwise chain a second one.
+    Use reservoir, not block, sampling (rows may be sorted), and nest ``where`` beneath the sample.
     """
     filtered = f"(SELECT {point} AS c FROM {sql_path(url)}{where_sql_fragment(where)})"
     sample_cte = f"SELECT ST_X(c) AS lon, ST_Y(c) AS lat FROM {filtered}{sample_clause}"
     spec = get_index_spec(index_type)
     if spec.prefix_partition:
-        # A level-r quadkey is the length-r prefix of a finer one, so compute the
-        # finest quadkey once per row and take substrings (avoids a UDF call per
-        # resolution per row).
+        # A level-r quadkey is the length-r prefix of a finer one, so compute the finest once
+        # per row and take substrings.
         max_res = resolutions[-1]
         cols = ", ".join(
             f"COUNT(DISTINCT substr(qk, 1, {r})) AS c{i}" for i, r in enumerate(resolutions)
@@ -169,8 +126,7 @@ def _select_closest_resolution(
 ) -> int:
     """Resolution whose distinct cell count is closest to the target.
 
-    Counts are monotonic non-decreasing in resolution; the strict comparison
-    keeps the coarsest resolution among ties (avoids over-resolving on plateaus).
+    The strict comparison keeps the coarsest resolution among ties.
     """
     best_res = resolutions[0]
     best_diff: float | None = None
@@ -195,13 +151,9 @@ def _probe_extent_resolution(
     where: str | None = None,
     use_centroid: bool = False,
 ) -> int | None:
-    """Pick the resolution whose non-empty cell count best matches the target.
+    """Pick the resolution whose non-empty cell count, from a sample, best matches the target.
 
-    Probes distinct cell counts over a bounded sample of the actual data so the
-    chosen resolution reflects the data's real extent rather than global uniform
-    coverage (issue #524). Returns None if the data can't be probed (e.g. no
-    geometry column, sampling error), so the caller can fall back to the global
-    estimate.
+    Returns None if the data cannot be probed, so the caller uses the global estimate.
     """
 
     url = resolve_file_url(input_parquet, verbose)
@@ -217,9 +169,8 @@ def _probe_extent_resolution(
         geom_col = require_geometry_column(
             primary_geometry_column(input_parquet, verbose=verbose), input_parquet
         )
-        # Key each row the way the driver will: the same CRS (a known non-CRS84
-        # input is reprojected to lon/lat, #530), the same edges and the same
-        # bbox-midpoint decision, read through the driver's one file reader.
+        # Key each row the way the driver will: the same CRS, the same edges and the same
+        # bbox-midpoint decision.
         source_crs = source_crs_string(input_parquet, verbose, geom_col)
         edges, bbox_col, _advice = file_key_inputs(
             spec, input_parquet, geom_col, source_crs, use_centroid, verbose
@@ -238,18 +189,15 @@ def _probe_extent_resolution(
             con, url, spatial_index_type, point, sample_clause, resolutions, where
         )
     except Exception as e:
-        # Unconditional: falling back to the global formula silently produces a
-        # wrong-but-plausible resolution, and a user who never passes --verbose
-        # has no way to tell that from a correct one.
+        # Warn without --verbose too: the global formula gives a wrong but plausible resolution.
         warn(f"Extent-aware probe unavailable ({e}); using global estimate")
         return None
     finally:
         if con is not None:
             con.close()
 
-    # All-zero counts mean the sample held no usable geometries (NULL/invalid).
-    # Treat that like a probe failure so the global estimate is used instead of
-    # silently selecting the coarsest resolution.
+    # All-zero counts mean the sample held no usable geometry. Treat that as a probe failure,
+    # or the coarsest resolution would be chosen silently.
     if not any(counts):
         warn("Extent-aware probe found no non-empty cells; using global estimate")
         return None
@@ -276,48 +224,9 @@ def calculate_auto_resolution(
     where: str | None = None,
     use_centroid: bool = False,
 ) -> int:
-    """
-    Calculate optimal spatial index resolution for target partition size.
+    """Calculate the 'h3', 'quadkey', 'a5' or 's2' resolution for a target partition size.
 
-    This is the main entry point for auto-resolution calculation. It determines
-    total row count, then calls the appropriate calculator for the spatial index type.
-
-    Args:
-        input_parquet: Input file path
-        spatial_index_type: Type of spatial index ('h3', 'quadkey', 'a5', 's2')
-        target_rows_per_partition: Desired rows per partition
-        max_partitions: Maximum allowed partitions (default 10000)
-        min_resolution: Minimum resolution (None = use index default)
-        max_resolution: Maximum resolution (None = use index default)
-        verbose: Print debug messages
-        profile: AWS profile name for S3 authentication (optional)
-        where: Optional WHERE clause; sizing then reflects only matching rows (#568)
-        use_centroid: Key a quadkey from the geometry even when a bbox column
-            exists, as the partition will (the probe keys rows the way it does)
-
-    Returns:
-        Optimal resolution for the specified spatial index
-
-    Raises:
-        ValueError: If spatial_index_type is not supported or parameters are invalid
-
-    Examples:
-        >>> # Calculate H3 resolution for ~100K rows per partition
-        >>> resolution = calculate_auto_resolution(
-        ...     'input.parquet',
-        ...     'h3',
-        ...     target_rows_per_partition=100000
-        ... )
-        >>> print(f"Use H3 resolution {resolution}")
-
-        >>> # Calculate quadkey zoom level with custom bounds
-        >>> zoom = calculate_auto_resolution(
-        ...     'input.parquet',
-        ...     'quadkey',
-        ...     target_rows_per_partition=50000,
-        ...     min_resolution=5,
-        ...     max_resolution=12
-        ... )
+    ``use_centroid`` must match the partition's own setting. ValueError on bad parameters.
     """
     # Validate parameters
     if target_rows_per_partition <= 0:
@@ -328,8 +237,7 @@ def calculate_auto_resolution(
     if max_partitions <= 0:
         raise ValueError(f"max_partitions must be a positive integer, got {max_partitions}")
 
-    # Shared partition entry point: callers may pass a clause straight through,
-    # so validate here rather than trusting each of them to have done it (#612).
+    # Validate here: callers of this shared entry point may pass a clause straight through.
     if where:
         validate_where_clause(where)
 

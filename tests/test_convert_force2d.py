@@ -1,10 +1,4 @@
-"""Z/M dropping on ``gpio convert geoparquet`` (``--force-2d``).
-
-Every layer of the Estonian Topographic Database (2026-09-19) is 3D (POINT Z /
-LINESTRING Z / POLYGON Z). Conversion and tiling succeeded, but downstream
-rendering of the tiles produced empty images, and there was no way to ask for
-2D output.
-"""
+"""Z/M dropping on ``gpio convert geoparquet`` (``--force-2d``)."""
 
 from __future__ import annotations
 

@@ -1,9 +1,4 @@
-"""The layout guarantee preserves row order, with an all-degenerate exception.
-
-The layout is ``parquet_writer.located_row_group_layout``'s; every position of
-the unlocated rows runs on the default strategy, and each other strategy shows
-it takes the owner's layout on one position.
-"""
+"""``located_row_group_layout`` preserves row order, except when every row is degenerate."""
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -77,10 +72,7 @@ def test_spherical_layout_retains_footer_statistics(tmp_path, strategy):
     assert stats.ymax == pytest.approx(63.43494982292201)
 
 
-# ---------------------------------------------------------------------------
-# #1146 -- the streamed simplify write cuts its own row groups, so it has to
-# ask the same owner for the layout the two write funnels already ask for.
-# ---------------------------------------------------------------------------
+# The streamed simplify write cuts its own row groups, so it must ask the owner for the layout.
 
 _GROUP = 2048
 
@@ -98,9 +90,8 @@ def _simplify_source(tmp_path, position):
         # More unlocated rows than one group holds.
         "trailing-run": located + unlocated * _GROUP,
         "middle": located + unlocated * (_GROUP // 2) + located,
-        # A full group of unlocated rows ahead of the located ones, so the
-        # writer really does flush a leading group with no located row and the
-        # layout's leading-merge branch has something to fold.
+        # A full group of unlocated rows ahead of the located ones, so the layout's leading-merge
+        # branch has something to fold.
         "leading": unlocated * (_GROUP // 2) + located + located,
         # Nothing to fold in: the requested layout must survive untouched.
         "none": located + located,
@@ -118,12 +109,7 @@ def _simplify_source(tmp_path, position):
     "position", ["trailing", "trailing-run", "middle", "leading", "none", "all"]
 )
 def test_streamed_simplify_leaves_no_row_group_without_a_located_row(tmp_path, position):
-    """``gpio process simplify`` streams its own row groups, and must still fold.
-
-    ``sort hilbert`` / ``convert geoparquet`` put the NULL and EMPTY rows last,
-    so a simplify of their output cuts a trailing group with no bbox covering
-    at all when the located count is an exact multiple of the group size.
-    """
+    """``gpio process simplify`` streams its own row groups, and must still fold unlocated ones."""
     from click.testing import CliRunner
 
     from geoparquet_io.cli.main import cli
@@ -151,9 +137,8 @@ def test_streamed_simplify_leaves_no_row_group_without_a_located_row(tmp_path, p
         # The leading unlocated group joins the first located one.
         assert sizes == [2 * _GROUP, _GROUP], located
     if position == "trailing":
-        # The fold is a re-encode, not a footer patch, so it re-derives every
-        # footer key. A fold that dropped the `geo` block would still satisfy
-        # every assertion above, so pin the footer the rewrite hands back.
+        # The fold is a re-encode, so it re-derives every footer key. Pin them here: every assertion
+        # above would pass without the `geo` block.
         keys = set(footer_kv(out))
         assert b"geo" in keys, keys
         block = footer_geo(out)
@@ -162,12 +147,9 @@ def test_streamed_simplify_leaves_no_row_group_without_a_located_row(tmp_path, p
 
 
 def test_located_repair_reads_at_the_callers_row_group_size(tmp_path, monkeypatch):
-    """The repair must re-encode at the caller's group size, not the facade default.
+    """The repair re-encodes at the caller's group size, not the facade default.
 
-    ``_rewrite_parquet`` sizes its *read* batches from the ``WriteOptions`` it is
-    handed, so a repair that forgets the caller's ``--row-group-size`` re-reads a
-    2,048-row file in 49,152-row batches -- undoing exactly the memory the small
-    group was asked for (measured 87.5 MB against 9.4 MB).
+    ``_rewrite_parquet`` sizes its read batches from its ``WriteOptions``, so this bounds memory.
     """
     from geoparquet_io.core import write_funnels
 

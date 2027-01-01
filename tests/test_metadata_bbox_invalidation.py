@@ -1,24 +1,5 @@
-"""
-Regression tests for stale geo-metadata after transforms/filters.
-
-Covers empirically reproduced correctness bugs:
-
-1. ``gpio convert reproject`` carried the input's degree-space ``bbox`` into the
-   output geo metadata even though coordinates were reprojected to meters.
-2. ``gpio extract`` with a row filter (bbox/geometry/WHERE/LIMIT) kept the full
-   pre-filter ``bbox`` in the output geo metadata.
-3. A multi-file/glob/directory extract stamped the FIRST file's ``bbox`` on the
-   merged output — an UNDER-covering bbox that makes conformant readers skip
-   data.
-4. ``geometry_types`` (required in GeoParquet 1.1, the exact sibling of
-   ``bbox``) was carried unchanged by every path.
-5. ``--exclude-cols`` left dangling ``covering`` / ``columns`` references to
-   columns that are not in the output schema.
-
-Also verifies:
-- Zero-row extracts omit ``bbox`` entirely (a non-empty bbox would be a lie).
-- An unfiltered, untransformed single-file copy still PRESERVES its bbox.
-- A failure while reading input metadata for preservation warns (not silence).
+"""Transforms, filters, merges and projections must not leave stale geo metadata in the output.
+A zero-row extract omits ``bbox``; an unfiltered single-file copy preserves it.
 """
 
 import json
@@ -124,7 +105,7 @@ class TestStripDerivedStats:
 
 
 class TestStripDerivedStatsColumns:
-    """``columns=`` scopes the strip to the columns a caller actually touched (#890)."""
+    """``columns=`` scopes the strip to the columns a caller actually touched."""
 
     def _geo(self):
         return {
@@ -164,12 +145,8 @@ class TestStripDerivedStatsColumns:
 
 
 class TestStripDerivedStatsRecomputedColumns:
-    """``recomputed_columns=`` says which stripped columns get filled back (#934).
-
-    ``geometry_types`` is REQUIRED by GeoParquet 1.1, so removing it is only safe
-    for a column the write path will recompute — in practice the primary geometry
-    column and nothing else. Any other stripped column keeps the key with the
-    spec's "not known" sentinel, ``[]``, instead of losing it.
+    """``recomputed_columns=`` says which stripped columns get filled back.
+    Any other keeps ``geometry_types: []`` ("not known"), because 1.1 requires the key.
     """
 
     def _geo(self):
@@ -257,10 +234,7 @@ def _make_mixed_types(path):
 
 def _make_bbox_column_file(path):
     """Write a file with a struct ``bbox`` column and the covering describing it.
-
-    The covering is declared explicitly, the way production callers do: the
-    query below computes the bbox from the geometry, so this fixture can vouch
-    for it. Writers no longer infer a covering from a column's name (#738).
+    The covering is declared explicitly, because the query computes the bbox from the geometry.
     """
     from geoparquet_io.core.geo_metadata import build_bbox_covering
     from geoparquet_io.core.write_funnels import write_parquet_with_metadata
@@ -297,10 +271,7 @@ def _make_bbox_column_file(path):
 
 def _make_two_geometry_columns(path):
     """A file with a primary ``geometry`` and a secondary ``centroid`` column.
-
-    GeoParquet allows more than one geometry column, and a projection that keeps
-    the primary but drops the secondary leaves the ``geo`` metadata describing a
-    column that is no longer in the schema.
+    A projection may drop the secondary, which must not stay in the ``geo`` metadata.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -393,13 +364,7 @@ class TestReprojectBboxRefreshed:
 
 
 def _make_undeclared_bbox_struct_file(path, column="bounds"):
-    """Points plus a bbox-shaped struct that nothing declares as the covering.
-
-    The #1171 narrowing stopped reading `bounds`/`extent`/`*_bbox` as the
-    primary's bbox column, which is right -- gpio cannot know those values bound
-    the geometry -- but it also means reproject no longer regenerates them, so
-    they are carried through in the SOURCE CRS without a word.
-    """
+    """Points plus a bbox-shaped struct that nothing declares as the covering."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -434,13 +399,8 @@ def _struct_column(path, column):
 
 
 class TestReprojectWarnsAboutCarriedBboxStructs:
-    """A bbox-shaped struct nobody declares survives a reprojection unchanged.
-
-    After #1171 only the primary's own `covering` -- or the one self-evident
-    name `bbox` -- is regenerated, which is correct but silent: a `bounds`
-    struct comes out of `gpio convert reproject` still holding degrees beside
-    geometry in meters. Carrying it is the only safe behaviour (gpio cannot
-    vouch that those values bound the geometry), so this says so instead.
+    """Reproject carries an undeclared bbox-shaped struct unchanged, in the source CRS, and warns.
+    gpio cannot vouch that those values bound the geometry, so it does not regenerate them.
     """
 
     def _reproject(self, src, out):
@@ -745,13 +705,8 @@ class TestStreamingPathsInvalidateStats:
         return captured["table"]
 
     def test_stdout_stream_recomputes_derived_stats(self, tmp_path, monkeypatch):
-        """Output to stdout carries schema metadata too — it must not lie.
-
-        The stats are recomputed from the rows actually streamed, not carried
-        from the unfiltered input (bbox [1,1,3,3] here) and not left absent:
-        ``geometry_types`` is required by GeoParquet 1.1, and DuckDB refuses to
-        read a Parquet file whose ``geo`` metadata omits it, which is what broke
-        ``extract | add | partition`` (#722).
+        """A stdout stream recomputes the derived stats from the rows actually streamed.
+        DuckDB refuses to read a file whose ``geo`` metadata omits ``geometry_types``.
         """
         src = tmp_path / "src.parquet"
         _make_crs84_points(src)
@@ -767,14 +722,7 @@ class TestStreamingPathsInvalidateStats:
         assert_stream_geo_matches_head_for_changed_selections(monkeypatch)
 
     def test_stdout_stream_prunes_dropped_geometry_column(self, tmp_path, monkeypatch):
-        """A projection that drops a secondary geometry column must drop its entry.
-
-        The file path prunes the geo metadata to the columns it actually writes;
-        the stream path did not, so an ``--include-cols`` that left ``centroid``
-        behind emitted a ``geo`` block naming a column no longer in the schema --
-        and, once the derived stats were stripped, one with no ``geometry_types``
-        either, which is exactly what DuckDB refuses to read (#722).
-        """
+        """A streamed projection that drops a secondary geometry column must drop its entry."""
         src = tmp_path / "two_geom.parquet"
         _make_two_geometry_columns(src)
 
@@ -851,14 +799,7 @@ def _wkb_point(x: float, y: float) -> bytes:
 
 
 class TestBackfillDerivedStats:
-    """Unit tests for the canonical backfill_derived_stats helper (#722).
-
-    ``strip_derived_stats`` drops the stats a filter or transform invalidated;
-    the write path is then responsible for recomputing them from the rows
-    actually written. The file writer already did. The Arrow IPC stream writer
-    did not, which left ``geometry_types`` -- REQUIRED by GeoParquet 1.1 --
-    absent from every piped stage after a filtered ``extract``.
-    """
+    """backfill_derived_stats recomputes stripped stats from the rows actually written."""
 
     def _geo_without_stats(self):
         return {
@@ -925,12 +866,7 @@ class TestBackfillDerivedStats:
         assert "bbox" not in col
 
     def test_empty_geometry_types_is_a_gap_not_a_value(self):
-        """``[]`` is the spec's "not known", which is exactly what backfill fills.
-
-        ``strip_derived_stats`` leaves it on a column the file writer will not
-        recompute (#934); a path that CAN compute the real list — this one — must
-        not mistake the sentinel for a declaration and skip the column.
-        """
+        """``[]`` is the spec's "not known", which is exactly what backfill fills."""
         from geoparquet_io.core.geo_metadata import backfill_derived_stats
 
         geo = self._geo_without_stats()

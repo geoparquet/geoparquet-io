@@ -1,36 +1,5 @@
-"""``gpio add *`` must not downgrade -- or contradict -- the file it rewrites.
-
-Every ``gpio add`` subcommand rewrites its whole input to append one column.
-That rewrite went through ``write_parquet_with_metadata`` without ``input_file=``,
-so the write facade (#990) had no witness to answer either of the two questions
-a rewrite of a *native-geo-only* file has to answer:
-
-* **Which version?** Auto mode read the carried ``geo`` key, and a
-  native-geo-only input has no ``geo`` key. It landed on the 1.1 default, DuckDB
-  re-encoded the geometry column as plain WKB, and the Parquet ``GEOMETRY``
-  logical type went with it.
-* **Which CRS?** A native-geo-only file stores its CRS *only* inside that
-  logical type, so ``input_crs`` was ``None`` and nothing described the output's
-  CRS at all.
-
-The two answers have to come from the same witness, and this is why. Passing
-``input_file=`` alone fixes the version and leaves the CRS unanswered: the
-output is then native 2.0 with the CRS in the Parquet logical type and **no**
-``crs`` key in the ``geo`` block -- which GeoParquet resolves as ``OGC:CRS84``.
-The file contradicts itself, and ``gpio check spec`` says so::
-
-    ✗ CRS in geo metadata must match CRS in Parquet schema
-        Metadata: OGC:CRS84 (default), Schema: NAD83 / Conus Albers (EPSG:5070)
-
-So every end-to-end assertion here reads the ``geo`` block and the Parquet
-logical type **separately**, and then asks ``gpio check spec`` whether they
-agree. Reading the CRS through ``crs_utils.source_crs_string`` -- which consults
-the ``geo`` block, falls back to the logical type, and returns the first answer
-it finds -- is structurally incapable of reporting a disagreement between them,
-and an oracle that cannot see the defect certified it green.
-
-Refs: https://github.com/geoparquet/geoparquet-io/issues/993
-Refs: https://github.com/geoparquet/geoparquet-io/issues/600
+"""``gpio add *`` must not downgrade -- or contradict -- the native-geo-only file it rewrites.
+The ``geo`` block and the Parquet logical type are read separately, so a disagreement shows.
 """
 
 from __future__ import annotations
@@ -65,15 +34,7 @@ def _run_cli(*args) -> None:
 
 def _run_cli_in_a_fresh_process(*args) -> None:
     """Run one gpio command in a subprocess, importing nothing this module did.
-
-    In-process is the wrong oracle for anything that depends on ``pyarrow``'s
-    *global* extension-type registry. The fixtures below import
-    ``geoarrow.pyarrow`` to write their files, and that import silently changes
-    how every later pyarrow read in the process materialises a Parquet
-    ``GEOMETRY`` column -- plain ``binary`` without it, ``geoarrow.wkb`` with it.
-    A pyarrow rewrite that loses the logical type therefore passes under pytest
-    and fails for the user. Measured, on ``add geometry-metrics`` over the
-    EPSG:5070 fixture: 0 failures in-process, 4 from a fresh CLI.
+    In-process, the fixtures' ``geoarrow.pyarrow`` import would hide a lost logical type.
     """
     completed = subprocess.run(
         [
@@ -84,31 +45,16 @@ def _run_cli_in_a_fresh_process(*args) -> None:
         ],
         capture_output=True,
         text=True,
-        # A wedge cap, not a performance budget, and deliberately not the 30 s
-        # most subprocess tests here use: this one pays a cold interpreter's
-        # full CLI import (pyarrow, geoarrow, duckdb) with no warm process to
-        # share it. 0.8 s idle, and over 30 s under `-n auto` with coverage on
-        # 12 workers -- measured, after a 30 s cap turned that into a failure.
+        # A wedge cap, not a performance budget: a cold start pays the full CLI import, which can
+        # pass 30 s under `-n auto` with coverage on.
         timeout=300,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-# ---------------------------------------------------------------------------
-# Fixtures. The EPSG:5070 one is `projected_conus`, shared via conftest with
-# tests/test_write_facade_version_owner.py -- the same input, measured on both
-# sides of the scratch-file write.
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="module")
 def spherical_geography(tmp_path_factory) -> Path:
-    """A native-geo-only file whose geometry column is a GEOGRAPHY.
-
-    A GEOGRAPHY column's edges follow the sphere. Anything that rebuilds it as a
-    plain GEOMETRY leaves the same bytes describing straight lines between the
-    same vertices -- different shapes, with nothing in the file saying so.
-    """
+    """A native-geo-only file whose geometry column is a GEOGRAPHY, with spherical edges."""
     import geoarrow.pyarrow as ga
     import geoarrow.types as gt
 
@@ -122,9 +68,7 @@ def spherical_geography(tmp_path_factory) -> Path:
 @pytest.fixture(scope="module")
 def two_native_geometry_columns(tmp_path_factory) -> Path:
     """``geometry`` in EPSG:5070 and ``centroid`` in EPSG:3857, both native.
-
-    Two columns with *different* CRSs, so a write that applies one column's CRS
-    to both -- or drops one of them -- is visible rather than a no-op.
+    The CRSs differ, so a write that applies one to both, or drops one, is visible.
     """
     import geoarrow.pyarrow as ga
 
@@ -142,14 +86,8 @@ def two_native_geometry_columns(tmp_path_factory) -> Path:
     )
 
 
-# ---------------------------------------------------------------------------
-# Every `add` subcommand that rewrites its input's rows
-# ---------------------------------------------------------------------------
-
-
-#: ``bbox-metadata`` is excluded because it writes metadata only, and
-#: ``admin-divisions`` because it needs a boundary dataset to join against
-#: (covered by the network lane).
+#: Excludes ``bbox-metadata``, which writes metadata only, and ``admin-divisions``, which needs
+#: a boundary dataset.
 ROW_REWRITING_ADD_COMMANDS = [
     "bbox",
     "quadkey",
@@ -162,11 +100,7 @@ ROW_REWRITING_ADD_COMMANDS = [
 
 
 def test_the_fixture_is_a_clean_native_geo_only_epsg_5070_file(projected_conus):
-    """Non-vacuity, and the baseline every "clean" below is measured against.
-
-    If the input already failed ``check spec``, "the output has no failures"
-    would be an assertion about the fixture rather than about the command.
-    """
+    """The input passes ``check spec``, so a failure in an output comes from the command."""
     assert geo_block(projected_conus) is None
     assert logical_geo_types(projected_conus) == {"geometry": ("Geometry", EPSG_5070)}
     assert spec_problems(projected_conus) == []
@@ -174,12 +108,7 @@ def test_the_fixture_is_a_clean_native_geo_only_epsg_5070_file(projected_conus):
 
 @pytest.mark.parametrize("subcommand", ROW_REWRITING_ADD_COMMANDS)
 def test_add_keeps_the_file_describing_itself_consistently(subcommand, projected_conus, tmp_path):
-    """One run, four facts: version, encoding, CRS *in the geo block*, agreement.
-
-    The fourth is what the old oracle could not see. The third is what makes the
-    fourth non-vacuous: a file can only contradict itself once both halves have
-    said something.
-    """
+    """The output keeps its version, encoding and ``geo`` CRS, and passes ``check spec``."""
     out = tmp_path / f"{subcommand}.parquet"
 
     _run_cli("add", subcommand, projected_conus, out)
@@ -192,14 +121,7 @@ def test_add_keeps_the_file_describing_itself_consistently(subcommand, projected
 
 @pytest.mark.parametrize("subcommand", ROW_REWRITING_ADD_COMMANDS)
 def test_add_states_the_crs_even_when_asked_for_1_1(subcommand, projected_conus, tmp_path):
-    """An explicit version still wins -- and still has to say which CRS it is.
-
-    1.1 has nowhere but the ``geo`` block to put a CRS, so a 1.1 rewrite of a
-    native-geo-only input is the case where the witness is the *only* thing
-    standing between EPSG:5070 and a file that declares nothing. This was
-    silently lossy for every ``add`` subcommand before #993, and no version
-    assertion could have caught it.
-    """
+    """An explicit 1.1 wins and states the CRS, which 1.1 holds only in the ``geo`` block."""
     out = tmp_path / f"{subcommand}.parquet"
 
     _run_cli("add", subcommand, projected_conus, out, "--geoparquet-version", "1.1")
@@ -211,16 +133,8 @@ def test_add_states_the_crs_even_when_asked_for_1_1(subcommand, projected_conus,
 
 
 def test_geometry_metrics_keeps_the_native_type_from_a_fresh_process(projected_conus, tmp_path):
-    """The one ``add`` subcommand that ends in a pyarrow rewrite of the whole file.
-
-    ``add geometry-metrics`` runs ``constants._fix_vecorel_schema`` last, and
-    pyarrow only re-emits a Parquet ``GEOMETRY`` logical type if
-    ``geoarrow.pyarrow`` has registered its extension types in *that* process.
-    Every other test in this file is blind to that, because the fixtures imported
-    ``geoarrow.pyarrow`` to write their files. Run from a fresh interpreter the
-    same command scored ``4 failed`` -- the native type gone, the CRS left in the
-    ``geo`` block with nothing in the schema to match it -- which is why
-    ``_fix_vecorel_schema`` now does the registering itself.
+    """``add geometry-metrics`` keeps the GEOMETRY logical type when run from a fresh interpreter.
+    pyarrow re-emits that type only if ``geoarrow.pyarrow`` is registered in the same process.
     """
     out = tmp_path / "geometry-metrics.parquet"
 
@@ -244,11 +158,6 @@ def test_add_on_a_1_1_input_still_writes_1_1(tmp_path):
     assert logical_geo_types(out) == {}
 
 
-# ---------------------------------------------------------------------------
-# The two inputs the witness does not reach, measured rather than assumed
-# ---------------------------------------------------------------------------
-
-
 def test_the_geography_fixture_really_is_spherical(spherical_geography):
     """Non-vacuity for the xfail below."""
     assert logical_geo_types(spherical_geography)["geometry"][0] == "Geography"
@@ -256,27 +165,8 @@ def test_the_geography_fixture_really_is_spherical(spherical_geography):
 
 
 def test_the_vecorel_rewrite_round_trips_a_geography_unchanged(spherical_geography, tmp_path):
-    """The measurement #993 deleted ~100 lines of hand-rolled mapping on.
-
-    That branch carried a ``_geography_edge_type`` mapper because a pyarrow
-    rewrite was assumed to lose a GEOGRAPHY's edge interpolation. It does not --
-    once ``geoarrow.pyarrow`` has registered the extension types,
-    ``_fix_vecorel_schema``'s read -> cast -> write carries the family *and* the
-    edges through untouched, which is why the mapper went. The claim was
-    verified and then pinned by nothing, leaving the only GEOGRAPHY coverage in
-    the tree an ``xfail(strict)`` about a different path (#999). This is the pin
-    (#1006).
-
-    The pair matters, not just the family: a GEOGRAPHY whose edges came back
-    planar would still read ``"Geography"`` while describing different shapes
-    over the same bytes.
-
-    In-process on purpose, and it is the one thing here that can be: what is
-    pinned is the round-trip *given* registered extension types, not the
-    registration itself. Deleting ``_fix_vecorel_schema``'s own import leaves
-    this green, because this module's fixtures already did it -- which is why
-    ``test_geometry_metrics_keeps_the_native_type_from_a_fresh_process`` exists
-    and runs in a subprocess.
+    """``_fix_vecorel_schema`` keeps a GEOGRAPHY's family and spherical edges, types registered.
+    Registration is not covered here, because this module's fixtures already import the extension.
     """
     from geoparquet_io.core.constants import _fix_vecorel_schema
 
@@ -288,9 +178,8 @@ def test_the_vecorel_rewrite_round_trips_a_geography_unchanged(spherical_geograp
     before = native_geo_edges(subject)
     assert before == ("Geography", "EdgeType.SPHERICAL"), "fixture is not a spherical GEOGRAPHY"
 
-    # ``id`` has no nulls and is nullable, so the rewrite is actually taken --
-    # `_fix_vecorel_schema` returns early when no field needs changing, and an
-    # early return would round-trip the geometry column vacuously.
+    # ``id`` is nullable with no nulls, so `_fix_vecorel_schema` really rewrites the file instead of
+    # returning early.
     _fix_vecorel_schema(str(subject), ["id"])
 
     assert native_geo_edges(subject) == before
@@ -298,7 +187,7 @@ def test_the_vecorel_rewrite_round_trips_a_geography_unchanged(spherical_geograp
 
 
 def test_add_keeps_a_geography_column_spherical(spherical_geography, tmp_path):
-    """Measured, not assumed: the output must not silently replan the edges (#999)."""
+    """The output must not silently replan spherical edges as planar."""
     out = tmp_path / "bbox.parquet"
 
     _run_cli("add", "bbox", spherical_geography, out)
@@ -320,13 +209,7 @@ def test_the_two_column_fixture_really_declares_two_crss(two_native_geometry_col
 def test_add_attaches_the_witness_crs_to_the_primary_column_only(
     two_native_geometry_columns, tmp_path
 ):
-    """The half that does work: a per-file witness must not become a per-file CRS.
-
-    ``resolve_input_crs`` answers for the file, and ``apply_output_crs`` applies
-    that answer to the primary column alone. A secondary column in a *different*
-    CRS is what makes the difference observable: EPSG:5070 must not land on
-    ``centroid``.
-    """
+    """The input's CRS lands on the primary column only, never on a secondary in another CRS."""
     out = tmp_path / "bbox.parquet"
 
     _run_cli("add", "bbox", two_native_geometry_columns, out)
@@ -339,13 +222,7 @@ def test_add_attaches_the_witness_crs_to_the_primary_column_only(
 def test_add_describes_and_keeps_every_native_geometry_column(
     two_native_geometry_columns, tmp_path
 ):
-    """Measured, not assumed: 2.0 requires every geometry column to be described.
-
-    Closed by #1000: the write funnel now derives ``geometry_info`` from the
-    ``input_file`` witness when the caller passes none, so ``centroid`` gets its
-    own ``geo.columns`` entry with its own EPSG:3857 CRS read from its logical
-    type — never the primary's (see the sibling test above).
-    """
+    """Every native geometry column has a ``geo.columns`` entry with its own CRS, per 2.0."""
     out = tmp_path / "bbox.parquet"
 
     _run_cli("add", "bbox", two_native_geometry_columns, out)

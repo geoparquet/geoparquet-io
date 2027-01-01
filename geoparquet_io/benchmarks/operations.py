@@ -132,17 +132,7 @@ def _run_partition_quadkey(input_path: Path, output_dir: Path) -> dict[str, Any]
 
 def _run_chain_extract_bbox_sort(input_path: Path, output_dir: Path) -> dict[str, Any]:
     """Benchmark chained operations: extract → add-bbox → sort-hilbert.
-
-    This tests real-world performance of chaining multiple operations,
-    where intermediate I/O can be a significant overhead. Measures:
-    - Realistic workflow performance
-    - Intermediate file overhead
-    - Memory accumulation across operations
-
-    The chain performs:
-    1. Extract columns (subset to first 5 columns + geometry)
-    2. Add bbox column
-    3. Sort by Hilbert curve
+    The extract keeps the first 5 columns plus geometry.
     """
     from geoparquet_io.core.add.bbox import add_bbox_column
     from geoparquet_io.core.extract import extract
@@ -177,14 +167,7 @@ def _run_chain_extract_bbox_sort(input_path: Path, output_dir: Path) -> dict[str
 
 def _run_chain_convert_optimize(input_path: Path, output_dir: Path) -> dict[str, Any]:
     """Benchmark chained operations: convert → add-bbox → sort-hilbert.
-
-    This tests the full optimization pipeline for converting raw data
-    to optimized GeoParquet:
-    1. Convert from source format (GeoJSON/GPKG)
-    2. Add bbox column for efficient filtering
-    3. Sort by Hilbert curve for spatial locality
-
-    Skips if no source format file is available alongside the parquet.
+    Skips if no source format file (GeoJSON/GPKG) is beside the parquet.
     """
     from geoparquet_io.core.add.bbox import add_bbox_column
     from geoparquet_io.core.convert import convert_to_geoparquet
@@ -226,16 +209,7 @@ def _run_chain_convert_optimize(input_path: Path, output_dir: Path) -> dict[str,
 
 def _run_chain_filter_reproject_partition(input_path: Path, output_dir: Path) -> dict[str, Any]:
     """Benchmark chained operations: extract-bbox → reproject → partition.
-
-    This tests a complex spatial workflow:
-    1. Filter by bounding box (Western Hemisphere)
-    2. Reproject to Web Mercator and back to WGS84 (simulating coordinate work)
-    3. Partition by quadkey
-
-    Note: Quadkey requires geographic (WGS84) coordinates, so we reproject
-    to Web Mercator and back to exercise the reprojection machinery.
-
-    Useful for measuring performance of multi-stage spatial processing.
+    It reprojects to Web Mercator and back, because quadkey needs geographic coordinates.
     """
     from geoparquet_io.core.extract import extract
     from geoparquet_io.core.partition.by_quadkey import partition_by_quadkey
@@ -328,9 +302,7 @@ def _run_add_quadkey(input_path: Path, output_dir: Path) -> dict[str, Any]:
 
 def _run_add_country(input_path: Path, output_dir: Path) -> dict[str, Any]:
     """Benchmark adding country codes (``gpio add admin-divisions --levels country``).
-
-    Note: This operation uses the default Overture Maps admin boundaries,
-    which requires network access and can be slow for the first run.
+    Needs network access for the Overture boundaries; the first run can be slow.
     """
     from geoparquet_io.core.add.admin_divisions import add_admin_divisions_multi
 
@@ -362,9 +334,7 @@ def _run_partition_h3(input_path: Path, output_dir: Path) -> dict[str, Any]:
 
 def _run_partition_country(input_path: Path, output_dir: Path) -> dict[str, Any]:
     """Benchmark country-level partitioning.
-
-    Note: This operation uses the Overture Maps admin boundaries,
-    which requires network access and can be slow for the first run.
+    Needs network access for the Overture boundaries; the first run can be slow.
     """
     from geoparquet_io.core.partition.admin_hierarchical import partition_by_admin_hierarchical
 
@@ -492,17 +462,7 @@ OPERATION_REGISTRY: dict[str, OperationInfo] = {
 
 
 def get_operation(name: str) -> OperationInfo:
-    """Get operation by name.
-
-    Args:
-        name: Operation name (e.g., "read", "write", "sort-hilbert")
-
-    Returns:
-        OperationInfo with name, description, and run callable
-
-    Raises:
-        KeyError: If operation name is not registered
-    """
+    """Get operation by name (e.g., "read", "sort-hilbert"); ``KeyError`` if not registered."""
     if name not in OPERATION_REGISTRY:
         raise KeyError(f"Unknown operation: {name}")
     return OPERATION_REGISTRY[name]

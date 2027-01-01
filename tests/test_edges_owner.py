@@ -1,18 +1,5 @@
-"""The ``edges`` field has one owner, ``core/edges.py`` (#1367 concept 6).
-
-Three layers, each failing first (see the T3d record):
-
-* the owner's own rules -- the vocabulary, the version gate, the one
-  precedence between an explicit request, a carried ``geo`` block and a native
-  type, and the strip/restore pair -- as tables;
-* a cross-path table: one input per (declared edges, output version, CRS kind)
-  cell that tells an owner-asking path from one that is not -- six of the 24
-  combinations, the rest being the owner's own tables -- written by ``convert
-  geoparquet``, ``sort hilbert``, every ``Table.write`` strategy and a
-  stdout->stdin pipe, and the output's ``edges`` (block and Parquet logical
-  type) must be the same on every path and equal what the owner's version gate
-  says;
-* the defects fixed at the owner (#1289's mixed-edges glob).
+"""The ``edges`` field has one owner, ``core/edges.py``.
+Its rules are pinned as tables, and every write path must give the owner's answer.
 """
 
 from __future__ import annotations
@@ -31,10 +18,6 @@ from geoparquet_io.core.duckdb_metadata import get_schema_info, parse_geometry_l
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.geo_metadata import parse_column_meta
 from tests._defrag_fixtures import footer_geo, geo_block, polygon_wkb, write_with_geo
-
-# ---------------------------------------------------------------------------
-# The owner's rules
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -135,9 +118,7 @@ def test_the_write_facade_asks_the_one_1x_question(monkeypatch):
 
 
 def test_carry_edges_keeps_only_what_a_writer_says():
-    """The carry rule for a block a writer passes through: a non-planar value
-    stays, planar is said by omitting the key, a typo says nothing; then the
-    requested edges are set the same way."""
+    """A carried non-planar value stays, planar means omitting the key, and a typo says nothing."""
     geo = {
         "columns": {
             "g": {"encoding": "WKB", "edges": "spherical"},
@@ -207,7 +188,7 @@ def test_the_key_readers():
 @pytest.mark.parametrize(
     ("wkt", "lon", "lat"),
     [
-        ("LINESTRING(-30 60, 30 60)", 0.0, 63.43494882292201),  # #1293's arc
+        ("LINESTRING(-30 60, 30 60)", 0.0, 63.43494882292201),
         ("LINESTRING(170 10, -170 10)", 180.0, 10.151081711048134),  # across the antimeridian
         ("POINT(5 6)", 5.0, 6.0),
         ("MULTIPOINT(0 0, 90 0)", 45.0, 0.0),
@@ -237,10 +218,6 @@ def test_the_representative_point_of_a_polar_cap_is_the_pole():
     assert owner.representative_point_sql("geometry", "planar") == "ST_Centroid(geometry)"
     assert owner.representative_point_sql("geometry", None) == "ST_Centroid(geometry)"
 
-
-# ---------------------------------------------------------------------------
-# Every write path agrees
-# ---------------------------------------------------------------------------
 
 GEOGRAPHIC = {"id": {"authority": "EPSG", "code": 4326}}
 PROJECTED = {"id": {"authority": "EPSG", "code": 3857}}
@@ -313,10 +290,8 @@ PATHS = {
 }
 
 
-#: What the output block's ``edges`` must be, by declared edges and version: 1.x
-#: can say only planar or spherical, so an ellipsoidal algorithm degrades to
-#: spherical there (with a warning); 2.0 keeps the algorithm. Written out by
-#: hand, not computed with the owner, so a fault in the owner shows here.
+#: The output block's ``edges`` by declared edges and version, written by hand so a fault in
+#: the owner shows. 1.x degrades an ellipsoidal algorithm to spherical; 2.0 keeps it.
 EXPECTED_BLOCK = {
     ("planar", "1.0"): "planar",
     ("planar", "1.1"): "planar",
@@ -342,15 +317,13 @@ def _expected(declared: str, version: str, crs_kind: str) -> tuple[str, object]:
     return block, "Geometry"  # GEOGRAPHY needs a geographic CRS
 
 
-#: The cells that separate a path that asks the owner from one that does not.
-#: 1.0 and 1.1 are one answer (``is_geoparquet_1x``, ``test_one_1x_answer_for_every_version``),
-#: and the CRS kind matters only at 2.0, where GEOGRAPHY needs a geographic CRS.
-#: The full (declared, version) table is the owner's, ``test_the_version_gate``.
+#: The cells that separate a path that asks the owner from one that does not. The CRS kind
+#: matters only at 2.0, where GEOGRAPHY needs a geographic CRS.
 PATH_CELLS = [
     ("planar", "1.1", "geographic"),  # planar said by omission (sort hilbert, pipe spelled it)
     ("spherical", "1.1", "geographic"),
     ("vincenty", "1.1", "geographic"),  # an algorithm degrades to spherical at 1.x
-    ("spherikal", "1.1", "geographic"),  # a typo says nothing (sort hilbert carried it, #1288)
+    ("spherikal", "1.1", "geographic"),  # a typo says nothing
     ("vincenty", "2.0", "geographic"),  # kept at 2.0, as GEOGRAPHY(algorithm=vincenty)
     ("spherical", "2.0", "projected"),  # no GEOGRAPHY without a geographic CRS
 ]
@@ -373,22 +346,16 @@ def test_every_write_path_writes_the_same_edges(tmp_path, declared, version, crs
 
     assert seen == dict.fromkeys(PATHS, _expected(declared, version, crs_kind))
     # One spell-or-omit rule (``edges.set_edges``): planar is the spec default,
-    # said by leaving the key out. sort hilbert and the pipe used to spell it.
+    # said by leaving the key out.
     assert spelled_out == set()
 
-
-# ---------------------------------------------------------------------------
-# The GeoArrow carrier: one reader, one writer, every value
-# ---------------------------------------------------------------------------
 
 GEOARROW_ALGORITHMS = ["spherical", "vincenty", "thomas", "andoyer", "karney"]
 
 
 @pytest.mark.parametrize("edges", GEOARROW_ALGORITHMS)
 def test_every_algorithm_survives_the_geoarrow_round_trip(edges):
-    """The writers set an edge type only for ``spherical``, so an ellipsoidal
-    column came out a planar GeoArrow type (native_wkb_type, the 2.0 rebuild,
-    a secondary's entry). Now the owner writes and reads all five."""
+    """All five edge algorithms survive the GeoArrow round trip, not only ``spherical``."""
     import geoarrow.pyarrow as ga
 
     from geoparquet_io.core.arrow_geo_metadata import (
@@ -439,10 +406,6 @@ def test_set_edges_omits_planar(value, kept):
     assert report == {"edges": value}
 
 
-# ---------------------------------------------------------------------------
-# #1289: a glob whose files disagree on edges
-# ---------------------------------------------------------------------------
-
 CAP = [(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0)]
 BOWTIE = [(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]
 
@@ -455,10 +418,7 @@ def _part(path, ring, edges):
 
 @pytest.mark.parametrize("planar_first", [True, False], ids=["planar-first", "spherical-first"])
 def test_1289_a_glob_whose_files_disagree_on_edges_is_refused(tmp_path, planar_first):
-    """Edges were read off the first file only: a planar first file had the
-    spherical cap repaired as planar, a spherical first file relabelled the
-    planar bowtie spherical. One column cannot be both, so the read refuses
-    and names the files, before anything is written."""
+    """A glob whose files disagree on edges is refusedby name, before anything is written."""
     parts = tmp_path / "parts"
     parts.mkdir()
     planar, spherical = ("a", "b") if planar_first else ("b", "a")
@@ -487,12 +447,7 @@ def test_1289_a_glob_whose_files_agree_keeps_their_edges(tmp_path):
     assert _edges_of_output(out)[0] == "spherical"
 
 
-# ---------------------------------------------------------------------------
-# #1293: a cell key of spherical geometry comes from a point on the sphere
-# ---------------------------------------------------------------------------
-
-#: The great-circle midpoint of LINESTRING(-30 60, 30 60) (#1293's repro). The
-#: planar centroid is (0, 60).
+#: The great-circle midpoint of LINESTRING(-30 60, 30 60). The planar centroid is (0, 60).
 ARC = [(-30.0, 60.0), (30.0, 60.0)]
 ARC_MIDPOINT = (0.0, 63.43494882292201)
 
@@ -529,9 +484,7 @@ def _cell(op, table):
 
 @pytest.mark.parametrize("op", sorted(CELL_OPS))
 def test_1293_a_spherical_line_gets_the_cell_of_its_great_circle_midpoint(op):
-    """The cell builders keyed every geometry from ``ST_Centroid``, a planar
-    centroid ((0, 60) here). Non-planar edges now key from the owner's
-    ``representative_point_sql``, a point on the sphere."""
+    """A spherical line is keyed from ``representative_point_sql``, a point on the sphere."""
     expected = _cell(op, _line_table([ARC_MIDPOINT], "planar"))
     assert _cell(op, _line_table(ARC, "spherical")) == expected
 

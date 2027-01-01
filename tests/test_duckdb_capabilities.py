@@ -1,11 +1,5 @@
-"""One owner for the DuckDB 1.5 / 2.0 differences (#1367, concepts 10 and 20).
-
-``duckdb_utils.duckdb_capabilities()`` is the only place gpio reads the DuckDB
-version or probes for a version-dependent feature; every call site asks it.
-Tests that need another version use :func:`pretend_duckdb_version` (or
-:func:`pretend_duckdb_capabilities` for one field). Both patch the owner alone --
-the capabilities it caches -- and leave ``duckdb.__version__`` real, so a call site
-that reads the version for itself instead of asking the owner fails its test.
+"""``duckdb_capabilities()`` is the only place gpio reads the DuckDB version or probes a feature.
+The fakes patch only that owner, so a site that reads ``duckdb.__version__`` fails its test.
 """
 
 from __future__ import annotations
@@ -39,11 +33,7 @@ V2_FEATURES = ("is_v2", "core_geometry", "native_geojson_writer", "a5_from_query
 @contextmanager
 def _owner_reports(caps: DuckDBCapabilities) -> Iterator[DuckDBCapabilities]:
     """Make ``duckdb_capabilities()`` return ``caps`` for the duration of the block.
-
-    Replaces what the owner caches (its ``_capabilities_for`` step) and nothing
-    else: ``duckdb.__version__`` stays the installed one. Clears the cache after
-    patching and again after restoring, so neither the fake nor a stale real
-    value leaks into another test.
+    The cache is cleared on entry and exit, so no value leaks into another test.
     """
     original = duckdb_utils._capabilities_for
     duckdb_utils._capabilities_for = lambda version: caps
@@ -230,9 +220,7 @@ def test_auto_spatial_reads_core_geometry(extension_loads, version, loads_spatia
 @pytest.mark.parametrize(("version", "expected"), [("1.5.6", False), ("2.0.0", True)])
 def test_geojson_gate_reads_the_owner(monkeypatch, tmp_path, version, expected):
     """``gpio convert geojson`` to a file tries the native writer exactly where the owner says.
-
-    The real native writer runs (wrapped, not replaced); on an engine without
-    ``FORMAT GEOJSON`` it declines and the hand-built writer finishes the file.
+    On an engine without ``FORMAT GEOJSON`` the hand-built writer finishes the file.
     """
     from click.testing import CliRunner
 
@@ -277,10 +265,7 @@ def test_extension_error_reports_the_owner_version():
 @pytest.mark.fresh_duckdb
 def test_inspect_preview_reads_the_owner(monkeypatch, version, has_spatial):
     """``gpio inspect head`` tells the preview what its connection was opened with.
-
-    The real preview runs (wrapped, not replaced); the wrapper records the
-    ``has_spatial`` the call site passed and whether the connection actually has
-    spatial loaded. Both must follow ``core_geometry``.
+    Both ``has_spatial`` and the loaded extension must follow ``core_geometry``.
     """
     from click.testing import CliRunner
 
@@ -307,9 +292,7 @@ def test_inspect_preview_reads_the_owner(monkeypatch, version, has_spatial):
 
 def test_wkt_detection_closes_its_probe_through_the_owner(monkeypatch, tmp_path):
     """``gpio convert`` of a WKT CSV closes its parse probe with ``complete_without_fetch``.
-
-    The probe's GEOMETRY row is never fetched (1.5 cannot serialize it); on 2.0
-    an unclosed probe blocks the connection. The real helper runs, wrapped.
+    On DuckDB 2.0 an unclosed probe blocks the connection.
     """
     from click.testing import CliRunner
 

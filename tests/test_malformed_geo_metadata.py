@@ -1,22 +1,5 @@
-"""A malformed carried ``geo`` block must not crash the write (#771).
-
-The ``geo`` key on an input file is arbitrary JSON written by somebody else's
-tool. gpio's writers read it and index into it -- ``geo["columns"][col]`` --
-without checking that ``columns`` is the mapping-of-mappings the spec requires,
-so a block whose ``columns`` is null, a list, a string, or a mapping to
-non-objects aborted the write with a bare ``TypeError`` from three frames deep.
-
-The decision recorded in #771: a malformed block is a property of the *input*,
-not a caller error, so it is treated the way an absent block is -- the malformed
-parts are dropped, fresh metadata is built from the table, and one warning names
-what was wrong. Nothing raises.
-
-The owner (``sanitize_geo_metadata`` / ``sanitized_carried_geo``) and the
-readers next to it run every malformed shape; every other reader runs one
-shape per malformed class (``ROUTING_BLOCKS``) to show it routes there, a
-validation reader (which guards rather than sanitizes) runs every shape on one
-column name (``VALIDATION_BLOCKS``), and the CLI sweep runs one command per
-group (#1402).
+"""A malformed carried ``geo`` block must not crash the write.
+Malformed parts are dropped, fresh metadata is built, and one warning names what was wrong.
 """
 
 from __future__ import annotations
@@ -44,10 +27,8 @@ POINT_WKB = struct.pack("<BI2d", 1, 1, 1.0, 2.0)
 
 WRITE_STRATEGIES = ["in-memory", "streaming", "disk-rewrite", "duckdb-kv"]
 
-#: gpio's own detection list holds five standard names; ``geom`` stands for
-#: every one of them that is not ``geometry``. A recovery that falls back to
-#: the literal ``"geometry"`` looks correct on the first and silently reports
-#: no CRS on the second, so every reader test is run against both (#887 review).
+#: ``geom`` stands for every detected name that is not ``geometry``: a recovery that falls back
+#: to the literal ``"geometry"`` silently reports no CRS on it.
 GEOMETRY_COLUMN_NAMES = ["geometry", "geom"]
 
 # (id, the value carried as geo["columns"], the substring the warning must name)
@@ -84,11 +65,6 @@ def _assert_fresh_and_valid(geo: dict, col: str = "geometry") -> None:
     assert geo["columns"][col]["encoding"]
 
 
-# =============================================================================
-# The sanitizer itself
-# =============================================================================
-
-
 class TestSanitizeGeoMetadata:
     @pytest.mark.parametrize(("case", "columns", "_hint"), MALFORMED_COLUMNS)
     def test_drops_malformed_columns(self, case, columns, _hint):
@@ -114,11 +90,7 @@ class TestSanitizeGeoMetadata:
     @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
     def test_repairs_a_dropped_primary_column_from_the_only_column(self, col):
         """One column is an unambiguous primary: name it rather than leave a hole.
-
-        Dropping ``primary_column`` and stopping there is what turned #887's
-        loud crash into silently wrong coordinates: the readers then fell back
-        to the literal ``"geometry"``, missed a ``geom`` column, and reported
-        the file's CRS as absent (#887 review).
+        Readers that fall back to ``"geometry"`` would miss a ``geom`` column and report no CRS.
         """
         reset_malformed_geo_warnings()
         cleaned = sanitize_geo_metadata(
@@ -184,11 +156,6 @@ class TestSanitizeGeoMetadata:
             sanitize_geo_metadata({"columns": None})
             sanitize_geo_metadata({"columns": None})
         assert len(_malformed_warnings(caplog.records)) == 1
-
-
-# =============================================================================
-# The helper the issue reproduces on
-# =============================================================================
 
 
 @pytest.mark.parametrize(("case", "columns", "hint"), MALFORMED_COLUMNS)
@@ -262,14 +229,9 @@ def test_an_absent_geo_block_still_works(caplog):
     assert _malformed_warnings(caplog.records) == []
 
 
-# =============================================================================
-# Every write-path reader of the raw block goes through the one shape check
-# =============================================================================
-
-
 @pytest.mark.parametrize(("case", "columns", "_hint"), MALFORMED_COLUMNS)
 def test_strategy_base_reader_sanitizes(case, columns, _hint):
-    """The composer reads a carried block through the one shape check (#771)."""
+    """The composer reads a carried block through the one shape check."""
     import pyarrow as pa
 
     from geoparquet_io.core.geo_metadata import GeoBlockOptions, SchemaSource, compose_geo_block
@@ -295,18 +257,13 @@ def test_strategy_base_reader_sanitizes(case, columns, _hint):
     ids=["bytes_key_bytes", "bytes_key_str", "bytes_key_dict", "str_key_str", "str_key_dict"],
 )
 def test_strategy_base_reader_sanitizes_every_key_shape(metadata):
-    """The shape check applies whichever way the ``geo`` key was handed over.
-
-    The strategies' reader (``write_strategies.base._parse_existing_geo_metadata``)
-    was a second copy; it is ``sanitized_carried_geo`` now (#1367).
-    """
+    """The shape check applies whichever way the ``geo`` key was handed over."""
     reset_malformed_geo_warnings()
     assert sanitized_carried_geo(metadata) == {}
 
 
 def test_sanitized_carried_geo_drops_an_unusable_block():
-    """The carried decoder the write strategies read through (it replaced
-    ``arrow_geo_metadata._parse_geo_metadata_quietly``, #1367) keeps no copy of the check."""
+    """``sanitized_carried_geo``, which the writers read through, drops an unusable block."""
     reset_malformed_geo_warnings()
     raw = json.dumps({"primary_column": 1, "columns": ["geometry"]}).encode("utf-8")
     assert sanitized_carried_geo({b"geo": raw}) == {}
@@ -322,33 +279,12 @@ def test_declared_crs_of_a_table_survives_a_malformed_block():
         assert crs_of(table, geometry_column="geometry") is None
 
 
-# =============================================================================
-# The CRS and geometry-column readers reached before a write (#887)
-# =============================================================================
-
-# #883 routed four write-path readers through the shared check. These are the
-# rest: `crs_utils` resolves the input's CRS and `convert` resolves its geometry
-# columns *before* any metadata is built, and both indexed the raw block. They
-# are write-path readers too -- every caller (`convert geoparquet`, `convert
-# reproject`, `format_writers`, `process aggregate`, and the table-centric API)
-# feeds the answer into a transform or an output file, and none of them is
-# `gpio check` -- so they sanitize rather than report.
+# These readers resolve the input's CRS or geometry columns *before* any metadata is built.
+# Their answers feed an output file, so they sanitize rather than report.
 
 
-#: Every malformed shape these readers can be handed, block-level included.
-#: The entries are otherwise complete 1.1 blocks, so the shape named in the id
-#: is the only thing wrong with each one.
-#:
-#: Spelled for an arbitrary geometry column name, because "the file calls its
-#: geometry ``geometry``" is exactly the assumption these readers must not make:
-#: a recovery that falls back to the literal ``"geometry"`` looks correct on a
-#: ``geometry`` file and silently reports no CRS on a ``geom`` one (#887 review).
-#: A ``version`` that is not a string (#979). Every *other* key on these blocks
-#: is well formed, which is the point: the keys the four earlier batches
-#: hardened all read cleanly, so a reader that guards those still walks straight
-#: into ``version.startswith`` / ``version.split``. ``true`` is here because it
-#: is the shape a truthiness guard is least likely to be written for, and
-#: ``2.0`` because an unquoted version in a YAML-ish config comes out a float.
+#: A ``version`` that is not a string, on otherwise complete blocks. ``true`` slips past a
+#: truthiness guard, and ``2.0`` is an unquoted version parsed as a float.
 NON_STRING_VERSIONS = [
     ("a_number", 2),
     ("an_object", {"major": 2}),
@@ -387,10 +323,8 @@ def _malformed_blocks(col: str):
             },
         ),
         (
-            # An empty string passes an `isinstance(..., str)` check but is not a
-            # column name, so it reaches `"" not in col_entries` and takes the
-            # whole block -- CRS included -- with it. Same symptom as the number
-            # above, from the shape most likely to survive a naive guard.
+            # "" passes an `isinstance(..., str)` check but is not a column name, so a naive
+            # guard would drop the whole block, CRS included.
             "primary_column_is_empty",
             {
                 "version": "1.1.0",
@@ -418,12 +352,8 @@ MALFORMED_BLOCKS = [
 ]
 MALFORMED_BLOCK_IDS = [f"{col}-{case}" for col, case, _ in MALFORMED_BLOCKS]
 
-#: One shape per malformed-block class, on the non-default column name: the block
-#: is not an object, ``columns`` is not an object, an entry is not an object, the
-#: primary column is not a name, an entry value is the wrong type. A reader that
-#: sanitizes reaches the owner (``sanitize_geo_metadata``), which the families
-#: above run against every shape; a reader's own test only has to show it routes
-#: there, so it runs these five (#1402).
+#: One shape per malformed-block class, on the non-default column name. A reader's own test
+#: only has to show that it routes to ``sanitize_geo_metadata``.
 ROUTING_CASES = {
     "block_is_a_list",
     "columns_null",
@@ -434,9 +364,8 @@ ROUTING_CASES = {
 ROUTING_BLOCKS = [b for b in MALFORMED_BLOCKS if b[0] == "geom" and b[1] in ROUTING_CASES]
 ROUTING_BLOCK_IDS = [f"{col}-{case}" for col, case, _ in ROUTING_BLOCKS]
 
-#: A validation reader guards instead of sanitizing, so each shape is its own
-#: branch there; the column-name axis only matters to a reader that recovers a
-#: primary column, which a validation reader never does.
+#: A validation reader guards instead of sanitizing, so it runs every shape, but it never
+#: recovers a primary column, so one column name is enough.
 VALIDATION_BLOCKS = [b for b in MALFORMED_BLOCKS if b[0] == "geometry"]
 VALIDATION_BLOCK_IDS = [f"{col}-{case}" for col, case, _ in VALIDATION_BLOCKS]
 
@@ -503,15 +432,8 @@ def test_geoparquet_crs_is_null_still_sees_an_explicit_null_crs(col, tmp_path):
 
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_geometry_detection_never_returns_a_non_string_column_name(col, tmp_path):
-    """The column-name readers are shared with ``gpio check``, so they guard, not sanitize.
-
-    ``check spatial`` and ``check row-group`` ask ``primary_geometry_column``
-    what the file calls its geometry -- they must keep seeing the file as it is.
-    But a name is a string: a carried ``primary_column: 123`` handed back here
-    reaches ``quote_identifier`` and fails there with a bare ``TypeError``
-    (#887). Falling through to schema detection answers with the real column --
-    or, when DuckDB will not open the file to describe it either, with ``None``,
-    which the callers already turn into "No geometry column detected".
+    """Geometry detection falls through to the schema when ``primary_column`` is not a string.
+    ``gpio check`` shares these readers, so they guard rather than sanitize.
     """
     from geoparquet_io.core.geometry_detection import primary_geometry_column
 
@@ -539,11 +461,7 @@ def test_geometry_detection_never_returns_a_non_string_column_name(col, tmp_path
 
 
 def test_geometry_detection_names_the_ignored_primary_column_key(tmp_path, caplog):
-    """An ignored metadata key gets named in a warning -- #883's rule (#887 review).
-
-    Without it ``gpio sort hilbert`` / ``check spatial`` / ``add bbox`` exit 0
-    with nothing said, while ``gpio convert geoparquet`` on the same file warns.
-    """
+    """An ignored ``primary_column`` key gets named in a warning."""
 
     reset_malformed_geo_warnings()
     src = _file_with_geo(
@@ -563,12 +481,7 @@ def test_geometry_detection_names_the_ignored_primary_column_key(tmp_path, caplo
 
 
 def test_geometry_detection_warns_once_per_file_not_once_per_process(tmp_path, caplog):
-    """The warn-once cache keys on the message, so the message has to name the file.
-
-    Two different malformed inputs in one process (a Python API loop, a shell
-    ``for``) otherwise share one cache entry and the second file is ignored in
-    silence (#887 review).
-    """
+    """The warn-once cache keys on the message, so the message has to name the file."""
 
     reset_malformed_geo_warnings()
     block = {
@@ -594,10 +507,8 @@ def test_geometry_detection_warns_once_per_file_not_once_per_process(tmp_path, c
     ids=["a_string_name_is_used", "a_number_name_falls_back"],
 )
 def test_primary_geometry_column_guards_the_legacy_list_block(case, name, expected, tmp_path):
-    """The pre-1.0 list-shaped ``geo`` block needs the same string guard (#887).
-
-    The file holds the column the answer names: a block primary the schema
-    lacks is not an answer (#1367), so a string name is used when it is there.
+    """The pre-1.0 list-shaped ``geo`` block needs the same string guard.
+    A block primary the schema lacks is not an answer.
     """
 
     reset_malformed_geo_warnings()
@@ -609,11 +520,8 @@ def test_primary_geometry_column_guards_the_legacy_list_block(case, name, expect
 
 @pytest.mark.parametrize(("col", "case", "block"), ROUTING_BLOCKS, ids=ROUTING_BLOCK_IDS)
 def test_detect_all_geometry_columns_survives_a_malformed_block(col, case, block, tmp_path):
-    """``convert`` resolves the geometry columns here, before it builds any query.
-
-    Every name and encoding this returns is spliced into SQL or copied into the
-    output block, so each one has to be a string -- never the ``123`` a carried
-    ``primary_column`` or ``encoding`` can hold.
+    """Every geometry column name and encoding returned for a malformed block is a string.
+    ``convert`` splices them into SQL or copies them into the output block.
     """
     from geoparquet_io.core.convert import detect_all_geometry_columns
 
@@ -647,12 +555,7 @@ def test_detect_all_geometry_columns_falls_back_when_the_columns_are_unusable(co
 
 
 def test_detect_all_geometry_columns_asks_the_schema_when_no_primary_is_left(tmp_path):
-    """Two columns and no usable ``primary_column``: the schema decides, not ``"geometry"``.
-
-    The single-column case is repaired by the sanitizer; this is the one it
-    cannot repair, and falling back to the literal name would pick a column the
-    file does not have (#887 review).
-    """
+    """Two columns and no usable ``primary_column``: the schema decides, not ``"geometry"``."""
     from geoparquet_io.core.convert import detect_all_geometry_columns
 
     reset_malformed_geo_warnings()
@@ -678,11 +581,7 @@ def test_detect_all_geometry_columns_asks_the_schema_when_no_primary_is_left(tmp
 
 
 def test_convert_geoparquet_recovers_from_a_non_string_primary_column(tmp_path, caplog):
-    """``primary_column: 123`` used to reach ``quote_identifier`` as a bare TypeError.
-
-    Nothing else about this file is wrong, so the conversion now runs to
-    completion and the output names the geometry column found in the schema.
-    """
+    """With ``primary_column: 123`` conversion names the schema's geometry column."""
     from geoparquet_io.core.convert import convert_to_geoparquet
 
     reset_malformed_geo_warnings()
@@ -708,14 +607,8 @@ def test_convert_geoparquet_recovers_from_a_non_string_primary_column(tmp_path, 
 
 @pytest.mark.parametrize(("col", "case", "block"), ROUTING_BLOCKS, ids=ROUTING_BLOCK_IDS)
 def test_convert_geoparquet_never_fails_with_a_bare_type_error(col, case, block, tmp_path, caplog):
-    """``gpio convert geoparquet`` on somebody else's file: no ``TypeError`` escapes.
-
-    Some of these files cannot be converted at all -- DuckDB's own GeoParquet
-    reader refuses to open a block whose ``columns`` or ``encoding`` is the
-    wrong type, which is outside gpio's reach (#887, #771). What gpio owes the
-    user either way is a domain error naming the real cause, plus the warning
-    that says which key was malformed -- not a ``TypeError`` from indexing the
-    block three frames deep.
+    """``gpio convert geoparquet`` on a malformed block: no ``TypeError`` escapes.
+    DuckDB refuses to open some of these files; the user then gets a domain error and a warning.
     """
     from geoparquet_io.core.convert import convert_to_geoparquet
     from geoparquet_io.core.exceptions import GeoParquetError
@@ -754,11 +647,6 @@ def test_convert_geoparquet_names_the_malformed_key(tmp_path, caplog):
     assert any("'columns'" in m and "null" in m for m in messages), messages
 
 
-# =============================================================================
-# The public API boundary -- every write strategy
-# =============================================================================
-
-
 @pytest.mark.parametrize("strategy", WRITE_STRATEGIES)
 @pytest.mark.parametrize(("case", "columns", "_hint"), MALFORMED_COLUMNS[:1])
 def test_table_write_survives_a_malformed_columns_block(case, columns, _hint, strategy, tmp_path):
@@ -774,14 +662,8 @@ def test_table_write_survives_a_malformed_columns_block(case, columns, _hint, st
     _assert_fresh_and_valid(json.loads(written[b"geo"].decode("utf-8")))
 
 
-# =============================================================================
-# Undecodable ``geo`` bytes: truncated JSON and invalid UTF-8
-# =============================================================================
-
-# A `geo` value can fail one step before the shape check: bytes that are not
-# UTF-8 crash `.decode`, and a truncated payload crashes `json.loads`. Both are
-# properties of the input, so they get the same treatment as a malformed shape:
-# fresh metadata, one warning naming the cause (#883 review).
+# Bytes that are not UTF-8 crash `.decode`, and a truncated payload crashes `json.loads`. Both
+# get fresh metadata and one warning naming the cause.
 
 UNDECODABLE_GEO = [
     ("truncated_json", b'{"version": "1.1.0", "columns": {', "JSON"),
@@ -791,11 +673,7 @@ UNDECODABLE_GEO = [
 
 def _corrupt_geo_file(tmp_path, cause: str):
     """A real GeoParquet file whose ``geo`` bytes are overwritten in place.
-
-    Byte surgery on a valid gpio-written 2.0 file keeps the thrift footer and
-    the native GEOMETRY logical type intact, so only the ``geo`` value itself
-    is undecodable -- the shape a partially-written or wrongly-encoded footer
-    actually takes in the wild.
+    The footer and native GEOMETRY type stay intact, so only the ``geo`` value is undecodable.
     """
     from geoparquet_io.api import Table
 
@@ -827,10 +705,8 @@ def test_raw_geo_of_file_tolerates_undecodable_bytes_on_both_paths(cause, tmp_pa
 @pytest.mark.parametrize("version", ["1.1", "2.0"])
 @pytest.mark.parametrize("cause", ["JSON"])
 def test_extract_survives_undecodable_geo_bytes(cause, version, tmp_path, caplog):
-    """The reviewer's repro: ``gpio extract geoparquet in.parquet out.parquet --limit 1``.
-
-    2.0 output takes a second raw-decode path before the rewrite decision
-    (``needs_metadata_rewrite``), so both versions must survive.
+    """``gpio extract geoparquet in.parquet out.parquet --limit 1`` survives undecodable bytes.
+    2.0 output takes a second raw-decode path, so both versions must survive.
     """
     from geoparquet_io.core.extract import extract
 
@@ -848,7 +724,7 @@ def test_extract_survives_undecodable_geo_bytes(cause, version, tmp_path, caplog
 
 @pytest.mark.parametrize(("case", "geo_bytes", "cause"), UNDECODABLE_GEO)
 def test_apply_metadata_survives_undecodable_geo_bytes(case, geo_bytes, cause, caplog):
-    """The exact bytes-level repro from the #883 review of `_parse_existing_geo_metadata`."""
+    """Applying metadata survives undecodable ``geo`` bytes."""
     reset_malformed_geo_warnings()
     table = pa.table({"id": [1], "geometry": pa.array([POINT_WKB], type=pa.binary())})
 
@@ -882,15 +758,8 @@ def test_table_write_survives_undecodable_geo_bytes(
     _assert_fresh_and_valid(_geo_of_file(out))
 
 
-# =============================================================================
-# Wrong-typed carried values: well-shaped entries whose values readers reject
-# =============================================================================
-
-# A column entry can be an object and still poison the output: `"crs": 42`
-# passes a shape-only check, is carried verbatim, and the written file is then
-# refused by DuckDB ("has invalid CRS") and by `gpio check spec`. The decision
-# from the #883 review: type-check the carried values too, drop-and-warn the
-# wrong-typed ones.
+# A well-shaped entry can still hold a value readers reject: DuckDB and `gpio check spec` both
+# refuse `"crs": 42`. Wrong-typed values are dropped with a warning.
 
 WRONG_TYPED_VALUES = [
     ("crs", 42, "number"),
@@ -983,12 +852,7 @@ class TestSanitizeWrongTypedValues:
 
 @pytest.mark.parametrize("strategy", WRITE_STRATEGIES)
 def test_table_write_drops_a_wrong_typed_crs(strategy, tmp_path, caplog):
-    """The reviewer's exact repro: ``"crs": 42`` must not reach the output.
-
-    The recovered output must actually be *valid*: gpio's own ``check spec``
-    passes and DuckDB agrees to open it (it refuses a non-object ``crs`` with
-    "Geoparquet column 'geometry' has invalid CRS").
-    """
+    """``"crs": 42`` must not reach the output, which passes ``check spec`` and opens in DuckDB."""
     from geoparquet_io.api import Table
     from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
     from geoparquet_io.core.validate import validate_geoparquet
@@ -1021,20 +885,8 @@ def test_table_write_drops_a_wrong_typed_crs(strategy, tmp_path, caplog):
     assert fetch_one(con.execute(f"SELECT count(*) FROM read_parquet({sql_path(out)})"))[0] == 1
 
 
-# =============================================================================
-# The recovery must not answer with the wrong column (#887 review)
-# =============================================================================
-
-# Dropping a malformed `primary_column` and then falling back to the literal
-# string "geometry" turns a loud crash into silently wrong output: on a file
-# whose geometry column is `geom` (or `wkb_geometry`, `shape`, `the_geom` --
-# all in gpio's own detection list) the lookup misses and the file's CRS is
-# reported as absent. Two consequences, both verified below:
-#   (a) `convert reproject` bypasses the explicit-null-CRS guard and transforms
-#       unknown coordinates as if they were lon/lat;
-#   (b) `process aggregate h3` keys a projected file as if it were lon/lat.
-# The fix is the sanitizer *repairing* `primary_column` from the only column
-# there is, plus schema detection (never the literal name) where it cannot.
+# Falling back to the literal name "geometry" for a dropped `primary_column` would miss a
+# `geom` column and report its CRS as absent, so coordinates would be read as lon/lat.
 
 
 def _crs_5070() -> dict:
@@ -1055,11 +907,8 @@ def _malformed_primary_file(tmp_path, name: str, col: str, col_meta: dict) -> st
 
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_reproject_still_refuses_an_explicit_null_crs_after_recovery(col, tmp_path):
-    """(a) The null-CRS guard must survive the recovery, whatever the column is called.
-
-    ``crs: null`` means *unknown*. Reprojecting it as if it were CRS84 writes
-    coordinates that are simply wrong, and says "Source CRS: EPSG:4326" while
-    doing it -- worse than the ``TypeError`` this recovery replaced.
+    """The null-CRS guard must survive the recovery, whatever the column is called.
+    ``crs: null`` means *unknown*, so reprojecting it as CRS84 writes wrong coordinates.
     """
     from click.testing import CliRunner
 
@@ -1098,11 +947,8 @@ def test_reproject_table_still_refuses_an_explicit_null_crs_after_recovery(col):
 
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_aggregate_h3_keys_a_projected_file_the_same_way_with_or_without_the_block(col, tmp_path):
-    """(b) A projected file must not be aggregated as lon/lat because of a bad key.
-
-    The control is the identical file with a well-formed ``primary_column``:
-    the recovered run has to land in the same H3 cell, not somewhere off the
-    coast of Africa.
+    """A projected file must not be aggregated as lon/lat because of a bad key.
+    The recovered run lands in the same H3 cell as a file with a well-formed ``primary_column``.
     """
     from click.testing import CliRunner
 
@@ -1146,14 +992,7 @@ def test_crs_of_finds_a_projected_crs_after_recovery(col, tmp_path):
 
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_an_empty_primary_column_keeps_the_projected_crs_through_a_write(col, tmp_path):
-    """The shape most likely to survive a naive guard: `""` IS a string.
-
-    An `isinstance(..., str)` check passes it, so it reaches
-    `"" not in col_entries` and takes the whole block -- CRS included -- exactly
-    as a number does. `carried_column_name` and `validate`'s spec check both
-    already reject it, so a sanitizer that accepts it makes the write paths
-    corrupt precisely what `gpio check spec` correctly flags.
-    """
+    """An empty ``primary_column`` keeps the projected CRS on a write, though `""` IS a string."""
     import json
 
     from click.testing import CliRunner
@@ -1198,19 +1037,9 @@ def test_crs_of_a_table_finds_a_projected_crs_after_recovery(col):
     assert crs_of(table) == _crs_5070()
 
 
-# =============================================================================
-# `reproject` reads the carried block too (#887 bullet 3, still live on the API)
-# =============================================================================
-
-
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_ops_reproject_survives_a_non_string_primary_column(col):
-    """``ops.reproject`` / ``Table.reproject`` raised the exact ``TypeError`` from #887.
-
-    ``reproject._detect_geometry_column_from_table`` handed ``primary_column:
-    123`` straight to ``quote_identifier``, which fails with
-    ``argument of type 'int' is not iterable``.
-    """
+    """``ops.reproject`` / ``Table.reproject`` survive ``primary_column: 123``."""
     from geoparquet_io.api import Table, ops
 
     reset_malformed_geo_warnings()
@@ -1250,12 +1079,7 @@ def test_carried_column_name_says_nothing_about_an_absent_key(caplog):
 
 
 def test_geoparquet_crs_is_null_says_false_when_no_column_can_be_named(tmp_path):
-    """Nothing names a column and DuckDB will not describe the file: not a null CRS.
-
-    ``columns: null`` leaves the block with no ``columns`` to repair a
-    ``primary_column`` from, and the same malformed block stops DuckDB opening
-    the file to detect one, so there is no column to ask about (#887 review).
-    """
+    """Nothing names a column and DuckDB will not describe the file: not a null CRS."""
     from geoparquet_io.core.crs_utils import geoparquet_crs_is_null
 
     reset_malformed_geo_warnings()
@@ -1313,27 +1137,8 @@ def test_detect_all_geometry_columns_on_a_non_parquet_input(tmp_path):
     assert info["secondary"] == []
 
 
-# =============================================================================
-# The readers #883 and #887 left behind (#947)
-# =============================================================================
-
-# The third and last instalment. Every reader below indexed the raw block, and
-# each is classified the way #883 and #887 classified theirs:
-#
-#   write path -- the block it reads becomes an output file, a transform or a
-#     published artifact, so it goes through `sanitize_geo_metadata`:
-#       common._geo_block_to_carry_on_fast_path   (written to the output verbatim)
-#       common.write_geoparquet_table             (names the column, reads the CRS)
-#       add.bbox_metadata (table and file paths)  (rewrites the block)
-#       stac._add_projection_properties           (emits proj:* on a STAC Item)
-#       crs_utils.crs_of      (CRS of the streamed output)
-#
-#   validation-shared -- `gpio check bbox` reads through it and has to see the
-#     file as it really is, so it guards rather than sanitizes:
-#       common._check_bbox_metadata_covering
-#
-#   read-only -- documented as handing the caller the file's own `geo` block:
-#       api.Table.metadata
+# A reader whose answer reaches an output sanitizes the block. One shared with `gpio check`
+# guards instead, and `Table.metadata` returns the block as the file holds it.
 
 
 def _bbox_struct_column() -> pa.Array:
@@ -1356,12 +1161,7 @@ def _table_with_geo_and_bbox(geo_block, col: str = "geometry") -> pa.Table:
 
 @pytest.mark.parametrize(("col", "case", "block"), ROUTING_BLOCKS, ids=ROUTING_BLOCK_IDS)
 def test_write_geoparquet_table_survives_a_malformed_block(col, case, block, tmp_path):
-    """``write_geoparquet_table`` named the column and read the CRS from the raw block.
-
-    ``columns: null`` raised ``argument of type 'NoneType' is not iterable`` and
-    a list-, string- or non-object-entry ``columns`` raised a ``TypeError`` or
-    ``AttributeError`` one line later (#947).
-    """
+    """``write_geoparquet_table`` names the column and CRS safely from a malformed block."""
     from geoparquet_io.core.write_funnels import write_geoparquet_table
 
     reset_malformed_geo_warnings()
@@ -1374,11 +1174,8 @@ def test_write_geoparquet_table_survives_a_malformed_block(col, case, block, tmp
 
 @pytest.mark.parametrize(("col", "case", "block"), VALIDATION_BLOCKS, ids=VALIDATION_BLOCK_IDS)
 def test_check_bbox_structure_survives_a_malformed_block(col, case, block, tmp_path):
-    """``gpio check bbox`` reads the covering out of the block (#947).
-
-    Validation-shared: it reports on the file, so the block stays as the file
-    holds it and the reader guards instead. A ``columns`` that is not an object
-    declares no covering, which is the truthful answer, not a crash.
+    """``gpio check bbox`` survives a malformed block and reports it as the file holds it.
+    A ``columns`` that is not an object declares no covering.
     """
     from geoparquet_io.core.bbox_structure import check_bbox_structure
 
@@ -1432,7 +1229,7 @@ def test_check_bbox_structure_still_finds_a_real_covering(tmp_path):
 
 @pytest.mark.parametrize(("col", "case", "block"), ROUTING_BLOCKS, ids=ROUTING_BLOCK_IDS)
 def test_add_bbox_metadata_table_survives_a_malformed_block(col, case, block):
-    """``Table.add_bbox_metadata`` rewrites the carried block, so it sanitizes (#947)."""
+    """``Table.add_bbox_metadata`` rewrites the carried block, so it sanitizes."""
     from geoparquet_io.core.add.bbox_metadata import add_bbox_metadata_table
     from geoparquet_io.core.exceptions import GeoParquetError
 
@@ -1462,9 +1259,8 @@ def test_add_bbox_metadata_file_survives_a_malformed_block(col, case, block, tmp
     except (GeoParquetError, ValueError, duckdb.Error):
         pass  # a domain error naming the real cause is the contract
     else:
-        # Read the Parquet key-value block, not the Arrow schema: a fixture
-        # written by pyarrow also carries an `ARROW:schema` key holding the
-        # *original* metadata, and pyarrow prefers it on the way back in.
+        # Read the Parquet key-value block, not the Arrow schema: pyarrow prefers the `ARROW:schema`
+        # key, which holds the *original* metadata.
         columns = raw_geo_of_file(str(path)).value["columns"]
         assert isinstance(columns, dict)
         assert columns[col]["covering"]["bbox"]["xmin"] == ["bbox", "xmin"]
@@ -1472,11 +1268,7 @@ def test_add_bbox_metadata_file_survives_a_malformed_block(col, case, block, tmp
 
 @pytest.mark.parametrize(("col", "case", "block"), ROUTING_BLOCKS, ids=ROUTING_BLOCK_IDS)
 def test_stream_crs_reader_survives_a_malformed_block(col, case, block):
-    """The Arrow-stream write reads the output's CRS through here (#947).
-
-    ``columns: null`` raised ``argument of type 'NoneType' is not iterable``;
-    the ``except`` beside it caught only the JSON errors.
-    """
+    """The Arrow-stream write reads the output's CRS here, and a malformed block is safe."""
     from geoparquet_io.core.crs_utils import crs_of
 
     reset_malformed_geo_warnings()
@@ -1502,9 +1294,8 @@ def test_stream_crs_reader_still_finds_a_real_crs():
         crs_of(pa.table({"geom": pa.array([], pa.binary())}).replace_schema_metadata(metadata))
         == crs
     )
-    # And for the column the stream is actually attaching it to, named by the
-    # caller rather than guessed from a `primary_column` sanitizing may have
-    # dropped.
+    # And for the column the caller names, rather than one guessed from a `primary_column` that
+    # sanitizing may have dropped.
     assert (
         crs_of(
             pa.table({"geom": pa.array([], pa.binary())}).replace_schema_metadata(metadata),
@@ -1519,12 +1310,7 @@ def test_stream_crs_reader_still_finds_a_real_crs():
 
 @pytest.mark.parametrize(("col", "case", "block"), ROUTING_BLOCKS, ids=ROUTING_BLOCK_IDS)
 def test_stac_projection_properties_survive_a_malformed_block(col, case, block, tmp_path):
-    """``gpio publish stac`` writes proj:* out of the carried block (#947).
-
-    A write path in the sense that matters here: the values leave gpio inside a
-    published STAC Item, so a malformed block is sanitized rather than copied.
-    ``columns: null`` raised ``argument of type 'NoneType' is not iterable``.
-    """
+    """``gpio publish stac`` sanitizes the carried block before it writes proj:* from it."""
     import datetime as dt
 
     import pystac
@@ -1578,13 +1364,8 @@ def test_stac_projection_properties_still_read_a_real_crs(tmp_path):
 
 @pytest.mark.parametrize(("col", "case", "block"), VALIDATION_BLOCKS, ids=VALIDATION_BLOCK_IDS)
 def test_api_table_metadata_survives_a_malformed_block(col, case, block, tmp_path):
-    """``Table.metadata()`` is a read-only reader: its ``geo_metadata`` is not sanitized.
-
-    It is the Python API's ``gpio inspect meta``, and its ``geo_metadata`` key is
-    documented as the file's full ``geo`` block, so the caller must get the block
-    the file really holds -- while the *derived* keys beside it come from the
-    sanitized reading ``gpio inspect`` shares (#1087), so they stop crashing
-    with ``'list' object has no attribute 'get'`` (#947).
+    """``Table.metadata()`` returns ``geo_metadata`` unsanitized, as the file holds it.
+    The derived keys beside it come from the sanitized reading, so they do not crash.
     """
     from geoparquet_io.api import read as gpio_read
 
@@ -1592,9 +1373,8 @@ def test_api_table_metadata_survives_a_malformed_block(col, case, block, tmp_pat
     path = _file_with_geo(tmp_path, f"apimeta_{col}_{case}", block, col=col)
     meta = gpio_read(path).metadata()
 
-    # The block comes back exactly as the file holds it -- that is the contract
-    # of a read-only reader, and the whole reason this one guards rather than
-    # sanitizes. Only a block whose `columns` is usable yields derived keys.
+    # The block comes back exactly as the file holds it. Only a block whose `columns` is usable
+    # yields derived keys.
     assert meta["geo_metadata"] == block
     usable = isinstance(block, dict) and isinstance(block.get("columns"), dict)
     if not (usable and isinstance(block["columns"].get(col), dict)):
@@ -1625,11 +1405,7 @@ def test_api_table_metadata_still_reports_a_well_formed_block(tmp_path):
 
 
 def test_inspect_and_table_metadata_read_a_wrong_typed_entry_through_one_seam(tmp_path):
-    """`gpio inspect` and `Table.metadata()` derive geo facts through one reading (#1087).
-
-    A ``geometry_types`` holding a non-string is dropped by the sanitized reading
-    both doors share, so neither reports it; ``geo_metadata`` stays raw.
-    """
+    """`gpio inspect` and `Table.metadata()` derive geo facts through one sanitized reading."""
     from click.testing import CliRunner
 
     from geoparquet_io.api import read as gpio_read
@@ -1653,18 +1429,8 @@ def test_inspect_and_table_metadata_read_a_wrong_typed_entry_through_one_seam(tm
     assert meta["geoparquet_version"] == summary["geoparquet_version"] == "1.1.0"
 
 
-# =============================================================================
-# The column pruner: a malformed `primary_column` must not cost the file its CRS
-# =============================================================================
-#
-# `_prune_geo_dict_to_columns` compared the *raw* `primary_column` against the
-# surviving `columns` keys. `123` is not None and is not a key, so the whole
-# `geo` block was dropped -- CRS included -- and an absent `crs` is spec-defined
-# as OGC:CRS84. A projected file came out of `gpio extract geoparquet` and
-# `gpio sort hilbert` silently relabelled lon/lat: corruption, not a crash
-# (#968). This is a write path -- what survives here is written to the output --
-# so it goes through the shared `sanitize_geo_metadata`, which drops the
-# malformed key and repairs it from the one surviving column.
+# A pruner that compared the *raw* `primary_column` would drop the whole block, CRS included,
+# and an absent `crs` means OGC:CRS84. It must sanitize the block first.
 
 
 def _projected_file(tmp_path, name: str, primary, col: str = "geometry") -> str:
@@ -1691,7 +1457,7 @@ def _crs_epsg_of(path) -> int | None:
 
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_prune_keeps_the_block_when_the_primary_column_is_malformed(col):
-    """The pruner must not read `primary_column` raw (#968)."""
+    """The pruner must not read `primary_column` raw."""
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
     reset_malformed_geo_warnings()
@@ -1725,11 +1491,7 @@ def test_prune_still_drops_a_block_whose_primary_column_is_gone():
 @pytest.mark.parametrize("block", [["geometry"], "geometry", 7])
 def test_prune_passes_a_block_that_is_not_an_object_through_untouched(block):
     """`_rewrite_geo_metadata` never hands the pruner a block that is not decoded.
-
-    Pinned because the pruner now sanitizes, and sanitizing *would* drop such a
-    block: the guarantee is what makes the shape check inside it a dict-to-dict
-    one. `check spec` is what reports these shapes; a write on one is refused by
-    DuckDB's own reader first.
+    The pruner sanitizes, and sanitizing would drop such a block.
     """
     from geoparquet_io.core.geo_metadata import prune_geo_metadata_to_columns
 
@@ -1777,12 +1539,8 @@ def test_prune_leaves_no_primary_when_two_columns_could_be_meant():
 @pytest.mark.parametrize("col", ["geom"])
 @pytest.mark.parametrize("command", [["extract", "geoparquet"], ["sort", "hilbert"]])
 def test_projected_crs_survives_a_malformed_primary_column(command, col, tmp_path):
-    """A projected file must not come out of gpio relabelled lon/lat (#968).
-
-    The control run pins what the command does with a well-formed block; the
-    malformed run has to match it. Comparing the two is the point: an assertion
-    on the malformed run alone would pass just as well if the command had
-    stopped writing a CRS at all.
+    """A projected file must not come out of gpio relabelled lon/lat.
+    The malformed run must match a control run whose block is well formed.
     """
     from click.testing import CliRunner
 
@@ -1802,15 +1560,8 @@ def test_projected_crs_survives_a_malformed_primary_column(command, col, tmp_pat
     assert codes["malformed"] == codes["control"]
 
 
-# =============================================================================
-# `gpio check`: the commands that exist to *diagnose* a malformed file
-# =============================================================================
-#
-# These are validation readers, so they follow the line #883 drew and #945/#960
-# upheld: they do NOT sanitize, because `gpio check` has to see the file as it
-# really is. They guard and report the truth instead -- a `columns` that is not
-# an object declares no geometry columns, and a block that is not an object
-# declares no version (#968).
+# Validation readers do NOT sanitize: `gpio check` has to see the file as it really is. A
+# `columns` that is not an object declares no columns; a non-object block declares no version.
 
 
 @pytest.mark.parametrize(("col", "case", "block"), VALIDATION_BLOCKS, ids=VALIDATION_BLOCK_IDS)
@@ -1834,12 +1585,7 @@ def test_check_spec_reports_a_malformed_block_instead_of_crashing(col, case, blo
 
 @pytest.mark.parametrize("bad", [["geometry"], None, "geometry", 5])
 def test_check_spec_columns_guard_does_not_hide_a_declared_covering(bad, tmp_path):
-    """The 1.1-only 'covering' check must survive a non-object `columns` (#968).
-
-    It crashed at `_columns_declaring_cover` with
-    `'list' object has no attribute 'items'` before reaching any of the checks
-    that would have told the user what was wrong.
-    """
+    """The 1.1-only 'covering' check must survive a non-object `columns`."""
     from geoparquet_io.core.validate import validate_geoparquet
 
     reset_malformed_geo_warnings()
@@ -1911,29 +1657,15 @@ def test_check_bbox_still_reads_the_version_of_a_well_formed_file(tmp_path):
     assert any("outdated" in issue for issue in results["issues"])
 
 
-# =============================================================================
-# The metadata-only column-name reader
-# =============================================================================
-#
-# `find_geometry_column_from_metadata` (since deleted for
-# `geometry_detection.primary_geometry_column`, #1367) returned `primary_column` with no type
-# check, so `123` travelled through `extract` into `quote_identifier` and failed
-# there with `TypeError: argument of type 'int' is not iterable`, four frames
-# from anything a user can act on (#968). It is a column-name reader shared with
-# read-only callers (`Table.geometry_column`), so it takes #945's line: guard,
-# do not sanitize, and hand back nothing rather than a name that cannot be one.
-#
-# The same line carried the literal `"geometry"` default #945's review named as
-# the cause of its silently-wrong-coordinates bug: on a file whose column is
-# `geom`, that default names a column that does not exist. Every caller already
-# asks the schema when this reader says nothing, which is the right answer.
+# The column-name reader returns nothing rather than a name that cannot be one, so the caller
+# asks the schema. A literal `"geometry"` default would be wrong for a `geom` file.
 
 
 @pytest.mark.parametrize("bad", [123, ["geometry"], {"name": "geometry"}, None, ""])
 def test_primary_geometry_column_never_returns_a_non_name(bad):
-    """The column-name readers go through the sanitized carried decoder (#1367),
-    so a malformed `primary_column` is dropped and, with one column declared,
-    repaired to it (`_repair_primary_column`); with two the schema decides."""
+    """A malformed `primary_column` is dropped, then repaired to the one declared column.
+    With two columns declared the schema decides.
+    """
     from geoparquet_io.core.geo_metadata import sanitized_carried_geo
 
     reset_malformed_geo_warnings()
@@ -1971,9 +1703,8 @@ def test_extract_to_stdout_survives_a_non_string_primary_column(col, tmp_path):
         {
             "version": "1.1.0",
             "primary_column": 123,
-            # A complete entry otherwise: DuckDB's own reader refuses a 1.1
-            # column with no `geometry_types`, and that domain error is outside
-            # gpio's reach (#945). The `primary_column` is the only thing wrong.
+            # A complete entry otherwise: DuckDB's own reader refuses a 1.1 column with no
+            # `geometry_types`. The `primary_column` is the only thing wrong.
             "columns": {col: {"encoding": "WKB", "geometry_types": ["Point"]}},
         },
         col=col,
@@ -1985,12 +1716,7 @@ def test_extract_to_stdout_survives_a_non_string_primary_column(col, tmp_path):
 
 @pytest.mark.parametrize("col", GEOMETRY_COLUMN_NAMES)
 def test_crs_of_a_table_reads_the_named_column_not_the_literal_one(col):
-    """The declared reader (``Table.crs``) carried the same `"geometry"` default.
-
-    Reached only when the caller passes no `geometry_column`, which no caller
-    does today -- but the default is wrong for a `geom` file either way, and
-    #960 called the one it fixed "the one place still open to it".
-    """
+    """``Table.crs`` reads the named column, not a literal `"geometry"` default."""
     from geoparquet_io.core.crs_utils import crs_of
 
     reset_malformed_geo_warnings()
@@ -2006,29 +1732,8 @@ def test_crs_of_a_table_reads_the_named_column_not_the_literal_one(col):
     assert isinstance(crs, dict) and crs["id"]["code"] == 5070
 
 
-# =============================================================================
-# A `version` that is not a string (#979)
-# =============================================================================
-#
-# The fifth batch, and the one all four earlier PRs walked past because they all
-# read the same two keys. `version` is a *third* key, and the readers that reach
-# it guarded truthiness only:
-#
-#     version = geo_meta.get("version")
-#     if version and version.startswith("2."):     # common.py
-#     if version: parts = version.split(".")       # streaming.py
-#
-# so `2`, `2.0`, `["2.0"]`, `{"major": 2}` and `true` all sail past the guard and
-# raise `AttributeError` several frames from anything a user can act on. In
-# `streaming.py` the `except` beside it catches `json.JSONDecodeError` and
-# `UnicodeDecodeError` specifically, so the `AttributeError` passes straight
-# through it.
-#
-# These are version *readers*, shared between `gpio check` and the write paths,
-# so they take #945's line the way `carried_column_name` does: guard, hand back
-# nothing rather than a value that cannot be one, name the ignored key once, and
-# let the caller fall through to its own default. "Unknown version", not a
-# traceback -- `gpio check` exists to *report* that a file is malformed.
+# A non-string `version` slips past a truthiness guard into `startswith` or `split`. Its
+# readers name the ignored key once and report an unknown version.
 
 
 @pytest.mark.parametrize(("case", "bad"), NON_STRING_VERSIONS)
@@ -2104,7 +1809,7 @@ def test_detect_file_type_still_reads_a_real_version(version, expected, tmp_path
 
 @pytest.mark.parametrize(("case", "bad"), NON_STRING_VERSIONS)
 def test_carried_version_survives_a_non_string_version(case, bad):
-    """`sort hilbert` resolves its output version through here (#979)."""
+    """`sort hilbert` resolves its output version through here."""
     from geoparquet_io.core.parquet_writer import carried_geoparquet_version
 
     reset_malformed_geo_warnings()
@@ -2142,12 +1847,7 @@ def test_table_version_still_reads_a_real_version(version, expected):
 
 @pytest.mark.parametrize(("case", "bad"), NON_STRING_VERSIONS)
 def test_check_bbox_survives_a_non_string_version(case, bad, tmp_path):
-    """`_check_geoparquet_v1` compares `version < "1.1.0"`, which a number cannot do.
-
-    Masked on `origin/main` behind the `detect_geoparquet_file_type` crash one
-    frame earlier, so it becomes reachable the moment that one is fixed -- the
-    half-fix this issue warns about, one file further on.
-    """
+    """`_check_geoparquet_v1` compares `version < "1.1.0"`, which a number cannot do."""
     from geoparquet_io.core.check_parquet_structure import check_metadata_and_bbox
 
     reset_malformed_geo_warnings()
@@ -2189,14 +1889,8 @@ def test_check_fix_version_resolution_survives_a_non_string_version(case, bad, t
     ) in {"1.0", "1.1", "2.0", None}
 
 
-# =============================================================================
-# One command per distinct reader: malformed blocks never cause a traceback
-# =============================================================================
-#
-# Owner families cover every shape. This sweep routes seven shapes through
-# each distinct downstream reader, including readers indexing decoded output.
-# G1 ``geo_parse`` separately guards against decoding outside the owner;
-# ``tests/test_cli_error_boundary.py`` pins the #983 DuckDB refusal boundary.
+# One command per distinct downstream reader, over the shapes in SWEEP_SHAPES: a malformed
+# block never causes a traceback.
 
 GROUP_COMMANDS: list[tuple[str, list[str]]] = [
     ("check", ["check", "all", "{in}"]),
@@ -2214,8 +1908,8 @@ GROUP_COMMANDS: list[tuple[str, list[str]]] = [
     ("check-spatial", ["check", "spatial", "{in}"]),
 ]
 
-#: The routing shapes plus the two that only a CLI run reaches: #983's
-#: ``no_columns_key`` (DuckDB's reader refuses it) and a float version (#979).
+#: The routing shapes plus the two that only a CLI run reaches: ``no_columns_key`` (DuckDB's
+#: reader refuses it) and a float version.
 SWEEP_SHAPES = (
     [("no_columns_key", {"version": "1.1.0"})]
     + [
@@ -2229,12 +1923,8 @@ SWEEP_SHAPES = (
 
 @pytest.mark.parametrize(("group", "argv"), GROUP_COMMANDS, ids=[g for g, _ in GROUP_COMMANDS])
 def test_no_command_dies_with_a_raw_exception_on_a_malformed_block(group, argv, tmp_path):
-    """Two ways the same file can end in a traceback, caught in one pass.
-
-    A raw ``TypeError``/``AttributeError`` is gpio indexing into a block it did
-    not check (#883, #979). A raw ``duckdb.Error`` is the layer underneath:
-    DuckDB's Parquet reader refuses the block outright, and the translation to
-    an error line lives at the CLI boundary (#983).
+    """No raw ``TypeError``/``AttributeError`` and no raw ``duckdb.Error`` escapes a command.
+    The first is gpio indexing an unchecked block; the second is DuckDB refusing the file.
     """
     from click.testing import CliRunner
 
@@ -2272,11 +1962,11 @@ def test_inspect_readers_treat_a_non_object_geo_block_as_absent(tmp_path, block)
 
     path = _file_with_geo(tmp_path, "notdict.parquet", block)
 
-    info = extract_geo_info(path)  # used to raise AttributeError
+    info = extract_geo_info(path)
     assert info["has_geo_metadata"] is False
 
-    # DuckDB itself refuses to read such a file; what matters is that gpio's own
-    # dict assumption no longer raises AttributeError ahead of that clean refusal.
+    # DuckDB itself refuses to read such a file. gpio must reach that clean refusal without an
+    # AttributeError of its own.
     with pytest.raises(duckdb.InvalidInputException):
         get_preview_data(path, head=1)
 

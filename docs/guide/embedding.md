@@ -108,6 +108,6 @@ else:
 
 Everything in `core/` outside the table above — and all of `cli/` and `api/` —
 is gpio's internal layering (see
-[contributing](../contributing.md) for the architecture). The Python API
+[development guide](../development.md) for the architecture). The Python API
 (`geoparquet_io.api`) remains the supported interface for applications that
 *can* install gpio from PyPI; vendoring is only for hosts that cannot.

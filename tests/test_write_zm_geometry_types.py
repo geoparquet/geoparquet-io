@@ -1,14 +1,6 @@
-"""Writers must emit dimension-suffixed geometry_types for Z/M data (review todo 035).
+"""Writers emit dimension-suffixed geometry_types for Z/M data, the same in all four strategies.
 
-The GeoParquet spec treats "LineString" and "LineString ZM" as distinct
-geometry_types entries. The write-side SQL scan previously collapsed the
-dimension, so gpio's own converted Z/M output failed gpio's own spec check.
-
-The four write strategies must agree on that spelling. The in-memory strategy
-computes the types from Arrow data rather than by SQL scan, and read only
-geoarrow's base type code — so it alone declared "Polygon" for Polygon M data
-(#892), a disagreement invisible until a reader compared the declaration
-against the file's own statistics.
+The GeoParquet spec treats "LineString" and "LineString ZM" as distinct entries.
 """
 
 import json
@@ -103,7 +95,7 @@ def test_convert_emits_suffixed_geometry_types(tmp_path, dim, version):
 @pytest.mark.parametrize("dim", list(POLYGON_BY_DIM))
 @pytest.mark.parametrize("strategy", WRITE_STRATEGIES)
 def test_every_write_strategy_declares_the_same_suffix(tmp_path, strategy, dim):
-    """All four strategies must spell the dimension the same way (#892)."""
+    """All four strategies spell the dimension the same way."""
     wkt, expected = POLYGON_BY_DIM[dim]
     out = tmp_path / f"{strategy}_{dim}.parquet"
 
@@ -124,10 +116,9 @@ def test_every_write_strategy_declares_the_same_suffix(tmp_path, strategy, dim):
 
 
 def test_geometry_types_of_a_table_is_dimension_aware():
-    """The owner's Arrow/geoarrow path keeps the suffix (#892).
+    """The owner's Arrow/geoarrow path keeps the suffix.
 
-    geoarrow reports the base type and the dimensions in separate struct
-    fields, so reading only ``geometry_type`` spelled every dimension "Polygon".
+    geoarrow reports the base type and the dimensions in separate struct fields.
     """
     import pyarrow as pa
     import shapely

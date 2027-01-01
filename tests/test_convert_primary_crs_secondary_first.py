@@ -1,16 +1,5 @@
 """``convert`` reads the primary geometry's CRS, not a secondary's that comes first.
-
-A Parquet input with no ``geo`` block records each geometry column's CRS only
-in its native logical type. ``convert`` asked ``crs_of`` for
-"the" CRS without naming the column it was converting, so the answer was the
-first non-default CRS in schema order. With a secondary column ahead of the
-primary, that is the secondary's CRS, and the primary was relabelled with it --
-in both the ``geo`` block and the logical type, over coordinates that never
-moved, and ``gpio check spec`` then passed the output clean.
-
-Which column a 2.0 output names *primary* is a separate question (DuckDB's own
-block names the first geometry column); these tests assert on the ``geometry``
-column's own entry, not on ``primary_column``.
+Asserts on the ``geometry`` column's own entry, since DuckDB may name another column primary.
 """
 
 import json

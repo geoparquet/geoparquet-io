@@ -1,14 +1,4 @@
-"""Tests for bloom filter detection functionality.
-
-Tests cover:
-- Core detection function in duckdb_metadata.py
-- Integration with check_parquet_structure.py
-- Integration with inspect metadata display
-
-Fixtures used in this module:
-    - places_test_file: Provided by conftest.py (no bloom filters)
-    - buildings_test_file: Provided by conftest.py (no bloom filters)
-"""
+"""Bloom filter detection in duckdb_metadata.py, the structure check and the inspect display."""
 
 from unittest.mock import patch
 
@@ -71,11 +61,7 @@ class TestGetBloomFilterInfo:
 
 
 class TestGetBloomFilterInfoWithMockedData:
-    """Tests for bloom filter detection with mocked DuckDB data.
-
-    These tests simulate files that have bloom filters since
-    PyArrow 21 cannot write bloom filters.
-    """
+    """Bloom filter detection on mocked data, since PyArrow 21 cannot write bloom filters."""
 
     def _mock_bloom_filter_query(self, parquet_file, con=None):
         """Return mocked bloom filter query results."""

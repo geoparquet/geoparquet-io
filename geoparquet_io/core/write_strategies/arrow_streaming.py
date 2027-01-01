@@ -1,12 +1,6 @@
-"""
-Arrow streaming write strategy.
+"""Arrow streaming write strategy: RecordBatches straight to a ParquetWriter.
 
-This strategy streams DuckDB query results as Arrow RecordBatches directly
-to a ParquetWriter, maintaining constant memory usage regardless of file size.
-
-Best for: Large files, memory-constrained environments
-Memory: O(batch_size) - constant regardless of total size
-Speed: Slightly slower due to batch overhead
+Memory is bounded by the batch size.
 """
 
 from __future__ import annotations
@@ -87,20 +81,9 @@ def canonicalize_wkb_fields(
     geometry_columns: set[str],
     native_columns: set[str],
 ) -> pa.Schema:
-    """Rewrite WKB geometry fields to the canonical plain-``binary`` carrier.
+    """Rewrite WKB geometry fields to plain ``binary``, except ``native_columns``.
 
-    GeoParquet 1.x requires geometry to be a plain BYTE_ARRAY WKB column, but
-    DuckDB hands the streaming writer one of three shapes for the very same
-    column depending on whether anything in the process imported
-    ``geoarrow.pyarrow``: ``large_binary`` (writes a LARGE_BINARY column),
-    ``large_binary`` plus raw ``ARROW:extension:name`` metadata, or a resolved
-    ``geoarrow.wkb`` extension type (which PyArrow writes as a *native* Parquet
-    GEOMETRY logical type — illegal below GeoParquet 2.0). Normalizing here makes
-    the output a function of the inputs alone (#688).
-
-    ``native_columns`` are the geometry columns the target version writes as
-    native types and which must be left alone: all geometry columns for 2.0 and
-    parquet-geo-only, the primary alone for 1.1-geoarrow, none for 1.0/1.1.
+    DuckDB's shape depends on whether geoarrow.pyarrow is imported; a native type is illegal in 1.x.
     """
     fields = [
         pa.field(field.name, pa.binary(), nullable=field.nullable)
@@ -128,9 +111,8 @@ def _to_plain_wkb_array(array: pa.Array | pa.ChunkedArray) -> pa.Array | pa.Chun
     try:
         return array.cast(pa.binary())
     except pa.ArrowInvalid as e:
-        # Plain ``binary`` uses 32-bit offsets, so >2 GB of WKB in one batch
-        # cannot be narrowed. Splitting (see _binary_cast_spans) handles this,
-        # so reaching here means several WKB columns overflowed at once.
+        # Plain ``binary`` has 32-bit offsets, so >2 GB of WKB cannot be narrowed. Splitting
+        # handles one column, so several overflowed at once.
         raise ValueError(
             "Geometry batch is too large to write as a plain WKB column "
             f"(Arrow's 2 GB limit for 32-bit binary offsets): {e}. "
@@ -141,22 +123,15 @@ def _to_plain_wkb_array(array: pa.Array | pa.ChunkedArray) -> pa.Array | pa.Chun
 def to_geoarrow_column(column: pa.Array, target_type) -> pa.Array:
     """Encode one WKB column as the given geoarrow extension type.
 
-    Module level, and shared with the disk-rewrite strategy, which converts the
-    same columns one row group at a time (#764).
-
-    Note that ``WkbType.__eq__`` ignores the CRS, so the equality shortcut can
-    return an array whose type carries a different CRS than ``target_type``.
-    Both callers build their output batch/table against an explicit schema, so
-    the schema's field type -- and its CRS -- is what gets written.
+    ``WkbType.__eq__`` ignores the CRS, so callers must build output against an explicit schema.
     """
     import geoarrow.pyarrow as ga
 
     geoarrow_arr = ga.as_wkb(column)
     if geoarrow_arr.type == target_type:
         return geoarrow_arr
-    # from_buffers cannot carry a slice offset, so rebuild from the storage
-    # array — ga.as_wkb returns a fresh, offset-free array, but a sliced input
-    # (see the >2 GB split path) must not silently take the parent's rows.
+    # from_buffers cannot carry a slice offset, so rebuild from the storage array, or a sliced
+    # input would silently take the parent's rows.
     return pa.ExtensionArray.from_storage(
         target_type, _wkb_storage(geoarrow_arr).cast(target_type.storage_type)
     )
@@ -172,9 +147,7 @@ def _coerce_column(array: pa.Array, target_type: pa.DataType) -> pa.Array:
 def _narrows_to_32_bit_binary(field_type: pa.DataType) -> bool:
     """True when writing this field means putting WKB into 32-bit binary offsets.
 
-    Covers both output shapes: the plain ``binary`` column of 1.0/1.1, and the
-    ``geoarrow.wkb`` extension of 2.0 / parquet-geo-only, whose storage is also
-    32-bit ``binary``. Both hit Arrow's 2 GB ceiling identically.
+    Both plain ``binary`` and ``geoarrow.wkb`` storage hit Arrow's 2 GB ceiling.
     """
     storage = field_type.storage_type if isinstance(field_type, pa.ExtensionType) else field_type
     return storage == pa.binary()
@@ -184,16 +157,9 @@ def _narrows_to_32_bit_binary(field_type: pa.DataType) -> bool:
 def _sized_reader(
     con, query: str, batch_size: int, *, geoparquet_version: str | None = None
 ) -> Iterator[pa.RecordBatchReader]:
-    """Stream ``query`` in ``batch_size``-row batches (see :func:`~geoparquet_io.core.parquet_writer.regroup`).
+    """Stream ``query`` in ``batch_size``-row batches.
 
-    On DuckDB 2.0 nothing else may run on ``con`` until the reader is drained or
-    closed, so it is closed on the way out, failure included: the memory scope
-    around it restores its settings on ``con`` next.
-
-    The reader is the Arrow C export, so a VARIANT column DuckDB 1.5 has no
-    Arrow type for stops here; the guard names it instead of letting the bare
-    ``OSError`` out (#1370). ``geoparquet_version`` is passed when the version
-    is what routed the write to this strategy.
+    On DuckDB 2.0 nothing else may run on ``con`` until the reader is drained or closed.
     """
     with variant_export_guard(
         con, query, strategy=ArrowStreamingStrategy.name, geoparquet_version=geoparquet_version
@@ -208,9 +174,7 @@ def _sized_reader(
 def _binary_cast_spans(batch: pa.RecordBatch, schema: pa.Schema) -> list[tuple[int, int]]:
     """Row spans that keep every narrowed WKB column under Arrow's 32-bit ceiling.
 
-    Returns a single whole-batch span in the normal case. When a column would
-    overflow, the boundaries of every offending column are merged so each
-    resulting slice satisfies all of them at once.
+    Normally one whole-batch span; otherwise every slice satisfies all columns at once.
     """
     from geoparquet_io.core.streaming import _MAX_WKB_CHUNK_BYTES, byte_limited_spans
 
@@ -243,8 +207,7 @@ def _binary_cast_spans(batch: pa.RecordBatch, schema: pa.Schema) -> list[tuple[i
 def _has_carried_bbox(original_metadata: dict | None, geometry_column: str) -> bool:
     """True when ``original_metadata`` still carries a bbox for this column.
 
-    Callers that filter rows or move coordinates strip it first, which is the
-    signal that this write must compute a fresh one.
+    Callers that filter rows or move coordinates strip it, so this write must compute a fresh one.
     """
 
     geo_meta = sanitized_carried_geo(original_metadata)
@@ -275,13 +238,7 @@ def _check_geometry_type(
 
 
 class ArrowStreamingStrategy(BaseWriteStrategy):
-    """
-    Stream DuckDB results as RecordBatches to ParquetWriter.
-
-    This strategy executes a SQL query and streams the results directly to
-    a Parquet file, avoiding the memory spike of materializing the full
-    result as an Arrow table. Memory usage is bounded by batch size.
-    """
+    """Stream DuckDB results as RecordBatches to ParquetWriter, one batch in memory at a time."""
 
     name = "streaming"
     description = "Stream query results in batches for constant memory usage"
@@ -322,9 +279,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         # Every statement below runs on `con` under the write's memory cap; the
         # reader is drained inside the scope, before its settings are restored.
         with scoped_write_memory_limit(con, memory_limit, verbose):
-            # Each batch becomes one row group, so the batch size is the facade's
-            # row-group count -- an MB target included. This read 100,000 whenever
-            # no row count came in, a second default beside the facade's (#1215).
+            # Each batch becomes one row group, so the batch size is the facade's row-group count,
+            # an MB target included.
             batch_size = resolve_row_group_rows_for_query(
                 con, query, row_group_rows, row_group_size_mb, verbose
             )
@@ -344,10 +300,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
             should_add_geo_metadata = geoparquet_version != "parquet-geo-only"
             geoarrow_native = geoparquet_version == "1.1-geoarrow"
 
-            # Pre-compute metadata. A carried bbox is only reusable when it survived
-            # into original_metadata; if a caller invalidated it (filter, reproject,
-            # multi-file merge) it must be recomputed here or the v1.x output would
-            # ship with no bbox at all.
+            # A carried bbox is reusable only if it survived into original_metadata. One a caller
+            # invalidated must be recomputed here, or v1.x output has no bbox.
             precomputed_bbox, precomputed_geom_types = self._precompute_metadata(
                 con,
                 query,
@@ -358,15 +312,13 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
                 or not _has_carried_bbox(original_metadata, geometry_column),
             )
 
-            # Compute the geoarrow target type once from whole-dataset geometry types.
-            # All batches will be coerced to this single physical type (schema is fixed
-            # from batch 1 and cannot change mid-stream).
+            # Choose the geoarrow type once, from whole-dataset geometry types: the schema is
+            # fixed from batch 1 and cannot change mid-stream.
             geoarrow_target_type = None
             geoarrow_encoding = None
             if geoarrow_native and should_add_geo_metadata:
-                # A query whose geometry is already a coordinate struct has no
-                # WKB to convert: it is written as itself, under the encoding it
-                # already holds (#1438).
+                # Geometry that is already a coordinate struct has no WKB to convert, so it
+                # keeps the encoding it holds.
                 geoarrow_encoding = query_geoarrow_encoding(
                     con,
                     query,
@@ -379,17 +331,16 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
                         determine_geoarrow_target_type,
                     )
 
-                    # The owner's types carry the Z/M suffix, so 3D/measured
-                    # coordinates select a dimension-aware native type (or fall
-                    # back to WKB) rather than being silently coerced down to 2D.
+                    # These types carry the Z/M suffix, so 3D/measured coordinates select a
+                    # dimension-aware type or WKB, never a silent drop to 2D.
                     geoarrow_target_type, geoarrow_encoding = determine_geoarrow_target_type(
                         precomputed_geom_types, input_crs
                     )
                 if verbose:
                     debug(f"1.1-geoarrow target encoding: {geoarrow_encoding}")
 
-            # The block is composed over a zero-row probe, before the reader opens:
-            # measuring a secondary's missing geometry_types queries `con` (#1433).
+            # Compose over a zero-row probe, before the reader opens: measuring a secondary's
+            # missing geometry_types queries `con`.
             schema = query_schema(con, final_sql)
 
             if geometry_column not in schema.names:
@@ -398,10 +349,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
                     f"Available columns: {schema.names}"
                 )
 
-            # Build geo metadata. Built even for parquet-geo-only, which writes no
-            # `geo` block: the native Parquet GEOMETRY types below are keyed off the
-            # CRS the block declares per column, so it is what the types come from
-            # before it is dropped (#848). Discarded immediately afterwards.
+            # Build the block even for parquet-geo-only, which then discards it: the native Parquet
+            # GEOMETRY types below take each column's CRS from it.
             geo_meta = self._build_geo_metadata_for_query(
                 schema,
                 geometry_column,
@@ -428,10 +377,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
             if verbose:
                 debug(f"Executing query with batch size {batch_size:,}...")
 
-            # Nothing below queries `con` while the reader is open. The version
-            # travels so a VARIANT refusal can say that 1.1-geoarrow output is
-            # what routed this write here, not a --write-strategy the user typed
-            # (#1370).
+            # Nothing below may query `con` while the reader is open. The version lets a VARIANT
+            # refusal say that 1.1-geoarrow output routed the write here.
             with _sized_reader(
                 con,
                 final_sql,
@@ -443,9 +390,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
                 if verbose:
                     progress(f"Streaming to {output_path}...")
 
-                # Secondary geometry columns must reach the schema builder explicitly:
-                # parquet-geo-only writes no geo metadata, so there is nothing else left
-                # to name them by the time the schema is built.
+                # Pass secondary geometry columns explicitly: parquet-geo-only writes no geo
+                # metadata, so nothing else names them when the schema is built.
                 geometry_columns = {geometry_column}
                 if geometry_info:
                     geometry_columns.update(geometry_info.get("secondary") or [])
@@ -506,17 +452,13 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
     ) -> dict:
         """Compose the geo block for query results, over the query's own schema.
 
-        Always returns a block, even for parquet-geo-only: the caller keys the
-        native Parquet GEOMETRY types off it and then drops it (#848). The
-        encoding is the one the batches are written in: WKB, or the native
-        encoding ``geoarrow_target_type`` resolved for 1.1-geoarrow.
+        Always returns a block, even for parquet-geo-only: the caller needs its CRS, then drops it.
         """
         measured: dict = {"geometry_types": precomputed_geom_types}
         if precomputed_bbox is not None:
             measured["bbox"] = precomputed_bbox
-        # custom_metadata is the covering a caller computed (`add bbox
-        # --bbox-name`, the index commands): its provenance, the only way a
-        # column not named exactly `bbox` gets declared (#738/#953).
+        # custom_metadata holds the covering a caller computed, the only way a column not named
+        # exactly `bbox` gets declared.
         return compose_geo_block(
             SchemaSource(schema, original_metadata),
             GeoBlockOptions(
@@ -690,11 +632,9 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         use_native_geometry: bool,
         geoarrow_target_type,
     ) -> tuple[int, int]:
-        """Convert one batch to the output schema and write it.
+        """Convert one batch, write it, and return ``(rows_written, row_groups_written)``.
 
-        Returns ``(rows_written, row_groups_written)`` — normally one row group,
-        but a batch holding more than 2 GB of WKB is split so each part fits
-        Arrow's 32-bit binary offsets.
+        A batch with more than 2 GB of WKB is split to fit Arrow's 32-bit binary offsets.
         """
         rows_written = 0
         groups_written = 0
@@ -747,15 +687,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         configure_verbose(verbose)
         self._validate_output_path(output_path)
 
-        # The facade has the last word on the output's file-level keys, and it
-        # runs before the non-geo early return below -- which is exactly the
-        # return that wrote a carried `geo` key through under an explicit
-        # parquet-geo-only request (#773). `_build_streaming_schema` starts from
-        # this table's metadata, so the same call covers the geometry path,
-        # where a parquet-geo-only write used to keep the input's block too.
-        # Read before the facade below, which drops `geo` under parquet-geo-only.
-        # It is still the witness for which columns are geometry, and without it
-        # a secondary lost its native type and kept its dictionary (#1122).
+        # Read before the facade below, which drops `geo` under parquet-geo-only: this is what
+        # says which columns are geometry. The facade must run before the non-geo early return.
         carried_geo = sanitized_carried_geo(table.schema.metadata)
         table = apply_output_kv_metadata(table, geoparquet_version, extra_kv_metadata)
 
@@ -776,10 +709,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
             geoparquet_version, table=table, verbose=verbose
         )
 
-        # This entry point gets no `geometry_info`, so the table's own schema is
-        # what names a block-less table's secondaries (#1175). Below 2.0 they also
-        # have to give up the GeoArrow carrier the schema builder would otherwise
-        # write as a native Parquet GEOMETRY type -- illegal in a 1.x file.
+        # The table's own schema names a block-less table's secondaries. Below 2.0 they must give
+        # up the GeoArrow carrier, or they become a native GEOMETRY type, illegal in 1.x.
         geometry_info = table_geometry_info(table, geometry_column, carried_geo)
         if geometry_info and effective_version in ("1.0", "1.1"):
             table = _canonicalize_wkb_columns(
@@ -798,18 +729,14 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         geoarrow_target_type = None
         geoarrow_encoding = None
 
-        # A column that is already a GeoArrow coordinate struct is written as
-        # itself: there is no WKB to convert, so no target type to coerce to,
-        # and the encoding it already holds is the one this write produces. The
-        # conversion below reads WKB, so it labelled a native column `WKB` and
-        # passed it through under that name (#1438).
+        # A column that is already a GeoArrow coordinate struct is written as itself: the
+        # conversion below reads WKB and would mislabel it.
         native_encoding = geoarrow_encoding_of(table.schema, geometry_column, carried_geo)
 
         geom_types: list[str] = []
         measured: dict = {}
         if should_add_geo_metadata:
-            # The bbox and types in one owner scan, as the in-memory path
-            # measures them: the table entry point used to declare no bbox.
+            # The bbox and types in one scan.
             stats = geometry_stats_of(table, geometry_column, verbose=verbose)
             geom_types = stats.geometry_types
             measured = {"bbox": stats.bbox, "geometry_types": geom_types}
@@ -819,30 +746,16 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
             elif geoarrow_native:
                 from geoparquet_io.core.geoarrow_encoding import determine_geoarrow_target_type
 
-                # The owner's types carry the Z/M suffix, so 3D/measured
-                # coordinates select a dimension-aware native type (or fall back
-                # to WKB) instead of being silently coerced down to 2D.
+                # These types carry the Z/M suffix, so 3D/measured coordinates select a
+                # dimension-aware type or WKB, never a silent drop to 2D.
                 geoarrow_target_type, geoarrow_encoding = determine_geoarrow_target_type(
                     geom_types, input_crs
                 )
             if verbose and geoarrow_native:
                 debug(f"1.1-geoarrow target encoding: {geoarrow_encoding}")
 
-        # The same covering rule the other three strategies use, rather than a
-        # hard-coded "no bbox column". A table that carries no `geo` block of its
-        # own -- what `convert` of a CSV builds, so `add_bbox` had nothing to
-        # record its computed column into -- left the schema as the only
-        # evidence: the struct was written undeclared while duckdb-kv,
-        # disk-rewrite and in-memory all declared it. A covering in
-        # `custom_metadata` is provenance and still wins.
-        #
-        # Built for every version, parquet-geo-only included: it writes no `geo`
-        # block, but the native Parquet GEOMETRY types are keyed off the CRS this
-        # resolves per column, so it is built first and dropped after (#848).
-        # The covering gates run here too: a covering reaches this entry point
-        # only through `custom_metadata`, and that is provenance, not a licence
-        # to write a struct the spec forbids or a covering with no bbox member
-        # left (#1172, #1035, #954).
+        # Compose for every version, parquet-geo-only included: the native GEOMETRY types take
+        # their CRS from it before it is dropped. `custom_metadata`'s covering wins but is gated.
         geo_meta = compose_geo_block(
             SchemaSource(table.schema, original_metadata),
             GeoBlockOptions(
@@ -928,12 +841,7 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
     ) -> pa.Schema:
         """Build the output schema for streaming write.
 
-        ``native_crs`` maps each geometry column to the CRS its ``geo`` entry
-        declares, from ``native_geometry_crs``; empty when the target version
-        writes plain BYTE_ARRAY WKB. It replaces the ``input_crs`` this used to
-        take: a caller only supplies one when it is *changing* the CRS, so on
-        every other write the primary column was typed with ``None`` while the
-        block kept the source's EPSG:3857 -- the disagreement in #848.
+        ``native_crs`` maps geometry columns to their ``geo`` entry's CRS; empty means plain WKB.
         """
         schema_metadata = dict(schema.metadata or {})
 
@@ -942,12 +850,8 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         geo_columns.update((geo_meta or {}).get("columns", {}))
 
         if use_native_geometry:
-            # EVERY geometry column becomes native, not just the primary: 2.0
-            # validation requires a native Parquet GEOMETRY type for each column in
-            # geo["columns"], and under parquet-geo-only (which writes no geo
-            # metadata) the logical type is a column's only geometry identity.
-            # Each column's CRS comes from the geo entry built for that same
-            # column, so the type and the block cannot disagree (#848).
+            # EVERY geometry column becomes native, not just the primary, as 2.0 requires. Take
+            # each CRS from that column's geo entry, so the type and the block cannot disagree.
             if verbose:
                 with_crs = sorted(name for name, crs in native_crs.items() if crs)
                 debug(f"Native Parquet GEOMETRY type for {sorted(geo_columns)}, CRS on {with_crs}")
@@ -966,18 +870,15 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
             ]
             schema = pa.schema(new_fields)
         elif geoarrow_target_type is not None:
-            # 1.1-geoarrow path: replace geometry field with the native GeoArrow extension type.
-            # Only triggers when geometry is WKB (binary); already-native inputs are not
-            # routed here (Task 3 keeps them on duckdb-kv).
+            # 1.1-geoarrow: replace a WKB geometry field with the native GeoArrow extension type.
             new_fields = [
                 pa.field(geometry_column, geoarrow_target_type) if f.name == geometry_column else f
                 for f in schema
             ]
             schema = pa.schema(new_fields)
 
-        # Every geometry column NOT written natively above gets the canonical
-        # plain-binary WKB carrier, so the file no longer depends on whether
-        # geoarrow.pyarrow happens to be imported. For 1.0/1.1 that is all of them.
+        # Every geometry column not native above gets plain-binary WKB, so the file does not
+        # depend on whether geoarrow.pyarrow is imported.
         if use_native_geometry:
             native_columns = geo_columns
         elif geoarrow_target_type is not None:
@@ -1003,10 +904,7 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
     ) -> pa.RecordBatch:
         """Convert every native geometry column of a batch to its geoarrow type.
 
-        Driven by the target schema rather than by the primary column name, so
-        secondary geometry columns are converted too — 2.0 requires a native type
-        on each of them, and leaving one as plain binary produces a file that
-        fails validation deterministically (#688 review).
+        Driven by the target schema, because 2.0 requires a native type on secondaries too.
         """
         new_columns = [
             to_geoarrow_column(batch.column(i), field.type)
@@ -1024,12 +922,9 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         geoarrow_target_type,
         schema_with_meta: pa.Schema,
     ) -> pa.RecordBatch:
-        """Convert WKB binary geometry column to native GeoArrow nested type (1.1-geoarrow path).
+        """Convert a WKB geometry column to its native GeoArrow nested type (1.1-geoarrow path).
 
-        Only converts when the incoming column is binary/large_binary (WKB) or a
-        geoarrow.wkb extension type. If it is already a nested GeoArrow type, it is
-        left untouched — though this path should not normally be reached because Task 3
-        routing sends already-native inputs to the duckdb-kv strategy instead.
+        A column that is already nested GeoArrow is left untouched.
         """
 
         col_index = batch.schema.get_field_index(geometry_column)
