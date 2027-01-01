@@ -336,6 +336,7 @@
     "is_variant_export_error",
     "load_community_extension",
     "load_spatial_extension",
+    "map_wkb_sql",
     "orphaned_spill_dirs",
     "parse_duckdb_geo_type",
     "pin_duckdb_settings",

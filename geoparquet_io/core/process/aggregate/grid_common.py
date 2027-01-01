@@ -17,6 +17,7 @@ from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import (
     crs_of,
 )
+from geoparquet_io.core.date_line import CUT_AT_ANTIMERIDIAN
 from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
@@ -141,15 +142,6 @@ _NORMALIZE_RING = (
 
 _MAKE_RING_POLYGON = (
     "ST_MakePolygon(ST_MakeLine(list_transform({r}, lambda p: ST_Point(p[1], p[2]))))"
-)
-
-# RFC 7946 section 3.1.9: cut at the antimeridian into a MultiPolygon. ST_CollectionExtract
-# (..., 3) drops the line/point pieces left when a ring only grazes the seam.
-_CUT_AT_ANTIMERIDIAN = (
-    "ST_CollectionExtract(ST_Union("
-    "ST_Intersection({g}, ST_MakeEnvelope(-180.0, -90.0, 180.0, 90.0)), "
-    "ST_Translate(ST_Intersection({g}, ST_MakeEnvelope(180.0, -90.0, 540.0, 90.0)), -360.0, 0.0)"
-    "), 3)"
 )
 
 # Internal column aliases. Input columns with these names are dropped from the SELECT *
@@ -482,11 +474,12 @@ def _repaired_poly_wkb() -> str:
     """WKB of the cell polygon: the raw boundary, or the repaired ring, cut at
     the antimeridian into a MultiPolygon when it still crosses."""
     poly = _MAKE_RING_POLYGON.format(r="__fring")
+    west = f"ST_Translate({poly}, -360.0, 0.0)"
     return (
         "CASE WHEN __bnd IS NULL THEN NULL "
         f"WHEN __ring IS NULL THEN {as_wkb_sql('__bnd')} "
         f"WHEN list_max({_RING_LONS.format(r='__fring')}) > 180.0 "
-        f"THEN {as_wkb_sql(_CUT_AT_ANTIMERIDIAN.format(g=poly))} "
+        f"THEN {as_wkb_sql(CUT_AT_ANTIMERIDIAN.format(g=poly, west=west))} "
         f"ELSE {as_wkb_sql(poly)} END"
     )
 

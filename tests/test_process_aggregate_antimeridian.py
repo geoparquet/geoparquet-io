@@ -252,8 +252,8 @@ def test_polygon_sql_carries_the_seam_repair():
     assert "ST_XMax(__bnd) - ST_XMin(__bnd) > 180.0" in sql
     assert "WHEN __ring IS NULL THEN ST_AsWKB(__bnd)" in sql
     # ... and cuts at the antimeridian for the ones that are not.
-    assert "ST_MakeEnvelope(-180.0, -90.0, 180.0, 90.0)" in sql
-    assert "ST_MakeEnvelope(180.0, -90.0, 540.0, 90.0)" in sql
+    assert sql.count("ST_MakeEnvelope(-180.0, -90.0, 180.0, 90.0)") == 2
+    assert "-360.0, 0.0), ST_MakeEnvelope(" in sql
     assert "ST_CollectionExtract(" in sql
     # The scheme's cell function is evaluated once, not once per repair layer.
     assert sql.count("h3_cell_to_boundary_wkb") == 1

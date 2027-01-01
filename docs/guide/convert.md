@@ -762,6 +762,30 @@ When a GeoParquet 2.0 input declares an ellipsoidal edges algorithm
 algorithm is mapped to `"spherical"` — the only non-planar value 1.x supports
 — with a warning. 2.0 outputs keep the algorithm verbatim.
 
+### Shapes at the Date Line
+
+A CRS that is continuous across longitude ±180 (EPSG:2193, EPSG:3832, the polar
+CRSs) has one point there, not two. When `convert reproject` turns such a file
+into lon/lat:
+
+- a ring or line that only touches ±180 keeps its type, and its vertices there
+  take the sign of the rest of the shape;
+- one that crosses is cut at ±180 into a `MultiPolygon` or `MultiLineString`
+  (RFC 7946 §3.1.9), and `geometry_types` and every bbox describe the cut shape;
+- a polygon that touches or goes around a pole gets an edge along the pole, so it covers
+  the same area in lon/lat. One whose ring goes around it more than
+  once is refused. One with both poles inside, which needs a CRS such as an equal-area one
+  centered near the equator, comes out as its complement.
+
+A shape that really spans the world, such as the EPSG:3857 extent, is left whole.
+So are lon/lat input and columns with non-planar edges, which have no seam at ±180.
+In a CRS centred elsewhere, such as EPSG:3832, an edge over 180 degrees long needs
+vertices between its ends: gpio reads each edge as the short way round.
+
+A shape at ±180, at a pole, or over 90 degrees of longitude wide takes about 4 KB of
+memory per vertex while it is checked and redrawn, and `--write-memory` does not limit
+that. For many very detailed ones, convert a part of the file at a time.
+
 ### Geodesic Bounding Boxes for GEOGRAPHY
 
 A 2.0 output whose column carries non-planar edges comes out as a native

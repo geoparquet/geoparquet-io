@@ -25,6 +25,7 @@ from geoparquet_io.core.crs_utils import (
     unknown_crs_error,
     unknown_crs_reason,
 )
+from geoparquet_io.core.date_line import naming_the_refusal, reproject_sql
 from geoparquet_io.core.duckdb_metadata import (
     get_kv_metadata,
     get_schema_info,
@@ -41,7 +42,7 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
     uses_aws_profile,
 )
-from geoparquet_io.core.edges import PLANAR, edges_of, is_geodesic
+from geoparquet_io.core.edges import PLANAR, edges_of, is_geodesic, is_nonplanar
 from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.file_utils import (
     atomic_write,
@@ -75,7 +76,11 @@ from geoparquet_io.core.geometry_detection import (
     require_geometry_column,
     resolve_geometry_column,
 )
-from geoparquet_io.core.geometry_repair import warn_planar_math, warn_planar_math_for_file
+from geoparquet_io.core.geometry_repair import (
+    _warn_planar_edges,
+    nonplanar_edges_of_arrow_table,
+    warn_planar_math,
+)
 from geoparquet_io.core.logging_config import debug, info, success, warn
 from geoparquet_io.core.parquet_footer import patch_or_rewrite
 from geoparquet_io.core.parquet_writer import (
@@ -199,7 +204,8 @@ def _naming_the_target_crs(geom_col: str, target_crs: str) -> Iterator[None]:
     """Turn :func:`_reproject_query`'s own ``error()`` into a GeometryError."""
     message = _outside_target_message(geom_col, target_crs)
     try:
-        yield
+        with naming_the_refusal():
+            yield
     except (duckdb.Error, OSError) as e:
         if message in str(e):
             raise GeometryError(message) from e
@@ -207,7 +213,13 @@ def _naming_the_target_crs(geom_col: str, target_crs: str) -> Iterator[None]:
 
 
 def _reproject_query(
-    con, source: str, geom_col: str, source_crs: str, target_crs: str, bbox_col: str | None
+    con,
+    source: str,
+    geom_col: str,
+    source_crs: str,
+    target_crs: str,
+    bbox_col: str | None,
+    edges: str | None,
 ) -> str:
     """The one reprojection query: ``source`` (SQL) with ``geom_col``, then ``bbox_col``, last.
 
@@ -215,6 +227,12 @@ def _reproject_query(
     """
     geom = quote_identifier(geom_col)
     value = geometry_value_sql(con, source, geom_col)
+    # An edge on the sphere has no seam at +/-180: its vertices are transformed and no more.
+    moved = (
+        f"ST_Transform({value}, {sql_literal(source_crs)}, {sql_literal(target_crs)})"
+        if is_nonplanar(edges)
+        else reproject_sql(value, source_crs, target_crs)
+    )
     replaced = geom
     bbox = ""
     if bbox_col is not None:
@@ -227,7 +245,7 @@ def _reproject_query(
         WITH transformed AS (
             SELECT
                 * EXCLUDE ({replaced}),
-                ST_Transform({value}, {sql_literal(source_crs)}, {sql_literal(target_crs)}) AS {geom}
+                {moved} AS {geom}
             FROM {source}
         ), reprojected AS (
             SELECT * REPLACE (CASE WHEN {outside} THEN error({message}) ELSE {geom} END AS {geom})
@@ -286,7 +304,13 @@ def reproject_table(
         if geom_col == primary:
             _warn_carried_table_boxes(table, bbox_col)
         reprojected = _reproject_query(
-            con, source_table, geom_col, effective_source_crs, target_crs, bbox_col
+            con,
+            source_table,
+            geom_col,
+            effective_source_crs,
+            target_crs,
+            bbox_col,
+            nonplanar_edges_of_arrow_table(table, geom_col),
         )
         quoted = quote_identifier(geom_col)
         query = f"SELECT * REPLACE ({as_wkb_sql(quoted)} AS {quoted}) FROM ({reprojected})"
@@ -472,7 +496,8 @@ def reproject_impl(
             geom_col = require_geometry_column(
                 primary_geometry_column(read_source, verbose=verbose), read_source
             )
-            warn_planar_math_for_file("reproject", read_source, geom_col)
+            edges = collect_nonplanar_edges(read_source).get(geom_col)
+            _warn_planar_edges("reproject", geom_col, edges)
             log(f"Geometry column: {geom_col}")
 
             # An explicit --src-crs wins without reading the file's CRS, so it also works around
@@ -499,7 +524,13 @@ def reproject_impl(
 
             log("Reprojecting...")
             query = _reproject_query(
-                con, sql_path(input_url), geom_col, effective_source_crs, target_crs, bbox_col
+                con,
+                sql_path(input_url),
+                geom_col,
+                effective_source_crs,
+                target_crs,
+                bbox_col,
+                edges,
             )
 
             # Determine output path
@@ -633,7 +664,8 @@ def _reproject_streaming(
             geom_col = require_geometry_column(
                 primary_geometry_column(working_file, verbose=False), working_file
             )
-            warn_planar_math_for_file("reproject", working_file, geom_col)
+            edges = collect_nonplanar_edges(working_file).get(geom_col)
+            _warn_planar_edges("reproject", geom_col, edges)
 
             # Detect source CRS
             effective_source_crs = (
@@ -645,7 +677,13 @@ def _reproject_streaming(
             bbox_col = _get_bbox_column_name(working_file, verbose=False)
             _warn_carried_bbox_structs(working_file, bbox_col)
             query = _reproject_query(
-                con, sql_path(working_url), geom_col, effective_source_crs, target_crs, bbox_col
+                con,
+                sql_path(working_url),
+                geom_col,
+                effective_source_crs,
+                target_crs,
+                bbox_col,
+                edges,
             )
 
             # Get original metadata for preservation
