@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import shutil
 import struct
+import zipfile
 from pathlib import Path
 
 import duckdb
@@ -103,7 +104,7 @@ class TestCodePageShapefilesDecode:
             pytest.param("SHIFT_JIS", 0, [], id="cpg-shift-jis-name"),
             pytest.param(None, 0x13, [], id="ldid-0x13"),
             pytest.param(None, 0x7B, [], id="ldid-0x7b"),
-            pytest.param(None, 0, ["--encoding", "CP932"], id="encoding-option"),
+            pytest.param(None, 0, ["--encoding", "CP932", "--layer", "src"], id="encoding-option"),
             pytest.param("CP932", 0, ["--encoding", "CP932"], id="cpg-and-option"),
             pytest.param("GBK", 0, ["--encoding", "CP932"], id="option-beats-cpg"),
             pytest.param("CP932", 0x4D, [], id="cpg-beats-ldid"),
@@ -132,6 +133,29 @@ class TestCodePageShapefilesDecode:
         result = _convert(source, out, *args)
         assert result.exit_code == 0, result.output
         assert _read_back(out, "NAME") == _expected(BEIJING)
+
+    def test_zipped_layer_is_checked(self, tmp_path):
+        """GDAL cannot list the layers of this zip, and a missing one would end the process."""
+        source = _shapefile(tmp_path, TOKYO, "cp932", field="名称", cpg="CP932")
+        archive = tmp_path / "src.shp.zip"
+        with zipfile.ZipFile(archive, "w") as zipped:
+            for part in tmp_path.glob("src.[!z]??"):
+                zipped.write(part, part.name)
+            _write_dbf(tmp_path / "lookup.dbf", "名称", ["検索"], "cp932")
+            zipped.write(tmp_path / "lookup.dbf", "lookup.dbf")
+        out = tmp_path / "out.parquet"
+        missing = _convert(archive, out, "--layer", "nosuch")
+        assert missing.exit_code == 2, missing.output
+        assert "Available layers: lookup, src" in " ".join(missing.output.split())
+        flags = ["--encoding=CP932", "--overwrite", "--allow-no-geometry", "--skip-hilbert"]
+        for path, layer, values in [
+            (archive, "src", TOKYO),
+            (archive, "lookup", ["検索"]),
+            (source.with_suffix(".dbf"), "src", TOKYO),
+        ]:
+            result = _convert(path, out, "--layer", layer, *flags)
+            assert result.exit_code == 0, result.output
+            assert _read_back(out, "名称") == _expected(values)
 
     def test_cp1251_from_ldid(self, tmp_path):
         source = _shapefile(tmp_path, MOSCOW, "cp1251", ldid=0xC9)

@@ -6,7 +6,7 @@ import gc
 import os
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, nullcontext
 from pathlib import Path
 
 import duckdb
@@ -40,6 +40,7 @@ from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     complete_without_fetch,
     describe_query,
+    duckdb_type_is_geometry,
     duckdb_type_is_numeric,
     fetch_one,
     geom_from_wkb_sql,
@@ -55,11 +56,14 @@ from geoparquet_io.core.exceptions import (
     GeoParquetError,
     InvalidParameterError,
     RemoteAccessError,
+    ValidationError,
     classify_failure,
     not_parquet_file_error,
 )
 from geoparquet_io.core.file_utils import (
+    atomic_write,
     is_partition_path,
+    is_same_file_path,
     resolve_file_url,
     validate_output_path,
 )
@@ -89,6 +93,7 @@ from geoparquet_io.core.geometry_repair import (
     repair_arrow_table_geometry,
     repair_query_geometry,
 )
+from geoparquet_io.core.layers import require_layer
 from geoparquet_io.core.logging_config import configure_verbose, debug, progress, success, warn
 from geoparquet_io.core.memory_limits import _EAGER_BYTES_PER_THREAD, scoped_bounded_connection
 from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version, version_to_describe
@@ -300,7 +305,7 @@ def _build_st_read_expr(
 ) -> str:
     """Build an ST_Read expression from a RAW ``input_path``, which is escaped here.
 
-    DuckDB may segfault, not raise, on a layer name the file lacks: validate user input first.
+    ``layer`` must exist: see :func:`~geoparquet_io.core.layers.require_layer`.
     """
     # DuckDB uses := for named parameters
     params = ""
@@ -359,9 +364,9 @@ def _st_read_column_count(
 def _case_collision_aliases(
     con, input_path: str, layer: str | None, open_options: list[str] | None = None
 ) -> list[str] | None:
-    """Positional names that let a case-colliding source be read, or None if none are needed.
+    """Positional names that let a source with colliding names be read, or None if unknown.
 
-    DuckDB cannot bind a source with both ``id`` and ``Id``, so only an alias on the read works.
+    DuckDB cannot bind ``id`` beside ``Id``, nor ``wkb_geometry``, which it renames ``geom``.
     """
     meta = _st_read_layer_meta(con, input_path, layer)
     if meta is None:
@@ -377,13 +382,12 @@ def _case_collision_aliases(
     if prefix:
         names = [_DRIVER_FID_COLUMNS.get(driver, _DEFAULT_FID_COLUMN)] + names
 
-    # Suffix every later case-collision (['id', 'Id', 'ID'] -> ['id', 'Id_1', 'ID_2']) so
-    # no column is dropped: DuckDB's binder is case-insensitive.
+    # Suffix every later case-collision (['id', 'Id', 'ID'] -> ['id', 'Id_1', 'ID_2']), never
+    # to a name another column has: DuckDB's binder is case-insensitive and would drop one.
     unique: list[str] = []
     for name in names:
-        unique.append(unique_name(name, unique))
-    if unique == names:
-        return None
+        free = unique_name(name, unique) == name
+        unique.append(name if free else unique_name(name, [*unique, *names]))
     for before, after in zip(names, unique, strict=True):
         if before != after:
             warn(
@@ -451,7 +455,9 @@ def _detect_geometry_column(
     typed = [(col[0], str(col[1])) for col in description]
     if columns_out is not None:
         columns_out[:] = typed
-    return primary_geometry_column(typed, verbose=verbose)
+    # ST_Read types its geometry, so an attribute called `geometry` is never it.
+    geometries = [col for col in typed if duckdb_type_is_geometry(col[1])]
+    return primary_geometry_column(geometries, verbose=verbose)
 
 
 def _detect_spatial_geometry(con, input_file, verbose, layer, open_options, columns_out=None):
@@ -459,6 +465,8 @@ def _detect_spatial_geometry(con, input_file, verbose, layer, open_options, colu
 
     When ``aliases`` is not None the caller must read through it: the source binds no other way.
     """
+    if layer is not None:
+        require_layer(con, input_file, layer)
     try:
         return (
             _detect_geometry_column(
@@ -1166,7 +1174,7 @@ def _csv_carried_columns(geom_info):
 
 
 def _resolve_tabular_geometry_name(carried_columns, base=BUILT_GEOMETRY_COLUMN):
-    """The name for geometry built from WKT or lat/lon columns: ``base``, or a suffixed one.
+    """The name for a geometry column gpio builds: ``base``, or a suffixed one.
 
     A carried column named ``base`` keeps it: DuckDB would silently rename one of the two.
     """
@@ -1174,8 +1182,8 @@ def _resolve_tabular_geometry_name(carried_columns, base=BUILT_GEOMETRY_COLUMN):
     if geometry_name != base:
         taken = matching_columns(base, carried_columns)[0]
         warn(
-            f"Input already has a column named '{taken}' that is not geometry; "
-            f"writing the geometry built from the source columns as '{geometry_name}'"
+            f"Input already has another column named '{taken}'; "
+            f"writing the geometry as '{geometry_name}'"
         )
     return geometry_name
 
@@ -1213,8 +1221,8 @@ def _build_csv_conversion_query(
         # attributes, so only rows that failed to parse are filtered out.
         if skip_invalid:
             # The WKT column stays in the CTE so the outer WHERE can tell "not given" from "did not
-            # parse". The private name avoids a clash with a WKT column called `geometry`.
-            parsed = "_gpio_parsed_geom"
+            # parse", under a name no source column has.
+            parsed = unique_name("_gpio_parsed_geom", geom_info.get("source_columns", []))
             query = f"""
                 WITH parsed_geoms AS (
                     SELECT
@@ -1308,7 +1316,13 @@ def _calculate_csv_bounds(con, geom_info, verbose):
 
 
 def _build_plain_select_query(
-    input_url, is_parquet=False, is_csv=False, delimiter=None, encoding=None, con=None
+    input_url,
+    is_parquet=False,
+    is_csv=False,
+    delimiter=None,
+    encoding=None,
+    con=None,
+    layer=None,
 ):
     """Build a SELECT * query for a file with no geometry to convert.
 
@@ -1320,7 +1334,7 @@ def _build_plain_select_query(
         csv_read = _build_csv_read_expr(input_url, delimiter, encoding=encoding)
         return f"SELECT * FROM {csv_read}"
     # Spatial formats (GeoJSON, Shapefile, GeoPackage, etc.) - use ST_Read
-    return f"SELECT * FROM {_plain_st_read_expr(input_url, encoding, con=con)}"
+    return f"SELECT * FROM {_plain_st_read_expr(input_url, encoding, layer, con)}"
 
 
 def _plain_st_read_expr(input_file, encoding, layer=None, con=None):
@@ -2079,7 +2093,9 @@ def read_spatial_to_arrow(
                 geometry_name=geometry_column or BUILT_GEOMETRY_COLUMN,
             )
         else:
-            arrow_table = _read_spatial_to_arrow(
+            # Reports the name it used, not the requested one: the repair below and the
+            # returned Table key off it.
+            arrow_table, geometry_column = _read_spatial_to_arrow(
                 con,
                 input_file,
                 verbose,
@@ -2091,9 +2107,6 @@ def read_spatial_to_arrow(
                 encoding=encoding,
                 force_2d=force_2d,
             )
-            # Both spatial reads emit `ST_AsWKB(...) AS geometry`, so report that name, not the
-            # requested one: the repair below and the returned Table key off it.
-            geometry_column = BUILT_GEOMETRY_COLUMN
 
         # No geometry found — read as plain table
         if arrow_table is None:
@@ -2207,46 +2220,20 @@ def _tabular_geometry_to_arrow(
             con, geom_info["csv_read"], geom_info["lat_column"], geom_info["lon_column"], verbose
         )
 
-    csv_read = geom_info["csv_read"]
     geometry_name = _resolve_tabular_geometry_name(
         _csv_carried_columns(geom_info), base=geometry_name
     )
+    # The CLI's own query, so both keep a row that has no coordinates.
+    query, _ = _build_csv_conversion_query(
+        geom_info,
+        skip_hilbert=True,
+        bounds=None,
+        skip_invalid=skip_invalid,
+        skip_bbox=True,
+        geometry_name=geometry_name,
+    )
     quoted_geometry = quote_identifier(geometry_name)
-
-    # Build query based on geometry type
-    if geom_info["type"] == "wkt":
-        wkt_col = quote_identifier(geom_info["wkt_column"])
-        if skip_invalid:
-            # Use a CTE to evaluate TRY(ST_GeomFromText(...)) once, avoiding
-            # repeated re-evaluation that can segfault in DuckDB <= 1.5.1.
-            query = f"""
-                WITH _parsed AS (
-                    SELECT * EXCLUDE ({wkt_col}),
-                           {_csv_wkt_geom_expr(wkt_col, geom_info, try_parse=True)} AS _geom
-                    FROM {csv_read}
-                )
-                SELECT * EXCLUDE (_geom),
-                       {as_wkb_sql("_geom")} AS {quoted_geometry}
-                FROM _parsed
-                WHERE _geom IS NOT NULL
-            """
-        else:
-            query = f"""
-                SELECT * EXCLUDE ({wkt_col}),
-                       {as_wkb_sql(_csv_wkt_geom_expr(wkt_col, geom_info))} AS {quoted_geometry}
-                FROM {csv_read}
-                WHERE {wkt_col} IS NOT NULL
-            """
-    else:  # latlon
-        lat_col = quote_identifier(geom_info["lat_column"])
-        lon_col = quote_identifier(geom_info["lon_column"])
-        query = f"""
-            SELECT * EXCLUDE ({lat_col}, {lon_col}),
-                   {as_wkb_sql(f"ST_Point(CAST({lon_col} AS DOUBLE), CAST({lat_col} AS DOUBLE))")}
-                       AS {quoted_geometry}
-            FROM {csv_read}
-            WHERE {lat_col} IS NOT NULL AND {lon_col} IS NOT NULL
-        """
+    query = f"SELECT * REPLACE ({as_wkb_sql(quoted_geometry)} AS {quoted_geometry}) FROM ({query})"
 
     result = con.sql(query)
     return result.arrow().read_all(), geometry_name
@@ -2264,7 +2251,7 @@ def _read_spatial_to_arrow(
     encoding=None,
     force_2d=False,
 ):
-    """Read a spatial file to an Arrow table with WKB geometry, or None if it has none.
+    """``(table, geometry column)`` with geometry as WKB; ``(None, None)`` if there is none.
 
     ``input_file`` is RAW; every helper escapes its own argument.
     """
@@ -2282,7 +2269,7 @@ def _read_spatial_to_arrow(
         )
     if geom_column is None:
         warn("No geometry column found in input file. Reading as plain table.")
-        return None
+        return None, None
     quoted_geom = quote_identifier(geom_column)
 
     if is_parquet:
@@ -2320,13 +2307,12 @@ def _read_spatial_to_arrow(
         geometry_expr = f"ST_Force2D({geometry_expr})"
     query = f"""
         SELECT * EXCLUDE ({quoted_geom}),
-               {as_wkb_sql(geometry_expr)} AS geometry
+               {as_wkb_sql(geometry_expr)} AS {quoted_geom}
         FROM {table_expr}
     """
 
     try:
-        result = con.sql(query)
-        return result.arrow().read_all()
+        return _name_built_geometry(con.sql(query).arrow().read_all())
     except duckdb.Error as e:
         # DuckDB's GEOMETRY type cannot hold curves, so linearize them at the WKB boundary. This
         # covers formats the pre-scan skips, such as FileGDB; Parquet has no keep_wkb read.
@@ -2345,6 +2331,13 @@ def _read_spatial_to_arrow(
             open_options=open_options,
             force_2d=force_2d,
         )
+
+
+def _name_built_geometry(table):
+    """``(table, name)``: the last column, the geometry, under the name gpio builds it with."""
+    *carried, _source_name = table.column_names
+    name = _resolve_tabular_geometry_name(carried)
+    return table.rename_columns([*carried, name]), name
 
 
 #: Rows per batch for the linearized read. Keep it small: stroking turns an arc into
@@ -2367,20 +2360,30 @@ class _LinearizedRead:
         self.input_file = input_file
         self.layer = layer
         self.max_angle_deg = DEFAULT_MAX_ANGLE_DEG if max_angle_deg is None else max_angle_deg
-        self._reader = self._open_reader()
-        self.schema = self._reader.schema
-        self.wkb_col = geom_column if geom_column in self.schema.names else _ST_READ_WKB_COLUMN
-        if self.wkb_col not in self.schema.names:
-            raise GeoParquetError(
-                f"keep_wkb read of {input_file} exposes no '{geom_column}' column"
-            )
+        # DuckDB invalidates a streaming result on the connection's next statement, so the read has
+        # its own cursor. arrow_large_buffer_size is GLOBAL and survives the cursor.
+        self._cursor = _child_cursor(self.con)
+        self._reader = None
+        with ExitStack() as on_failure:
+            on_failure.callback(self.close)
+            self._reader = self._open_reader()
+            self.schema = self._reader.schema
+            self.wkb_col = geom_column if geom_column in self.schema.names else _ST_READ_WKB_COLUMN
+            if self.wkb_col not in self.schema.names:
+                raise GeoParquetError(
+                    f"keep_wkb read of {input_file} exposes no '{geom_column}' column"
+                )
+            on_failure.pop_all()
         self.linearized = 0
         self.arcs = 0
 
+    def close(self):
+        """Release the reader, and the file it holds open, before the cursor that owns it."""
+        with closing(self._cursor):
+            if self._reader is not None:
+                self._reader.close()
+
     def _open_reader(self):
-        # DuckDB invalidates a streaming result on the connection's next statement, so the read has
-        # its own cursor, kept on self. arrow_large_buffer_size is GLOBAL and survives the cursor.
-        self._cursor = _child_cursor(self.con)
         return self._cursor.sql(
             "SELECT * FROM "
             + _build_st_read_expr(
@@ -2447,7 +2450,7 @@ def _read_spatial_linearized(
     open_options=None,
     force_2d=False,
 ):
-    """Linearized read shaped like the normal read path (WKB `geometry` column).
+    """Linearized read shaped like :func:`_read_spatial_to_arrow`'s normal path.
 
     ``input_file`` is a RAW path (see :class:`_LinearizedRead`).
     """
@@ -2456,10 +2459,11 @@ def _read_spatial_linearized(
     read = read or _LinearizedRead(
         con, input_file, layer, geom_column, max_angle_deg, open_options=open_options
     )
-    table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
+    with closing(read):
+        table = pa.Table.from_batches(list(read.batches()), schema=read.schema)
 
     # Round-trip through DuckDB: validates the stroked WKB and yields the same
-    # WKB-encoded `geometry` column shape as the normal read path.
+    # WKB-encoded geometry column shape as the normal read path.
     con.register("_gpio_linearized_src", table)
     quoted_wkb = quote_identifier(read.wkb_col)
     geometry_expr = f"{geom_from_wkb_sql(quoted_wkb)}"
@@ -2467,10 +2471,10 @@ def _read_spatial_linearized(
         geometry_expr = f"ST_Force2D({geometry_expr})"
     result = con.sql(
         f"SELECT * EXCLUDE ({quoted_wkb}), "
-        f"{as_wkb_sql(geometry_expr)} AS geometry "
+        f"{as_wkb_sql(geometry_expr)} AS {quoted_wkb} "
         f"FROM _gpio_linearized_src"
     )
-    return result.arrow().read_all()
+    return _name_built_geometry(result.arrow().read_all())
 
 
 def _register_linearized_view(
@@ -2490,17 +2494,18 @@ def _register_linearized_view(
         f"SELECT * REPLACE ({geom_from_wkb_sql(quoted_wkb)} AS {quoted_wkb}) "
         "FROM _gpio_linearized_batch"
     )
-    con.execute("DROP TABLE IF EXISTS _gpio_linearized")
-
     created = False
-    for batch in read.batches():
-        con.register("_gpio_linearized_batch", pa.Table.from_batches([batch], schema=read.schema))
-        if created:
-            con.execute(f"INSERT INTO _gpio_linearized {select}")
-        else:
-            con.execute(f"CREATE TEMP TABLE _gpio_linearized AS {select}")
-            created = True
-        con.unregister("_gpio_linearized_batch")
+    with closing(read):
+        con.execute("DROP TABLE IF EXISTS _gpio_linearized")
+        for batch in read.batches():
+            table = pa.Table.from_batches([batch], schema=read.schema)
+            con.register("_gpio_linearized_batch", table)
+            if created:
+                con.execute(f"INSERT INTO _gpio_linearized {select}")
+            else:
+                con.execute(f"CREATE TEMP TABLE _gpio_linearized AS {select}")
+                created = True
+            con.unregister("_gpio_linearized_batch")
 
     if not created:
         # A source with no batches at all still needs a relation of the right
@@ -2586,35 +2591,41 @@ def _validate_output_metadata(output_file: str):
         return None
 
 
-def _report_conversion_results(output_file: str, start_time: float, is_geo: bool = True) -> None:
-    """Report conversion results with timing and file size."""
-    elapsed = time.time() - start_time
-    if is_remote_url(output_file):
-        file_size = None
-    else:
-        file_size = os.path.getsize(output_file)
+def _failed_checks(result) -> str:
+    """What a validation found wrong, or an empty string."""
+    from geoparquet_io.core.validate import CheckStatus
 
-    progress(f"Done in {elapsed:.1f}s")
-    if file_size is not None:
-        progress(f"Output: {output_file} ({format_size(file_size)})")
-    else:
-        progress(f"Output: {output_file}")
+    if result is None or result.is_valid:
+        return ""
+    failed = dict.fromkeys(c.message for c in result.checks if c.status is CheckStatus.FAILED)
+    return "; ".join(failed)
+
+
+def _invalid_output_error(failed: str, outcome: str) -> ValidationError:
+    """The error for output that failed validation; ``outcome`` is its last line."""
+    return ValidationError(
+        f"The output did not pass GeoParquet metadata validation: {failed}. "
+        "Correct the metadata of the input, or drop it with "
+        f"--geoparquet-version parquet-geo-only.\n{outcome}"
+    )
+
+
+def _report_conversion_results(output_file: str, start_time: float, is_geo: bool, result) -> None:
+    """Report timing, file size and the validation ``result``, None if none ran."""
+    progress(f"Done in {time.time() - start_time:.1f}s")
+    size = "" if is_remote_url(output_file) else f" ({format_size(os.path.getsize(output_file))})"
+    progress(f"Output: {output_file}{size}")
 
     if not is_geo:
         success("✓ Converted to optimized Parquet (no geometry)")
-        return
-
-    # Only claim a validation pass after actually validating the final output
-    # (post any metadata repairs). Remote outputs skip the extra fetch.
-    result = None if is_remote_url(output_file) else _validate_output_metadata(output_file)
-    if result is None:
+    elif result is None:
         progress("Conversion complete (run 'gpio check spec' to validate)")
-    elif result.is_valid:
-        success("✓ Output passes GeoParquet validation (metadata checks)")
-    else:
-        warn(
-            "Output did not pass GeoParquet metadata validation — run 'gpio check spec' for details"
+    elif failed := _failed_checks(result):
+        raise _invalid_output_error(
+            failed, f"It is kept at {output_file}: run 'gpio check spec' on it."
         )
+    else:
+        success("✓ Output passes GeoParquet validation (metadata checks)")
 
 
 @uses_aws_profile
@@ -2657,6 +2668,9 @@ def convert_to_geoparquet(
     show_remote_read_message(input_file, verbose=False)
     input_url = resolve_file_url(input_file, verbose)
     validate_output_path(output_file, verbose)
+    # The write facade sees the staged path, so it cannot tell.
+    if is_same_file_path(input_file, output_file):
+        raise GeoParquetError(f"Cannot overwrite input file: {output_file}")
 
     progress(f"Converting {input_file}...")
 
@@ -2787,6 +2801,7 @@ def convert_to_geoparquet(
                     delimiter=delimiter,
                     encoding=encoding,
                     con=con,
+                    layer=layer,
                 )
                 output_version = "parquet-geo-only"
                 output_crs = None
@@ -2809,9 +2824,14 @@ def convert_to_geoparquet(
 
                 # An input `crs` spelling out the default never reaches `apply_output_crs` here, so
                 # emit its note from the same helper.
-                note_default_crs_normalized(
-                    (geometry_info or {}).get("metadata", {}).get(geom_col, {}).get("crs")
-                )
+                column_metadata = (geometry_info or {}).get("metadata", {})
+                note_default_crs_normalized(column_metadata.get(geom_col, {}).get("crs"))
+                # The primary's CRS is repaired above; a secondary's is copied from here.
+                for name, entry in column_metadata.items():
+                    declared = entry.get("crs")
+                    if name != geom_col and declared and not is_default_crs(declared):
+                        full = normalize_projjson_crs(declared, input_file)
+                        entry["crs"] = horizontal_crs(full) if force_2d else full
 
             # The funnel carries sidecars under the same key policy as a
             # metadata-only rewrite; the composer rebuilds derived geo facts.
@@ -2829,7 +2849,7 @@ def convert_to_geoparquet(
             write_parquet_with_metadata(
                 con,
                 query,
-                output_file,
+                written,
                 original_metadata=get_kv_metadata(input_file) if is_parquet else None,
                 rebuild_geo_metadata=True,
                 custom_metadata=custom_metadata,
@@ -2849,21 +2869,27 @@ def convert_to_geoparquet(
             )
             return has_geometry
 
-        try:
-            has_geometry = _convert_once(force_linearize=False)
-        except Exception as e:
-            if tabular or not _is_linearizable_curve_error(
-                e, is_parquet=is_parquet, linearize_curves=linearize_curves
-            ):
-                raise
-            # DuckDB raises the same string for curves and surface types, so do not claim curves.
-            # Remove nothing at the output path: a file there may be the user's own.
-            warn(
-                "Geometry DuckDB cannot read directly; linearizing the source and converting again"
-            )
-            has_geometry = _convert_once(force_linearize=True)
-
-        _report_conversion_results(output_file, start_time, is_geo=has_geometry)
+        remote = is_remote_url(output_file)
+        # Output that fails validation must not replace a file that is there.
+        with nullcontext(output_file) if remote else atomic_write(output_file) as written:
+            try:
+                has_geometry = _convert_once(force_linearize=False)
+            except Exception as e:
+                if tabular or not _is_linearizable_curve_error(
+                    e, is_parquet=is_parquet, linearize_curves=linearize_curves
+                ):
+                    raise
+                # DuckDB raises the same string for curves and surface types, so do not claim curves.
+                # Remove nothing at the output path: a file there may be the user's own.
+                warn(
+                    "Geometry DuckDB cannot read directly; linearizing the source and converting again"
+                )
+                has_geometry = _convert_once(force_linearize=True)
+            # Reading a remote output back is a fetch the user did not ask for.
+            result = _validate_output_metadata(written) if has_geometry and not remote else None
+            if (failed := _failed_checks(result)) and os.path.exists(output_file):
+                raise _invalid_output_error(failed, f"{output_file} is left as it was.")
+        _report_conversion_results(output_file, start_time, has_geometry, result)
 
     except duckdb.IOException as e:
         con.close()
@@ -2885,8 +2911,8 @@ def convert_to_geoparquet(
             raise GeoParquetError("Not enough disk space for output file") from e
         raise GeoParquetError(f"File system error: {str(e)}") from e
 
-    except InvalidParameterError:
-        # Already names the parameter and its problem; do not prefix "Conversion failed:".
+    except (InvalidParameterError, ValidationError):
+        # Already says what is wrong; do not prefix "Conversion failed:".
         con.close()
         raise
 

@@ -314,12 +314,13 @@ class TestParquetLatLonArrow:
         assert geom_col == "geometry"
         assert crs is None
         assert "LAT" not in table.column_names
-        assert table.num_rows == 3  # the Arrow path drops rows with no coordinate, as for CSV
+        assert table.num_rows == 4  # a row with no coordinate keeps its attributes
+        assert table.column(geom_col).null_count == 1
 
     def test_api_convert_explicit(self, latlon_parquet):
         table = gpio.convert(latlon_parquet, lat_column="LAT", lon_column="LON")
         assert table.geometry_column == "geometry"
-        assert table.num_rows == 3
+        assert table.num_rows == 4
 
 
 class TestCsvAffixedNames:

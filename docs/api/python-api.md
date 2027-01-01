@@ -1945,8 +1945,8 @@ tabular source (`wkt_column`, or `lat_column`/`lon_column`) honours the request,
 because it aliases the geometry it builds; if a column the source carries through
 already has that name, the built one moves aside to `<name>_1` with a warning. A
 spatial source (GeoPackage, Shapefile, GeoJSON, FlatGeobuf, FileGDB) cannot
-honour it — both of its reads alias `ST_AsWKB(...) AS geometry` — so the table
-comes back with `geometry` ([#1176](https://github.com/geoparquet/geoparquet-io/issues/1176)).
+honour it, so the table comes back with `geometry`, or with `geometry_1` (or the
+first free number) when the source has an attribute called `geometry`, which keeps its name ([#1176](https://github.com/geoparquet/geoparquet-io/issues/1176)).
 
 ```python
 # Honoured: the geometry is built here, so it can take the name

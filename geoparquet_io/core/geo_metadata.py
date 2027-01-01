@@ -1058,6 +1058,8 @@ class _Sentinel:
 
 #: ``GeoBlockOptions.covering``: decide the bbox covering from the source's schema.
 DETECT_BBOX_COLUMN = _Sentinel("DETECT_BBOX_COLUMN")
+#: ``custom_metadata`` that stops a column named ``bbox`` from being declared on its name alone.
+_NO_BBOX_COVERING = {"covering": {"bbox": None}}
 #: ``GeoBlockOptions.crs``: leave the carried ``crs`` exactly as it is.
 KEEP_CRS = _Sentinel("KEEP_CRS")
 
@@ -1151,14 +1153,19 @@ GENERATED_COLUMN_FIELDS = frozenset({"encoding", "bbox", "geometry_types"})
 _STEP_KEYS = GENERATED_COLUMN_FIELDS | {"edges", "crs"}
 
 
-def declared_write_metadata(metadata: dict | None) -> dict | None:
-    """Carry declarations and sidecars; the composer rebuilds encoding, edges, CRS and stats."""
+def declared_write_metadata(
+    metadata: dict | None, only: Collection[str] | None = None
+) -> dict | None:
+    """Carry declarations and sidecars; the composer rebuilds encoding, edges, CRS and stats.
+    ``only`` limits the column entries to these names.
+    """
     if not metadata:
         return metadata
     carried = sanitized_carried_geo(metadata)
     columns = {
         name: {key: value for key, value in entry.items() if key not in _STEP_KEYS}
         for name, entry in (carried.get("columns") or {}).items()
+        if only is None or name in only
     }
     result = {key: value for key, value in metadata.items() if key not in ("geo", b"geo")}
     if not any(columns.values()) and not (
@@ -1266,6 +1273,8 @@ def _declare_bbox_covering(
     """
     if covering is None or not covering_supported(version):
         return
+    if (col_meta.get("covering") or {}).get("bbox", covering) is None:
+        return  # _NO_BBOX_COVERING; the gates remove the empty member.
     if covering is DETECT_BBOX_COLUMN:
         name = bbox_column_to_declare(view.schema, provenance, verbose=verbose)
         if name is None or _declared_bbox_column(geo_meta) == name:

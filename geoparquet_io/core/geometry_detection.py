@@ -23,7 +23,7 @@ from geoparquet_io.core.duckdb_utils import (
 )
 from geoparquet_io.core.exceptions import GeometryError, InvalidParameterError
 from geoparquet_io.core.file_utils import resolve_file_url
-from geoparquet_io.core.geo_metadata import carried_column_name
+from geoparquet_io.core.geo_metadata import carried_column_name, sanitized_carried_geo
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.optional_deps import load_module
 from geoparquet_io.core.remote import needs_httpfs
@@ -129,6 +129,17 @@ def _is_geometry_type(type_name) -> bool:
     return duckdb_type_is_geometry(type_name) or is_geometry_column(str(type_name))
 
 
+def _geometry_evidence(type_name) -> bool | None:
+    """True for a geometry type, False for one that may hold geometry, None for one that cannot.
+
+    An unknown type may hold geometry, and so may a Parquet list, which GeoArrow nests.
+    """
+    if _is_geometry_type(type_name):
+        return True
+    text = str(type_name or "BLOB")
+    return None if _read_kind(text) == "unsupported" and not text.startswith("List") else False
+
+
 def _block_declared(block) -> list[str]:
     """The geometry columns a ``geo`` block declares, in its order."""
     if isinstance(block, dict) and isinstance(block.get("columns"), dict):
@@ -139,7 +150,7 @@ def _block_declared(block) -> list[str]:
 
 
 def _resolve_primary(primary: str | None, declared, columns, extra_names=()) -> str | None:
-    """The one rule. ``columns`` is ``[(name, is_geometry_typed)]``, or None when
+    """The one rule. ``columns`` is ``[(name, geometry evidence)]``, or None when
     the schema could not be read (then the block's word is all there is)."""
     if columns is None:
         return primary
@@ -148,15 +159,31 @@ def _resolve_primary(primary: str | None, declared, columns, extra_names=()) -> 
         found = find_column(candidate, names)
         if found is not None:
             return found
-    by_name = _name_match(names, extra_names)
-    if by_name is not None:
-        return by_name
-    return next((name for name, typed in columns if typed), None)
+    # By name, a geometry type beats bytes that may be anything. A text or number column called
+    # ``geometry`` is only an answer when nothing better exists.
+    return (
+        _name_match([name for name, typed in columns if typed], extra_names)
+        or _name_match([name for name, typed in columns if typed is not None], extra_names)
+        or next((name for name, typed in columns if typed), None)
+        or _name_match(names, extra_names)
+    )
 
 
-def _arrow_columns(schema) -> list[tuple[str, bool]]:
-    """``[(name, is_geometry_typed)]``: a GeoArrow extension field is typed."""
-    return [(field.name, _is_geoarrow_field(field)) for field in schema]
+def _arrow_columns(schema) -> list[tuple[str, bool | None]]:
+    """``[(name, geometry evidence)]``: a GeoArrow extension field is geometry."""
+    return [(field.name, _arrow_evidence(field)) for field in schema]
+
+
+def _arrow_evidence(field) -> bool | None:
+    """:func:`_geometry_evidence` of an Arrow field."""
+    import pyarrow.types as pat
+
+    if _is_geoarrow_field(field):
+        return True
+    type_ = field.type.value_type if pat.is_dictionary(field.type) else field.type
+    is_text = pat.is_string(type_) or pat.is_large_string(type_) or pat.is_string_view(type_)
+    is_number = pat.is_primitive(type_) or pat.is_decimal(type_)
+    return None if is_text or is_number else False
 
 
 def _is_geoarrow_field(field) -> bool:
@@ -164,8 +191,8 @@ def _is_geoarrow_field(field) -> bool:
     return isinstance(name, str) and name.startswith("geoarrow.")
 
 
-def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool]] | None:
-    """``[(name, is_geometry_typed)]`` for a Parquet file's columns, None when unreadable.
+def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool | None]] | None:
+    """``[(name, geometry evidence)]`` for a Parquet file's columns, None when unreadable.
 
     Falls back to the footer schema when DuckDB refuses the file over a malformed ``geo`` block.
     """
@@ -176,7 +203,7 @@ def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool]] | 
 
             con = get_duckdb_connection(load_spatial=None, load_httpfs=needs_httpfs(raw_url))
         described = describe_query(con, f"SELECT * FROM read_parquet({sql_path(raw_url)})")
-        return [(name, _is_geometry_type(type_)) for name, type_ in described]
+        return [(name, _geometry_evidence(type_)) for name, type_ in described]
     except Exception as e:  # noqa: BLE001 - the footer, or the block, still answers
         if is_interrupt(e):
             raise
@@ -190,7 +217,7 @@ def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool]] | 
         from geoparquet_io.core.parquet_schema import root_schema_columns
 
         return [
-            (col["name"], _is_geometry_type(col.get("logical_type")))
+            (col["name"], _geometry_evidence(col.get("logical_type")))
             for col in root_schema_columns(get_schema_info(raw_url, con=None if own else con))
         ]
     except Exception as e:  # noqa: BLE001 - nothing readable: the block's word stands
@@ -199,18 +226,18 @@ def _file_columns(raw_url: str, con, verbose: bool) -> list[tuple[str, bool]] | 
         return None
 
 
-def _described_columns(source) -> list[tuple[str, bool]]:
+def _described_columns(source) -> list[tuple[str, bool | None]]:
     columns = []
     for item in source:
         if isinstance(item, (tuple, list)):
-            columns.append((item[0], _is_geometry_type(item[1] if len(item) > 1 else None)))
+            columns.append((item[0], _geometry_evidence(item[1] if len(item) > 1 else None)))
         else:
             columns.append((item, False))
     return columns
 
 
 def _source_schema(source, geo, con, verbose):
-    """``(block, label, [(name, is_geometry_typed)] or None)`` of any source the
+    """``(block, label, [(name, geometry evidence)] or None)`` of any source the
     resolver takes: "typed columns of a source", spelled once."""
     import pyarrow as pa
 
@@ -229,8 +256,6 @@ def _source_schema(source, geo, con, verbose):
     if isinstance(source, (pa.Table, pa.Schema)):
         schema = source.schema if isinstance(source, pa.Table) else source
         if geo is None:
-            from geoparquet_io.core.geo_metadata import sanitized_carried_geo
-
             geo = sanitized_carried_geo(schema.metadata)
         return geo, None, _arrow_columns(schema)
     return geo, None, _described_columns(source)
@@ -247,7 +272,7 @@ def primary_geometry_column(
 ) -> str | None:
     """The primary geometry column of a file, Arrow table, schema or typed columns, or ``None``.
 
-    Tries the ``geo`` block, a standard name, then a native type. ``preferred`` is only a hint.
+    Tries the ``geo`` block, a standard name, a native type, then a standard name on text.
     """
     geo, label, columns = _source_schema(source, geo, con, verbose)
     primary = _block_primary(geo, label)
@@ -367,8 +392,8 @@ def native_geometry_types_from_query(con, query: str, verbose: bool = False) -> 
 def _detect_geometry_from_query(
     con, query: str, original_metadata: dict | None = None, verbose: bool = False
 ) -> str | None:
-    """:func:`primary_geometry_column` of a query's output, ``original_metadata``
-    (the input's block) as the block. ``None`` when the query does not bind."""
+    """:func:`primary_geometry_column` of a query's output, its block read from the KV metadata
+    ``original_metadata``. ``None`` when the query does not bind."""
     try:
         described = describe_query(con, query)
     except Exception as e:
@@ -377,7 +402,8 @@ def _detect_geometry_from_query(
         if verbose:
             debug(f"Error detecting geometry from query: {e}")
         return None
-    return primary_geometry_column(described, geo=original_metadata, verbose=verbose)
+    geo = sanitized_carried_geo(original_metadata)
+    return primary_geometry_column(described, geo=geo, verbose=verbose)
 
 
 # A GeoArrow coordinate struct, bare (a point) or wrapped in one list level per

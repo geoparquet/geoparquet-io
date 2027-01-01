@@ -1,6 +1,8 @@
 """list_layers() enumerates multi-layer formats and returns None for single-layer ones."""
 
 import os
+import re
+import shutil
 import sqlite3
 import sys
 
@@ -159,28 +161,100 @@ class TestListLayersFileGDB:
     Marked slow because FileGDB reading can be slower than GeoPackage.
     """
 
-    def test_filegdb_returns_list(self, filegdb_path):
-        """FileGDB with multiple layers should return list of layer names."""
-        layers = list_layers_core(filegdb_path)
-
-        assert layers is not None
-        assert isinstance(layers, list)
-        assert len(layers) > 1  # Should have multiple layers
-
-    def test_filegdb_contains_expected_layers(self, filegdb_path):
-        """FileGDB should contain known layers from GDAL test fixture."""
-        layers = list_layers_core(filegdb_path)
-
-        # GDAL test FileGDB should have these layers
-        assert "point" in layers
-        assert "polygon" in layers
-
     def test_filegdb_not_directory_raises(self, tmp_path):
         """Non-existent .gdb directory should raise FileNotFoundError."""
         fake_gdb = str(tmp_path / "nonexistent.gdb")
 
         with pytest.raises(FileNotFoundError):
             list_layers_core(fake_gdb)
+
+
+#: The layers GDAL lists in testopenfilegdb.gdb: 37, with no ``Workspace`` and no empty name.
+_GDB_LAYERS = {
+    *("none", "null_polygon", "empty_polygon", "empty_polygonm", "empty_multipoint", "big_layer"),
+    *("hole", "no_field", "several_polygons", "testnotnullable", "multipatch"),
+    *("multilinestring_multipart", "multilinestring25D_multipart"),
+    *(
+        shape + suffix
+        for shape in ("point", "multipoint", "linestring", "multilinestring", "polygon")
+        for suffix in ("", "25D", "m", "zm")
+    ),
+    *(f"multipolygon{suffix}" for suffix in ("", "25D", "m", "zm")),
+}
+
+
+@pytest.fixture
+def editable_gdb(filegdb_path, tmp_path):
+    return shutil.copytree(filegdb_path, tmp_path / "O'Brien.gdb")
+
+
+def _rewrite(path, edit):
+    """Edit a FileGDB table in place: its rows sit at fixed offsets, so no length may change."""
+    before = path.read_bytes()
+    after = edit(before)
+    assert len(after) == len(before) and after != before
+    path.write_bytes(after)
+
+
+class TestFileGDBCatalog:
+    """``list_layers`` names what GDAL opens, wherever the GDB keeps its catalog tables."""
+
+    def test_only_layers_are_listed(self, filegdb_path):
+        assert list_layers_core(filegdb_path) == sorted(_GDB_LAYERS)
+
+    def test_gdb_items_is_found_by_name_not_by_table_number(self, editable_gdb):
+        """GDB_Items (table 4) and big_layer (table 28) trade places, in name and in file."""
+
+        def swap(data):
+            data = data.replace(b"GDB_Items", b"\0swap-me\0")
+            return data.replace(b"big_layer", b"GDB_Items").replace(b"\0swap-me\0", b"big_layer")
+
+        _rewrite(editable_gdb / "a00000001.gdbtable", swap)
+        for table in [*editable_gdb.glob("a00000004.*"), *editable_gdb.glob("a0000001c.*")]:
+            stem = "b0000001c" if table.name.startswith("a00000004") else "b00000004"
+            table.rename(table.with_name(stem + table.name[9:]))
+        for table in list(editable_gdb.glob("b0*")):
+            table.rename(table.with_name("a" + table.name[1:]))
+
+        assert list_layers_core(editable_gdb) == sorted(_GDB_LAYERS)
+
+    def test_a_raster_an_orphan_and_a_lost_table_are_not_layers(self, editable_gdb):
+        """`none` becomes a raster with one backing table, `point` loses its file.
+        `no_field` only mentions the raster type in its XML, so it stays a layer.
+        """
+
+        def mention_raster(match):
+            return match[0].replace(b"www.esri.com/sc", b"DERasterDataset", 1)
+
+        def as_raster(match):
+            row = match[0].replace(b"DETableInfo xmlns:typens", b"DERasterDataset xmlns:ty")
+            return row.replace(b"DETableInfo", b"DETableInf_")
+
+        for name, edit in ((rb"none", as_raster), (rb"no_field", mention_raster)):
+            pattern = rb"\\" + name + rb"\0.*?</typens:DETableInfo>"
+            _rewrite(
+                editable_gdb / "a00000004.gdbtable",
+                lambda data, p=pattern, e=edit: re.sub(p, e, data, flags=re.DOTALL),
+            )
+        _rewrite(
+            editable_gdb / "a00000001.gdbtable",
+            lambda data: data.replace(b"\x0dlinestring25D", b"\x0dfras_ras_none"),
+        )
+        for suffix in ("gdbtable", "gdbtablx"):
+            shutil.copy(editable_gdb / f"a0000000a.{suffix}", editable_gdb / f"a00000fff.{suffix}")
+            (editable_gdb / f"a0000000a.{suffix}").unlink()
+
+        assert set(list_layers_core(editable_gdb)) == _GDB_LAYERS - {
+            "none",
+            "linestring25D",
+            "point",
+        }
+
+    def test_a_gdb_without_its_catalog_is_an_error(self, editable_gdb):
+        """Never a guess from the files that are left, and never a file path."""
+        (editable_gdb / "a00000001.gdbtable").unlink()
+        with pytest.raises(RuntimeError, match="FileGDB catalog"):
+            list_layers_core(editable_gdb)
 
 
 class TestListLayersSingleLayerFormats:

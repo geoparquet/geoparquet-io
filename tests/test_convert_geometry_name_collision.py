@@ -1,15 +1,23 @@
-"""A tabular source with a non-geometry column named ``geometry`` converts.
+"""A source with a non-geometry column named like the geometry converts.
 
 The computed geometry takes a free name, used everywhere, so it does not collide.
 """
 
 import json
+import shutil
+import sqlite3
+import tempfile
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
+import geoparquet_io as gpio
 from geoparquet_io.core.convert import convert_to_geoparquet
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 
 
 def _geo_block(path):
@@ -159,3 +167,87 @@ class TestArrowReadGeometryColumnCollision:
         table, primary = _assert_wkb_geometry(output)
         assert table.column("geometry").to_pylist() == ["first"]
         assert primary != "geometry"
+
+
+def _api_and_cli(source, output):
+    """``(table, geometry column)`` of the source from the Python API, then from the CLI's path."""
+    table = gpio.convert(source)
+    yield table.to_arrow(), table.geometry_column
+    convert_to_geoparquet(str(source), str(output))
+    yield pq.read_table(output), _geo_block(output)["primary_column"]
+
+
+#: What ST_Read, GDAL or gpio itself calls a geometry, bbox or id column.
+_LOADED_NAMES = ["geom", "geometry", "GEOMETRY", "wkb_geometry", "geometry_1", "bbox", "id", "Id"]
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    names=st.lists(
+        st.sampled_from(_LOADED_NAMES)
+        | st.text(st.characters(min_codepoint=32, max_codepoint=126), min_size=1, max_size=4),
+        max_size=5,
+        unique=True,
+    )
+)
+@example(names=["geom"])
+@example(names=["geometry"])
+@example(names=["wkb_geometry"])
+@example(names=["geometry", "GEOMETRY", "geometry_1", "wkb_geometry"])
+def test_any_geojson_property_names_survive(names):
+    """No property is lost or read as the geometry, and one that is unique keeps its name."""
+    properties = {name: f"value {index}" for index, name in enumerate(names)}
+    feature = {
+        "type": "Feature",
+        "properties": properties,
+        "geometry": {"type": "Point", "coordinates": [20, 10]},
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / "in.geojson"
+        source.write_text(json.dumps({"type": "FeatureCollection", "features": [feature]}))
+        for table, primary in _api_and_cli(source, Path(folder) / "out.parquet"):
+            row = table.to_pylist()[0]
+            assert isinstance(row[primary], bytes)
+            assert sorted(v for v in row.values() if isinstance(v, str)) == list(
+                properties.values()
+            )
+            folded = [name.lower() for name in names]
+            for name, value in properties.items():
+                if folded.count(name.lower()) == 1:
+                    assert row[name] == value
+
+
+@pytest.mark.parametrize("kind", ["gpkg", "fgb", "geoparquet", "native", "curved"])
+def test_a_text_column_named_like_the_geometry_is_kept(kind, tmp_path, test_data_dir):
+    """Every reader takes the typed geometry, not the text column with the likelier name."""
+    source = tmp_path / f"in.{'parquet' if kind in ('geoparquet', 'native') else kind}"
+    if kind == "curved":
+        source = tmp_path / "in.gpkg"
+        shutil.copyfile(test_data_dir / "curved_geometry_test.gpkg", source)
+        with sqlite3.connect(source) as db:
+            [(layer,)] = db.execute("SELECT table_name FROM gpkg_geometry_columns").fetchall()
+            db.execute(f"ALTER TABLE \"{layer}\" ADD COLUMN geometry TEXT DEFAULT 'label'")
+        db.close()
+    else:
+        target = {
+            "gpkg": "(FORMAT gdal, DRIVER 'GPKG', SRS 'EPSG:4326')",
+            "fgb": "(FORMAT gdal, DRIVER 'FlatGeobuf', SRS 'EPSG:4326')",
+            "geoparquet": "(FORMAT parquet)",
+            "native": "(FORMAT parquet, GEOPARQUET_VERSION 'NONE')",
+        }[kind]
+        # FlatGeobuf has no geometry column name, so ST_Read calls a wkb_geometry field `geom` too.
+        extra = ", 'label' AS wkb_geometry" if kind == "fgb" else ""
+        with get_duckdb_connection(load_spatial=True) as con:
+            con.execute(
+                f"COPY (SELECT 'label' AS geometry{extra}, ST_Point(1, 2) AS geom) "
+                f"TO {sql_path(str(source))} {target}"
+            )
+
+    (api, api_primary), (cli, cli_primary) = _api_and_cli(source, tmp_path / "out.parquet")
+
+    assert (api_primary, cli_primary) == ("geometry_1", "geom")
+    for table, primary in ((api, api_primary), (cli, cli_primary)):
+        assert set(table["geometry"].to_pylist()) == {"label"}
+        assert isinstance(table[primary][0].as_py(), bytes)
+        if kind == "fgb":
+            assert table["wkb_geometry"].to_pylist() == ["label"]

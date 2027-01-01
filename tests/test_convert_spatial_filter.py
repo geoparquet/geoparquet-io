@@ -16,6 +16,7 @@ import geoparquet_io as gpio
 from geoparquet_io.api import ops
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core import format_writers
+from geoparquet_io.core.convert import convert_to_geoparquet
 from geoparquet_io.core.duckdb_utils import fetch_one, get_duckdb_connection
 from geoparquet_io.core.exceptions import InvalidParameterError, ValidationError
 from geoparquet_io.core.format_writers import write_csv, write_flatgeobuf, write_geopackage
@@ -270,6 +271,25 @@ class TestDonorRegressions:
         assert "fid" in columns
         assert set(_gpkg_values(out, column="fid")) == {7}
         assert len(_gpkg_values(out)) == BBOX_ROWS
+
+    def test_ogc_fid_column_survives(self, tmp_path):
+        """GDAL cannot write an attribute spelled OGC_FID, which every converted GeoJSON has."""
+        source = tmp_path / "in.geojson"
+        point = {"type": "Point", "coordinates": [1, 2]}
+        features = [
+            {"type": "Feature", "id": i, "properties": {"n": i}, "geometry": point} for i in (7, 9)
+        ]
+        source.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+        parquet, out = tmp_path / "in.parquet", tmp_path / "out.gpkg"
+        convert_to_geoparquet(str(source), str(parquet))
+        assert "OGC_FID" in pq.read_schema(parquet).names
+        # As text and twice the same, neither of which a feature ID can be.
+        table = pq.read_table(parquet)
+        ids = table.set_column(0, "OGC_FID", pa.array(["x", "x"]))
+        for version, expected in ((table, [7, 9]), (ids, ["x", "x"])):
+            pq.write_table(version, parquet)
+            write_geopackage(str(parquet), str(out), overwrite=True)
+            assert sorted(_gpkg_values(out, column="ogc_fid")) == expected
 
     def test_source_geom_attribute_survives(self, tmp_path):
         """GDAL names the written geometry column 'geom' and silently drops a

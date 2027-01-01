@@ -2,6 +2,7 @@
 DuckDB's V2 writer picks the FIRST geometry column, so gpio patches the footer after the COPY.
 """
 
+import itertools
 import json
 
 import pyarrow.parquet as pq
@@ -10,7 +11,7 @@ from click.testing import CliRunner
 
 from geoparquet_io.cli.main import cli
 from geoparquet_io.core.derive_geo_from_file import derive_v2_geo_metadata
-from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_literal, sql_path
 
 _ROWS = 5
 
@@ -116,12 +117,120 @@ def test_a_2_0_write_keeps_the_declared_primary(command, source, request, tmp_pa
     assert geo["columns"]["centroid"]["geometry_types"] == ["Point"]
 
 
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_a_2_0_write_keeps_a_primary_with_an_unusual_name(command, tmp_path):
+    """The declared primary wins over a column named ``geometry``, wherever each one stands."""
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    declared = {**_declared_block("2.0.0", "WKB"), "primary_column": "centroid"}
+    _copy(src, f"SELECT id, geometry, centroid FROM ({_SELECT})", "NONE", declared)
+    _run(*_COMMANDS[command](src, out))
+    assert _geo(out)["primary_column"] == "centroid"
+
+
+@pytest.mark.parametrize("version", ["1.1", "2.0"])
+def test_add_bbox_declares_the_covering_on_the_column_it_measured(version, tmp_path):
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    declared = {**_declared_block("2.0.0", "WKB"), "primary_column": "centroid"}
+    _copy(src, f"SELECT id, geometry, centroid FROM ({_SELECT})", "NONE", declared)
+    _run("add", "bbox", src, out, "--geoparquet-version", version)
+    columns = _geo(out)["columns"]
+    assert [name for name, entry in columns.items() if "covering" in entry] == ["centroid"]
+    box = pq.read_table(out).column("bbox")[0].as_py()
+    assert box == pytest.approx({"xmin": 0.5, "ymin": 0.5, "xmax": 0.5, "ymax": 0.5})
+
+
 def test_the_table_api_keeps_the_declared_primary(v2_input, tmp_path):
     import geoparquet_io as gpio
 
     out = tmp_path / "api.parquet"
     gpio.read(str(v2_input)).write(str(out), geoparquet_version="2.0")
     assert _geo(out)["primary_column"] == "geometry"
+
+
+@pytest.mark.parametrize("first", ["", "Z", "M", "ZM"], ids=["xy", "z", "m", "zm"])
+def test_every_column_is_described_whatever_its_dimensions(first, tmp_path):
+    """DuckDB describes the columns without M and leaves out the rest."""
+    from pyproj import CRS
+
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    con = get_duckdb_connection(load_spatial=True)
+    for second, code, g2_leads in itertools.product(["", "Z", "M", "ZM"], [5070, None], [0, 1]):
+        case = f"{second or 'XY'}, {code}, {g2_leads}"
+        crs = CRS.from_epsg(code).to_json() if code else "srid:0"
+        geometry, g2 = (
+            f"ST_GeomFromText('POINT {dims} ({' '.join('1234'[: 2 + len(dims)])})')"
+            for dims in (first, second)
+        )
+        columns = [f"{geometry} AS geometry", f"ST_SetCRS({g2}, {sql_literal(crs)}) AS g2"]
+        con.execute(
+            f"COPY (SELECT {', '.join(columns[::-1] if g2_leads else columns)}) "
+            f"TO {sql_path(str(src))} (FORMAT PARQUET, GEOPARQUET_VERSION 'NONE')"
+        )
+        _run("convert", "geoparquet", src, out, "--overwrite")
+
+        geo = _geo(out)
+        types = {name: entry["geometry_types"] for name, entry in geo["columns"].items()}
+        expected = {"geometry": [f"Point {first}".strip()], "g2": [f"Point {second}".strip()]}
+        assert types == expected, case
+        assert geo["primary_column"] == "geometry", case
+        assert "crs" not in geo["columns"]["geometry"], case
+        declared = geo["columns"]["g2"]["crs"]
+        assert (declared and declared["id"]["code"]) == code, case
+        _run("check", "spec", out)
+
+
+def test_a_geometry_inside_a_column_is_not_described(tmp_path):
+    """DuckDB gives the inner field an entry of its own, which replaces a column's of that name."""
+    from pyproj import CRS
+
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    con = get_duckdb_connection(load_spatial=True)
+    albers = f"ST_SetCRS(ST_Point(50, 60), {sql_literal(CRS.from_epsg(5070).to_json())})"
+    line, point = {"geometry_types": ["LineString"]}, {"geometry_types": ["Point"]}
+    expected = {
+        "geometry": {"encoding": "WKB", **line, "bbox": [1, 2, 3, 4]},
+        "centroid": {"encoding": "WKB", **point, "bbox": [2, 3, 2, 3]},
+    }
+    for inner in (
+        "[ST_Point(50, 60)]",
+        "{'s': ST_Point(50, 60)}",
+        f"{{'geometry': {albers}}}",
+        f"{{'centroid': {albers}}}",
+        "{'g': ST_GeomFromText('POINT M (50 60 3)')}",
+    ):
+        con.execute(
+            "COPY (SELECT ST_MakeLine(ST_Point(1, 2), ST_Point(3, 4)) AS geometry, "
+            f"ST_Point(2, 3) AS centroid, {inner} AS s) "
+            f"TO {sql_path(str(src))} (FORMAT PARQUET, GEOPARQUET_VERSION 'NONE')"
+        )
+        _run("convert", "geoparquet", src, out, "--overwrite")
+        assert _geo(out)["columns"] == expected, inner
+        _run("check", "spec", out)
+
+
+@pytest.mark.parametrize("command", sorted(set(_COMMANDS) - {"convert"}))
+def test_a_covering_stays_beside_a_geometry_inside_a_column(command, tmp_path):
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    box = "{'xmin': x, 'ymin': x, 'xmax': x, 'ymax': x}"
+    covering = {"bbox": {k: ["bbox", k] for k in ("xmin", "ymin", "xmax", "ymax")}}
+    bounds = [0.5, 0.5, _ROWS - 0.5, _ROWS - 0.5]
+    entry = {"encoding": "WKB", "geometry_types": ["Point"], "bbox": bounds, "covering": covering}
+    declared = {"version": "2.0.0", "primary_column": "centroid", "columns": {"centroid": entry}}
+    select = f"SELECT i AS id, (i + 0.5)::DOUBLE AS x, ST_Point(x, x) AS centroid, {box} AS bbox"
+    _copy(src, f"{select}, [ST_Point(i, i)] AS s FROM range({_ROWS}) t(i)", "NONE", declared)
+    _run(*_COMMANDS[command](src, out))
+    columns = _geo(out)["columns"]
+    assert columns == {"centroid": entry}
+
+
+def test_an_output_with_only_a_nested_geometry_has_no_geo_block(tmp_path):
+    src, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    declared = {**_declared_block("2.0.0", "WKB"), "primary_column": "geometry"}
+    declared["columns"].pop("centroid", None)
+    _copy(src, f"SELECT id, geometry, [centroid] AS s FROM ({_SELECT})", "NONE", declared)
+    _run("extract", "geoparquet", src, out, "--exclude-cols", "geometry")
+    assert pq.read_schema(out).names == ["id", "s"]
+    assert b"geo" not in (pq.read_metadata(out).metadata or {})
 
 
 class TestDeriveV2GeoMetadata:

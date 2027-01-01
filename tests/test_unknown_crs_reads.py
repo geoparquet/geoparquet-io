@@ -334,5 +334,6 @@ def test_cli_types_a_named_secondary_with_its_crs(command, tmp_path):
     result = CliRunner().invoke(cli, [*command, str(src), str(out), "--geoparquet-version", "2.0"])
     assert result.exit_code == 0, result.output
     written = json.loads(pq.ParquetFile(out).metadata.metadata[b"geo"])["columns"]["geom2"]
-    assert written.get("crs") == albers, written
-    assert json.loads(_column_type_crs(out, "geom2")) == albers
+    # Convert completes an id-only CRS, which its own validation would refuse.
+    assert written["crs"]["id"] == albers["id"], written
+    assert json.loads(_column_type_crs(out, "geom2")) == written["crs"]

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import IO, Any
 
@@ -20,7 +20,12 @@ from geoparquet_io.core.column_selection import (
 )
 from geoparquet_io.core.duckdb_metadata import get_column_names, get_kv_metadata
 from geoparquet_io.core.duckdb_utils import get_active_s3_config, uses_aws_profile
-from geoparquet_io.core.exceptions import GeoParquetError, InvalidParameterError, redact_credentials
+from geoparquet_io.core.exceptions import (
+    GeometryError,
+    GeoParquetError,
+    InvalidParameterError,
+    redact_credentials,
+)
 from geoparquet_io.core.extract import get_schema_columns
 from geoparquet_io.core.file_utils import (
     atomic_write,
@@ -657,14 +662,16 @@ def _tylertoo_source(
         # gpio's stderr is progress as much as warnings, so only --verbose shows it.
         _run_file_commands(commands, env, info if verbose else None, {})
     if declared_crs is None:
-        refuse_extent_outside_lonlat(
-            source,
-            resolve_geometry_column(source),
-            name=input_path,
-            remedy="tiled. If the coordinates are projected, name their CRS: `gpio pmtiles "
-            "create` and `gpio convert reproject` take --src-crs, for example "
-            "'--src-crs EPSG:3857'.",
-        )
+        geometry_column = resolve_geometry_column(source)
+        with suppress(GeometryError):  # tylertoo leaves an infinite coordinate out, and says so
+            refuse_extent_outside_lonlat(
+                source,
+                geometry_column,
+                name=input_path,
+                remedy="tiled. If the coordinates are projected, name their CRS: `gpio pmtiles "
+                "create` and `gpio convert reproject` take --src-crs, for example "
+                "'--src-crs EPSG:3857'.",
+            )
     return source, names
 
 

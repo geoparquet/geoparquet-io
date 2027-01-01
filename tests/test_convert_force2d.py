@@ -111,6 +111,10 @@ class TestForce2D:
         )
         geo = json.loads(pq.read_metadata(source).metadata[b"geo"])
         assert set(geo["columns"]) == {"geometry", "centroid"}, "fixture must carry two columns"
+        # An id-only 3D CRS: its axes are known only once it is completed.
+        geo["columns"]["centroid"]["crs"] = {"id": {"authority": "EPSG", "code": 4979}}
+        table = pq.read_table(source).replace_schema_metadata({"geo": json.dumps(geo)})
+        pq.write_table(table, source)
         out = tmp_path / "flat.parquet"
         convert_to_geoparquet(str(source), str(out), force_2d=True)
         assert not _has_z(out, "geometry")
@@ -119,6 +123,8 @@ class TestForce2D:
         assert geo["columns"]["geometry"]["geometry_types"] == ["Point"]
         assert geo["columns"]["centroid"]["geometry_types"] == ["Point"]
         assert len(geo["columns"]["centroid"].get("bbox", [])) in (0, 4)
+        crs = geo["columns"]["centroid"].get("crs")
+        assert crs is None or len(crs["coordinate_system"]["axis"]) == 2, crs
 
     def test_flatten_geometry_metadata_corrects_declared_dimensions(self):
         from geoparquet_io.core.convert import _flatten_geometry_metadata

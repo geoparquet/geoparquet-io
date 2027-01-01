@@ -3,13 +3,19 @@ Options it cannot reproduce (``--pretty``, ``--id-field``, ``--write-bbox``, ...
 """
 
 import json
+import math
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from geoparquet_io.core import geojson_stream
 from geoparquet_io.core.duckdb_utils import duckdb_capabilities, get_duckdb_connection, sql_path
+from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.geojson_stream import convert_to_geojson
 from tests.test_duckdb_capabilities import pretend_duckdb_capabilities, pretend_duckdb_version
 
@@ -94,6 +100,134 @@ def native_writer_on():
     """The owner reports the native writer present, whatever the installed DuckDB."""
     with pretend_duckdb_capabilities(native_geojson_writer=True):
         yield
+
+
+def _strict_json(text):
+    return json.loads(text, parse_constant=lambda token: pytest.fail(f"not JSON: {token}"))
+
+
+def _finite(value):
+    """What GeoJSON can say of ``value``: a number that is not finite is null."""
+    if isinstance(value, dict):
+        return {key: _finite(member) for key, member in value.items()}
+    if isinstance(value, list):
+        return [_finite(member) for member in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+_NUMBERS = st.none() | st.floats(width=64)
+_WORDS = st.sampled_from(["NaN", 'a\\"NaN', "-Infinity", "\\", '"', "x"])
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    rows=st.lists(
+        st.fixed_dictionaries(
+            {
+                "id": _NUMBERS,
+                "word": _WORDS,
+                "items": st.lists(_NUMBERS, max_size=3),
+                "nested": st.fixed_dictionaries({"NaN": _WORDS, "deep": st.lists(_NUMBERS)}),
+            }
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+@example(
+    rows=[{"id": i, "word": "x", "items": [i], "nested": None} for i in (1.0, math.nan)]
+)  # Parquet statistics skip the NaN, and DuckDB 2.0 trusted them
+@example(rows=[{"id": math.nan, "word": '"NaN', "items": [-math.inf], "nested": None}])
+def test_non_finite_numbers_are_null_and_nothing_else_changes(rows, tmp_path_factory):
+    """At any depth and from both writers, with strings that spell a number left alone."""
+    folder = tmp_path_factory.mktemp("finite")
+    schema = pa.schema(
+        {
+            "id": pa.float64(),
+            "word": pa.string(),
+            "items": pa.list_(pa.float64()),
+            "nested": pa.struct({"NaN": pa.string(), "deep": pa.list_(pa.float64())}),
+            "geometry": pa.binary(),
+        }
+    )
+    point = bytes.fromhex("0101000000000000000000F03F0000000000000040")
+    table = pa.Table.from_pylist([{**row, "geometry": point} for row in rows], schema)
+    pq.write_table(table, folder / "in.parquet")
+
+    convert_to_geojson(str(folder / "in.parquet"), str(folder / "plain.geojson"))
+    convert_to_geojson(str(folder / "in.parquet"), str(folder / "id.geojson"), id_field="id")
+
+    expected = [_finite(row) for row in rows]
+    for name in ("plain", "id"):
+        text = (folder / f"{name}.geojson").read_text(encoding="utf-8")
+        features = _strict_json(text)["features"]
+        assert [feature["properties"] for feature in features] == expected
+    ids = [feature["id"] for feature in features if "id" in feature]
+    assert ids == [row["id"] for row in expected if row["id"] is not None]
+
+
+def test_non_finite_coordinates_and_json_columns_still_give_json(tmp_path, capsys):
+    """A NaN Z drops the Z; a coordinate with no place on the map leaves a null geometry."""
+    parquet = tmp_path / "coordinates.parquet"
+    _write_parquet(
+        parquet,
+        """
+        SELECT * FROM (VALUES
+            ('{"a": [NaN, nan, -NaN, inf, -INF, infinity, "NaN", "-inf"]}'::JSON,
+             ST_MakeLine(ST_Point3D(1, 2, 'NaN')::GEOMETRY, ST_Point3D(3, 4, 5)::GEOMETRY)),
+            ('{"a": -Infinity}'::JSON, ST_MakeLine(ST_Point(0, 0), ST_Point('Infinity', 1))),
+            ('{"a": 1e999}'::JSON,  -- JSON, but infinite once Python reads it
+             ST_MakeLine([ST_Point('NaN', 1), ST_Point(2, 3), ST_Point(4, 5)]))
+        ) AS t(doc, geometry)
+        """,
+    )
+    out = tmp_path / "out.geojson"
+    infinite = tmp_path / "infinite.parquet"  # with no declared extent to vouch for the others
+    _write_parquet(
+        infinite, "SELECT ST_MakeLine(ST_Point(0, 0), ST_Point('Infinity', 1)) AS geometry"
+    )
+    with pytest.raises(GeometryError, match="infinite.*--keep-crs"):
+        convert_to_geojson(str(infinite), str(out))
+    options = {"keep_crs": True, "repair_geometry": False}
+    convert_to_geojson(str(parquet), str(out), **options)
+    convert_to_geojson(str(parquet), rs=False, seq=False, pretty=True, **options)
+    pretty = _strict_json(capsys.readouterr().out)["features"]
+    convert_to_geojson(str(parquet), rs=False, write_bbox=True, **options)
+    streamed = [_strict_json(line) for line in capsys.readouterr().out.splitlines()]
+
+    written = _strict_json(out.read_text(encoding="utf-8"))["features"]
+    for first, second, third in (written, pretty, streamed):
+        assert first["geometry"] == {"type": "LineString", "coordinates": [[1, 2], [3, 4]]}
+        assert first["properties"] == {"doc": {"a": [None] * 6 + ["NaN", "-inf"]}}
+        assert second["geometry"] is None
+        assert second["properties"] == {"doc": {"a": None}}
+        assert third["geometry"] is None
+    assert written[2]["properties"] == pretty[2]["properties"] == {"doc": {"a": None}}
+    assert [feature.get("bbox") for feature in streamed] == [[1, 2, 3, 4], None, None]
+
+
+def test_repair_does_not_stop_on_a_coordinate_that_is_not_finite(tmp_path, capsys):
+    """GEOS cannot repair these shapes, so they are null and the rows beside them stay."""
+    ring = "ST_MakePolygon(ST_MakeLine([ST_Point(0, 0), ST_Point('NaN', 1), ST_Point(4, 5), ST_Point(0, 0)]))"
+    bowtie = "ST_GeomFromText('POLYGON((0 0, 2 2, 2 0, 0 2, 0 0))')"
+    shapes = [
+        "ST_Point('NaN', 1)",
+        "ST_Collect([ST_Point(1, 'NaN'), ST_Point(1, 1)])",
+        ring,
+        bowtie,
+    ]
+    parquet = tmp_path / "in.parquet"
+    rows = " UNION ALL ".join(f"SELECT {i} AS id, {s} AS geometry" for i, s in enumerate(shapes))
+    _write_parquet(parquet, rows)
+    out = tmp_path / "out.geojson"
+    convert_to_geojson(str(parquet), str(out))
+    convert_to_geojson(str(parquet), rs=False, write_bbox=True)
+    streamed = [_strict_json(line) for line in capsys.readouterr().out.splitlines()]
+
+    for features in (_strict_json(out.read_text(encoding="utf-8"))["features"], streamed):
+        types = [(feature["geometry"] or {}).get("type") for feature in features]
+        assert types == [None, None, None, "MultiPolygon"]
+    assert ["bbox" in feature for feature in streamed] == [False, False, False, True]
 
 
 class TestVersionGate:
@@ -330,6 +464,8 @@ class TestFastPathPlumbing:
             repair_geometry,
             verbose=False,
         ):
+            # Only a bare token sends the file to the hand-built writer.
+            Path(output_path).write_text('{"name": "Infinity Pool"}', encoding="utf-8")
             recorded["args"] = (source_ref, geometry_column, property_columns, precision, verbose)
             return 42
 

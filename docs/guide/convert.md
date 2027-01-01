@@ -159,6 +159,10 @@ Convert GeoParquet to other formats with automatic format detection:
     table.write('output.dat', format='csv')
     ```
 
+A column named `OGC_FID`, which files converted from GeoJSON have, is written to
+GeoPackage as `ogc_fid`: GDAL keeps the upper-case name for its own feature ID.
+FlatGeobuf and Shapefile store no such column, so rename it first if you need its values.
+
 ### Non-planar Edges Are Not Exportable
 
 Every format gpio exports to — GeoPackage, FlatGeobuf, Shapefile, CSV and
@@ -570,13 +574,9 @@ GeoPackage and FileGDB files can contain multiple layers. By default, the first 
     gpio.convert('multilayer.gpkg').write('output.parquet')
     ```
 
-!!! warning "Invalid Layer Names"
-    Due to an upstream bug in DuckDB's spatial extension, specifying a non-existent layer name may cause a crash instead of raising an error. Ensure layer names are valid before conversion. You can inspect available layers using tools like `ogrinfo`:
-
-    <!-- doctest: skip="needs a multi-layer GeoPackage and the GDAL command line" -->
-    ```bash
-    ogrinfo multilayer.gpkg
-    ```
+A layer name must match exactly, case included. A name the file does not have is an
+error that lists the available layers: exit code 2 on the command line,
+`InvalidParameterError` in Python. `gpio inspect layers` lists them too.
 
 ## GeoParquet-to-GeoParquet Conversion
 
@@ -696,7 +696,7 @@ detected. The returned `Table` carries the name actually used, so read it off
 | Source | `geometry_column='geom'` gives |
 |--------|-------------------------------|
 | CSV, or Parquet with WKT / lat-lon columns | `geom` — the geometry is *built* here, so it can take the name. A column the source carries through that already has that name keeps it, and the built one moves aside to `geom_1` with a warning. |
-| GeoPackage, Shapefile, GeoJSON, FlatGeobuf, FileGDB, GeoParquet | `geometry` — the read aliases `ST_AsWKB(...) AS geometry`, so the request cannot be honored and the actual name is reported instead. This is also why `gpio.convert()` on a `the_geom` GeoParquet hands back `geometry`, where the CLI above keeps the name. |
+| GeoPackage, Shapefile, GeoJSON, FlatGeobuf, FileGDB, GeoParquet | `geometry` — the read always uses that name, so the request cannot be honored and the actual name is reported instead. A source with an attribute called `geometry` keeps it, and the geometry becomes `geometry_1`, or the first free number, with a warning. This is also why `gpio.convert()` on a `the_geom` GeoParquet hands back `geometry`, where the CLI above keeps the name. |
 
 === "Python"
 
@@ -1240,6 +1240,45 @@ Shows:
 - Hilbert ordering progress
 - File size and validation
 
+### Output Validation
+
+`gpio convert geoparquet` checks the metadata of the file it has written. If a check
+fails, the command says which one and exits with code 1. A file that was already at the
+output path is left as it was, also with `--overwrite`. If there was none, the new file
+is kept, since it holds every converted row: look at it with
+`gpio check spec output.parquet` before you use or delete it. When the output goes to
+stdout, nothing is written there.
+
+The cause is usually in the input's own `geo` metadata, which convert carries over: an
+`epoch` on EPSG:4326, OGC:CRS84 or EPSG:3857, or an entry for a column that is gone.
+Correct it at the source if you can. Otherwise drop the whole `geo` block, then write a
+new one:
+
+=== "CLI"
+
+    ```bash
+    gpio convert geoparquet data.parquet plain.parquet --geoparquet-version parquet-geo-only
+    gpio convert geoparquet plain.parquet output.parquet --geoparquet-version 1.1
+    ```
+
+=== "Python"
+
+    ```python
+    import geoparquet_io as gpio
+
+    gpio.read('data.parquet').write('plain.parquet', geoparquet_version='parquet-geo-only')
+    gpio.read('plain.parquet').write('output.parquet', geoparquet_version='1.1')
+    ```
+
+The rows and each column's CRS and edges stay. The epoch goes, and so does `orientation`. The
+choice of primary column goes too: with several geometry columns, check it in the result
+with `gpio inspect meta`. Without `--geoparquet-version` the second command writes 2.0.
+The Python steps leave the geometry types of a second geometry column empty and give it no
+bbox; the commands measure both.
+
+A remote output is not checked, because that would read it back. Run `gpio check spec`
+on its URL. In Python, `Table.write()` does not check either: call `gpio.validate(path)`.
+
 ## Examples
 
 ### Basic Shapefile Conversion
@@ -1446,7 +1485,9 @@ case-insensitive, so such a file cannot be read as it stands.
 `convert` keeps both columns: the first spelling it meets keeps its name, and
 each later collision is suffixed (`Id` becomes `Id_1`). Parquet field names are
 case-sensitive, so nothing is dropped, and every rename is logged. Sources
-without a collision are unaffected.
+without a collision are unaffected. An attribute with the geometry column's name,
+such as a GeoJSON property called `geom`, also keeps its name, and the geometry
+column is suffixed.
 
 === "CLI"
 

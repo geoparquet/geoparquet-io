@@ -65,6 +65,7 @@ from geoparquet_io.core.file_utils import (
     is_same_file_path,
 )
 from geoparquet_io.core.geo_metadata import (
+    _NO_BBOX_COVERING,
     DETECT_BBOX_COLUMN,
     GENERATED_COLUMN_FIELDS,
     GEOPARQUET_VERSIONS,
@@ -541,6 +542,9 @@ def _plain_copy_to(
     # Map version to DuckDB GEOPARQUET_VERSION parameter
     version_config = GEOPARQUET_VERSIONS[geoparquet_version]
     duckdb_version = version_config["duckdb_param"]
+    if duckdb_version == "V2" and geometry_column is None:
+        # DuckDB would describe a geometry inside a STRUCT or LIST as if it were a column.
+        duckdb_version = "NONE"
 
     # DuckDB 1.5+: Apply CRS via ST_SetCRS so it's written natively into the
     # Parquet schema during COPY TO — no post-processing file rewrite needed.
@@ -1214,14 +1218,18 @@ def write_parquet_with_metadata(
     if custom_metadata and "covering" in custom_metadata:
         # Forced only when the composed block keeps a covering: every gate drops an index
         # entry with no bbox member beside it.
-        if not geometry_column or composes_a_covering(
-            QuerySource(con, query, original_metadata),
-            GeoBlockOptions(
-                geometry_column,
-                version=effective_version,
-                custom_metadata=custom_metadata,
-                verbose=verbose,
-            ),
+        if (
+            not geometry_column
+            or custom_metadata == _NO_BBOX_COVERING
+            or composes_a_covering(
+                QuerySource(con, query, original_metadata),
+                GeoBlockOptions(
+                    geometry_column,
+                    version=effective_version,
+                    custom_metadata=custom_metadata,
+                    verbose=verbose,
+                ),
+            )
         ):
             rewrite_needed = True
             if verbose:
