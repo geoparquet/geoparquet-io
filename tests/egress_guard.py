@@ -114,6 +114,8 @@ def install() -> None:
     threading.Thread(target=server.serve_forever, name="egress-guard", daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     _proxy_env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    # Without keys in the environment, AWS clients would ask the EC2 address for some.
+    _proxy_env["AWS_EC2_METADATA_DISABLED"] = "true"
     _proxy_env.update(dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"), url))
     _proxy_env.update({name.lower(): value for name, value in _proxy_env.items()})
 
