@@ -161,8 +161,10 @@ def pytest_collection_modifyitems(items):
 # ``tests/test_cache_state_isolation.py`` fails on a ``cache_clear`` this tuple does not name.
 
 from geoparquet_io.core import (  # noqa: E402
+    compression,
     convert,
     crs_utils,
+    deprecation,
     duckdb_utils,
     file_type,
     geo_metadata,
@@ -197,9 +199,10 @@ def _reset_module_state() -> None:
     """The process-global state with a reset but no ``cache_clear``."""
     http_retry.reset_http_client()
     convert.set_csv_max_line_size(None)
+    compression._WARNED_COPY_LEVELS.clear()
+    deprecation._warned.clear()
     duckdb_utils._clear_s3_cache()
-    overture._cached_release = None
-    overture._outage = None
+    vars(overture).update(_cached_release=None, _outage=None)
 
 
 def clear_package_caches() -> None:
