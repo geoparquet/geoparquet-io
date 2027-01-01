@@ -38,7 +38,8 @@ class CallSpies:
             if module.startswith("pyarrow.parquet"):
                 if (
                     name == "__init__"
-                    and type(frame.f_locals.get("self")).__name__ == "ParquetFile"
+                    and type(frame.f_locals.get("self")).__name__
+                    in ("ParquetFile", "ParquetDataset")
                     and frame.f_locals.get("metadata") is None
                 ):
                     self.counts["footer_reads"] += 1
@@ -120,6 +121,14 @@ class CallSpies:
                 return _original(owner, *args, **kwargs)
 
             self.patches.enter_context(patch.object(duckdb.DuckDBPyConnection, name, execute))
+        for name in ("sql", "query"):
+            original = getattr(duckdb.DuckDBPyConnection, name)
+
+            def sql(owner, *args, _original=original, **kwargs):
+                counts["sql"] += 1
+                return _original(owner, *args, **kwargs)
+
+            self.patches.enter_context(patch.object(duckdb.DuckDBPyConnection, name, sql))
         original_write = duckdb.DuckDBPyRelation.write_parquet
 
         def write_parquet(owner, *args, **kwargs):
@@ -139,6 +148,7 @@ class CallSpies:
             self.codes = {
                 get_duckdb_connection.__code__: "connections",
                 pq.ParquetFile.__init__.__code__: "footer_reads",
+                pq.ParquetDataset.__init__.__code__: "footer_reads",  # what read_table opens
                 pq.ParquetWriter.write_table.__code__: "parquet_writes",
             }
             self.monitoring.use_tool_id(5, "gpio-call-spies")
@@ -442,6 +452,15 @@ def peak_rss_bytes():
     )
 
 
+def environment():
+    """What the timed process ran on; base and head can lock different versions."""
+    import platform
+    from importlib.metadata import version
+
+    packages = {name: version(name) for name in ("geoparquet-io", "duckdb", "pyarrow")}
+    return {**packages, "python": platform.python_version(), "cpus": os.cpu_count()}
+
+
 def run_child(args):
     from scripts.profile_matrix.matrix import COMMANDS
     from scripts.profile_matrix.workloads import generate_workload, serve_workload
@@ -499,6 +518,7 @@ def run_child(args):
             "wall_seconds": time.perf_counter() - start,
             "cpu_seconds": time.process_time() - start_cpu,
             "peak_rss_bytes": peak_rss_bytes(),
+            "environment": environment(),
             "counters": dict(spies.counts),
             "output_sha256": output_hashes(output, args.command),
             "raw_output_sha256": output_hashes(output),
@@ -559,7 +579,7 @@ def run_matrix(args):
             ) != (revision, spec["workload"], args.size, str(input_path.resolve())):
                 raise RuntimeError(f"Stale fixture {prepared_result}; use a fresh output directory")
             prepared_flags = ["--prepared-path", prepared_metadata["prepared"]]
-        for repeat in range(max(3, args.runs)):
+        for repeat in range(args.runs):
             run_dir = target.parent / "measurements" / spec["id"] / str(repeat)
             result = run_dir / "result.json"
             run_dir.mkdir(parents=True, exist_ok=True)

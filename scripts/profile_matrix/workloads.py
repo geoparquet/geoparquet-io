@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 # Rows and file counts are fixed so repeated revisions use the same input bytes.
+# "double" also doubles the row groups, files and geometry columns, for tests/test_counter_gates.py.
 WORKLOADS = {
-    "W1": {"small": 256, "full": 1_000_000},
-    "W2": {"small": 256, "full": 1_000_000},
-    "W2-skew": {"small": 256, "full": 1_000_000},
-    "W3": {"small": 8, "full": 1_000},
-    "W4": {"small": 256, "full": 1_000_000},
-    "W5": {"small": 16, "full": 2},
-    "W6": {"small": 16, "full": 1_000},
+    "W1": {"small": 256, "double": 512, "full": 1_000_000},
+    "W2": {"small": 256, "double": 512, "full": 1_000_000},
+    "W2-skew": {"small": 256, "double": 512, "full": 1_000_000},
+    "W3": {"small": 8, "double": 16, "full": 1_000},
+    "W4": {"small": 256, "double": 512, "full": 1_000_000},
+    "W5": {"small": 16, "double": 32, "full": 2},
+    "W6": {"small": 16, "double": 32, "full": 1_000},
 }
 
 
@@ -72,7 +73,8 @@ def generate_workload(name, directory, size="small", seed=1368):
     import pyarrow.parquet as pq
 
     count = WORKLOADS[name][size]
-    geometry_columns = (500 if size == "full" else 8) if name == "W5" else 1
+    geometry_columns = {"small": 8, "double": 16, "full": 500}[size] if name == "W5" else 1
+    group_rows = WORKLOADS[name]["small"] if size == "double" else 16_384
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -116,9 +118,9 @@ def generate_workload(name, directory, size="small", seed=1368):
     with pq.ParquetWriter(
         temporary, _batch(0, 0, name, random.Random(seed), geometry_columns).schema
     ) as writer:
-        for start in range(0, count, 16_384):
+        for start in range(0, count, group_rows):
             writer.write_table(
-                _batch(start, min(16_384, count - start), name, rng, geometry_columns)
+                _batch(start, min(group_rows, count - start), name, rng, geometry_columns)
             )
     temporary.replace(path)
     return path
@@ -215,7 +217,8 @@ def serve_workload(path):
             },
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        thread = Thread(target=server.serve_forever, daemon=True)
+        # The default poll makes every shutdown wait up to half a second.
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}/{path.name}"

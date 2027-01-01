@@ -1,0 +1,385 @@
+# Calls per command, checked exactly: one number, or [small, double] where it grows with the input.
+# An unlisted counter is 0. Raising a number needs a reason in the PR.
+
+[cli-import]
+
+[sort-column]
+connections = 4
+spatial_loads = 1
+execute = 60
+sql = 1
+footer_reads = 19
+parquet_writes = 1
+arrow_read_all = 1
+
+[add-bbox]
+connections = 10
+spatial_loads = 1
+execute = 73
+sql = 2
+footer_reads = 30
+parquet_writes = 1
+arrow_read_all = 2
+
+[add-h3]
+connections = 8
+spatial_loads = 1
+execute = 71
+sql = 2
+footer_reads = 25
+parquet_writes = 1
+arrow_read_all = 2
+
+[add-kdtree]
+connections = 7
+spatial_loads = 1
+execute = 66
+sql = 3
+footer_reads = 23
+parquet_writes = 1
+arrow_read_all = 3
+
+[partition-string]
+connections = 67
+spatial_loads = 1
+execute = 1569
+sql = 33
+footer_reads = 455
+parquet_writes = 33
+arrow_read_all = 33
+
+[partition-quadkey]
+connections = 27
+spatial_loads = 1
+execute = 479
+sql = 11
+footer_reads = 148
+parquet_writes = 10
+arrow_read_all = 11
+
+[inspect-summary]
+connections = 1
+spatial_loads = 1
+execute = 15
+footer_reads = 4
+
+[aggregate-breakdown]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 4
+spatial_loads = 2
+execute = 39
+sql = 1
+footer_reads = 6
+parquet_writes = 1
+arrow_read_all = 1
+
+[overview]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 3
+spatial_loads = 2
+execute = 38
+sql = 5
+footer_reads = 8
+parquet_writes = 4
+arrow_read_all = 5
+
+[sort-str]
+connections = 5
+spatial_loads = 1
+execute = 63
+sql = 1
+footer_reads = 24
+parquet_writes = 1
+arrow_read_all = 1
+
+[sort-hilbert]
+connections = 8
+spatial_loads = 1
+execute = 89
+sql = 1
+footer_reads = 26
+parquet_writes = 1
+arrow_read_all = 1
+
+[convert-geoparquet]
+connections = 5
+spatial_loads = 1
+execute = 65
+sql = 2
+footer_reads = 33
+parquet_writes = 1
+arrow_read_all = 2
+
+[convert-geojson]
+connections = 6
+spatial_loads = 1
+execute = 55
+sql = 1
+footer_reads = 7
+
+[convert-flatgeobuf]
+connections = 4
+spatial_loads = 1
+execute = 27
+footer_reads = 7
+
+[convert-geopackage]
+connections = 4
+spatial_loads = 1
+execute = 27
+footer_reads = 7
+
+[convert-shapefile]
+connections = 4
+spatial_loads = 1
+execute = 27
+footer_reads = 7
+
+[reproject]
+connections = 7
+spatial_loads = 1
+execute = 66
+sql = 1
+footer_reads = 27
+parquet_writes = 1
+arrow_read_all = 1
+
+[check-all]
+connections = 9
+spatial_loads = 1
+execute = 35
+footer_reads = 15
+
+[check-fix]
+connections = 29
+spatial_loads = 1
+execute = 129
+sql = 2
+footer_reads = 61
+parquet_writes = 1
+arrow_read_all = 2
+
+[extract-bbox]
+connections = 7
+spatial_loads = 1
+execute = 67
+sql = 1
+footer_reads = 29
+parquet_writes = 1
+arrow_read_all = 1
+
+[extract-stdout]
+connections = 2
+spatial_loads = 1
+execute = 40
+sql = 3
+footer_reads = 3
+arrow_read_all = 2
+
+[convert-stdin]
+connections = 4
+spatial_loads = 1
+execute = 31
+sql = 1
+footer_reads = 8
+parquet_writes = 1
+
+[aggregate-admin]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 4
+spatial_loads = 2
+execute = 33
+sql = 1
+footer_reads = 4
+parquet_writes = 1
+arrow_read_all = 1
+
+[add-admin]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 5
+spatial_loads = 2
+execute = 76
+sql = 1
+footer_reads = 26
+parquet_writes = 1
+arrow_read_all = 1
+
+[partition-admin]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 7
+spatial_loads = 2
+execute = 153
+sql = 3
+footer_reads = 39
+parquet_writes = 3
+arrow_read_all = 3
+
+[aggregate-admin-native]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 4
+spatial_loads = 2
+execute = 33
+sql = 1
+footer_reads = 4
+parquet_writes = 1
+arrow_read_all = 1
+
+[aggregate-admin-reprojected]
+# Known waste: one spatial load is enough (CLAUDE.md, rule 7).
+connections = 4
+spatial_loads = 2
+execute = 33
+sql = 1
+footer_reads = 4
+parquet_writes = 1
+arrow_read_all = 1
+
+[api-convert]
+connections = 5
+spatial_loads = 1
+execute = 57
+sql = 3
+footer_reads = 9
+parquet_writes = 1
+arrow_read_all = 3
+
+[api-write]
+connections = 1
+spatial_loads = 1
+execute = 32
+sql = 1
+footer_reads = 5
+parquet_writes = 1
+arrow_read_all = 1
+
+[api-h3]
+connections = 2
+spatial_loads = 1
+execute = 38
+sql = 2
+footer_reads = 5
+parquet_writes = 1
+arrow_read_all = 2
+
+[api-kdtree]
+connections = 3
+spatial_loads = 1
+execute = 37
+sql = 2
+footer_reads = 5
+parquet_writes = 2
+arrow_read_all = 2
+
+[api-sort-column]
+connections = 2
+spatial_loads = 1
+execute = 33
+sql = 2
+footer_reads = 5
+parquet_writes = 1
+arrow_read_all = 2
+
+[api-reproject]
+connections = 2
+spatial_loads = 1
+execute = 36
+sql = 2
+footer_reads = 5
+parquet_writes = 1
+arrow_read_all = 2
+
+[api-extract]
+connections = 2
+spatial_loads = 1
+execute = 37
+sql = 2
+footer_reads = 5
+parquet_writes = 1
+arrow_read_all = 2
+
+[sort-str-skew]
+connections = 5
+spatial_loads = 1
+execute = 63
+sql = 1
+footer_reads = 24
+parquet_writes = 1
+arrow_read_all = 1
+
+[extract-many]
+# Known waste: four footer reads per input file, where one is enough.
+connections = 6
+spatial_loads = 1
+execute = 65
+sql = 1
+footer_reads = [56, 88]
+parquet_writes = 1
+arrow_read_all = 1
+
+[extract-remote]
+connections = 26
+spatial_loads = 1
+execute = 105
+sql = 1
+footer_reads = 7
+parquet_writes = 1
+arrow_read_all = 1
+
+[inspect-remote]
+connections = 3
+spatial_loads = 1
+execute = 19
+
+[convert-remote]
+connections = 25
+spatial_loads = 1
+execute = 104
+sql = 2
+footer_reads = 13
+parquet_writes = 1
+arrow_read_all = 2
+
+[extract-remote-bbox]
+connections = 28
+spatial_loads = 1
+execute = 109
+sql = 1
+footer_reads = 7
+parquet_writes = 1
+arrow_read_all = 1
+
+[benchmark-explain]
+connections = 1
+spatial_loads = 1
+execute = 9
+
+[check-spec]
+# Five statements per geometry column; the two DESCRIBEs among them are known waste.
+connections = 1
+spatial_loads = 1
+execute = [50, 90]
+footer_reads = 7
+
+[inspect-stats]
+connections = 3
+spatial_loads = 1
+execute = 22
+footer_reads = 4
+
+[extract-columns]
+connections = 7
+spatial_loads = 1
+execute = 67
+sql = 1
+footer_reads = 28
+parquet_writes = 1
+arrow_read_all = 1
+
+[extract-wfs]
+connections = 3
+spatial_loads = 1
+execute = 12
+sql = 3
+footer_reads = 1
+parquet_writes = 1
+arrow_read_all = 2
