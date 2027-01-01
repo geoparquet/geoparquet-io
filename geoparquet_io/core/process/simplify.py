@@ -269,7 +269,10 @@ def _refresh_bbox_column(table: pa.Table, geom_col: str) -> pa.Table:
     if bbox_col is None or bbox_col not in table.column_names:
         return table
     field = table.schema.field(bbox_col)
-    struct = bbox_struct_array(table, geom_col, field.type)
+    # Simplifying makes no new height, so a zmin/zmax range still covers its row.
+    struct = bbox_struct_array(
+        table, geom_col, field.type, carried=table.column(bbox_col).combine_chunks()
+    )
     debug(f"Recomputed bbox covering column '{bbox_col}' from simplified geometry")
     return table.set_column(table.column_names.index(bbox_col), field, struct)
 

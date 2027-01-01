@@ -1972,11 +1972,14 @@ def with_geo_block(table: pa.Table, geo: dict) -> pa.Table:
     return table.replace_schema_metadata(with_geo_key(table.schema.metadata, geo))
 
 
-def bbox_struct_array(table: pa.Table, geometry_column: str, struct_type: pa.DataType):
+def bbox_struct_array(
+    table: pa.Table, geometry_column: str, struct_type: pa.DataType, carried: pa.Array | None = None
+):
     """Each row's bbox of ``geometry_column`` as a bbox struct of ``struct_type``.
-    NULL, EMPTY or unreadable gives NULL; an infinite coordinate raises; float32 rounds outward.
+    NULL, EMPTY or unreadable gives NULL; infinite raises; float32 rounds outward; Z is ``carried``.
     """
     import pyarrow as pa
+    import pyarrow.compute as pc
 
     from geoparquet_io.core.optional_deps import load_module
 
@@ -1990,6 +1993,15 @@ def bbox_struct_array(table: pa.Table, geometry_column: str, struct_type: pa.Dat
     corners = dict(zip(_ENVELOPE_ORDER, envelope, strict=True))
     children = []
     for field in struct_type:
+        if field.name not in corners:
+            values = (
+                pa.nulls(len(mask), field.type)
+                if carried is None
+                else pc.struct_field(carried, field.name)
+            )
+            # Zero under a NULL box, as below: a required field may hold no null.
+            children.append(pc.if_else(pa.array(mask), values, pa.scalar(0, field.type)))
+            continue
         values = np.where(mask, corners[field.name].to_numpy(zero_copy_only=False), 0.0)
         if pa.types.is_float32(field.type):
             values = _outward_float32(np, values, field.name.endswith("min"))
