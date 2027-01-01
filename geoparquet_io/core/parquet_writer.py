@@ -558,6 +558,7 @@ def resolve_input_crs(
     input_crs: dict | str | None,
     *,
     input_file: str | None = None,
+    original_metadata: Mapping | None = None,
     geometry_column: str | None = None,
     verbose: bool = False,
 ) -> dict | str | None:
@@ -569,7 +570,11 @@ def resolve_input_crs(
     if input_crs is not None:
         return input_crs
     if not input_file:
-        return None
+        from geoparquet_io.core.write_strategies.base import type_crs_for
+
+        # A piped input has no file. The output keeps its block's CRS, and the type must agree.
+        columns = sanitized_carried_geo(original_metadata).get("columns") or {}
+        return type_crs_for(columns.get(geometry_column))
 
     try:
         # RAW path: crs_of escapes its own argument. The geometry column picks which native

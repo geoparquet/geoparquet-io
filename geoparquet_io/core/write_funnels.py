@@ -17,6 +17,7 @@ from geoparquet_io.core.arrow_geo_metadata import (
     _normalize_arrow_large_types,
     nonplanar_edges_from_schema,
     with_planar_edge_types,
+    with_stated_type_crs,
 )
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import (
@@ -191,6 +192,30 @@ def _file_nonplanar_edges(input_file: str) -> dict[str, str]:
         )
         warn(f"Could not read the edges metadata of {input_file}; {fallback}: {e}")
     return detect_edges(native, declared)
+
+
+def _edges_by_file(con, path: str) -> dict[str, dict[str, str]]:
+    """``{file: {root column: edges}}`` of every file ``path`` matches, planar columns included.
+    One query each for schemas and blocks: a remote partition can have thousands of footers.
+    """
+    located = sql_path(path)
+    described = con.execute(f"SELECT * FROM parquet_schema({located})")
+    keys = [column[0] for column in described.description]
+    schemas: dict[str, list[dict]] = {}
+    for row in described.fetchall():
+        info = dict(zip(keys, row, strict=True))
+        schemas.setdefault(info["file_name"], []).append(info)
+    blocks = con.execute(
+        f"SELECT file_name, value FROM parquet_kv_metadata({located}) WHERE key = 'geo'"
+    ).fetchall()
+    geo = {file: sanitized_carried_geo({b"geo": value}, source=file) for file, value in blocks}
+    return {
+        file: {
+            **{column["name"]: PLANAR for column in root_schema_columns(schema)},
+            **detect_edges(dict(_native_geography_edges(schema)), block_edges(geo.get(file, {}))),
+        }
+        for file, schema in schemas.items()
+    }
 
 
 def _collect_nonplanar_edges_from_metadata(original_metadata: dict | None) -> dict[str, str]:
@@ -1194,7 +1219,11 @@ def write_parquet_with_metadata(
         verbose=verbose,
     )
     input_crs = resolve_input_crs(
-        input_crs, input_file=input_file, geometry_column=geometry_column, verbose=verbose
+        input_crs,
+        input_file=input_file,
+        original_metadata=original_metadata,
+        geometry_column=geometry_column,
+        verbose=verbose,
     )
 
     # Whether the rows reaching the writer carry a GeoArrow coordinate struct, and in which
@@ -1668,7 +1697,7 @@ def write_geoparquet_table(
         input_crs = (
             PARQUET_UNKNOWN_CRS
             if table_crs_is_unknown(table, geometry_column)
-            else crs_of(table, geometry_column=geometry_column, quiet=True)
+            else crs_of(table, geometry_column=geometry_column)
         )
 
     # Validated and resolved once, by the owner; every write below takes it.
@@ -1940,7 +1969,7 @@ def read_stdin_to_temp_file(verbose: bool = False) -> str:
     scratch_metadata = {k: v for k, v in metadata.items() if k not in (b"geo", "geo")}
 
     def prepare(table):
-        view, _ = planar_view(table)
+        view, _ = planar_view(with_stated_type_crs(table, sanitized_carried_geo(metadata)))
         return view.replace_schema_metadata(scratch_metadata)
 
     scratch_schema = prepare(schema.empty_table()).schema

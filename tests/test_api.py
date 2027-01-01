@@ -2186,6 +2186,84 @@ class TestReadPartition:
         assert table.num_rows > 0
         assert table.geometry_column == "geometry"
 
+    def test_read_partition_keeps_an_unknown_crs_on_every_geometry(self, tmp_path):
+        """DuckDB exports both columns as a type without a CRS."""
+        import geoarrow.pyarrow as ga
+
+        from geoparquet_io import read_partition
+        from geoparquet_io.core.crs_utils import field_type_crs_is_unknown
+
+        wkb = pa.array([bytes.fromhex("0101000000000000000000f03f000000000000f03f")])
+        typed = ga.wkb().with_crs("srid:0").wrap_array(wkb)
+        pq.write_table(pa.table({"footprint": typed, "label": typed}), tmp_path / "a.parquet")
+        table = read_partition(tmp_path)
+        assert table.geometry_column in ("footprint", "label")
+        for name in ("footprint", "label"):
+            assert field_type_crs_is_unknown(table.to_arrow().schema.field(name)), name
+
+        # The CRS comes from a file that was read, and that has the column.
+        projected = ga.wkb().with_crs("EPSG:5070").wrap_array(wkb)
+        (tmp_path / "a").mkdir()
+        pq.write_table(pa.table({"label": projected}), tmp_path / "a" / "old.parquet")
+        nested = pa.array([{"label": "x"}])
+        pq.write_table(pa.table({"footprint": projected, "m": nested}), tmp_path / "a.parquet")
+        pq.write_table(pa.table({"footprint": projected, "label": typed}), tmp_path / "b.parquet")
+        table = read_partition(tmp_path, allow_schema_diff=True)
+        assert field_type_crs_is_unknown(table.to_arrow().schema.field("label"))
+
+    def test_read_partition_types_every_geometry_as_read_does(self, tmp_path):
+        """DuckDB's Arrow export drops the default CRS, a custom CRS and the edges."""
+        import geoarrow.pyarrow as ga
+        import pyproj
+
+        from geoparquet_io import read, read_partition
+        from geoparquet_io.core.crs_utils import crs_of, field_type_crs_is_unknown
+        from geoparquet_io.core.edges import EdgesConflictError
+
+        wkb = pa.array([bytes.fromhex("0101000000000000000000f03f000000000000f03f")])
+        custom = pyproj.CRS.from_proj4("+proj=laea +lat_0=45 +lon_0=-100 +units=m").to_wkt()
+        sphere = ga.wkb().with_edge_type(ga.EdgeType.SPHERICAL)
+        types = {
+            "unknown": ga.wkb().with_crs("srid:0"),
+            "default": ga.wkb().with_crs("OGC:CRS84"),
+            "wgs84": ga.wkb().with_crs("EPSG:4326"),
+            "custom": ga.wkb().with_crs(custom),
+            "geography": sphere.with_crs("OGC:CRS84"),
+            "geography_unknown": sphere.with_crs("srid:0"),
+        }
+        columns = {name: type_.wrap_array(wkb) for name, type_ in types.items()}
+        pq.write_table(pa.table(columns), tmp_path / "a.parquet")
+        described = []
+        for table in (read(tmp_path / "a.parquet"), read_partition(tmp_path)):
+            schema = table.to_arrow().schema
+            described.append(
+                {
+                    name: (
+                        crs_of(schema, geometry_column=name, quiet=True),
+                        field_type_crs_is_unknown(schema.field(name)),
+                        schema.field(name).type.edge_type,
+                    )
+                    for name in types
+                }
+            )
+        assert described[1] == described[0]
+
+        # A file without the column says nothing about its edges; one that has it must agree.
+        pq.write_table(pa.table({"default": columns["default"]}), tmp_path / "b.parquet")
+        read_partition(tmp_path, allow_schema_diff=True)
+        pq.write_table(pa.table({"geography": columns["default"]}), tmp_path / "c.parquet")
+        with pytest.raises(EdgesConflictError):
+            read_partition(tmp_path, allow_schema_diff=True)
+
+        # A 1.x file states its edges in the block only.
+        entry = {"encoding": "WKB", "geometry_types": ["Point"], "edges": "spherical"}
+        geo = {"version": "1.1.0", "primary_column": "g", "columns": {"g": entry}}
+        (tmp_path / "v1").mkdir()
+        v1 = pa.table({"g": wkb}).replace_schema_metadata({"geo": json.dumps(geo)})
+        pq.write_table(v1, tmp_path / "v1" / "a.parquet")
+        v1_type = read_partition(tmp_path / "v1").to_arrow().schema.field("g").type
+        assert v1_type.edge_type == ga.EdgeType.SPHERICAL
+
     def test_read_partition_then_sort_hilbert(self, partition_dir):
         """Test reading a partitioned directory and then sorting it by Hilbert curve."""
         from geoparquet_io import read_partition

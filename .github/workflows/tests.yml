@@ -112,7 +112,7 @@ jobs:
       - name: Build a bare venv (pyarrow only — no duckdb, no click)
         run: |
           uv venv bare-venv --python 3.11
-          uv pip install -p bare-venv/bin/python 'pyarrow>=23.0.1,<27'
+          uv pip install -p bare-venv/bin/python 'pyarrow>=23.0.1'
 
       - name: Import the embeddable surface without duckdb or click
         env:
@@ -152,6 +152,10 @@ jobs:
       # Not a `matrix.coverage` flag: that would rename the job and break the required check.
       COVERAGE_JOB: >-
         ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11' }}
+      # The lock has pyarrow 26 (contourrs needs <27), and pyarrow 27 changed what a type without
+      # a CRS means. This cell runs on 27, so testing both adds no job.
+      PYARROW_27_JOB: >-
+        ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' }}
       # uv follows a .python-version file over `uv python install`; this keeps
       # each cell on its own interpreter, and the step after install checks it.
       UV_PYTHON: ${{ matrix.python-version }}
@@ -189,6 +193,13 @@ jobs:
           EXPECTED: ${{ matrix.python-version }}
         run: |
           uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
+      - name: Install pyarrow 27 over the lock
+        if: env.PYARROW_27_JOB == 'true'
+        run: |
+          uv pip install -p .venv 'pyarrow==27.*'
+          uv run --no-sync python -c "import pyarrow as pa; assert pa.__version__.startswith('27.'), pa.__version__"
+          echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
 
       - name: Pre-install DuckDB extensions
         shell: bash

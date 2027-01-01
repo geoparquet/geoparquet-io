@@ -638,7 +638,10 @@ class ArrowStreamingStrategy(BaseWriteStrategy):
         rows_written = 0
         groups_written = 0
         for offset, length in _binary_cast_spans(batch, schema_with_meta):
-            part = batch if length == batch.num_rows else batch.slice(offset, length)
+            part = batch
+            if length != batch.num_rows:
+                # Copied: a slice keeps the batch's 64-bit offsets, which the cast refuses.
+                part = pa.concat_batches([batch.slice(offset, length)])
             if use_native_geometry:
                 part = self._convert_batch_to_geoarrow(
                     part, geometry_column, geoarrow_type, schema_with_meta

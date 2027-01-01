@@ -7,6 +7,7 @@ import os
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from geoparquet_io.core.arrow_geo_metadata import with_stated_type_crs
 from geoparquet_io.core.column_selection import unique_name
 from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
@@ -48,7 +49,7 @@ from geoparquet_io.core.remote import (
     needs_httpfs,
 )
 from geoparquet_io.core.sizing import bytes_to_mb
-from geoparquet_io.core.stream_io import write_output
+from geoparquet_io.core.stream_io import file_stream_metadata, write_output
 from geoparquet_io.core.streaming import is_stdin, should_stream_output
 from geoparquet_io.core.write_funnels import read_stdin_to_temp_file, write_parquet_with_metadata
 
@@ -398,7 +399,7 @@ def add_kdtree_table(
         # copy is the planar view and the result gets the input's edges back.
         warn_planar_math("add_kdtree", table, geom_col)
         view, registered = planar_view(table, "kdtree_input")
-        pq.write_table(view, temp_path)
+        pq.write_table(with_stated_type_crs(view), temp_path)
         resolve_rewrite_url(temp_path, label="the table")
 
         if iterations is None:
@@ -424,7 +425,7 @@ def add_kdtree_table(
             if table.schema.metadata:
                 result = result.replace_schema_metadata(table.schema.metadata)
 
-            return registered.restore_edges(result)
+            return registered.restore_types(result)
         finally:
             con.close()
 
@@ -646,7 +647,10 @@ def _add_kdtree_streaming(
             # Get metadata from input
             from geoparquet_io.core.common import get_parquet_metadata
 
-            metadata, _ = get_parquet_metadata(working_file, verbose=False)
+            if should_stream_output(output_path):
+                metadata = file_stream_metadata(con, working_file)
+            else:
+                metadata, _ = get_parquet_metadata(working_file, verbose=False)
 
             # Write output
             write_output(

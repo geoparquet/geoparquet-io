@@ -231,7 +231,7 @@ def add_index_table(spec, table, column_name, resolution, geometry_column=None, 
         result = con.sql(f"SELECT {', '.join(columns)} FROM {source}").arrow().read_all()
         if table.schema.metadata:
             result = result.replace_schema_metadata(table.schema.metadata)
-        return registered.restore_edges(result)
+        return registered.restore_types(result)
     finally:
         con.close()
 

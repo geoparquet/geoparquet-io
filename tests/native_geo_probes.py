@@ -56,7 +56,9 @@ def geo_block_crs_id(path, column: str = "geometry"):
         return NO_CRS_KEY
     if col_meta["crs"] is None:
         return CRS_NULL
-    return (col_meta["crs"] or {}).get("id")
+    crs = col_meta["crs"]
+    # A text crs is not PROJJSON, so it is its own id.
+    return crs if isinstance(crs, str) else crs.get("id")
 
 
 def logical_geo_types(path) -> dict[str, tuple[str, dict | None]]:
@@ -172,14 +174,16 @@ def conus_wkb(*projections: str) -> list[tuple]:
 
 
 def write_native_geo_only(path, rows, columns, compression="zstd", **write_options) -> Path:
-    """Write a Parquet file with native geo logical types and **no** ``geo`` key.
-    ``columns`` maps a name to ``(row index, geoarrow type)``; options go to ``pq.write_table``.
+    """Write a native-geo-only file: ``geo`` metadata absent, and the columns' types carrying the CRS.
+    ``columns`` maps a name to ``(row index, geoarrow type)``; a type without a CRS gets OGC:CRS84.
     """
     arrays = {
         "id": pa.array([row[0] for row in rows], type=pa.int64()),
         "grp": pa.array([row[1] for row in rows]),
     }
     for name, (index, geo_type) in columns.items():
+        if geo_type.crs is None:
+            geo_type = geo_type.with_crs("OGC:CRS84")
         arrays[name] = pa.ExtensionArray.from_storage(
             geo_type, pa.array([bytes(row[index]) for row in rows], type=pa.binary())
         )

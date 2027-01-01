@@ -82,7 +82,7 @@ def test_derive_v2_geo_metadata_describes_a_native_geography_column(tmp_path):
     from geoparquet_io.core.parquet_footer import patch_or_rewrite
     from geoparquet_io.core.write_funnels import rewrite_footer_kv
 
-    geography = ga.wkb().wrap_array(wkb)
+    geography = ga.wkb().with_crs("OGC:CRS84").wrap_array(wkb)
     path = tmp_path / "geography.parquet"
     pq.write_table(pa.table({"id": [1, 2], "geometry": geography}), str(path), row_group_size=1)
     # PyArrow omits spherical statistics; supply the geodesic extents when retyping.

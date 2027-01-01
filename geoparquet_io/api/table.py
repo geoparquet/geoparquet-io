@@ -26,6 +26,7 @@ from geoparquet_io.core.check_options import (
 from geoparquet_io.core.check_parquet_structure import CheckProfile
 from geoparquet_io.core.edges import edges_of, state_edges
 from geoparquet_io.core.file_utils import get_all_parquet_files, scratch_path, unlink_released_file
+from geoparquet_io.core.geoarrow_encoding import with_parquet_crs
 from geoparquet_io.core.geometry_detection import BUILT_GEOMETRY_COLUMN
 from geoparquet_io.core.http_retry import DEFAULT_TIMEOUT
 from geoparquet_io.core.index_ops import get_index_spec, validate_partition_arguments
@@ -139,7 +140,7 @@ def read(path: str | Path, **kwargs) -> Table:
 
     from geoparquet_io.core.parquet_writer import resolve_output_geoparquet_version
 
-    arrow_table = pq.read_table(str(path), **kwargs)
+    arrow_table = with_parquet_crs(pq.read_table(str(path), **kwargs), str(path))
     table = Table(arrow_table)
     # Lets write() pick the version the CLI would for this file, even when pq.read_table demoted
     # native geometry columns to plain binary.
@@ -185,13 +186,18 @@ def read_partition(
     from geoparquet_io.core.duckdb_utils import (
         _wrap_query_with_wkb_conversion,
         describe_query,
-        duckdb_type_is_geometry,
         get_duckdb_connection,
+        parse_duckdb_geo_type,
         s3_config_scope,
     )
+    from geoparquet_io.core.edges import agree_across_files
+    from geoparquet_io.core.geoarrow_encoding import stated_crs
     from geoparquet_io.core.geometry_detection import primary_geometry_column
-    from geoparquet_io.core.partition.reader import build_read_parquet_expr
+    from geoparquet_io.core.parquet_writer import resolve_input_crs
+    from geoparquet_io.core.partition.reader import build_read_parquet_expr, resolve_read_path
     from geoparquet_io.core.remote import needs_httpfs
+    from geoparquet_io.core.streaming import apply_geoarrow_extension_type
+    from geoparquet_io.core.write_funnels import _edges_by_file
 
     remote = remote_options_from_keywords(
         "read_partition",
@@ -214,14 +220,32 @@ def read_partition(
         con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(path_str))
         try:
             query = f"SELECT * FROM {expr}"
-            for name, type_ in describe_query(con, query):
-                # A CRS-typed GEOMETRY crosses Arrow with its CRS; only a bare one is wrapped.
-                if duckdb_type_is_geometry(type_, allow_crs=False):
-                    query = _wrap_query_with_wkb_conversion(query, name)
-
+            geometries = {
+                name: parsed[1]
+                for name, type_ in describe_query(con, query)
+                if (parsed := parse_duckdb_geo_type(type_))
+            }
+            query = _wrap_query_with_wkb_conversion(query, geometries)
             arrow_table = con.sql(query).arrow().read_all()
+            files = (
+                _edges_by_file(con, resolve_read_path(path_str, hive_input)[0])
+                if geometries
+                else {}
+            )
         finally:
             con.close()
+
+        # DuckDB's Arrow export drops edges and some CRSs. A file with the column states both.
+        for name, described_crs in geometries.items():
+            edges = {
+                file: {name: columns[name]} for file, columns in files.items() if name in columns
+            }
+            agreed = agree_across_files(edges).get(name)
+            crs = resolve_input_crs(None, input_file=next(iter(edges), None), geometry_column=name)
+            # A spelling of the default, such as EPSG:4326, resolves to None: keep it as it is.
+            arrow_table = apply_geoarrow_extension_type(
+                arrow_table, name, stated_crs(crs or described_crs), agreed
+            )
 
     # Detect geometry column from the combined table
     geometry_column = primary_geometry_column(arrow_table)
@@ -449,9 +473,17 @@ class Table:
         Args:
             table: PyArrow Table containing GeoParquet data
             geometry_column: Name of geometry column (auto-detected if None)
-            crs: CRS (PROJJSON dict or string) for a table with none; else OGC:CRS84 is written
+            crs: CRS (PROJJSON dict or string) if the table states none; one it states wins
         """
         self._table = table
+        from geoparquet_io.core.arrow_geo_metadata import with_given_crs
+        from geoparquet_io.core.crs_utils import (
+            _as_comparable,
+            crs_equal,
+            crs_of,
+            get_crs_display_name,
+            load_crs,
+        )
         from geoparquet_io.core.geometry_detection import primary_geometry_column
 
         # A derived table may lack the named column: ``write()`` refuses that name, so only the
@@ -466,6 +498,18 @@ class Table:
         # _wrap: a transformed table is different bytes.
         self._source_path: str | None = None
         self._source_stat: tuple[int, int] | None = None
+        crs = _as_comparable(crs)
+        column = self._geometry_column
+        if crs is not None and column is not None and column in table.column_names:
+            stated = crs_of(table, geometry_column=column, quiet=True)
+            if stated is None:
+                self._table = with_given_crs(table, column, crs)
+            elif not crs_equal(load_crs(stated) or stated, load_crs(crs) or crs):
+                warn(
+                    f"crs={get_crs_display_name(crs)} is ignored: the table states "
+                    f"{get_crs_display_name(stated)}. To change coordinates, use Table.reproject()."
+                )
+                crs = None
         self._crs_hint: dict | str | None = crs
 
     _KEEP_CRS_HINT = object()
@@ -482,6 +526,8 @@ class Table:
         # The sentinel default widens `crs` to `object`; past the identity test
         # only the declared CRS shapes remain, which the cast states.
         hint = self._crs_hint if crs is Table._KEEP_CRS_HINT else cast("dict | str | None", crs)
+        if crs is Table._KEEP_CRS_HINT and geometry_column != self._geometry_column:
+            hint = None  # it describes the other column
         derived = Table(table, geometry_column=geometry_column, crs=hint)
         derived._auto_version_hint = self._auto_version_hint
         # `_source_path` is deliberately not carried: a derived table is
@@ -1909,9 +1955,11 @@ class Table:
             assume_crs84=assume_crs84,
             primary_column=None if declared else self._geometry_column,
         )
-        # The source-CRS hint would mislabel transformed coordinates; the
-        # reprojected table's CRS is target_crs by construction.
-        return self._wrap(result, self._geometry_column, crs=target_crs)
+        # The result states target_crs, so the constructor has nothing to add. The hint covers
+        # a geo block too broken to hold it.
+        reprojected = self._wrap(result, self._geometry_column, crs=None)
+        reprojected._crs_hint = target_crs
+        return reprojected
 
     def partition_by_quadkey(
         self,
@@ -2525,7 +2573,7 @@ class Table:
             )
 
             # Read the output file
-            return pq.read_table(str(temp_output))
+            return with_parquet_crs(pq.read_table(str(temp_output)), str(temp_output))
         finally:
             unlink_released_file(temp_input)
             unlink_released_file(temp_output)
@@ -2764,7 +2812,8 @@ class Table:
             try:
                 self._run_on_one_file(repair, target)
                 # Read with pyarrow, not read(): the Table must not be a view of a scratch file.
-                return Table(pq.read_table(target), geometry_column=self._geometry_column)
+                repaired = with_parquet_crs(pq.read_table(target), target)
+                return Table(repaired, geometry_column=self._geometry_column)
             finally:
                 unlink_released_file(Path(target))
 

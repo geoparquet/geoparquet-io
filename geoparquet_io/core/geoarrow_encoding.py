@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from geoparquet_io.core.crs_utils import PARQUET_UNKNOWN_CRS, is_default_crs, is_unknown_type_crs
+from geoparquet_io.core.arrow_types import _rebuild_array_with_type
+from geoparquet_io.core.crs_utils import (
+    DEFAULT_CRS_LABEL,
+    PARQUET_UNKNOWN_CRS,
+    is_default_crs,
+    is_unknown_type_crs,
+)
 from geoparquet_io.core.edges import geoarrow_edge_type, is_nonplanar
 from geoparquet_io.core.logging_config import debug
 
@@ -36,23 +42,90 @@ def is_geoarrow_extension_field(field: pa.Field) -> bool:
     return name is not None and name.startswith("geoarrow.")
 
 
+def stated_crs(crs: dict | str | None) -> dict | str:
+    """The CRS a geometry type names for ``crs``: ``srid:0`` if unknown, OGC:CRS84 if None.
+    Never leave a type bare: pyarrow writes that to Parquet as OGC:CRS84 before 27, then as srid:0.
+    """
+    return PARQUET_UNKNOWN_CRS if is_unknown_type_crs(crs) else crs or DEFAULT_CRS_LABEL
+
+
+def with_stated_crs(geoarrow_type, crs: dict | str | None):
+    """``geoarrow_type`` naming :func:`stated_crs`, with every spelling of the default as OGC:CRS84."""
+    return geoarrow_type.with_crs(stated_crs(None if is_default_crs(crs) else crs))
+
+
 def native_wkb_type(crs: dict | str | None, edges: str | None = None):
     """The ``geoarrow.wkb`` type a 2.0 / parquet-geo-only geometry column is written as.
-    ``crs`` must be what the ``geo`` block declares for the column; a default CRS carries none.
+    ``crs`` must be what the ``geo`` block declares for the column.
     """
     import geoarrow.pyarrow as ga
 
-    geoarrow_type = ga.wkb()
-    if is_unknown_type_crs(crs):
-        # An unknown CRS is `srid:0` in the type; bare would mean OGC:CRS84.
-        geoarrow_type = geoarrow_type.with_crs(PARQUET_UNKNOWN_CRS)
-    elif crs and not is_default_crs(crs):
-        geoarrow_type = geoarrow_type.with_crs(crs)
+    geoarrow_type = with_stated_crs(ga.wkb(), crs)
     # A column the block declares non-planar is a GEOGRAPHY; typing it a planar
     # GEOMETRY beside `edges: spherical` makes the file disagree with itself.
     if is_nonplanar(edges):
         geoarrow_type = geoarrow_type.with_edge_type(geoarrow_edge_type(edges))
     return geoarrow_type
+
+
+def bare_wkb_fields(schema: pa.Schema) -> list[str]:
+    """Names of the ``geoarrow.wkb`` columns whose registered type names no CRS.
+    gpio reads such a type as OGC:CRS84, whatever the pyarrow release makes of it.
+    """
+    return [
+        field.name
+        for field in schema
+        if is_wkb_extension_field(field) and getattr(field.type, "crs", "") is None
+    ]
+
+
+def with_field_crs(data, crs_by_column: dict):
+    """The table, reader or schema with each named ``geoarrow.wkb`` column's type stating that CRS."""
+    import pyarrow as pa
+
+    if isinstance(data, pa.RecordBatchReader):
+        tables = (with_field_crs(pa.Table.from_batches([b]), crs_by_column) for b in data)
+        batches = (batch for table in tables for batch in table.to_batches())
+        return pa.RecordBatchReader.from_batches(
+            with_field_crs(data.schema, crs_by_column), batches
+        )
+    for name, crs in crs_by_column.items():
+        schema = getattr(data, "schema", data)
+        index = schema.get_field_index(name)
+        field = schema.field(index).with_type(with_stated_crs(schema.field(index).type, crs))
+        if data is schema:
+            data = data.set(index, field)
+        else:
+            column = _rebuild_array_with_type(data.column(index), field.type)
+            data = data.set_column(index, field, column)
+    return data
+
+
+def with_parquet_crs(data, parquet_file: str):
+    """A read of ``parquet_file`` (table, reader or schema) with the CRS that its Parquet types state.
+    pyarrow 27 and later, and DuckDB, leave ``srid:0`` as a type without a CRS.
+    """
+    from geoparquet_io.core.duckdb_metadata import (
+        get_schema_info,
+        parse_geometry_logical_type,
+        resolve_crs_reference,
+    )
+    from geoparquet_io.core.file_utils import get_first_parquet_file, is_partition_path
+    from geoparquet_io.core.parquet_schema import root_schema_columns
+
+    bare = bare_wkb_fields(getattr(data, "schema", data))
+    if not bare:
+        return data
+    source = get_first_parquet_file(parquet_file) if is_partition_path(parquet_file) else None
+    stated = {}
+    for column in root_schema_columns(get_schema_info(source or parquet_file)):
+        logical_type = parse_geometry_logical_type(column.get("logical_type") or "") or {}
+        if column["name"] in bare and (crs := logical_type.get("crs")):
+            unknown = is_unknown_type_crs(crs)
+            stated[column["name"]] = (
+                crs if unknown else resolve_crs_reference(source or parquet_file, crs)
+            )
+    return with_field_crs(data, stated)
 
 
 def is_wkb_extension_field(field: pa.Field) -> bool:
@@ -138,8 +211,9 @@ def determine_geoarrow_target_type(
     if dimension_enum is not None:
         common = common.with_dimensions(dimension_enum)
 
-    if input_crs and not is_default_crs(input_crs) and not is_unknown_type_crs(input_crs):
-        common = common.with_crs(input_crs)
+    # A native encoding has no Parquet type, so an unknown CRS stays GeoArrow's own: none named.
+    if not is_unknown_type_crs(input_crs):
+        common = with_stated_crs(common, input_crs)
 
     encoding = common.extension_name.replace("geoarrow.", "")
     return common, encoding

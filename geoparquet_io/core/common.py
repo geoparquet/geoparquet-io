@@ -22,6 +22,7 @@ from geoparquet_io.core.file_utils import (
     is_partition_path,
 )
 from geoparquet_io.core.geo_metadata import bbox_struct_sql, build_bbox_covering
+from geoparquet_io.core.geoarrow_encoding import with_parquet_crs
 from geoparquet_io.core.geometry_detection import (
     file_geometry_value_sql,
     primary_geometry_column,
@@ -79,10 +80,9 @@ def get_parquet_metadata(parquet_file, verbose=False):
         # Create a simple object that mimics PyArrow schema for basic usage
         schema = _DuckDBSchemaWrapper(schema_info)
     else:
-        # Close before returning: callers rewrite this file in place, and Windows refuses to
-        # rename over a path this process still holds open.
+        # Close before returning: callers replace this file, and Windows refuses while it is open.
         with pq.ParquetFile(file_to_check) as pf:
-            schema = pf.schema_arrow
+            schema = with_parquet_crs(pf.schema_arrow, file_to_check)
 
     if verbose and kv_metadata:
         debug("\nParquet metadata key-value pairs:")

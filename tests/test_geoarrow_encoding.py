@@ -37,10 +37,12 @@ def test_empty_geometry_types_falls_back_to_wkb():
     assert encoding == "WKB"
 
 
-def test_no_crs_attached_when_input_crs_default():
-    """Default path (no input_crs) must not attach a CRS to the target type."""
+def test_default_crs_is_stated_and_unknown_is_not():
+    """GeoArrow reads a type without a CRS as unknown, so the default has to be named."""
     target, _ = determine_geoarrow_target_type(["Point"])
-    assert target.crs is None
+    assert "OGC:CRS84" in str(target.crs)
+    unknown, _ = determine_geoarrow_target_type(["Point"], input_crs="srid:0")
+    assert unknown.crs is None
 
 
 def test_crs_is_attached_to_target_type():

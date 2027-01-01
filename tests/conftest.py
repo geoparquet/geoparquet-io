@@ -131,6 +131,7 @@ PACKAGE_CACHES = (
     crs_utils._emit_crs_disagreement_warning,
     crs_utils._emit_ignored_crs_id_warning,
     crs_utils._emit_empty_crs_warning,
+    crs_utils._emit_bare_type_warning,
     crs_utils._emit_null_crs_warning,
     crs_utils._emit_srid0_crs_warning,
     crs_utils._emit_rebuilt_crs_warning,

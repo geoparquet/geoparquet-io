@@ -641,7 +641,7 @@ def extract_table(
             result = result.replace_schema_metadata(metadata)
         # A repaired column is planar GEOMETRY and must not be relabelled with its old edges.
         passed_through = [c for c in registered.fields if not (geometry_repaired and c == geom_col)]
-        return registered.restore_edges(result, passed_through)
+        return registered.restore_types(result, passed_through)
     finally:
         con.close()
 

@@ -18,7 +18,8 @@ from geoparquet_io.core.arrow_geo_metadata import (
     nonplanar_edges_from_schema,
     with_planar_edge_types,
 )
-from geoparquet_io.core.process.simplify import _with_carried_edges
+from geoparquet_io.core.geo_metadata import KEEP_CRS
+from geoparquet_io.core.process.simplify import _with_carried_type
 from geoparquet_io.core.write_funnels import table_nonplanar_edges, write_geoparquet_table
 from tests.native_geo_probes import (
     conus_wkb,
@@ -320,7 +321,7 @@ class TestSimplify:
         assert carried.get("edges", "planar") == expected
 
     def test_carried_edges_are_set_on_the_block(self, rows):
-        out = _with_carried_edges(_plain_table(rows), "geometry", "spherical")
+        out = _with_carried_type(_plain_table(rows), "geometry", "spherical", KEEP_CRS, "1.1")
         assert json.loads(out.schema.metadata[b"geo"])["columns"]["geometry"]["edges"] == (
             "spherical"
         )

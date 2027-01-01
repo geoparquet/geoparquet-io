@@ -40,6 +40,7 @@ from geoparquet_io.core.geo_metadata import (
     sanitized_carried_geo,
     sanitized_carried_geo_of_file,
 )
+from geoparquet_io.core.geoarrow_encoding import with_parquet_crs
 from geoparquet_io.core.geometry_detection import primary_geometry_column
 from geoparquet_io.core.logging_config import debug, warn
 from geoparquet_io.core.parquet_schema import root_schema_columns
@@ -240,7 +241,7 @@ def written_geo_block(
     memory_limit: str | None = None,
 ) -> dict:
     """Compose output facts from the written file, without re-running the user's query."""
-    schema = pq.read_schema(path)
+    schema = with_parquet_crs(pq.read_schema(path), path)
     primary = options.geometry_column
     written = sanitized_carried_geo(schema.metadata)
     names = {

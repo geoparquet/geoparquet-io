@@ -431,6 +431,16 @@ Some `geoarrow-types` releases misread a Parquet CRS of the form `srid:<n>`, and
 
 A probe runs first, and a patch applies only if the probe finds the bug. The last two share one probe.
 
+### The CRS of a GeoArrow type
+
+pyarrow before 27 writes a GeoArrow type that names no CRS to Parquet as OGC:CRS84. pyarrow 27 writes it as `srid:0` (unknown), and also reads `srid:0` back as a type that names no CRS. gpio works the same on both because it never depends on that mapping:
+
+- A type gpio builds states its CRS. Use `native_wkb_type` or `with_stated_crs` in `core/geoarrow_encoding.py`. Before a raw `pq.write_table` of a table gpio did not build, use `with_stated_type_crs` in `core/arrow_geo_metadata.py`.
+- After pyarrow reads a Parquet file, `with_parquet_crs` puts `srid:0` back from the Parquet type.
+- A type in memory that names no CRS means OGC:CRS84.
+
+DuckDB also drops `srid:0` from its Arrow output. `RegisteredArrow.restore_types` gives a passed-through column its type back.
+
 ### Chunked PMTiles
 
 The scratch space that tippecanoe needs grows with the number of features. `core/pmtiles_chunks.py` splits the input into a grid, tiles each cell, and joins the archives with `tile-join`.

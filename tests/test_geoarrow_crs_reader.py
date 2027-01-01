@@ -328,6 +328,15 @@ class TestNoGeoBlockCrs:
         assert isinstance(crs, dict)
         assert crs["id"] == {"authority": "EPSG", "code": 3857}
 
+    def test_table_crs_resolves_an_srid_type(self):
+        ga = pytest.importorskip("geoarrow.pyarrow")
+        table = pa.table({"geometry": ga.wkb().with_crs("srid:5070").wrap_array(pa.array([b""]))})
+        assert crs_of(table)["id"] == {"authority": "EPSG", "code": 5070}
+
+        geo = {"primary_column": "geometry", "columns": {"geometry": {"crs": "srid:0"}}}
+        table = table.replace_schema_metadata({"geo": json.dumps(geo)})
+        assert crs_of(table) == "srid:0", "text in the block must reach the code that refuses it"
+
     def test_write_preserves_the_projected_crs(self, tmp_path):
         import geoparquet_io as gpio
 

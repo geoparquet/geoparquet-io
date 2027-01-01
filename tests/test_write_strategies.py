@@ -1496,14 +1496,12 @@ class TestNativeWkbTypeHelpers:
 
     WKB_POINT = struct.pack("<BI2d", 1, 1, 1.0, 2.0)
 
-    def test_native_wkb_type_omits_a_default_crs(self):
-        """A default CRS is carried by omission, the way the geo block omits the key."""
-        import geoarrow.pyarrow as ga
-
+    def test_native_wkb_type_states_a_default_crs(self):
+        """Left bare, pyarrow writes it as OGC:CRS84 before 27 and as ``srid:0`` from 27 on."""
         from geoparquet_io.core.geoarrow_encoding import native_wkb_type
 
-        assert native_wkb_type(None).crs == ga.wkb().crs
-        assert native_wkb_type({"id": {"authority": "OGC", "code": "CRS84"}}).crs == ga.wkb().crs
+        for crs in (None, {"id": {"authority": "OGC", "code": "CRS84"}}):
+            assert json.loads(native_wkb_type(crs).__arrow_ext_serialize__())["crs"] == "OGC:CRS84"
 
     def test_native_wkb_type_carries_a_projected_crs(self):
         """The CRS the geo block declares is what the logical type must carry."""

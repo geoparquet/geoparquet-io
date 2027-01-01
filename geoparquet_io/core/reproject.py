@@ -88,7 +88,7 @@ from geoparquet_io.core.remote import (
     upload_if_remote,
     validate_profile_for_urls,
 )
-from geoparquet_io.core.stream_io import _file_stream_metadata, write_output
+from geoparquet_io.core.stream_io import file_stream_metadata, write_output
 from geoparquet_io.core.streaming import is_stdin, should_stream_output
 from geoparquet_io.core.write_funnels import (
     _stream_input_metadata,
@@ -277,7 +277,7 @@ def reproject_table(
     con = get_duckdb_connection(load_spatial=True, load_httpfs=False)
     try:
         warn_planar_math("reproject", table, geom_col)
-        register_arrow(con, "__input_table", table)
+        registered = register_arrow(con, "__input_table", table)
 
         source_table = create_geometry_view(con, "__input_table", geom_col, "__input_view")
 
@@ -293,6 +293,9 @@ def reproject_table(
 
         with _naming_the_target_crs(geom_col, target_crs):
             result = con.sql(query).arrow().read_all()
+        # Only the other columns keep what their type says: this one has moved.
+        registered.crs_fields.pop(geom_col, None)
+        result = registered.restore_types(result, registered.fields.keys() - {geom_col})
 
         metadata = dict(table.schema.metadata or {})
         if b"geo" not in metadata:
@@ -648,13 +651,10 @@ def _reproject_streaming(
             # Get original metadata for preservation
             from geoparquet_io.core.common import get_parquet_metadata
 
-            metadata, schema = get_parquet_metadata(working_file, verbose=False)
-            metadata = metadata or {}
-            if b"geo" not in metadata:
+            metadata, _ = get_parquet_metadata(working_file, verbose=False)
+            if should_stream_output(output_path) or b"geo" not in (metadata or {}):
                 # Without a block the next command would read the new coordinates as lon/lat.
-                metadata = _file_stream_metadata(
-                    con, f"read_parquet({sql_path(working_url)})", working_file, schema, metadata
-                )
+                metadata = file_stream_metadata(con, working_file)
 
             # Auto version mode: same contract as the file-based path.
             # The stream funnel only sees the metadata, so the file is asked here.
