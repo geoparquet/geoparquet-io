@@ -58,6 +58,7 @@ from geoparquet_io.core.geo_metadata import (
     compose_geo_block,
     geo_key_value,
     geometry_stats_of,
+    is_bbox_struct_field,
     sanitized_carried_geo,
     sanitized_carried_geo_of_file,
     strip_derived_stats,
@@ -172,6 +173,13 @@ def _retarget_carried_geo(
     return with_geo_key(metadata, block)
 
 
+def _warn_carried_table_boxes(table: pa.Table, bbox_col: str | None) -> None:
+    """:func:`_warn_stale_bbox_structs` for a table whose primary is the geometry that moves."""
+    names = [f.name for f in table.schema if is_bbox_struct_field(f) and f.name != bbox_col]
+    if names:
+        _warn_stale_bbox_structs(names, sanitized_carried_geo(table.schema.metadata))
+
+
 def _outside_target_message(geom_col: str, target_crs: str) -> str:
     return (
         f"Column '{geom_col}' holds a geometry with an infinite coordinate in {target_crs}, "
@@ -268,6 +276,8 @@ def reproject_table(
 
         primary = primary_column or _table_primary(table, geom_col)
         bbox_col = _table_bbox_column(table, geom_col, primary)
+        if geom_col == primary:
+            _warn_carried_table_boxes(table, bbox_col)
         reprojected = _reproject_query(
             source_table, geom_col, effective_source_crs, target_crs, bbox_col
         )
@@ -305,16 +315,19 @@ def _get_bbox_column_name(input_path: str, verbose: bool) -> str | None:
 
 
 def _warn_carried_bbox_structs(input_path: str, bbox_col: str | None) -> None:
+    """:func:`_warn_stale_bbox_structs` for a file, whose primary geometry is the one that moves."""
+    names = bbox_shaped_struct_columns(get_schema_info(input_path))
+    candidates = [name for name in names if name != bbox_col]
+    if candidates:
+        _warn_stale_bbox_structs(candidates, sanitized_carried_geo_of_file(input_path))
+
+
+def _warn_stale_bbox_structs(names: list[str], geo_meta: dict) -> None:
     """Warn about bbox-shaped structs that keep source-CRS values beside reprojected geometry.
 
-    Only ``bbox_col`` is recomputed. A non-primary geometry's own covering is not stale.
+    A box that a geometry other than ``geo_meta``'s primary declares is not stale.
     """
-    schema_info = get_schema_info(input_path)
-    candidates = [name for name in bbox_shaped_struct_columns(schema_info) if name != bbox_col]
-    if not candidates:
-        return
-    geo_meta = sanitized_carried_geo_of_file(input_path)
-    for name in candidates:
+    for name in names:
         if _bbox_claimed_by_another_column(geo_meta, name):
             continue
         warn(

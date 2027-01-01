@@ -190,6 +190,22 @@ def test_the_in_memory_block_describes_the_moved_geometry():
     assert "bbox" not in _geo(out)["columns"]["geometry"]
 
 
+@pytest.mark.parametrize("run", [_in_memory, _file, _stream])
+def test_a_box_left_in_the_source_crs_is_named(tmp_path, caplog, run):
+    """The geometry declares ``tile``, so an undeclared struct called ``bbox`` keeps its values."""
+    table = _table(SHAPES, covering="tile", bbox="tile")
+    table = table.append_column("bbox", table["tile"])
+    run(table, "EPSG:3035", tmp_path)
+    assert "Carrying 'bbox' through unchanged" in caplog.text
+    assert "Carrying 'tile'" not in caplog.text
+    if run is _in_memory:
+        # The primary's own box is still right when only ``geom2`` moves.
+        caplog.clear()
+        table = _table(SHAPES, covering=None, also=["geom2"])
+        ops.reproject(table, target_crs="EPSG:3035", geometry_column="geom2")
+        assert "Carrying" not in caplog.text
+
+
 @pytest.mark.parametrize("run", [_in_memory, _file, _file_2_0, _stream])
 def test_a_geometry_outside_the_target_crs_is_refused_by_name(tmp_path, run):
     """The input is finite, so the error blames the target CRS, bbox column or not."""
