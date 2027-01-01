@@ -33,7 +33,11 @@ from geoparquet_io.core.edges import (
     is_geodesic,
     without_edges,
 )
-from geoparquet_io.core.exceptions import ExtensionUnavailableError, ValidationError
+from geoparquet_io.core.exceptions import (
+    ExtensionUnavailableError,
+    GeoParquetError,
+    ValidationError,
+)
 from geoparquet_io.core.file_utils import (
     _SPILL_LOCK_NAME,
     _process_is_alive,
@@ -176,6 +180,62 @@ def _apply_s3_settings(con, settings: Mapping[str, Any]) -> None:
     region = settings.get("region")
     if region:
         con.execute(f"SET s3_region={sql_literal(region)};")
+
+
+#: The settings httpfs fills from the environment at LOAD, with the variables it reads for each.
+_AWS_ENV_SETTINGS = {
+    "s3_access_key_id": ("AWS_ACCESS_KEY_ID",),
+    "s3_secret_access_key": ("AWS_SECRET_ACCESS_KEY",),
+    "s3_session_token": ("AWS_SESSION_TOKEN",),
+    "s3_region": ("AWS_REGION", "AWS_DEFAULT_REGION"),
+}
+
+
+#: Public data that is read without the user's credentials. A secret applies to its scope alone,
+#: so the same connection still signs the user's own files, and sends them to their own endpoint.
+_PUBLIC_DATA_SECRETS = [
+    # The GAUL admin boundaries. data.source.coop is not AWS, and refuses AWS keys.
+    "CREATE SECRET IF NOT EXISTS gpio_gaul (TYPE s3, KEY_ID '', SECRET '', SESSION_TOKEN '', "
+    "ENDPOINT 'data.source.coop', URL_STYLE 'path', USE_SSL true, "
+    "SCOPE 's3://nlebovits/gaul-l2-admin/')",
+    # The Overture admin boundaries, which are on AWS also when the user's own files are not.
+    "CREATE SECRET IF NOT EXISTS gpio_overture (TYPE s3, KEY_ID '', SECRET '', SESSION_TOKEN '', "
+    "ENDPOINT 's3.amazonaws.com', URL_STYLE 'path', USE_SSL true, REGION 'us-west-2', "
+    "SCOPE 's3://overturemaps-us-west-2/')",
+]
+
+
+def _httpfs_loaded(con) -> bool:
+    """Whether httpfs is loaded, also when DuckDB autoloaded it: only httpfs has the s3 type."""
+    probe = "SELECT count(*) FROM duckdb_secret_types() WHERE type = 's3'"
+    return bool(fetch_one(con.execute(probe))[0])
+
+
+def _load_httpfs(con) -> None:
+    """Load httpfs, and the secrets that keep the user's credentials out of public reads."""
+    _install_and_load_extension(con, "httpfs")
+    for secret in _PUBLIC_DATA_SECRETS:
+        con.execute(secret)
+
+
+def _child_cursor(con):
+    """A second cursor on ``con``'s database, with the S3 endpoint and keys of ``con``.
+    DuckDB gives a plain ``con.cursor()`` none of the settings made for the session.
+    """
+    # Named one by one: DuckDB 2.0 leaves session values out of duckdb_settings().
+    names = ("s3_endpoint", "s3_url_style", "s3_use_ssl", *_AWS_ENV_SETTINGS)
+    cursor = con.cursor()
+    if _httpfs_loaded(con):
+        profiled = isinstance(con, ProfiledConnection) and con._enabled
+        if profiled:  # a DuckDB 2.0 profile would hold the keys that these queries return
+            con.execute("PRAGMA disable_profiling")
+        values = {name: _current_setting(con, name) for name in names}
+        if profiled:
+            con.execute("SET enable_profiling = 'json'")
+        for name, value in values.items():
+            literal = "NULL" if value is None else sql_literal(value)
+            cursor.execute(f"SET SESSION {name} = {literal}")
+    return cursor
 
 
 def get_active_s3_config() -> dict:
@@ -1218,7 +1278,7 @@ def get_duckdb_connection(
         if resolve_load_spatial(load_spatial):
             load_spatial_extension(con)
         if load_httpfs:
-            _install_and_load_extension(con, "httpfs")
+            _load_httpfs(con)
             if use_s3_auth or s3_settings["profile"]:
                 _create_s3_secret(con, s3_settings, required=use_s3_auth)
     else:
@@ -1241,8 +1301,9 @@ def _open_shared_cursor(load_spatial, load_httpfs):
             state.spill = _current_setting(state.root, "temp_directory")
         if resolve_load_spatial(load_spatial):
             _ensure_shared_extension(state, "spatial")
-        if load_httpfs:
-            _ensure_shared_extension(state, "httpfs")
+        if load_httpfs and "httpfs" not in state.loaded:
+            _load_httpfs(state.root)
+            state.loaded.add("httpfs")
         con = state.root.cursor()
         _shared_cursors[con] = state.root
         if "spatial" in state.loaded:
@@ -1333,6 +1394,27 @@ def _load_from_query_farm(con, name: str) -> None:
     con.execute(load_sql)
 
 
+#: The cell of lon 179.9, lat -17.5 at resolution 7, as a5 builds from before A5 v1 number it.
+_PRE_V1_A5_CELL = 10912538556467511296
+
+
+def _refuse_pre_v1_a5(con) -> None:
+    """Raise if the loaded a5 predates A5 v1, which renumbered every cell.
+    ``INSTALL`` keeps a cached copy, so an old build stays until its file is deleted.
+    """
+    if fetch_one(con.execute("SELECT a5_lonlat_to_cell(179.9, -17.5, 7)"))[0] != _PRE_V1_A5_CELL:
+        return
+    path = fetch_one(
+        con.execute("SELECT install_path FROM duckdb_extensions() WHERE extension_name = 'a5'")
+    )[0]
+    raise GeoParquetError(
+        "The cached DuckDB 'a5' extension is older than A5 v1. It gives cells different ids, "
+        f"which do not match those of current A5 tools. Delete {path} and run this again in a "
+        "new process: gpio then installs the current build. Recompute A5 columns written with "
+        "the old one."
+    )
+
+
 def load_community_extension(con, name: str, feature: str | None = None) -> None:
     """INSTALL and LOAD a DuckDB community extension; ``feature`` names the command in errors.
     Raises ExtensionUnavailableError, usually because it is not built for this DuckDB yet.
@@ -1346,6 +1428,8 @@ def load_community_extension(con, name: str, feature: str | None = None) -> None
         else:
             con.execute(f"INSTALL {name} FROM community;")
             con.execute(f"LOAD {name};")
+        if name == "a5":
+            _refuse_pre_v1_a5(con)
     except duckdb.Error as e:
         detail = str(e)
         from_query_farm = _installs_from_query_farm(name)

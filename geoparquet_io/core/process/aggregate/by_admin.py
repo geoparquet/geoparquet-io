@@ -220,15 +220,11 @@ def aggregate_by_admin(
     # keying modes never read it (bucket_point_expr refuses it in geometry mode).
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
 
-    # Opened in the dataset's scope, so its public read is not signed with an
-    # outer AWS profile and configure_s3's endpoint is not beaten by a secret.
     with s3_config_scope(admin_dataset.get_s3_config()):
         con = open_admin_join_connection(
             spill_to_cache=False, materialize=True, memory_limit=memory_limit, verbose=verbose
         )
     try:
-        admin_dataset.configure_s3(con)
-
         read_rel = aggregate_source_relation(input_url)
         if metrics or breakdown or bd_metric:
             # Check columns before the admin download and the type resolution. Subtract the internal

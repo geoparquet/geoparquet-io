@@ -32,6 +32,7 @@ from geoparquet_io.core.crs_utils import (
     projjson_for_label,
 )
 from geoparquet_io.core.duckdb_utils import (
+    _child_cursor,
     _geoarrow_coord_exprs,
     _get_query_columns,
     _install_and_load_extension,
@@ -2379,7 +2380,7 @@ class _LinearizedRead:
     def _open_reader(self):
         # DuckDB invalidates a streaming result on the connection's next statement, so the read has
         # its own cursor, kept on self. arrow_large_buffer_size is GLOBAL and survives the cursor.
-        self._cursor = self.con.cursor()
+        self._cursor = _child_cursor(self.con)
         return self._cursor.sql(
             "SELECT * FROM "
             + _build_st_read_expr(

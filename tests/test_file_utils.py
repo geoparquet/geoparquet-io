@@ -633,8 +633,9 @@ class TestCopyFile:
         store_kwargs = mock_s3store.call_args.kwargs
         assert store_kwargs["endpoint"] == "http://minio.local:9000"
         assert store_kwargs["region"] == "us-west-2"
-        assert store_kwargs["access_key_id"] == "AKIA-TEST"
-        assert store_kwargs["secret_access_key"] == "secret-test"
+        credentials = store_kwargs["credential_provider"]()
+        assert credentials["access_key_id"] == "AKIA-TEST"
+        assert credentials["secret_access_key"] == "secret-test"
 
     def test_gcs_urls_resolve_to_their_own_store(self):
         """gs:// is a real destination now, not an fsspec ImportError (#810)."""

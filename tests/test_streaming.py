@@ -207,8 +207,9 @@ class TestArrowStreamIO:
                 assert rows == sum(sizes)
 
     @settings(max_examples=50, deadline=None)
-    @given(cut=st.integers(min_value=0, max_value=1000))
+    @given(cut=st.integers(min_value=0, max_value=200_000))
     @example(cut=8)
+    @example(cut=200_000)
     def test_a_write_cut_short_is_never_completed_by_the_mark(self, cut):
         """An interrupt inside a batch leaves ``cut`` bytes of it unwritten."""
         size = 200_000
@@ -228,6 +229,8 @@ class TestArrowStreamIO:
             mp.setattr(sys, "stdout", output)
             with pytest.raises(KeyboardInterrupt):
                 write_arrow_stream(pa.Table.from_batches([batch]))
+        sent = output.buffer.getvalue()
+        assert len(sent) - sent.rindex(b"x") - 1 > cut if cut < size else len(sent) > size
         with pytest.raises((pa.ArrowInvalid, OSError)):
             ipc.open_stream(output.buffer.getvalue()).read_all()
 

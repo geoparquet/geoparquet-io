@@ -346,7 +346,6 @@ def _offline_source(case, side, monkeypatch):
         )
         monkeypatch.setattr(admin.GAULAdminDataset, "get_bbox_column", lambda self: None)
         monkeypatch.setattr(admin.GAULAdminDataset, "get_s3_config", lambda self: {})
-        monkeypatch.setattr(admin.GAULAdminDataset, "configure_s3", lambda self, con: None)
         monkeypatch.setattr(
             admin.AdminDatasetFactory,
             "create",

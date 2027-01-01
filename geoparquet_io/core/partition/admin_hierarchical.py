@@ -49,6 +49,7 @@ from geoparquet_io.core.partition.staging import (
     make_partition_aliases,
     run_partitioned_copy,
 )
+from geoparquet_io.core.remote import remote_write_context, upload_if_remote
 from geoparquet_io.core.streaming import is_stdin
 from geoparquet_io.core.write_funnels import read_stdin_to_temp_file
 
@@ -448,30 +449,41 @@ def partition_by_admin_hierarchical(
 
                 extra_kv = build_collection_metadata([VECOREL_ADMIN_SCHEMA], metadata)
 
-            # Create output directory
-            os.makedirs(output_folder, exist_ok=True)
-
             # Get original columns (exclude temporary admin columns)
             original_cols = _get_original_columns(con, input_path)
+            write = WriteOptions.pick(locals())
 
-            # Create each partition
-            partition_count = _create_all_partitions(
-                con,
-                enriched_table,
-                output_column_names,
-                levels,
-                output_folder,
-                hive,
-                filename_prefix,
-                overwrite,
-                metadata,
-                actual_input,
-                verbose,
-                original_cols,
-                WriteOptions.pick(locals()),
-                vecorel,
-                extra_kv,
-            )
+            # Every file is finished before the upload: pyarrow, which edits the Vecorel ones, has
+            # no S3 profile or endpoint.
+            with remote_write_context(output_folder, is_directory=True, verbose=verbose) as (
+                actual_output,
+                _,
+            ):
+                os.makedirs(actual_output, exist_ok=True)
+                partition_count = _create_all_partitions(
+                    con,
+                    enriched_table,
+                    output_column_names,
+                    levels,
+                    actual_output,
+                    hive,
+                    filename_prefix,
+                    overwrite,
+                    metadata,
+                    actual_input,
+                    verbose,
+                    original_cols,
+                    write,
+                    vecorel,
+                    extra_kv,
+                )
+                upload_if_remote(
+                    actual_output,
+                    output_folder,
+                    profile=profile,
+                    is_directory=True,
+                    verbose=verbose,
+                )
 
         success(f"\n✓ Created {partition_count} partition(s) in {output_folder}")
 

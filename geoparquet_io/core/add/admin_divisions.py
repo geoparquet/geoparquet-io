@@ -2,6 +2,7 @@
 
 """Add admin division columns from multiple datasets, with hierarchical levels."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import duckdb
@@ -30,7 +31,11 @@ from geoparquet_io.core.duckdb_utils import (
     spatial_join_strategy,
     sql_path,
 )
-from geoparquet_io.core.file_utils import handle_output_overwrite, resolve_file_url
+from geoparquet_io.core.file_utils import (
+    atomic_write,
+    handle_output_overwrite,
+    resolve_file_url,
+)
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
     require_geometry_column,
@@ -221,6 +226,7 @@ class _AdminAddRun:
     admin_bbox_col: str | None
     has_native_geometry: bool
     input_rewritten: bool
+    vecorel: bool = False
     options: WriteOptions = field(default_factory=WriteOptions)
     #: The funnel keywords that are not write options (metadata, witness, kv).
     funnel_extras: dict = field(default_factory=dict)
@@ -286,13 +292,21 @@ class _AdminAddRun:
 
     def write(self, step: AdminJoinStep) -> None:
         """The last step: the join, written through the funnel."""
-        write_parquet_with_metadata(
-            self.con,
-            step.query,
-            self.output_parquet,
-            **self.funnel_extras,
-            **self.options.funnel_kwargs(),
-        )
+        # Vecorel's last step edits the file through pyarrow, which has no S3 profile or endpoint,
+        # so it runs before the upload.
+        out = self.output_parquet
+        with atomic_write(out) if self.vecorel else nullcontext(out) as target:
+            write_parquet_with_metadata(
+                self.con,
+                step.query,
+                target,
+                **self.funnel_extras,
+                **self.options.funnel_kwargs(),
+            )
+            if self.vecorel:
+                from geoparquet_io.core.constants import ensure_vecorel_columns
+
+                ensure_vecorel_columns(target, self.verbose, self.options)
 
 
 def add_admin_divisions_multi(
@@ -380,6 +394,7 @@ def add_admin_divisions_multi(
         admin_bbox_col=admin_bbox_col,
         has_native_geometry=has_native_geometry,
         input_rewritten=admin_input_reprojected(source_crs, admin_bbox_col),
+        vecorel=vecorel,
         options=WriteOptions.pick(locals()),
         funnel_extras={
             "original_metadata": metadata,
@@ -439,12 +454,6 @@ def add_admin_divisions_multi(
             )
         finally:
             con.close()
-
-    # Ensure Vecorel-required id column exists
-    if vecorel:
-        from geoparquet_io.core.constants import ensure_vecorel_columns
-
-        ensure_vecorel_columns(output_parquet, verbose, run.options)
 
     progress("\nResults:")
     progress(
