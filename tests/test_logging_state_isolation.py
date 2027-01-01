@@ -177,8 +177,14 @@ def test_the_poisoning_orders_no_longer_fail_the_error_boundary_tests():
         ],
     ]
     # The child must not inherit the parent run's coverage hooks, xdist worker
-    # identity or extra flags -- CI supplies --cov and -n auto to the outer run.
-    dropped = ("COV_CORE", "PYTEST_XDIST", "PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST")
+    # identity, shuffle seed or extra flags -- CI supplies --cov and -n auto to the outer run.
+    dropped = (
+        "COV_CORE",
+        "PYTEST_XDIST",
+        "PYTEST_ADDOPTS",
+        "PYTEST_CURRENT_TEST",
+        "GPIO_TEST_SHUFFLE",
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith(dropped)}
 
     for order in orders:

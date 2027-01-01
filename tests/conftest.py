@@ -31,6 +31,7 @@ import functools  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
+import random  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
@@ -109,6 +110,25 @@ def _isolate_package_logging(pytestconfig):
     """Give every test in the suite a known-clean ``geoparquet_io`` logger."""
     with pristine_package_logging(guard_root=not _has_explicit_log_level(pytestconfig)):
         yield
+
+
+# The nightly run sets this to a seed, to find tests that pass only after another test. Every xdist
+# worker inherits it, so all of them collect the same order.
+SHUFFLE_VARIABLE = "GPIO_TEST_SHUFFLE_SEED"
+
+
+def pytest_report_header():
+    """Print the seed, so that a failing order can be repeated."""
+    if seed := os.environ.get(SHUFFLE_VARIABLE):
+        return f"random test order: repeat with {SHUFFLE_VARIABLE}={seed}"
+    return None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    """Shuffle the tests when a seed is set."""
+    if seed := os.environ.get(SHUFFLE_VARIABLE):
+        random.Random(seed).shuffle(items)
 
 
 # Process-global caches, cleared before each test: some make a warning fire once per process.

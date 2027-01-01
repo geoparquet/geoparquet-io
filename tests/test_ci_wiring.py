@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 import yaml
 
+from tests import conftest
 from tests._ci_matrix import EVENTS, cells
 
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -232,6 +233,29 @@ class TestLanes:
             if '-m "meta and not' in step.get("run", "")
         ]
         assert [step.keys() & {"if", "continue-on-error"} for step in steps] == [set()]
+
+    @pytest.mark.meta
+    def test_the_nightly_random_order_repeats_from_its_seed(
+        self, tests_jobs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ):
+        seeds = [
+            step["env"][conftest.SHUFFLE_VARIABLE]
+            for step in tests_jobs["test"]["steps"]
+            if conftest.SHUFFLE_VARIABLE in step.get("env", {})
+        ]
+        assert len(seeds) == 1
+        events = set(re.findall(r"github\.event_name == '(\w+)'", seeds[0]))
+        assert events == {"schedule", "workflow_dispatch"}  # never a pull request or a push
+
+        def order(seed: str) -> list[int]:
+            monkeypatch.setenv(conftest.SHUFFLE_VARIABLE, seed)
+            items = list(range(100))
+            conftest.pytest_collection_modifyitems(items)
+            return items
+
+        assert order("") == list(range(100))  # what every other event passes
+        assert order("7") == order("7") != order("")
+        assert order("8") != order("7")
 
 
 class TestTriggers:
