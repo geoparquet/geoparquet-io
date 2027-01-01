@@ -33,7 +33,7 @@ def partition_by_a5(
     auto: bool = False,
     target_rows: int = 100000,
     max_partitions: int = 10000,
-) -> None:
+) -> int | None:
     """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by A5 cells.
     ``resolution`` is required unless ``auto`` picks it from ``target_rows`` and ``max_partitions``.
     """

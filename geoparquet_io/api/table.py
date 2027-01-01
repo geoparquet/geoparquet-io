@@ -56,9 +56,11 @@ def _run_partition_with_temp_file(
     compression_level: int | None = None,
 ) -> dict:
     """Run a partition function on a temp file of *table*; return output_dir, file_count and hive.
-    The core functions disagree on return values, so the count is taken off the output directory.
+    A local count is what the directory holds; a remote one is what the core function uploaded.
     """
     from pathlib import Path as PathLib
+
+    from geoparquet_io.core.remote import is_remote_url
 
     temp_input = PathLib(scratch_path(prefix=f"{temp_prefix}_"))
 
@@ -71,18 +73,19 @@ def _run_partition_with_temp_file(
             compression_level=compression_level,
         )
 
-        core_fn(
+        written = core_fn(
             input_parquet=str(temp_input),
             output_folder=str(output_dir),
             **core_kwargs,
             verbose=False,
         )
 
-        output_path = PathLib(output_dir)
-        parquet_files = get_all_parquet_files(str(output_path))
+        # ``Path`` would turn ``s3://`` into ``s3:/``.
+        remote = is_remote_url(str(output_dir))
+        output_path = str(output_dir) if remote else str(PathLib(output_dir))
         return {
-            "output_dir": str(output_path),
-            "file_count": len(parquet_files),
+            "output_dir": output_path,
+            "file_count": written if remote else len(get_all_parquet_files(output_path)),
             "hive": core_kwargs.get("hive", False),
         }
     finally:

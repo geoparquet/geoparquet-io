@@ -37,7 +37,7 @@ def partition_by_quadkey(
     auto: bool = False,
     target_rows: int = 100000,
     max_partitions: int = 10000,
-) -> None:
+) -> int | None:
     """Partition a GeoParquet file (or Arrow IPC on stdin, "-") by quadkey cells.
     Both resolutions are required unless ``auto``; ``partition_resolution`` is a prefix length.
     """

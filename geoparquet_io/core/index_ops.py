@@ -61,6 +61,7 @@ from geoparquet_io.core.partition.common import preview_partition
 from geoparquet_io.core.partition.reader import require_single_file
 from geoparquet_io.core.remote import (
     RemoteOptions,
+    is_remote_url,
     validate_profile_for_urls,
 )
 from geoparquet_io.core.streaming import (
@@ -695,11 +696,12 @@ def partition_index(
                 write=write,
             )
 
-            total_size_mb, avg_size_mb = calculate_partition_stats(output_folder, num_partitions)
-            success(
-                f"\nCreated {num_partitions} partition(s) in {output_folder} "
-                f"(total: {total_size_mb:.2f} MB, avg: {avg_size_mb:.2f} MB)"
-            )
+            message = f"\nCreated {num_partitions} partition(s) in {output_folder}"
+            if not is_remote_url(output_folder):  # uploaded files have no local size
+                total_mb, avg_mb = calculate_partition_stats(output_folder, num_partitions)
+                message += f" (total: {total_mb:.2f} MB, avg: {avg_mb:.2f} MB)"
+            success(message)
+            return num_partitions
         finally:
             if temp_file and verbose:
                 debug(f"Cleaning up temporary {spec.label}-enriched file...")

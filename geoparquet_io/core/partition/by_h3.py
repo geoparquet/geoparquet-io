@@ -33,7 +33,7 @@ def partition_by_h3(
     auto: bool = False,
     target_rows: int = 100000,
     max_partitions: int = 10000,
-) -> None:
+) -> int | None:
     """Partition a GeoParquet file by H3 cells into a directory; ``"-"`` reads stdin.
 
     ``resolution`` is required unless ``auto``, which derives it from ``target_rows``.
