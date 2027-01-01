@@ -330,7 +330,7 @@ def handle_output_overwrite(
 
     Every command calls this before it writes. It never deletes; a remote output is not looked up.
     """
-    if not output_path:
+    if not output_path or output_path == "-":
         return
 
     # Before the existence check: on the FIRST run the offending file does not exist yet.

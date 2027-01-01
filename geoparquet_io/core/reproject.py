@@ -38,6 +38,9 @@ from geoparquet_io.core.duckdb_utils import (
 from geoparquet_io.core.edges import PLANAR, edges_of, is_geodesic
 from geoparquet_io.core.file_utils import (
     atomic_write,
+    handle_output_overwrite,
+    is_same_file_path,
+    output_exists_error,
     resolve_file_url,
     scratch_file,
     unlink_released_file,
@@ -451,6 +454,16 @@ def reproject_impl(
                 target_suffix = target_crs.replace(":", "_").lower()
                 out_path = input_path.parent / f"{input_path.stem}_{target_suffix}.parquet"
 
+            # The helper always refuses the input as the output; here --overwrite allows it.
+            if not is_same_file_path(str(out_path), input_parquet):
+                named = (
+                    "this file as the output, with --overwrite (which alone replaces the input),"
+                )
+                flag = "--overwrite" if output_parquet else named
+                handle_output_overwrite(str(out_path), overwrite, input_parquet, flag=flag)
+            elif not overwrite:
+                raise output_exists_error(str(out_path))
+
             log(f"Output: {out_path}")
 
             # Validate compression settings
@@ -687,6 +700,7 @@ def reproject(
 
     write = WriteOptions.pick(locals())
     if is_streaming:
+        handle_output_overwrite(output_parquet, overwrite, input_parquet)
         _reproject_streaming(
             input_parquet,
             output_parquet,

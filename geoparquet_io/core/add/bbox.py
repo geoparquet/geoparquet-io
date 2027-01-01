@@ -213,6 +213,7 @@ def add_bbox_column(
     is_streaming = is_stdin(input_parquet) or should_stream_output(output_parquet)
 
     if is_streaming and not dry_run:
+        handle_output_overwrite(output_parquet, overwrite, input_parquet)
         _add_bbox_streaming(
             input_parquet,
             output_parquet,
