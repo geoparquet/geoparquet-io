@@ -7,14 +7,17 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import signal
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import duckdb
+import psutil
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -301,27 +304,238 @@ def test_structure_stage_failure_fails_the_file_and_fixes_nothing(
     assert not out.exists()
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [RuntimeError(QUERY_INTERRUPTED), duckdb.Error(QUERY_INTERRUPTED)],
-    ids=["runtime", "duckdb-error"],
-)
-def test_spatial_order_lets_query_interrupted_through(fixable_file, monkeypatch, exc):
-    from unittest.mock import Mock, call
+def test_broad_handlers_let_query_interrupted_through(fixable_file, monkeypatch):
+    exc = RuntimeError(QUERY_INTERRUPTED)
 
+    from geoparquet_io.core import (
+        bbox_structure,
+        check_optimization,
+        crs_utils,
+        derive_geo_from_file,
+        duckdb_metadata,
+        duckdb_utils,
+        geo_metadata,
+        geometry_detection,
+        geometry_repair,
+        parquet_writer,
+        sort_common,
+        write_funnels,
+    )
     from geoparquet_io.core import check_spatial_order as spatial_mod
-
-    con = Mock()
-    monkeypatch.setattr(spatial_mod, "get_duckdb_connection", lambda **kwargs: con)
 
     def interrupted(*_args, **_kwargs):
         raise exc
 
+    broken = Mock(execute=interrupted, sql=interrupted)
+    query = "SELECT 1 AS geometry"
+    native_stats = "get_native_geo_stats_by_row_group"
+    # Each of these carries on after an ordinary failure, with a default or a "could not check".
+    for module, name, read in (
+        (
+            duckdb_metadata,
+            "get_native_geo_stats_by_row_group",
+            lambda: check_spatial_order(fixable_file, 10, 1000, False, return_results=True),
+        ),
+        (
+            geometry_detection,
+            "primary_geometry_column",
+            lambda: duckdb_metadata.get_per_row_group_native_geo_stats(fixable_file),
+        ),
+        (
+            spatial_mod,
+            "get_row_group_sizes",
+            lambda: spatial_mod._row_group_weights(fixable_file, [{"row_group_id": 0}]),
+        ),
+        (crs_utils, "crs_of", lambda: crs_utils.column_is_geographic(fixable_file)),
+        (bbox_structure, "bounds_of", lambda: bbox_structure.dataset_bounds(fixable_file)),
+        (
+            check_optimization,
+            "check_spatial_order",
+            lambda: check_optimization._check_spatial_sorting(fixable_file),
+        ),
+        (
+            duckdb_metadata,
+            native_stats,
+            lambda: duckdb_metadata.get_aggregated_native_geo_stats(fixable_file, "geometry"),
+        ),
+        (
+            duckdb_metadata,
+            native_stats,
+            lambda: validate._check_native_geo_statistics(fixable_file, "geometry"),
+        ),
+        (
+            duckdb_metadata,
+            native_stats,
+            lambda: validate._check_geometry_types_match_stats(fixable_file, "geometry", ["Point"]),
+        ),
+        (
+            duckdb_metadata,
+            native_stats,
+            lambda: validate._check_native_geo_types_match(fixable_file, "geometry", 0, broken),
+        ),
+        (
+            duckdb_metadata,
+            native_stats,
+            lambda: validate._check_native_geo_stats_contains_data(
+                fixable_file, "geometry", broken, 0
+            ),
+        ),
+        (
+            duckdb_metadata,
+            native_stats,
+            lambda: validate._check_geography_stats_bbox(
+                fixable_file,
+                "geometry",
+                [{"name": "geometry", "logical_type": "GeographyType(crs=, algorithm=spherical)"}],
+            ),
+        ),
+        (
+            duckdb_utils,
+            "_install_and_load_extension",
+            lambda: duckdb_utils._create_s3_secret(broken, {}, required=False),
+        ),
+        (
+            geometry_repair,
+            "resolve_geometry_column",
+            lambda: geometry_repair.warn_planar_math_for_file("sort", fixable_file),
+        ),
+        (
+            geometry_repair,
+            "resolve_geometry_read",
+            lambda: geometry_repair.repair_query_geometry(broken, query, "geometry"),
+        ),
+        (
+            geometry_repair,
+            "resolve_geometry_read",
+            lambda: duckdb_utils._get_query_column_type(broken, query, "geometry"),
+        ),
+        (
+            duckdb_utils,
+            "describe_query",
+            lambda: duckdb_utils._wrap_query_with_blob_conversion(query, "geometry", broken),
+        ),
+        (
+            duckdb_utils,
+            "describe_query",
+            lambda: duckdb_utils._install_and_load_extension(
+                Mock(execute=Mock(side_effect=[exc, None])), "spatial"
+            ),
+        ),
+        (
+            parquet_writer,
+            "detect_geoparquet_file_type",
+            lambda: parquet_writer._version_of_file(fixable_file),
+        ),
+        (
+            parquet_writer,
+            "sanitized_carried_geo_of_file",
+            lambda: parquet_writer._declares_geoarrow_encoding(fixable_file),
+        ),
+        (
+            parquet_writer,
+            "crs_of",
+            lambda: parquet_writer.resolve_input_crs(
+                None, input_file=fixable_file, geometry_column="geometry"
+            ),
+        ),
+        (
+            parquet_writer,
+            "crs_of",
+            lambda: parquet_writer.resolve_row_group_rows_for_query(broken, query, None, 1.0),
+        ),
+        (
+            write_funnels,
+            "get_schema_info",
+            lambda: write_funnels._file_nonplanar_edges(fixable_file),
+        ),
+        (
+            write_funnels,
+            "_get_query_columns",
+            lambda: write_funnels._probe_output_columns(broken, query, False, "test"),
+        ),
+        (
+            write_funnels,
+            "get_kv_metadata",
+            lambda: write_funnels.read_preserved_kv_metadata(fixable_file),
+        ),
+        (
+            derive_geo_from_file,
+            "get_schema_info",
+            lambda: derive_geo_from_file.derive_secondary_geometry_info(fixable_file, "geometry"),
+        ),
+        (
+            derive_geo_from_file,
+            "sanitized_carried_geo_of_file",
+            lambda: derive_geo_from_file._secondary_geometry_names(fixable_file),
+        ),
+        (
+            sort_common,
+            "get_parquet_metadata",
+            lambda: sort_common.advised_output_version(fixable_file, None, False),
+        ),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, interrupted)
+            with pytest.raises(type(exc), match=QUERY_INTERRUPTED):
+                read()
+
+    class BrokenView:
+        schema = property(interrupted)
+
+    with pytest.raises(RuntimeError, match=QUERY_INTERRUPTED):
+        geo_metadata._name_geoarrow_geometry_types({"encoding": "point"}, BrokenView(), "geometry")
+
+    # A fetch runs outside the validation connection's own guard, so each data check needs one.
+    monkeypatch.setattr(validate, "_geography_stats_gate", lambda *_args: ([], None))
+    monkeypatch.setattr(validate, "_geography_geod", interrupted)
+    geography = [{"name": "geometry", "logical_type": "GeographyType(crs=, algorithm=spherical)"}]
+    for check, *args in (
+        (validate._check_encoding_matches_data, "WKB", broken, 0),
+        (validate._check_encoding_matches_data, "point", broken, 0),
+        (validate._check_geometry_types_match_data, ["Point"], broken, 0),
+        (validate._check_orientation_matches_data, "counterclockwise", broken, 0),
+        (validate._check_bbox_contains_data, [0, 0, 1, 1], broken, 0),
+        (validate._check_geography_coordinate_bounds, geography, broken, 0),
+        (validate._check_geography_stats_cover_edges, geography, broken, 0),
+        (validate._check_coordinates_valid_for_crs, None, broken, 0),
+    ):
+        with pytest.raises(RuntimeError, match=QUERY_INTERRUPTED):
+            check(fixable_file, "geometry", *args)
+
+    con = Mock()
+    monkeypatch.setattr(spatial_mod, "get_duckdb_connection", lambda **kwargs: con)
     monkeypatch.setattr(spatial_mod, "_sample_distances", interrupted)
     with pytest.raises(type(exc), match=QUERY_INTERRUPTED):
         check_spatial_order(fixable_file, 10, 1000, False, return_results=True)
     # A Python signal exception leaves DuckDB workers running until cancelled.
     assert con.method_calls[-2:] == [call.interrupt(), call.close()]
+
+
+def test_a_stopped_or_failed_spatial_fix_changes_nothing(tmp_path, monkeypatch):
+    from geoparquet_io.core import bbox_structure
+
+    source = tmp_path / "in.parquet"
+    _write_unordered(source)
+    before = source.read_bytes()
+    for failure in (RuntimeError(QUERY_INTERRUPTED), duckdb.IOException("disk read failed")):
+        monkeypatch.setattr(bbox_structure, "bounds_of", Mock(side_effect=failure))
+        for args in (
+            ["check", "spatial", str(source), "--fix"],
+            ["sort", "hilbert", str(source), str(tmp_path / "out.parquet")],
+        ):
+            result = CliRunner().invoke(cli, args)
+            assert result.exit_code != 0, result.output
+            assert "applied successfully" not in result.output
+            assert [p.name for p in tmp_path.iterdir()] == ["in.parquet"]
+            assert source.read_bytes() == before
+
+    def stop_half_way(_source, target, **_kwargs):
+        Path(target).write_bytes(before[:100])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shutil, "copy2", stop_half_way)
+    assert CliRunner().invoke(cli, ["check", "spatial", str(source), "--fix"]).exit_code != 0
+    assert [p.name for p in tmp_path.iterdir()] == ["in.parquet"], "a truncated backup was left"
 
 
 class _InterruptingConnection:
@@ -388,6 +602,7 @@ def test_real_sigint_during_check_all_writes_no_fix(tmp_path):
             "--fix",
             "--fix-output",
             str(out),
+            "--verbose",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -395,13 +610,17 @@ def test_real_sigint_during_check_all_writes_no_fix(tmp_path):
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
     )
     assert proc.stdout is not None
-    deadline = time.monotonic() + 120
-    for line in proc.stdout:
-        if "Spatial Order Analysis:" in line or time.monotonic() > deadline:
-            break
-    time.sleep(1)
-    os.kill(proc.pid, signal.SIGINT)
-    output, _ = proc.communicate(timeout=120)
+    assert any("random pairs..." in line for line in proc.stdout), "the sampling query never began"
+    # CPU time spent after that line is the query's own; DuckDB can lose a signal while it binds one.
+    child = psutil.Process(proc.pid)
+    started = child.cpu_times().user
+    while proc.poll() is None and child.cpu_times().user < started + 0.5:
+        time.sleep(0.01)
+    proc.send_signal(signal.SIGINT)
+    try:
+        output, _ = proc.communicate(timeout=120)
+    finally:
+        proc.kill()
     assert proc.returncode != 0, output
     assert "Aborted!" in output
     assert "Traceback" not in output

@@ -34,9 +34,9 @@ from geoparquet_io.core.duckdb_utils import (
     fetch_row,
     geom_from_wkb_sql,
     get_duckdb_connection,
-    is_interrupt,
     load_spatial_extension,
     quote_identifier,
+    reraise_interrupt,
     resolve_load_spatial,
     sql_literal,
     sql_path,
@@ -661,8 +661,7 @@ def compute_column_stats(
     try:
         row = fetch_row(con, query, column_types=_stats_query_types(is_geometry, column_type))
     except duckdb.Error as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         debug(f"Could not compute statistics for column '{col_name}': {e}")
         return dict(_UNKNOWN_STATS)
     # An aggregate with no GROUP BY always returns exactly one row.
@@ -677,8 +676,7 @@ def _source_column_types(con, source: str) -> dict[str, str]:
     try:
         rows = describe_query(con, f"SELECT * FROM {source}")
     except duckdb.Error as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         debug(f"Could not describe {source}, so each stats query is described instead: {e}")
         return {}
     return dict(rows)
@@ -703,8 +701,7 @@ def _batched_stats_row(con, source: str, names: list[str], types: dict[str, str]
             con, f"SELECT {', '.join(select_parts)} FROM {source}", column_types=column_types
         )
     except duckdb.Error as e:
-        if is_interrupt(e):
-            raise
+        reraise_interrupt(e)
         debug(f"Batched stats query failed, falling back to per-column queries: {e}")
         return None
 

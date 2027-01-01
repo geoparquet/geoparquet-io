@@ -648,7 +648,14 @@ def _detected(check_results):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are unavailable on Windows")
-def test_fresh_fix_outputs_inherit_private_input_mode(places_test_file, tmp_path):
+def test_fix_outputs_get_the_umask_mode_but_never_widen_the_input(places_test_file, tmp_path):
+    for input_mode, new_mode in ((0o600, 0o600), (0o666, 0o644)):
+        work = tmp_path / oct(input_mode)
+        work.mkdir()
+        _assert_fix_output_modes(places_test_file, work, input_mode, new_mode)
+
+
+def _assert_fix_output_modes(places_test_file, tmp_path, input_mode, new_mode):
     import stat
 
     from geoparquet_io.core.check_fixes import (
@@ -662,7 +669,7 @@ def test_fresh_fix_outputs_inherit_private_input_mode(places_test_file, tmp_path
 
     source = tmp_path / "private.parquet"
     source.write_bytes(Path(places_test_file).read_bytes())
-    source.chmod(0o600)
+    source.chmod(input_mode)
     previous_umask = os.umask(0o022)
     try:
         for name, fix in (
@@ -692,7 +699,7 @@ def test_fresh_fix_outputs_inherit_private_input_mode(places_test_file, tmp_path
         ):
             output = tmp_path / f"{name}.parquet"
             fix(output)
-            assert stat.S_IMODE(output.stat().st_mode) == 0o600, name
+            assert stat.S_IMODE(output.stat().st_mode) == new_mode, name
 
         for checks in (
             {},
@@ -714,12 +721,13 @@ def test_fresh_fix_outputs_inherit_private_input_mode(places_test_file, tmp_path
         ):
             for inplace in (False, True):
                 source.write_bytes(Path(places_test_file).read_bytes())
-                source.chmod(0o600)
+                source.chmod(input_mode)
                 output = source if inplace else tmp_path / "chain-output.parquet"
                 if not inplace:
                     output.unlink(missing_ok=True)
                 apply_all_fixes(str(source), str(output), checks)
-                assert stat.S_IMODE(output.stat().st_mode) == 0o600, (checks, inplace)
+                expected = input_mode if inplace else new_mode
+                assert stat.S_IMODE(output.stat().st_mode) == expected, (checks, inplace)
     finally:
         os.umask(previous_umask)
 
@@ -730,7 +738,7 @@ def test_permission_copy_failure_never_publishes(places_test_file, tmp_path, mon
     def denied(*args, **kwargs):
         raise PermissionError("Cannot preserve private input permissions")
 
-    monkeypatch.setattr(shutil, "copymode", denied)
+    monkeypatch.setattr(os, "chmod", denied)
     refused = tmp_path / "refused.parquet"
     with pytest.raises(PermissionError):
         fix_compression(str(source), str(refused))

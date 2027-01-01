@@ -57,6 +57,7 @@ from geoparquet_io.core.duckdb_utils import (
     get_duckdb_connection_for_s3,
     is_interrupt,
     quote_identifier,
+    reraise_interrupt,
     sql_path,
 )
 from geoparquet_io.core.edges import (
@@ -1086,6 +1087,7 @@ def _check_geoarrow_encoding_matches_data(
     try:
         result = fetch_one(con.execute(query))
     except Exception as e:
+        reraise_interrupt(e)
         return _geoarrow_layout_error(name, encoding, "geometry coordinates", e)
 
     total = result[0] if result else 0
@@ -1127,6 +1129,7 @@ def _check_encoding_matches_data(
             open_reader=con.stored_reader if shared else open_stored_parquet,
         )
     except Exception as e:
+        reraise_interrupt(e)
         return ValidationCheck(
             name=name,
             status=CheckStatus.FAILED,
@@ -1335,6 +1338,7 @@ def _check_geometry_types_match_data(
             found = set(stats.geometry_types)
         return _compare_geometry_types(found, declared_types, total_count, geom_col)
     except Exception as e:
+        reraise_interrupt(e)
         check_name = f"geometry_types_match_data_{geom_col}"
         if _is_geoarrow_encoding(encoding):
             return _geoarrow_layout_error(check_name, encoding, "geometry types", e)
@@ -1425,6 +1429,7 @@ def _check_orientation_matches_data(
             [bytes(r[0]) for r in rows], geodesic=is_geodesic(edges)
         )
     except Exception as e:
+        reraise_interrupt(e)
         return _result(CheckStatus.FAILED, f"failed to validate orientation: {e}")
 
     if not checked:
@@ -1617,6 +1622,7 @@ def _check_bbox_contains_data(
         return check
 
     except Exception as e:
+        reraise_interrupt(e)
         check_name = f"bbox_contains_data_{geom_col}"
         if _is_geoarrow_encoding(encoding):
             return _geoarrow_layout_error(check_name, encoding, "geometry bounds", e)
@@ -2120,6 +2126,7 @@ def _check_geography_coordinate_bounds(
             category="parquet_geo_types",
         )
     except Exception as e:
+        reraise_interrupt(e)
         return ValidationCheck(
             name=f"geography_coordinate_bounds_{geom_col}",
             status=CheckStatus.FAILED,
@@ -2180,6 +2187,7 @@ def _geography_stats_gate(
     try:
         chunks = get_native_geo_stats_by_row_group(parquet_file, geom_col)
     except Exception as e:
+        reraise_interrupt(e)
         return None, skipped(f"could not read geospatial statistics: {e}")
     with_bbox = [c for c in chunks or [] if c.get("xmin") is not None]
     if not with_bbox:
@@ -2473,6 +2481,7 @@ def _check_geography_stats_cover_edges(
             parquet_file, geom_col, con, sample_size, geod, chunks
         )
     except Exception as e:
+        reraise_interrupt(e)
         return ValidationCheck(
             name=name,
             status=CheckStatus.SKIPPED,
@@ -2617,6 +2626,7 @@ def _check_native_geo_statistics(
             )
 
     except Exception as e:
+        reraise_interrupt(e)
         return ValidationCheck(
             name=f"native_geo_stats_{geom_col}",
             status=CheckStatus.SKIPPED,
@@ -2677,7 +2687,8 @@ def _check_native_geo_stats_contains_data(
         # Unreadable statistics are "none to validate against", as before.
         try:
             chunks = get_native_geo_stats_by_row_group(parquet_file, geom_col, con) or []
-        except Exception:
+        except Exception as e:
+            reraise_interrupt(e)
             chunks = []
 
         # A projected extent folds plainly, which can hide one row group's
@@ -2799,6 +2810,7 @@ def _check_native_geo_stats_contains_data(
             )
 
     except Exception as e:
+        reraise_interrupt(e)
         return ValidationCheck(
             name=f"native_geo_stats_contains_data_{geom_col}",
             status=CheckStatus.SKIPPED,
@@ -2874,6 +2886,7 @@ def _check_native_geo_types_match(
         )
 
     except Exception as e:
+        reraise_interrupt(e)
         return ValidationCheck(
             name=f"native_geo_types_match_{geom_col}",
             status=CheckStatus.SKIPPED,
@@ -2937,6 +2950,7 @@ def _check_geometry_types_match_stats(
     try:
         chunks = get_native_geo_stats_by_row_group(parquet_file, geom_col) or []
     except Exception as e:
+        reraise_interrupt(e)
         # SKIPPED, not FAILED: unreadable statistics are an inability to check,
         # mirroring _check_native_geo_statistics on the identical throw.
         return ValidationCheck(
@@ -3638,6 +3652,7 @@ def _check_coordinates_valid_for_crs(
             category="data_validation",
         )
     except Exception as e:
+        reraise_interrupt(e)
         if _is_geoarrow_encoding(encoding):
             return _geoarrow_layout_error(check_name, encoding, "geometry coordinates", e)
         return ValidationCheck(

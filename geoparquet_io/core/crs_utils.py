@@ -13,6 +13,7 @@ from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     parse_duckdb_geo_type,
     quote_identifier,
+    reraise_interrupt,
     sql_literal,
     sql_path,
 )
@@ -1275,7 +1276,8 @@ def column_is_geographic(parquet_file, geometry_column: str | None = None) -> bo
     """
     try:
         crs = crs_of(parquet_file, geometry_column=geometry_column, quiet=True)
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         return True
     return is_geographic(crs)
 

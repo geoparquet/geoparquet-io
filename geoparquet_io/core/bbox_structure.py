@@ -8,6 +8,7 @@ from typing import Literal, TypedDict, cast
 
 from geoparquet_io.core.column_selection import matching_columns, unique_name
 from geoparquet_io.core.duckdb_metadata import get_schema_info
+from geoparquet_io.core.duckdb_utils import reraise_interrupt
 from geoparquet_io.core.file_type import detect_geoparquet_file_type
 from geoparquet_io.core.geo_metadata import (
     SELF_EVIDENT_BBOX_COLUMN,
@@ -20,7 +21,7 @@ from geoparquet_io.core.geo_metadata import (
     is_covering_path,
     raw_geo_of_file,
 )
-from geoparquet_io.core.logging_config import configure_verbose, debug, error, info, warn
+from geoparquet_io.core.logging_config import configure_verbose, debug, info, warn
 from geoparquet_io.core.parquet_schema import (
     root_schema_columns,
     root_schema_index,
@@ -365,9 +366,9 @@ def get_bbox_advice(
 def dataset_bounds(parquet_file, geometry_column=None, verbose=False, *, advise=True):
     """``(xmin, ymin, xmax, ymax)`` of a Parquet file's geometry, or None.
 
-    None for nothing to measure or an unreadable file; an infinite coordinate raises GeometryError.
+    None only for nothing to measure: a failed read and an infinite coordinate raise.
     """
-    from geoparquet_io.core.exceptions import GeometryError
+    from geoparquet_io.core.exceptions import GeoParquetError
     from geoparquet_io.core.file_utils import resolve_file_url
     from geoparquet_io.core.geometry_detection import primary_geometry_column
 
@@ -390,12 +391,11 @@ def dataset_bounds(parquet_file, geometry_column=None, verbose=False, *, advise=
         info("💡 Tip: Add a bbox column for faster operations with 'gpio add bbox'")
     try:
         bounds = bounds_of(parquet_file, geometry_column, bbox_column=bbox_column)
-    except GeometryError:
+    except GeoParquetError:
         raise
     except Exception as e:
-        if verbose:
-            error(f"Error calculating bounds: {e}")
-        return None
+        reraise_interrupt(e)
+        raise GeoParquetError(f"Could not calculate bounds for {parquet_file}: {e}") from e
     if bounds is None:
         if verbose:
             warn("Could not calculate bounds (empty dataset or null geometries)")

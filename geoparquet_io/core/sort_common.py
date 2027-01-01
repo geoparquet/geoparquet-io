@@ -12,6 +12,7 @@ from geoparquet_io.core.duckdb_utils import (
     describe_query,
     file_relation,
     get_duckdb_connection,
+    reraise_interrupt,
     uses_aws_profile,
 )
 from geoparquet_io.core.exceptions import RemoteAccessError
@@ -64,6 +65,7 @@ def advised_output_version(
     try:
         metadata, _ = get_parquet_metadata(input_parquet, verbose)
     except Exception as e:  # noqa: BLE001 - any read failure means "stay quiet"
+        reraise_interrupt(e)
         debug(f"Could not read {input_parquet} to resolve output version: {e}")
         return None
     return resolve_output_geoparquet_version(

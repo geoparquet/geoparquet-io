@@ -275,25 +275,12 @@ class TestGenerateStacCollection:
             generate_stac_collection(str(partition_dir), "s3://bucket/parts")
 
     def test_a_failed_bounds_scan_never_leaves_a_file_out(self, partition_dir, monkeypatch):
-        from geoparquet_io.core import bbox_structure, stac
-
-        scan, calls = bbox_structure.bounds_of, []
-
-        def fail_first(*args, **kwargs):
-            calls.append(args)
-            if len(calls) == 1:
-                raise MemoryError("scan failed")
-            return scan(*args, **kwargs)
-
-        monkeypatch.setattr(bbox_structure, "bounds_of", fail_first)
-        _, items = generate_stac_collection(str(partition_dir), "s3://bucket/parts")
-        assert len(items) == 2
+        from geoparquet_io.core import bbox_structure
 
         def fail(*_args, **_kwargs):
             raise MemoryError("scan failed")
 
         monkeypatch.setattr(bbox_structure, "bounds_of", fail)
-        monkeypatch.setattr(stac, "bounds_of", fail)
         with pytest.raises(GeoParquetError, match="calculate bounds .* scan failed"):
             generate_stac_collection(str(partition_dir), "s3://bucket/parts")
 

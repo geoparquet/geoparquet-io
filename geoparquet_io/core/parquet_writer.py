@@ -13,7 +13,7 @@ from geoparquet_io.core.crs_utils import (
     crs_of,
     source_crs_is_unknown,
 )
-from geoparquet_io.core.duckdb_utils import build_kv_metadata_clause
+from geoparquet_io.core.duckdb_utils import build_kv_metadata_clause, reraise_interrupt
 from geoparquet_io.core.exceptions import InvalidParameterError
 from geoparquet_io.core.file_type import detect_geoparquet_file_type
 from geoparquet_io.core.geo_metadata import (
@@ -315,6 +315,7 @@ def resolve_row_group_rows_for_query(
             con.sql(f"SELECT * FROM ({query}) LIMIT {_MB_ESTIMATE_SAMPLE_ROWS}").arrow().read_all()
         )
     except Exception as exc:  # pragma: no cover - defensive, fall back to the default
+        reraise_interrupt(exc)
         debug(f"Could not sample rows for the --row-group-size-mb estimate: {exc}")
         return DEFAULT_ROW_GROUP_ROWS
     if sample.num_rows == 0:
@@ -504,6 +505,7 @@ def _version_of_file(
     try:
         info = detect_geoparquet_file_type(parquet_file, verbose)
     except Exception as e:
+        reraise_interrupt(e)
         debug(f"Version auto-detect failed for {parquet_file}: {e}; falling back to default")
         return None
 
@@ -522,6 +524,7 @@ def _declares_geoarrow_encoding(parquet_file: str) -> bool:
     try:
         return geoarrow_primary_encoding(sanitized_carried_geo_of_file(parquet_file)) is not None
     except Exception as e:  # unreadable footer: the version decision stands as made
+        reraise_interrupt(e)
         debug(f"GeoArrow encoding check failed for {parquet_file}: {e}")
         return False
 
@@ -585,6 +588,7 @@ def resolve_input_crs(
             return PARQUET_UNKNOWN_CRS
         return crs
     except Exception as exc:  # pragma: no cover - defensive, see docstring
+        reraise_interrupt(exc)
         debug(f"CRS auto-detect failed for {input_file}: {exc}; leaving the CRS unstated")
         return None
 

@@ -347,6 +347,7 @@
     "register_arrow",
     "register_shared_function",
     "require_community_extension",
+    "reraise_interrupt",
     "resolve_load_spatial",
     "restore_duckdb_settings",
     "s3_config_scope",

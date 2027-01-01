@@ -45,6 +45,7 @@ from geoparquet_io.core.duckdb_utils import (
     describe_query,
     duckdb_type_is_geometry,
     get_duckdb_connection,
+    reraise_interrupt,
     sql_path,
     uses_aws_profile,
 )
@@ -183,6 +184,7 @@ def _file_nonplanar_edges(input_file: str) -> dict[str, str]:
         native.update(_native_geography_edges(get_schema_info(input_file)))
         declared = block_edges(sanitized_carried_geo_of_file(input_file))
     except Exception as e:
+        reraise_interrupt(e)
         # A broken optional geo block must not erase native declarations already read: an empty
         # answer would re-enable destructive planar work.
         fallback = (
@@ -632,6 +634,7 @@ def _probe_output_columns(con, query: str, verbose: bool, purpose: str) -> list[
     try:
         return _get_query_columns(con, query)
     except (duckdb.Error, RuntimeError, ValueError, AttributeError) as e:
+        reraise_interrupt(e)
         if verbose:
             debug(f"Could not read output schema to {purpose}: {e}")
         return None
@@ -784,6 +787,7 @@ def read_preserved_kv_metadata(parquet_file: str, verbose: bool = False) -> dict
         # valid write.
         preserved = extract_preserved_kv_metadata(get_kv_metadata(parquet_file))
     except Exception as e:  # noqa: BLE001 - any read failure degrades to "nothing to preserve"
+        reraise_interrupt(e)
         warn(f"Could not read input KV metadata from {parquet_file}: {e}")
         return {}
 

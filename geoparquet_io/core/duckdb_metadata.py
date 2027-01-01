@@ -24,6 +24,7 @@ from geoparquet_io.core.duckdb_utils import (
     duckdb_capabilities,
     fetch_one,
     quote_identifier,
+    reraise_interrupt,
     sql_literal,
     sql_path,
 )
@@ -1177,7 +1178,8 @@ def get_aggregated_native_geo_stats(
     """
     try:
         chunks = get_native_geo_stats_by_row_group(parquet_file, geometry_column, con)
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         return {}
     if not chunks:
         return {}
@@ -1224,7 +1226,8 @@ def get_per_row_group_native_geo_stats(
 
         try:
             geometry_column = primary_geometry_column(parquet_file, con=con)
-        except Exception:
+        except Exception as e:
+            reraise_interrupt(e)
             return []
         if geometry_column is None:
             return []
@@ -1242,6 +1245,7 @@ def get_per_row_group_native_geo_stats(
         chunks = get_native_geo_stats_by_row_group(
             parquet_file, geometry_column, con, metadata_table=metadata_table
         )
-    except Exception:
+    except Exception as e:
+        reraise_interrupt(e)
         return []
     return _chunk_bboxes(chunks or [])

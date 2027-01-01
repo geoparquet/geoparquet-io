@@ -42,7 +42,6 @@ from geoparquet_io.core.duckdb_utils import (
 )
 from geoparquet_io.core.exceptions import (
     FileNotFoundGeoParquetError,
-    GeometryError,
     GeoParquetError,
     InvalidParameterError,
 )
@@ -117,11 +116,11 @@ def looks_like_latlong_bbox(bbox: tuple[float, float, float, float]) -> bool:
 def _get_data_bounds(input_parquet: str, geometry_col: str) -> tuple | None:
     """The file's data bounds, or None.
 
-    An infinite coordinate is reported here, not raised: only the CRS-mismatch warning reads these.
+    A failure is reported here, not raised: only the CRS-mismatch warning reads these.
     """
     try:
         return dataset_bounds(input_parquet, geometry_col, advise=False)
-    except GeometryError as exc:
+    except GeoParquetError as exc:
         warn(f"Data bounds not shown: {exc}")
         return None
 

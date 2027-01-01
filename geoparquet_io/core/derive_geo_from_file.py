@@ -18,7 +18,7 @@ from geoparquet_io.core.duckdb_metadata import (
     parse_geometry_logical_type,
     resolve_crs_reference,
 )
-from geoparquet_io.core.duckdb_utils import geoarrow_extension
+from geoparquet_io.core.duckdb_utils import geoarrow_extension, reraise_interrupt
 from geoparquet_io.core.edges import (
     declares_edges,
     edges_of,
@@ -128,6 +128,7 @@ def _secondary_geometry_names(input_file: str) -> tuple[dict[str, str], dict[str
     try:
         geo_meta = sanitized_carried_geo_of_file(input_file)
     except Exception as e:  # noqa: BLE001 - an unreadable `geo` key leaves the native half
+        reraise_interrupt(e)
         debug(f"Could not read the geo block of {input_file}: {e}")
         geo_meta = None
     columns = geo_meta.get("columns") if geo_meta else None
@@ -178,6 +179,7 @@ def derive_secondary_geometry_info(
         try:
             native, declared = _secondary_geometry_names(input_file)
         except Exception as e:  # noqa: BLE001 - a probe, never the write's failure
+            reraise_interrupt(e)
             debug(f"Could not derive secondary geometry columns from {input_file}: {e}")
             return None
     for name, logical in (native_types or {}).items():

@@ -192,6 +192,7 @@ def test_a_new_output_gets_the_umask_mode(name, tmp_path):
     sibs.mkdir()
     src = tmp_path / "in.parquet"
     shutil.copy(BUILDINGS, src)
+    src.chmod(0o777)
     out = tmp_path / "out.parquet"
     result = CliRunner().invoke(cli, NEW_OUTPUTS[name](src, out, sibs))
     assert result.exit_code == 0, result.output

@@ -927,8 +927,7 @@ def _patch_footer_file(
             f"{footer_start:,} bytes of data copied unchanged"
         )
 
-    # The published file keeps the destination's mode, else the input's: a
-    # metadata edit is not a permission change.
+    # A replaced file keeps its mode; a new one is never readable by more than the input.
     with atomic_write(destination, mode_from=parquet_file) as staged:
         # The input is opened for the copy and closed again before the staged
         # file is moved over it: Windows refuses to replace an open file.

@@ -1462,6 +1462,9 @@ def _name_geoarrow_geometry_types(col_meta: dict, view: _SourceView, primary: st
     try:
         field_index = view.schema.get_field_index(primary)
     except Exception as e:  # an unprobeable query: leave the measured answer
+        from geoparquet_io.core.duckdb_utils import reraise_interrupt
+
+        reraise_interrupt(e)
         debug(f"Could not read the output schema to name {primary}'s geometry type: {e}")
         return
     if field_index < 0:
