@@ -62,6 +62,7 @@ DocExampleFile  # unused class (tests/docs_examples/collector.py:78) -- dynamic:
 _.geo_table  # unused method (tests/test_streaming.py:121) -- dynamic: pytest fixture, requested by name
 tiny_row_group_file  # unused function (tests/test_check_fix_inplace_handles.py:175) -- dynamic: pytest fixture, requested by name
 pytest_runtest_call  # unused function (tests/conftest.py:846) -- dynamic: pytest hook / collector protocol method
+pytest_report_header  # unused function (tests/conftest.py:120) -- dynamic: pytest hook / collector protocol method
 _.null_write_scope  # unused method (tests/test_geojson_native_writer.py:314) -- dynamic: pytest fixture, requested by name
 fake_country_cache  # unused function (tests/test_process_overview.py:79) -- dynamic: pytest fixture, requested by name
 v1_input  # unused function (tests/test_v2_primary_column_survives_duckdb.py:78) -- dynamic: pytest fixture, requested by name

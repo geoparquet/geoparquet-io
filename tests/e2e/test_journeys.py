@@ -6,11 +6,14 @@ Each ends with ``gpio check all`` plus assertions on rows, columns, CRS and spat
 from __future__ import annotations
 
 import json
-import subprocess
+from collections import Counter
 
 import pyarrow.parquet as pq
 import pytest
+from click.testing import CliRunner
 
+from geoparquet_io.cli.main import cli
+from geoparquet_io.core.duckdb_utils import get_duckdb_connection, sql_path
 from tests.conftest import safe_rmtree
 from tests.e2e.journey_support import (
     BUILDINGS_GEOJSON,
@@ -267,104 +270,72 @@ def test_journey_07_csv_roundtrip(tmp_path):
     assert "may not be optimally spatially ordered" not in report
 
 
-# Substrings that mean "the boundaries dataset could not be obtained", as opposed to "gpio is
-# broken". Matched case-insensitively against the failed command's output.
-_BOUNDARIES_UNAVAILABLE = (
-    # A concurrent gpio process that downloads the same release holds a DuckDB lock on its temp
-    # file.
-    "could not set lock",
-    "conflicting lock",
-    # The download itself did not happen. Do not add bare "io error", the cache path, or bare
-    # "connection": each would also match a real bug and report it as a skip.
-    "could not resolve",
-    # Not bare "network": any real bug whose message merely mentions the word
-    # would be reported as an environmental skip.
-    "network error",
-    "network is unreachable",
-    "timed out",
-    "timeout",
-    "failed to download",
-    "http error",
-    "urlopen",
-    "temporary failure",
-)
+# Boundaries cut through the places at these lines, so a plain comparison says which country a
+# point is in: BF north of the latitude, GH and BJ south of it, west and east of the longitude.
+_SPLIT_LAT, _SPLIT_LON = 11.0, 0.5
 
 
-def _skip_if_boundaries_unavailable(result) -> None:
-    """Skip (never fail) when the admin cache cannot be downloaded or is locked."""
-    if result.returncode == 0:
-        return
-    output = f"{result.stdout}\n{result.stderr}".lower()
-    for needle in _BOUNDARIES_UNAVAILABLE:
-        if needle in output:
-            pytest.skip(
-                "Overture admin boundaries unavailable (offline, download failed, or "
-                f"~/.geoparquet-io/cache/admin busy): matched {needle!r}"
-            )
+def _serve_local_overture(tmp_path, monkeypatch) -> dict[str, int]:
+    """Replace the Overture release by three boxes; return the places expected in each country."""
+    from geoparquet_io.core import admin_datasets, overture
 
-
-def _run_boundary_command(args: list, description: str):
-    """Run a cache-dependent journey-8 step, turning unavailability into a skip.
-
-    A timeout is a skip too: a cold cache can take minutes to download the dataset.
-    """
-    try:
-        result = run_gpio(args, 8, expect_success=False)
-    except subprocess.TimeoutExpired:
-        pytest.skip(
-            f"{description} exceeded its timeout -- the Overture cache is cold and the "
-            "download did not finish in time. Warm it once with "
-            "`gpio add admin-divisions --dataset overture --levels country <file> <out>`."
-        )
-    _skip_if_boundaries_unavailable(result)
-    assert result.returncode == 0, (
-        f"{description} failed for a non-cache reason:\n{result.stdout}\n{result.stderr}"
+    boxes = {
+        "BF": (-5, _SPLIT_LAT, 5, 20),
+        "GH": (-5, 0, _SPLIT_LON, _SPLIT_LAT),
+        "BJ": (_SPLIT_LON, 0, 5, _SPLIT_LAT),
+    }
+    release = tmp_path / "division_area.parquet"
+    values = ", ".join(f"('{code}', {', '.join(map(str, box))})" for code, box in boxes.items())
+    con = get_duckdb_connection()
+    con.execute(
+        "COPY (SELECT 'country' subtype, code country, NULL::VARCHAR region, true is_land, "
+        "ST_MakeEnvelope(x0, y0, x1, y1) geometry, "
+        "{'xmin': x0, 'xmax': x1, 'ymin': y0, 'ymax': y1} bbox "
+        f"FROM (VALUES {values}) t(code, x0, y0, x1, y1)) TO {sql_path(release)} (FORMAT PARQUET)"
     )
-    return result
+    monkeypatch.setattr(overture, "_cached_release", "2026-01-01.0")
+    monkeypatch.setattr(overture, "OVERTURE_S3_TEMPLATE", str(release))
+    monkeypatch.setattr(admin_datasets, "get_cache_dir", lambda: tmp_path / "admin-cache")
+
+    points = pq.read_table(PLACES, columns=["bbox"]).column("bbox").to_pylist()
+    return dict(
+        Counter(
+            "BF" if p["ymin"] > _SPLIT_LAT else "GH" if p["xmin"] < _SPLIT_LON else "BJ"
+            for p in points
+        )
+    )
 
 
-@pytest.mark.slow
-def test_journey_08_admin_divisions_then_partition(tmp_path):
+def _invoke_gpio(args: list, journey: int) -> None:
+    """Run ``gpio`` in this process, where the local boundaries are patched in."""
+    result = CliRunner().invoke(cli, [str(a) for a in args])
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("boundaries", ["local", pytest.param("live", marks=pytest.mark.network)])
+def test_journey_08_admin_divisions_then_partition(tmp_path, monkeypatch, boundaries):
     """add admin-divisions -> partition admin -> check every leaf.
 
-    Marked ``slow`` and not ``network``, whose job never gates a PR; skips without the boundaries.
+    ``local`` gates main and needs no network; ``live`` reads Overture in the network lane.
     """
     enriched = tmp_path / "places_admin.parquet"
     partitions = tmp_path / "admin_partitions"
+    overture = ["--dataset", "overture", "--levels", "country"]
+    if boundaries == "local":
+        expected, run = _serve_local_overture(tmp_path, monkeypatch), _invoke_gpio
+    else:
+        expected, run = {"BF", "BJ", "GH", "TG"}, run_gpio
 
-    _run_boundary_command(
-        [
-            "add",
-            "admin-divisions",
-            "--dataset",
-            "overture",
-            "--levels",
-            "country",
-            PLACES,
-            enriched,
-        ],
-        "add admin-divisions",
-    )
-    assert "overture_country" in columns(enriched)
+    run(["add", "admin-divisions", *overture, PLACES, enriched], 8)
     assert rows(enriched) == PLACES_ROWS
+    # Check the values here: `partition admin` joins again, so the leaves do not show them.
+    added = Counter(pq.read_table(enriched)["overture_country"].to_pylist())
+    assert (added if boundaries == "local" else set(added)) == expected
 
-    # `partition admin` re-reads the same cache, so it needs the same guard.
-    _run_boundary_command(
-        [
-            "partition",
-            "admin",
-            "--dataset",
-            "overture",
-            "--levels",
-            "country",
-            enriched,
-            partitions,
-        ],
-        "partition admin",
-    )
-    # The 766 places straddle Burkina Faso, Benin, Ghana and Togo.
-    assert {leaf.stem for leaf in leaf_files(partitions)} == {"BF", "BJ", "GH", "TG"}
-    assert total_rows(partitions) == PLACES_ROWS
+    run(["partition", "admin", *overture, enriched, partitions], 8)
+    leaves = {leaf.stem: rows(leaf) for leaf in leaf_files(partitions)}
+    assert sum(leaves.values()) == PLACES_ROWS
+    assert (leaves if boundaries == "local" else set(leaves)) == expected
     assert_check_all(partitions, 8, all_files=True)
     safe_rmtree(partitions)
 

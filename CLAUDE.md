@@ -219,6 +219,9 @@ Run the slow lane with `uv run pytest -n 4 -m "(slow or meta) and not network"`;
 CI runs it on three OS legs: Ubuntu, macOS, and Windows. Run docs locally with
 `uv run pytest docs/guide -m "not network"`, and network tests separately with
 `uv run pytest -m network`.
+The nightly Ubuntu 3.11 fast leg runs in random order and prints its seed, which repeats the order
+(`GPIO_TEST_SHUFFLE_SEED=<seed>`) but not which worker gets which test. To repeat a failure, run
+the tests the log shows for that `[gwN]` up to the failing one, in that order, with no seed or `-n`.
 
 ```bash
 uv run pytest -n auto -m "not slow and not network and not meta"  # Fast tests (no coverage)

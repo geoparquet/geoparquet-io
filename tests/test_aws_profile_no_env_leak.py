@@ -594,6 +594,7 @@ def test_admin_commands_use_the_named_profile_for_all_of_the_users_files(
         admin_datasets.GAULAdminDataset, "get_default_source", lambda self: f"s3://{gaul}"
     )
     monkeypatch.setattr(overture, "get_overture_divisions_url", lambda **_: f"s3://{divisions}")
+    monkeypatch.setattr(overture, "_cached_release", "2026-01-01.0")  # else it asks Overture
 
     served = {f"/{path}": boundaries.read_bytes() for path in (gaul, divisions)}
     with (

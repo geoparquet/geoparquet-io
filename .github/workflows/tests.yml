@@ -237,6 +237,11 @@ jobs:
             ${{ env.COVERAGE_JOB == 'true'
             && '--cov=geoparquet_io --cov-report=term-missing --cov-report=xml'
             || '--no-cov' }}
+          # Nightly, this one cell runs in random order; its push run is the same cell in file
+          # order. The run ID is the seed, so re-running a failed job shuffles the same way.
+          GPIO_TEST_SHUFFLE_SEED: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+            && env.COVERAGE_JOB == 'true' && github.run_id || '' }}
         run: |
           # word-splitting intended: COV_ARGS is a flag list (or --no-cov)
           # shellcheck disable=SC2086

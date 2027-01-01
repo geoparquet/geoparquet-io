@@ -31,6 +31,7 @@ import functools  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
 import os  # noqa: E402
+import random  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
@@ -111,6 +112,25 @@ def _isolate_package_logging(pytestconfig):
         yield
 
 
+# The nightly run sets this to a seed, to find tests that pass only after another test. Every xdist
+# worker inherits it, so all of them collect the same order.
+SHUFFLE_VARIABLE = "GPIO_TEST_SHUFFLE_SEED"
+
+
+def pytest_report_header():
+    """Print the seed, so that a failing order can be repeated."""
+    if seed := os.environ.get(SHUFFLE_VARIABLE):
+        return f"random test order: repeat with {SHUFFLE_VARIABLE}={seed}"
+    return None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    """Shuffle the tests when a seed is set."""
+    if seed := os.environ.get(SHUFFLE_VARIABLE):
+        random.Random(seed).shuffle(items)
+
+
 # Process-global caches, cleared before each test: some make a warning fire once per process.
 # ``tests/test_cache_state_isolation.py`` fails on a ``cache_clear`` this tuple does not name.
 
@@ -189,24 +209,11 @@ def _shared_database_snapshot(root):
     )
 
 
-#: The settings httpfs copies from the AWS_* variables when it loads. A test's keys must not
-#: outlive it: a cursor of the shared database would sign a later test's anonymous read with them.
-_HTTPFS_AWS_SETTINGS = ("s3_access_key_id", "s3_secret_access_key", "s3_session_token", "s3_region")
-
-
 def _forget_aws_environment(root) -> None:
-    """Reset the AWS settings httpfs copied into ``root``. Without httpfs there is nothing to reset."""
-    # A RESET of an s3_* setting autoloads httpfs, so autoload is off: an unknown setting means no
-    # httpfs. duckdb_extensions() reads a folder that another worker can be installing into.
-    autoload = root.execute("SELECT current_setting('autoload_known_extensions')").fetchall()[0][0]
-    root.execute("SET GLOBAL autoload_known_extensions = false")
-    try:
-        for name in _HTTPFS_AWS_SETTINGS:
+    """Reset the AWS settings httpfs copied into ``root``, or they sign a later test's anonymous read."""
+    if duckdb_utils._httpfs_loaded(root):  # a RESET would load it
+        for name in duckdb_utils._AWS_ENV_SETTINGS:
             root.execute(f"RESET GLOBAL {name}")
-    except duckdb.CatalogException:
-        pass
-    finally:
-        root.execute(f"SET GLOBAL autoload_known_extensions = {str(autoload).lower()}")
 
 
 @contextmanager
