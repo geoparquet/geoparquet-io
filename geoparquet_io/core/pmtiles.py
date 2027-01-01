@@ -9,7 +9,6 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
-from functools import partial
 from pathlib import Path
 from typing import IO, Any
 
@@ -44,7 +43,7 @@ from geoparquet_io.core.logging_config import debug, info, success, warn
 from geoparquet_io.core.partition.reader import resolve_read_path
 from geoparquet_io.core.remote import is_remote_url
 from geoparquet_io.core.streaming import is_stdin
-from geoparquet_io.core.tile_join import tiler_without_paths
+from geoparquet_io.core.tile_join import start_child, terminate_children, tiler_without_paths
 
 
 class TippecanoeNotFoundError(Exception):
@@ -312,34 +311,24 @@ def _log_pipeline(
 
 
 def _spawn_gpio_chain(
+    processes: list["subprocess.Popen"],
     gpio_commands: list[list[str]],
     verbose: bool,
     env: dict[str, str] | None = None,
-) -> list["subprocess.Popen"]:
-    """Spawn the gpio commands as a connected stdin→stdout chain.
-    Cleans up already-spawned processes if a later spawn fails.
-    """
-    processes: list[subprocess.Popen] = []
-    try:
-        for i, cmd in enumerate(gpio_commands):
-            stdin_source = processes[-1].stdout if processes else None
-
-            proc = subprocess.Popen(
-                cmd,
-                stdin=stdin_source,
-                stdout=subprocess.PIPE,
-                stderr=None if verbose else subprocess.PIPE,
-                env=env,
-            )
-            processes.append(proc)
-
-            if i > 0 and processes[-2].stdout:
-                processes[-2].stdout.close()
-    except BaseException:
-        _terminate_processes(processes)
-        raise
-
-    return processes
+) -> None:
+    """Spawn the gpio commands as a connected stdin→stdout chain, listed in ``processes``."""
+    for cmd in gpio_commands:
+        upstream = processes[-1].stdout if processes else None
+        start_child(
+            processes,
+            cmd,
+            stdin=upstream,
+            stdout=subprocess.PIPE,
+            stderr=None if verbose else subprocess.PIPE,
+            env=env,
+        )
+        if upstream:
+            upstream.close()
 
 
 def _collect_upstream_errors(procs: list["subprocess.Popen"]) -> list[str]:
@@ -388,42 +377,29 @@ def _pump_features(
     return wrote_any
 
 
-def _terminate_processes(processes: list["subprocess.Popen"]) -> None:
-    """Reap every child before an output or scratch context can remove its files."""
-    for proc in processes:
-        if proc.poll() is None:
-            proc.terminate()
-    for proc in processes:
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
-
 def _run_with_layer_injection(
     processes: list["subprocess.Popen"],
-    start_tiler: Callable[..., subprocess.Popen],
+    tiler: dict[str, Any],
     layer_by_column: str,
 ) -> None:
     """Stream gpio output through layer injection into tippecanoe."""
     last_proc = processes[-1]
-
-    tippecanoe_proc: subprocess.Popen[str] = start_tiler(
-        stdin=subprocess.PIPE,
-        stdout=None,
-        stderr=None,
-        text=True,  # work with strings instead of bytes
-    )
-
-    if last_proc.stdout is None:
-        raise RuntimeError("last process has no stdout")
-    if tippecanoe_proc.stdin is None:
-        raise RuntimeError("tippecanoe has no stdin")
-
-    geojson_stream = io.TextIOWrapper(last_proc.stdout, encoding="utf-8")
-
+    started: list[subprocess.Popen[str]] = []
     try:
+        tippecanoe_proc = start_child(
+            started,
+            **tiler,
+            stdin=subprocess.PIPE,
+            stdout=None,
+            stderr=None,
+            text=True,  # work with strings instead of bytes
+        )
+        if last_proc.stdout is None:
+            raise RuntimeError("last process has no stdout")
+        if tippecanoe_proc.stdin is None:
+            raise RuntimeError("tippecanoe has no stdin")
+
+        geojson_stream = io.TextIOWrapper(last_proc.stdout, encoding="utf-8")
         wrote_any = _pump_features(geojson_stream, layer_by_column, tippecanoe_proc)
 
         # Signal EOF to tippecanoe, then drain the gpio chain.
@@ -447,22 +423,23 @@ def _run_with_layer_injection(
             raise RuntimeError(f"tippecanoe failed with exit code {tippecanoe_proc.returncode}")
 
     except BaseException:
-        _terminate_processes([tippecanoe_proc, last_proc])
+        terminate_children([*started, last_proc])
         raise
 
 
 def _run_simple(
     processes: list["subprocess.Popen"],
-    start_tiler: Callable[..., subprocess.Popen],
+    tiler: dict[str, Any],
     verbose: bool,
 ) -> None:
     """Pipe gpio output straight into tippecanoe (no layer injection)."""
-    tippecanoe_proc = start_tiler(
+    tippecanoe_proc = start_child(
+        processes,
+        **tiler,
         stdin=processes[-1].stdout if processes else None,
         stdout=None if verbose else subprocess.PIPE,
         stderr=None,
     )
-    processes.append(tippecanoe_proc)
     if len(processes) > 1 and processes[-2].stdout:
         processes[-2].stdout.close()
 
@@ -501,17 +478,17 @@ def _run_pipeline(
             run = stack.enter_context(tiler_without_paths(tippecanoe_cmd, scratch=scratch))
             if not run["executable"]:
                 raise TippecanoeNotFoundError()
-        start_tiler = partial(subprocess.Popen, **run)
-        processes = _spawn_gpio_chain(
-            gpio_commands, verbose, scratch_env(scratch) if scratch else None
-        )
+        processes: list[subprocess.Popen] = []
         try:
+            _spawn_gpio_chain(
+                processes, gpio_commands, verbose, scratch_env(scratch) if scratch else None
+            )
             if layer_by_column:
-                _run_with_layer_injection(processes, start_tiler, layer_by_column)
+                _run_with_layer_injection(processes, run, layer_by_column)
             else:
-                _run_simple(processes, start_tiler, verbose)
+                _run_simple(processes, run, verbose)
         finally:
-            _terminate_processes(processes)
+            terminate_children(processes)
 
 
 def _addressed_tiles(archive_path: str) -> int | None:
@@ -593,20 +570,18 @@ def _run_file_commands(
             for command in commands:
                 stderr = stack.enter_context(tempfile.TemporaryFile(dir=env["TMPDIR"]))
                 diagnostics.append(stderr)
-                proc = subprocess.Popen(
+                last = len(diagnostics) == len(commands)
+                upstream = processes[-1].stdout if processes else None
+                start_child(
+                    processes,
                     command,
                     env=env,
-                    stdin=processes[-1].stdout if processes else None,
-                    stdout=subprocess.PIPE
-                    if len(processes) < len(commands) - 1
-                    else subprocess.DEVNULL,
-                    stderr=subprocess.PIPE
-                    if live and len(processes) == len(commands) - 1
-                    else stderr,
+                    stdin=upstream,
+                    stdout=subprocess.DEVNULL if last else subprocess.PIPE,
+                    stderr=subprocess.PIPE if live and last else stderr,
                 )
-                if processes and processes[-1].stdout:
-                    processes[-1].stdout.close()
-                processes.append(proc)
+                if upstream:
+                    upstream.close()
             errors = []
             for proc, stderr in zip(processes, diagnostics, strict=True):
                 if proc.stderr:
@@ -625,7 +600,7 @@ def _run_file_commands(
             if errors:
                 raise RuntimeError("\n\n".join(errors))
         finally:
-            _terminate_processes(processes)
+            terminate_children(processes)
 
 
 def _tylertoo_source(

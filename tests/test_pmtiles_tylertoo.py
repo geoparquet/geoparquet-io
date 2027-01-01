@@ -287,46 +287,96 @@ def test_child_environment_and_diagnostic_redaction(points, tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT semantics")
-def test_interrupt_reaps_child_before_staging_cleanup(points, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("pipeline", "started", "moment"),
+    [
+        ("tylertoo", 1, "starting"),
+        ("tylertoo", 1, "waiting"),
+        ("tippecanoe", 1, "starting"),
+        ("tippecanoe", 2, "starting"),
+        ("by column", 2, "starting"),
+        ("tile-join", 1, "starting"),
+    ],
+)
+def test_interrupt_reaps_child_before_staging_cleanup(
+    points, tmp_path, tmp_path_factory, monkeypatch, fake_tippecanoe, pipeline, started, moment
+):
+    """The interrupt hits the main thread while child ``started`` runs: before gpio
+    has the process object, or once gpio waits for it."""
     import signal
-    import threading
     import time
 
-    from geoparquet_io.core import pmtiles
+    from geoparquet_io.core import tile_join
 
     output = tmp_path / "old.pmtiles"
     output.write_bytes(b"previous archive")
-    real_popen = subprocess.Popen
+    running = tmp_path_factory.mktemp("running")
     children = []
 
-    def slow_tiler(command, **kwargs):
-        child = real_popen(
-            [
-                sys.executable,
-                "-c",
-                "import os,pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); "
-                "pathlib.Path(os.environ['TMPDIR'], 'spill').write_bytes(b'x'); time.sleep(60)",
-                command[command.index(str(points)) + 1],
-            ],
-            **kwargs,
-        )
-        children.append(child)
-
-        def interrupt_once_spilling():
-            spill = Path(kwargs["env"]["TMPDIR"], "spill")
-            while not spill.exists() and child.poll() is None:
+    class SlowChild(subprocess.Popen):
+        def __init__(self, args, env=None, executable=None, **kwargs):
+            files = [running / str(len(children))]
+            if pipeline == "tylertoo":
+                staged = args[args.index(str(points)) + 1]
+                files = [staged, Path(env["TMPDIR"], "spill"), *files]
+            script = (
+                "import pathlib, sys, time\n"
+                "for name in sys.argv[1:]: pathlib.Path(name).write_bytes(b'partial')\n"
+                "time.sleep(60)"
+            )
+            super().__init__([sys.executable, "-c", script, *map(str, files)], env=env, **kwargs)
+            children.append(self)
+            while not files[-1].exists() and self.poll() is None:
                 time.sleep(0.02)
-            os.kill(os.getpid(), signal.SIGINT)
+            self.interrupt_at("starting")
 
-        threading.Thread(target=interrupt_once_spilling, daemon=True).start()
-        return child
+        def wait(self, timeout=None):
+            self.interrupt_at("waiting")
+            return super().wait(timeout)
 
-    monkeypatch.setattr(pmtiles.subprocess, "Popen", slow_tiler)
+        def interrupt_at(self, now):
+            if now == moment and len(children) == started and not signalled:
+                signalled.append(now)
+                signal.raise_signal(signal.SIGINT)
+
+    signalled = []
+    monkeypatch.setattr(subprocess, "Popen", SlowChild)
+    options = {
+        "tylertoo": {},
+        "tippecanoe": {"backend": "tippecanoe"},
+        "by column": {"backend": "tippecanoe", "layer_by_column": "kind"},
+    }
     with pytest.raises(KeyboardInterrupt):
-        ops.create_pmtiles(points, output, force=True, temporary_directory=tmp_path)
-    assert children and all(child.poll() is not None for child in children)
+        if pipeline == "tile-join":
+            tile_join._run_tile_join(["tile-join", "-o", str(output)], verbose=False)
+        else:
+            ops.create_pmtiles(
+                points, output, force=True, temporary_directory=tmp_path, **options[pipeline]
+            )
+    assert len(children) == started and all(child.poll() is not None for child in children)
     assert output.read_bytes() == b"previous archive"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["old.pmtiles", "points.parquet"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT semantics")
+def test_held_interrupt_reaches_an_asyncio_handler_once(monkeypatch):
+    import asyncio
+    import signal
+
+    from geoparquet_io.core.tile_join import start_child
+
+    monkeypatch.setattr(subprocess, "Popen", lambda: signal.raise_signal(signal.SIGINT))
+    calls = []
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGINT, calls.append, "interrupt")
+        start_child([])
+        await asyncio.sleep(0.1)
+        loop.remove_signal_handler(signal.SIGINT)
+
+    asyncio.run(serve())
+    assert calls == ["interrupt"]
 
 
 def test_levelled_and_empty_inputs(points, tmp_path):
@@ -396,9 +446,10 @@ def test_layer_injection_interrupt_reaps_tiler(monkeypatch):
         [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE, text=True
     )
     monkeypatch.setattr(pmtiles, "_pump_features", Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr(subprocess, "Popen", lambda **kwargs: child)
     try:
         with pytest.raises(KeyboardInterrupt):
-            pmtiles._run_with_layer_injection([upstream], lambda **kwargs: child, "kind")
+            pmtiles._run_with_layer_injection([upstream], {}, "kind")
         assert child.poll() is not None
     finally:
         if child.poll() is None:

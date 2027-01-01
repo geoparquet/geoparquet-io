@@ -637,10 +637,19 @@ class TestRunTileJoin:
             self.returncode = returncode
             self.stderr = stderr
 
+        def communicate(self):
+            return "", self.stderr
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
     def test_failure_raises_with_stderr(self, monkeypatch):
         import geoparquet_io.core.tile_join as tj
 
-        monkeypatch.setattr(tj.subprocess, "run", lambda *a, **k: self._FakeProc(1, "boom\n"))
+        monkeypatch.setattr(tj.subprocess, "Popen", lambda *a, **k: self._FakeProc(1, "boom\n"))
         with pytest.raises(RuntimeError, match="(?s)tile-join failed.*boom") as exc:
             tj._run_tile_join(["tile-join", "-o", "x"], verbose=False)
         assert "exit code 1" in str(exc.value)
@@ -651,7 +660,7 @@ class TestRunTileJoin:
         messages = []
         monkeypatch.setattr(tj, "debug", messages.append)
         monkeypatch.setattr(
-            tj.subprocess, "run", lambda *a, **k: self._FakeProc(0, "joined 2 tilesets\n")
+            tj.subprocess, "Popen", lambda *a, **k: self._FakeProc(0, "joined 2 tilesets\n")
         )
         tj._run_tile_join(["tile-join", "-o", "x"], verbose=True)
         assert "joined 2 tilesets" in messages
