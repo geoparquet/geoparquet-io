@@ -158,7 +158,6 @@ def _open_file_input(
                 scoped_bounded_connection(
                     load_spatial=True,
                     load_httpfs=needs_httpfs(path),
-                    preserve_insertion_order=True,
                     per_thread=_MATERIALIZED_BYTES_PER_THREAD,
                 )
             )

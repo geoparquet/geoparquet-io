@@ -265,8 +265,7 @@ class DuckDBKVStrategy(BaseWriteStrategy):
                 unlink_released_file(local_path)
 
     #: ``threads = 1`` is required for memory control in DuckDB and keeps rows in order.
-    #: ``preserve_insertion_order = false`` lets COPY flush row groups, not buffer it all.
-    _PINNED_SETTINGS = {"threads": 1, "preserve_insertion_order": False}
+    _PINNED_SETTINGS = {"threads": 1}
 
     def _get_local_path(self, output_path: str, is_remote: bool) -> str:
         """Get local path for writing (temp file if remote)."""

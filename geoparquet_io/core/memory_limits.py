@@ -209,7 +209,6 @@ def scoped_bounded_connection(
     load_spatial: bool = True,
     load_httpfs: bool | None = None,
     verbose: bool = False,
-    preserve_insertion_order: bool = False,
     per_thread: int = _BYTES_PER_THREAD,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
     """Bound a sequential read on the process database, restoring settings on exit.
@@ -220,7 +219,6 @@ def scoped_bounded_connection(
             con,
             memory_limit,
             verbose,
-            pinned={"preserve_insertion_order": preserve_insertion_order},
             per_thread=per_thread,
         ):
             yield con

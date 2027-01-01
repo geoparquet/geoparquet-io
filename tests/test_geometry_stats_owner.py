@@ -302,12 +302,12 @@ def test_file_scan_runs_under_the_callers_limit_with_few_threads(tmp_path, monke
         for name in ("_query_stats", "_query_stats_many"):
             spy.setattr(owner, name, recording(getattr(owner, name)))
         assert bounds_of(path, "geometry") == [1, 2, 3, 4]
-        assert observed == [("32.0 GiB", 2, False)]
+        assert observed == [("32.0 GiB", 2, True)]
         assert geometry_types_of(path, "geometry", memory_limit="1GiB") == ["Point"]
         assert geometry_stats_of(path, "geometry", memory_limit="1GiB").bbox == [1, 2, 3, 4]
         owner._file_stats_many(path, {"geometry": True}, memory_limit="1GiB")
     assert len(observed) > 3
-    assert set(observed[1:]) == {("1.0 GiB", 1, False)}
+    assert set(observed[1:]) == {("1.0 GiB", 1, True)}
 
     # The batched path shares the same empty, NULL, EMPTY and non-finite policy.
     for case, (geoms, bbox, types, _) in CASES.items():
