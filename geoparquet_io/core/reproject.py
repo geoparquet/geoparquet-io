@@ -25,7 +25,11 @@ from geoparquet_io.core.crs_utils import (
     unknown_crs_error,
     unknown_crs_reason,
 )
-from geoparquet_io.core.duckdb_metadata import get_kv_metadata, get_schema_info
+from geoparquet_io.core.duckdb_metadata import (
+    get_kv_metadata,
+    get_schema_info,
+    resolve_rewrite_url,
+)
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     fetch_one,
@@ -41,7 +45,6 @@ from geoparquet_io.core.edges import PLANAR, edges_of, is_geodesic
 from geoparquet_io.core.exceptions import GeometryError
 from geoparquet_io.core.file_utils import (
     atomic_write,
-    resolve_file_url,
     scratch_file,
     unlink_released_file,
 )
@@ -67,6 +70,7 @@ from geoparquet_io.core.geo_metadata import (
 from geoparquet_io.core.geoarrow_encoding import is_wkb_extension_field
 from geoparquet_io.core.geometry_detection import (
     create_geometry_view,
+    geometry_value_sql,
     primary_geometry_column,
     require_geometry_column,
     resolve_geometry_column,
@@ -203,13 +207,14 @@ def _naming_the_target_crs(geom_col: str, target_crs: str) -> Iterator[None]:
 
 
 def _reproject_query(
-    source: str, geom_col: str, source_crs: str, target_crs: str, bbox_col: str | None
+    con, source: str, geom_col: str, source_crs: str, target_crs: str, bbox_col: str | None
 ) -> str:
     """The one reprojection query: ``source`` (SQL) with ``geom_col``, then ``bbox_col``, last.
 
     Run it inside :func:`_naming_the_target_crs`. The CTE transforms each geometry once.
     """
     geom = quote_identifier(geom_col)
+    value = geometry_value_sql(con, source, geom_col)
     replaced = geom
     bbox = ""
     if bbox_col is not None:
@@ -222,7 +227,7 @@ def _reproject_query(
         WITH transformed AS (
             SELECT
                 * EXCLUDE ({replaced}),
-                ST_Transform({geom}, {sql_literal(source_crs)}, {sql_literal(target_crs)}) AS {geom}
+                ST_Transform({value}, {sql_literal(source_crs)}, {sql_literal(target_crs)}) AS {geom}
             FROM {source}
         ), reprojected AS (
             SELECT * REPLACE (CASE WHEN {outside} THEN error({message}) ELSE {geom} END AS {geom})
@@ -281,7 +286,7 @@ def reproject_table(
         if geom_col == primary:
             _warn_carried_table_boxes(table, bbox_col)
         reprojected = _reproject_query(
-            source_table, geom_col, effective_source_crs, target_crs, bbox_col
+            con, source_table, geom_col, effective_source_crs, target_crs, bbox_col
         )
         quoted = quote_identifier(geom_col)
         query = f"SELECT * REPLACE ({as_wkb_sql(quoted)} AS {quoted}) FROM ({reprojected})"
@@ -451,7 +456,7 @@ def reproject_impl(
         )
 
         # Safe URL for SQL interpolation, computed from the (possibly sanitized) path.
-        input_url = resolve_file_url(read_source, verbose=verbose)
+        input_url = resolve_rewrite_url(read_source, verbose=verbose)
 
         # Create DuckDB connection with spatial extension
         con = get_duckdb_connection(
@@ -491,7 +496,7 @@ def reproject_impl(
 
             log("Reprojecting...")
             query = _reproject_query(
-                sql_path(input_url), geom_col, effective_source_crs, target_crs, bbox_col
+                con, sql_path(input_url), geom_col, effective_source_crs, target_crs, bbox_col
             )
 
             # Determine output path
@@ -615,7 +620,7 @@ def _reproject_streaming(
         )
 
         # Get safe URL for SQL interpolation
-        working_url = resolve_file_url(working_file, verbose=False)
+        working_url = resolve_rewrite_url(working_file, verbose=False)
 
         # Create connection
         con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(working_file))
@@ -637,7 +642,7 @@ def _reproject_streaming(
             bbox_col = _get_bbox_column_name(working_file, verbose=False)
             _warn_carried_bbox_structs(working_file, bbox_col)
             query = _reproject_query(
-                sql_path(working_url), geom_col, effective_source_crs, target_crs, bbox_col
+                con, sql_path(working_url), geom_col, effective_source_crs, target_crs, bbox_col
             )
 
             # Get original metadata for preservation

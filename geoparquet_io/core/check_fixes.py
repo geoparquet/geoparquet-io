@@ -10,7 +10,11 @@ from geoparquet_io.core.add.bbox import add_bbox_column
 from geoparquet_io.core.add.bbox_metadata import add_bbox_metadata
 from geoparquet_io.core.bbox_structure import bbox_covering_column_for, resolve_bbox_name
 from geoparquet_io.core.common import get_parquet_metadata
-from geoparquet_io.core.duckdb_metadata import get_file_metadata, get_usable_column_names
+from geoparquet_io.core.duckdb_metadata import (
+    get_file_metadata,
+    get_usable_column_names,
+    resolve_rewrite_url,
+)
 from geoparquet_io.core.duckdb_utils import (
     computed_column_query,
     file_relation,
@@ -73,7 +77,7 @@ def fix_compression(
     if verbose:
         debug("Applying ZSTD compression...")
 
-    raw_url = resolve_file_url(parquet_file, verbose)
+    raw_url = resolve_rewrite_url(parquet_file, verbose)
 
     # The `geo` block carries a 2.0 input's `covering`; the file itself is what the write
     # facade resolves version and CRS from.
@@ -202,7 +206,7 @@ def fix_bbox_removal(parquet_file, output_file, bbox_column_name, verbose=False,
     # Always inform user when removing bbox column
     info(f"Removing bbox column '{bbox_column_name}' (not needed for native geo types)")
 
-    raw_url = resolve_file_url(parquet_file, verbose)
+    raw_url = resolve_rewrite_url(parquet_file, verbose)
 
     # A repair keeps the file's own version (2.0, or no geo key for a
     # native-geo-only file): the facade's preserve policy.
@@ -252,17 +256,28 @@ def fix_bbox_all(
 
 
 @uses_aws_profile
-def fix_spatial_ordering(parquet_file, output_file, verbose=False, profile=None):
-    """Apply Hilbert spatial ordering, returning a fix summary dict."""
+def fix_spatial_ordering(
+    parquet_file,
+    output_file,
+    verbose=False,
+    profile=None,
+    geoparquet_version=None,
+    relayout=False,
+):
+    """Apply Hilbert spatial ordering, returning a fix summary dict.
+    ``relayout`` fixes the row groups in the same write.
+    """
     if verbose:
         debug("Applying Hilbert spatial ordering (this may take a while)...")
 
     # hilbert_order() refuses an output that is its own input, so a local in-place fix is staged.
     # Keep at least as many row groups as the input, or the spatial check cannot judge the result.
-    file_meta = get_file_metadata(parquet_file)
-    row_group_rows = resolve_row_group_rows_for_rewrite(
-        file_meta.get("num_rows", 0), file_meta.get("num_row_groups", 0)
-    )
+    row_group_rows = DEFAULT_ROW_GROUP_ROWS
+    if not relayout:
+        file_meta = get_file_metadata(parquet_file)
+        row_group_rows = resolve_row_group_rows_for_rewrite(
+            file_meta.get("num_rows", 0), file_meta.get("num_row_groups", 0)
+        )
     with atomic_write(
         output_file,
         mode_from=parquet_file,
@@ -276,6 +291,7 @@ def fix_spatial_ordering(parquet_file, output_file, verbose=False, profile=None)
             compression_level=None,
             row_group_rows=row_group_rows,
             profile=profile,
+            geoparquet_version=geoparquet_version,
             report=False,  # The check caller reports after final publication.
             overwrite=True,  # check --fix manages file lifecycle
         )
@@ -289,7 +305,7 @@ def fix_row_groups(parquet_file, output_file, verbose=False, profile=None, geopa
     if verbose:
         debug("Optimizing row groups...")
 
-    raw_url = resolve_file_url(parquet_file, verbose)
+    raw_url = resolve_rewrite_url(parquet_file, verbose)
 
     # Both halves of what the input has to say about itself, at every version --
     # see fix_compression above.
@@ -380,7 +396,14 @@ def _apply_bbox_metadata_fix(
 
 
 def _apply_spatial_ordering_fix(
-    check_results, current_file, scratch, verbose, profile, directory=None
+    check_results,
+    current_file,
+    scratch,
+    verbose,
+    profile,
+    directory=None,
+    geoparquet_version=None,
+    relayout=False,
 ):
     """Handle Hilbert spatial ordering; returns (new_current_file, fixes_applied_list)."""
     spatial_result = check_results.get("spatial", {})
@@ -396,7 +419,7 @@ def _apply_spatial_ordering_fix(
         progress("\n[3/4] Applying Hilbert spatial ordering...")
         progress("(This operation may take several minutes on large files)")
 
-    fix_spatial_ordering(current_file, temp_file, verbose, profile)
+    fix_spatial_ordering(current_file, temp_file, verbose, profile, geoparquet_version, relayout)
     return temp_file, ["Applied Hilbert spatial ordering"]
 
 
@@ -412,7 +435,7 @@ def _fix_bbox_and_spatial_ordering(parquet_file, output_file, verbose, profile, 
     """Compose the bbox projection and Hilbert sort before their single write."""
     warn_planar_math_for_file("add_bbox", parquet_file)
     metadata, _ = get_parquet_metadata(parquet_file, verbose)
-    raw_url = resolve_file_url(parquet_file, verbose)
+    raw_url = resolve_rewrite_url(parquet_file, verbose)
     primary = require_geometry_column(primary_geometry_column(parquet_file), parquet_file)
     with contextlib.closing(
         get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(raw_url))
@@ -515,18 +538,16 @@ def _run_fix_chain(
         and spatial_result.get("fix_available", False)
         and _batch_sort_wanted(spatial_result)
     )
+    # Compression or row groups need fixing too: the sort writes that layout itself.
+    relayout = any(
+        (check_results.get(key) or {}).get("fix_available", False)
+        for key in ("compression", "row_groups")
+    )
+    final_version = geoparquet_version if relayout else None
     if combined:
         if verbose:
             progress("\n[1-3/4] Adding bbox covering and applying Hilbert ordering...")
         destination = scratch.enter_context(scratch_file(directory=directory))
-        final_version = (
-            geoparquet_version
-            if any(
-                (check_results.get(key) or {}).get("fix_available", False)
-                for key in ("compression", "row_groups")
-            )
-            else None
-        )
         _fix_bbox_and_spatial_ordering(current_file, destination, verbose, profile, final_version)
         current_file = destination
         fixes_applied.append("Added bbox column")
@@ -535,12 +556,15 @@ def _run_fix_chain(
         ):
             fixes_applied.append("Added bbox covering metadata")
         fixes_applied.append("Applied Hilbert spatial ordering")
+        rewritten = True
     else:
         # Step 1: Handle bbox column (add or remove)
         current_file, fixes = _apply_bbox_column_fix(
             bbox_result, current_file, scratch, verbose, profile, directory
         )
         fixes_applied.extend(fixes)
+        # Adding a bbox moves a 1.0 file to 1.1, so only step 4 can put its version back.
+        rewritten = bool(fixes) and geoparquet_version != "1.0"
 
         # Step 2: Handle bbox metadata
         current_file, fixes = _apply_bbox_metadata_fix(
@@ -550,9 +574,17 @@ def _run_fix_chain(
 
         # Step 3: Apply Hilbert sorting
         current_file, fixes = _apply_spatial_ordering_fix(
-            check_results, current_file, scratch, verbose, profile, directory
+            check_results,
+            current_file,
+            scratch,
+            verbose,
+            profile,
+            directory,
+            final_version,
+            relayout,
         )
         fixes_applied.extend(fixes)
+        rewritten = rewritten or bool(fixes)
 
     # Step 4: Fix compression + row groups
     fixes = _apply_compression_fix(
@@ -562,7 +594,7 @@ def _run_fix_chain(
         geoparquet_version,
         verbose,
         profile,
-        rewritten=combined,
+        rewritten=rewritten,
     )
     fixes_applied.extend(fixes)
 

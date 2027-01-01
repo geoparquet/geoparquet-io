@@ -388,7 +388,7 @@ class TestCheckAllScratchFiles:
             raise RuntimeError("disk went away")
 
         monkeypatch.setattr(check_fixes, "fix_spatial_ordering", sort_into)
-        monkeypatch.setattr(check_fixes, "fix_compression", explode)
+        monkeypatch.setattr(check_fixes, "_place_result", explode)
         results = {"spatial": {"fix_available": True}, "compression": {"fix_available": True}}
 
         with pytest.raises(GeoParquetError, match="disk went away"):

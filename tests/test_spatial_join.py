@@ -767,7 +767,7 @@ def test_no_extent_is_read_without_an_admin_bbox(tmp_path, monkeypatch):
             con,
             dataset,
             ["country"],
-            input_path="in.parquet",
+            input_path=str(_write_points(tmp_path / "in.parquet")),
             input_geom_col="geometry",
             input_bbox_col=None,
             admin_bbox_col=None,

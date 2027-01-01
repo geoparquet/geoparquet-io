@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import struct
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, overload
 
-from geoparquet_io.core.column_selection import find_column, fold
+from geoparquet_io.core.column_selection import find_column, fold, has_column
 from geoparquet_io.core.duckdb_utils import (
     _geoarrow_coord_exprs,
     describe_query,
@@ -21,12 +24,13 @@ from geoparquet_io.core.duckdb_utils import (
     register_arrow,
     sql_path,
 )
-from geoparquet_io.core.exceptions import GeometryError, InvalidParameterError
-from geoparquet_io.core.file_utils import resolve_file_url
+from geoparquet_io.core.exceptions import GeometryError, InvalidParameterError, redact_credentials
+from geoparquet_io.core.file_utils import get_first_parquet_file, resolve_file_url
 from geoparquet_io.core.geo_metadata import carried_column_name, sanitized_carried_geo
 from geoparquet_io.core.logging_config import debug
 from geoparquet_io.core.optional_deps import load_module
-from geoparquet_io.core.remote import needs_httpfs
+from geoparquet_io.core.remote import is_remote_url, needs_httpfs, open_url
+from geoparquet_io.core.sizing import mb_to_bytes
 
 #: The name gpio gives a geometry column it builds itself: an output name, never a guess
 #: at an input's column.
@@ -566,6 +570,145 @@ class GeometryRead:
 
 
 @dataclass(frozen=True)
+class ExtendedWkb:
+    """How many stored values are extended WKB, the first 0-based row, and the SRIDs they name.
+
+    ``unread`` says why the bytes of a remote file could not be read, so nothing was looked for.
+    """
+
+    count: int = 0
+    first_row: int | None = None
+    srids: tuple[int, ...] = ()
+    unread: str | None = None
+
+
+def _extended_parts(wkb: bytes) -> set[int | None]:
+    """The SRID, or None, of each part whose type word has a flag that ISO WKB never sets.
+
+    Raises ``struct.error``, ``IndexError`` or ``ValueError`` for a value that is not WKB.
+    """
+    found: set[int | None] = set()
+    pos, parts = 0, 1
+    while parts:
+        order = "<" if wkb[pos] == 1 else ">"
+        (word,) = struct.unpack_from(f"{order}I", wkb, pos + 1)
+        pos, parts, srid = pos + 5, parts - 1, None
+        band, kind = divmod(word & 0x1FFFFFFF, 1000)
+        if band > 3 or not 1 <= kind <= 17:
+            raise ValueError(f"unknown WKB type {word}")
+        if word & 0x20000000:
+            (srid,) = struct.unpack_from(f"{order}I", wkb, pos)
+            pos += 4
+        if word & 0xE0000000:
+            found.add(srid)
+        has_z = bool(word & 0x80000000) or band in (1, 3)
+        has_m = bool(word & 0x40000000) or band in (2, 3)
+        vertex = 8 * (2 + has_z + has_m)
+        if kind == 1:
+            pos += vertex
+            continue
+        (count,) = struct.unpack_from(f"{order}I", wkb, pos)
+        pos += 4
+        if kind in (2, 8):
+            pos += count * vertex
+        elif kind in (3, 17):
+            for _ in range(count):
+                (vertices,) = struct.unpack_from(f"{order}I", wkb, pos)
+                pos += 4 + vertices * vertex
+        else:
+            parts += count
+    if pos > len(wkb):
+        raise ValueError("truncated WKB")
+    return found
+
+
+def _rows_with_type_flags(array):
+    """The rows of a large-binary ``array`` that may hold an extended type word, found by bytes."""
+    np = load_module("numpy")
+    if not len(array) or array.buffers()[2] is None:
+        return []
+    offsets = np.frombuffer(array.buffers()[1], np.int64)[array.offset :][: len(array) + 1]
+    data = np.frombuffer(array.buffers()[2], np.uint8)[offsets[0] : offsets[-1]]
+    # A part starts with its byte order, 0 or 1, and then the four bytes of its type word.
+    first, a, b, c, d = (data[i : max(len(data) - 4, 0) + i] for i in range(5))
+    little = (first == 1) & (d >= 0x20) & (c == 0) & (b < 16)
+    big = (first == 0) & (a >= 0x20) & (b == 0) & (c < 16)
+    hits = np.flatnonzero(little | big) + offsets[0]
+    return np.unique(np.searchsorted(offsets, hits, side="right") - 1).tolist()
+
+
+#: Few enough rows that a batch of large polygons stays small in memory.
+_SCAN_BATCH_ROWS = 64
+
+
+@contextlib.contextmanager
+def open_stored_parquet(parquet_file: str):
+    """A PyArrow reader of RAW ``parquet_file``, local or remote; of a dataset, its first file."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with contextlib.ExitStack() as stack:
+        # Arrow would keep a large page's gigabytes, on top of what the caller needs next.
+        stack.callback(pa.default_memory_pool().release_unused)
+        path = get_first_parquet_file(parquet_file) or parquet_file
+        handle = path
+        if is_remote_url(path):  # A few rows, so read no more ahead than fsspec does over HTTP.
+            handle = stack.enter_context(open_url(path, s3_block_size=mb_to_bytes(5)))
+        # Buffered, so one huge row group is not read whole.
+        yield stack.enter_context(
+            pq.ParquetFile(handle, buffer_size=mb_to_bytes(1), pre_buffer=False)
+        )
+
+
+def find_extended_wkb(
+    parquet_file: str, column: str, limit: int = 0, *, open_reader=open_stored_parquet
+) -> ExtendedWkb:
+    """Find extended WKB in the stored bytes of RAW ``parquet_file``, in ``limit`` rows (0: all).
+
+    PyArrow reads them, because DuckDB rewrites a native GEOMETRY value as ISO WKB.
+    """
+    try:
+        with open_reader(parquet_file) as reader:
+            return _scan_extended_wkb(reader, column, limit)
+    except Exception as error:
+        if not is_remote_url(parquet_file):
+            raise
+        return ExtendedWkb(unread=redact_credentials(str(error) or type(error).__name__))
+
+
+def _scan_extended_wkb(reader, column: str, limit: int) -> ExtendedWkb:
+    import pyarrow as pa
+
+    count, first_row, seen = 0, None, 0
+    srids: set[int] = set()
+    stored = find_column(column, reader.schema_arrow.names)
+    if stored is None:
+        return ExtendedWkb()
+    rows = min(limit or _SCAN_BATCH_ROWS, _SCAN_BATCH_ROWS)
+    for batch in reader.iter_batches(batch_size=rows, columns=[stored]):
+        if limit:
+            batch = batch.slice(0, limit - seen)
+        values = batch.column(0)
+        values = values.storage if isinstance(values, pa.ExtensionArray) else values
+        if pa.types.is_nested(values.type) or pa.types.is_string(values.type):
+            return ExtendedWkb()  # GeoArrow coordinates or WKT, neither of which is WKB.
+        values = values.cast(pa.large_binary())
+        for row in _rows_with_type_flags(values):
+            try:
+                parts = _extended_parts(values[row].as_py() or b"")
+            except (struct.error, IndexError, ValueError):
+                continue  # Not WKB at all, which is counted as unparsable instead.
+            if parts:
+                count += 1
+                first_row = seen + row if first_row is None else first_row
+                srids.update(srid for srid in parts if srid)
+        seen += len(values)
+        if limit and seen >= limit:
+            break
+    return ExtendedWkb(count, first_row, tuple(sorted(srids)))
+
+
+@dataclass(frozen=True)
 class GeometryPresence:
     """Row counts for a geometry column, and how many hold no readable value.
 
@@ -596,6 +739,25 @@ def resolve_geometry_read(
     source = raw_url if relation else f"read_parquet({sql_path(raw_url)})"
     described = describe_query(con, f"SELECT * FROM {source}")
     return GeometryRead.for_type(column, _find_described_type(described, column))
+
+
+def geometry_value_sql(con, relation: str, column: str) -> str:
+    """SQL for ``column`` of SQL ``relation`` as GEOMETRY. A damaged WKB value raises."""
+    read = resolve_geometry_read(con, relation, column, relation=True)
+    return geom_from_wkb_sql(read.quoted) if read.kind == "wkb" else read.quoted
+
+
+def file_geometry_value_sql(parquet_file: str, column: str, source: str | None = None) -> str:
+    """:func:`geometry_value_sql` for RAW ``parquet_file``, read as SQL ``source`` if given."""
+    from geoparquet_io.core.duckdb_utils import get_duckdb_connection_for_s3
+
+    con = get_duckdb_connection_for_s3(parquet_file, load_spatial=True)
+    try:
+        url = resolve_file_url(parquet_file, verbose=False)
+        relation = source or f"read_parquet({sql_path(url)})"
+        return geometry_value_sql(con, relation, column)
+    finally:
+        con.close()
 
 
 def _query_with_native_geometry(
@@ -660,23 +822,36 @@ def register_geometry_column(
     return GeometryRead.for_type(column, _find_described_type(described, column), flat=True)
 
 
+def numbered_rows(columns: Iterable[str], raw_url: str) -> tuple[str, str]:
+    """``(table expression, 0-based row-index expression)`` for a file with these root columns.
+
+    DuckDB refuses ``file_row_number`` on a file with a column of that name; that uses a window.
+    """
+    path = sql_path(raw_url)
+    if has_column(columns, "file_row_number"):
+        return f"read_parquet({path})", "row_number() OVER () - 1"
+    return f"read_parquet({path}, file_row_number = true)", "file_row_number"
+
+
 def count_geometry_presence(
     con, raw_url: str, read: GeometryRead, limit_clause: str
 ) -> GeometryPresence:
     """Count rows, NULL, zero-length and unparsable values over the sampled rows."""
     q = read.quoted
     empty, bad = read.empty_sql, read.unparsable_sql
+    described = describe_query(con, f"SELECT * FROM read_parquet({sql_path(raw_url)})")
+    source, row_number = numbered_rows((name for name, _ in described), raw_url)
     row = fetch_one(
         con.execute(f"""
         SELECT COUNT(*),
                COUNT(*) FILTER (WHERE {q} IS NULL),
                COUNT(*) FILTER (WHERE {empty}),
-               MIN(file_row_number) FILTER (WHERE {empty}),
+               MIN(__row) FILTER (WHERE {empty}),
                COUNT(*) FILTER (WHERE {bad}),
-               MIN(file_row_number) FILTER (WHERE {bad})
+               MIN(__row) FILTER (WHERE {bad})
         FROM (
-            SELECT {q}, file_row_number
-            FROM read_parquet({sql_path(raw_url)}, file_row_number = true)
+            SELECT {q}, {row_number} AS __row
+            FROM {source}
             {limit_clause}
         )
     """)

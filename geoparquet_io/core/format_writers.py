@@ -15,6 +15,7 @@ from geoparquet_io.core.crs_utils import (
     crs_of,
     is_default_crs,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     get_duckdb_connection,
@@ -39,6 +40,7 @@ from geoparquet_io.core.file_utils import (
 )
 from geoparquet_io.core.geometry_detection import (
     GeometryRead,
+    geometry_value_sql,
     primary_geometry_column,
     require_geometry_column,
     resolve_geometry_read,
@@ -175,6 +177,8 @@ def _build_convert_filter(
     geometry: str | None,
     where: str | None,
     use_first_geometry: bool = False,
+    *,
+    con,
 ) -> str | None:
     """Compose the SQL filter for a filtered conversion, or ``None`` when no filter was asked for.
     A bbox prunes on the file's bbox covering column when it has one, else ``ST_Intersects``.
@@ -204,7 +208,13 @@ def _build_convert_filter(
         )
         if bbox_tuple:
             _warn_if_crs_mismatch(bbox_tuple, input_path, geometry_col)
-        spatial_filter = build_spatial_filter(bbox_tuple, geometry_wkt, bbox_info, geometry_col)
+        spatial_filter = build_spatial_filter(
+            bbox_tuple,
+            geometry_wkt,
+            bbox_info,
+            geometry_col,
+            lambda: geometry_value_sql(con, f"read_parquet({sql_path(input_path)})", geometry_col),
+        )
     conditions = [f"({condition})" for condition in (spatial_filter, where) if condition]
     return " AND ".join(conditions) if conditions else None
 
@@ -363,7 +373,7 @@ def write_gdal_format(
 
     try:
         # Raw (validated) URL for direct reads; SQL-escaped only where interpolated.
-        input_url = resolve_file_url(input_path, verbose)
+        input_url = resolve_rewrite_url(input_path, verbose)
 
         # Extract CRS for SRS parameter
         srs_param = _get_srs_parameter(input_path, verbose)
@@ -429,7 +439,7 @@ def write_gdal_format(
         compatible_cols = _gdal_select_exprs(schema, geometry_col, input_path, geometry_read)
 
         where_filter = _build_convert_filter(
-            input_path, geometry_col, bbox, geometry, where, use_first_geometry
+            input_path, geometry_col, bbox, geometry, where, use_first_geometry, con=con
         )
 
         # Note: DuckDB's COPY statement doesn't support parameterized paths,
@@ -530,7 +540,7 @@ def write_csv(
     con = get_duckdb_connection(load_spatial=True, load_httpfs=needs_httpfs(input_path))
 
     try:
-        input_url = resolve_file_url(input_path, verbose)
+        input_url = resolve_rewrite_url(input_path, verbose)
 
         # Read parquet to inspect schema (local or remote)
         with open_url(input_url) as f:
@@ -545,11 +555,14 @@ def write_csv(
             warn("No geometry column found. Converting as plain CSV without WKT.")
 
         # Build column list
+        relation = f"read_parquet({sql_path(input_path)})"
         select_cols = []
         for col in columns:
             if geom_col and col == geom_col:
                 if include_wkt:
-                    select_cols.append(f"ST_AsText({quote_identifier(col)}) as wkt")
+                    select_cols.append(
+                        f"ST_AsText({geometry_value_sql(con, relation, col)}) as wkt"
+                    )
             elif col == "bbox":
                 if include_bbox:
                     select_cols.append(f"to_json({quote_identifier(col)}) as bbox")
@@ -560,7 +573,7 @@ def write_csv(
             raise GeoParquetError("No columns to export after filtering geometry.")
 
         where_filter = _build_convert_filter(
-            input_path, geom_col, bbox, geometry, where, use_first_geometry
+            input_path, geom_col, bbox, geometry, where, use_first_geometry, con=con
         )
         filter_clause = f"\n                WHERE {where_filter}" if where_filter else ""
 
@@ -570,7 +583,7 @@ def write_csv(
         query = f"""
             COPY (
                 SELECT {", ".join(select_cols)}
-                FROM read_parquet({sql_path(input_path)}){filter_clause}
+                FROM {relation}{filter_clause}
             )
             TO {sql_path(output_path)}
             WITH (HEADER TRUE, DELIMITER ',')

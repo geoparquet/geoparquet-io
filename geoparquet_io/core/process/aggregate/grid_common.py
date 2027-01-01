@@ -17,6 +17,7 @@ from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import (
     crs_of,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     as_wkb_sql,
     describe_query,
@@ -750,12 +751,9 @@ def aggregate_grid_file(
             options,
             bbox_column=_resolve_bbox_column_for_file(input_parquet, options.bbox_column, verbose),
         )
+    needed = needed_source_columns(metrics, options.breakdown, breakdown_spec)
     _validate_keying_columns_for_file(
-        input_parquet,
-        options.bucket_point,
-        options.bbox_column,
-        verbose,
-        needed_source_columns(metrics, options.breakdown, breakdown_spec),
+        input_parquet, options.bucket_point, options.bbox_column, verbose, needed
     )
     resolution = _resolve_resolution(
         scheme,
@@ -768,10 +766,12 @@ def aggregate_grid_file(
         where=options.where,
     )
 
-    input_url = resolve_file_url(input_parquet, verbose)
     # None when the input has no geometry column: the bbox and point-column
     # keying modes never read it (bucket_point_expr refuses it in geometry mode).
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
+    keying = (geom_col, options.bucket_point, options.bbox_column)
+    reads = None if options.where else (*needed, *keying)
+    input_url = resolve_rewrite_url(input_parquet, verbose, reads=reads)
     if options.bucket_point == BUCKET_POINT_BBOX:
         warn_planar_math_for_file("aggregate", input_parquet, geom_col)
     edges = collect_nonplanar_edges(input_parquet)
@@ -799,7 +799,7 @@ def aggregate_grid_file(
             where=options.where,
             bucket_point=options.bucket_point,
             bbox_column=options.bbox_column,
-            keep_columns=needed_source_columns(metrics, options.breakdown, breakdown_spec),
+            keep_columns=needed,
             edges=edges,
         )
         final_sql = build_grid_query(
@@ -888,7 +888,10 @@ def aggregate_grid_table(
         if options.bucket_point == BUCKET_POINT_BBOX:
             warn_planar_math("aggregate", table, geom_col)
         edges = table_nonplanar_edges(table, geom_col, None)
-        register_arrow(con, "__agg_input", table)
+        needed = needed_source_columns(metrics, options.breakdown, breakdown_spec)
+        keying = (geom_col, options.bucket_point, options.bbox_column)
+        reads = None if options.where else (*needed, *keying)
+        register_arrow(con, "__agg_input", table, reads=reads)
         source_crs = crs_of(table, geometry_column=geom_col)
         pt_expr, exclude = bucket_point_expr(
             con,
@@ -904,7 +907,7 @@ def aggregate_grid_table(
         select_list = source_select_list(
             con,
             "__agg_input",
-            needed_source_columns(metrics, options.breakdown, breakdown_spec),
+            needed,
             hidden,
         )
         source_sql = f"SELECT {select_list}{pt_expr} AS __pt FROM __agg_input{where_sql_fragment(options.where)}"

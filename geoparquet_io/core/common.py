@@ -3,14 +3,13 @@
 import pyarrow.parquet as pq
 
 from geoparquet_io.core.column_selection import has_column
-from geoparquet_io.core.duckdb_metadata import get_usable_column_names
+from geoparquet_io.core.duckdb_metadata import get_usable_column_names, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _DuckDBSchemaWrapper,
     computed_column_query,
     fetch_one,
     get_duckdb_connection,
     load_community_extension,
-    quote_identifier,
     sql_path,
 )
 from geoparquet_io.core.exceptions import (
@@ -21,10 +20,13 @@ from geoparquet_io.core.file_utils import (
     atomic_write,
     get_first_parquet_file,
     is_partition_path,
-    resolve_file_url,
 )
 from geoparquet_io.core.geo_metadata import bbox_struct_sql, build_bbox_covering
-from geoparquet_io.core.geometry_detection import primary_geometry_column, require_geometry_column
+from geoparquet_io.core.geometry_detection import (
+    file_geometry_value_sql,
+    primary_geometry_column,
+    require_geometry_column,
+)
 from geoparquet_io.core.logging_config import (
     debug,
     info,
@@ -120,7 +122,7 @@ def add_computed_column(
     ``replace_column`` is excluded from the copy. A dry run prints the SQL without writing.
     """
     # RAW path: the dry-run header shows it, and all SQL escapes it through sql_path.
-    input_path = resolve_file_url(input_parquet, verbose)
+    input_path = resolve_rewrite_url(input_parquet, verbose)
 
     # For the dry-run header only (no SQL here reads it), so None stays None.
     geom_col = primary_geometry_column(input_parquet, verbose=verbose)
@@ -241,10 +243,7 @@ def add_bbox(parquet_file, bbox_column_name="bbox", verbose=False):
 
     if verbose:
         debug(f"Adding bbox column for geometry column: {geom_col}")
-
-    # Define SQL expression
-    quoted_geom_col = quote_identifier(geom_col)
-    sql_expression = bbox_struct_sql(quoted_geom_col, geom_col)
+    sql_expression = bbox_struct_sql(file_geometry_value_sql(parquet_file, geom_col), geom_col)
 
     try:
         # Declare the covering explicitly: this statement computed the column from the geometry,

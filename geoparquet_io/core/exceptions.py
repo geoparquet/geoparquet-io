@@ -283,6 +283,25 @@ def unpublished_extension_hint(exc: BaseException | str | None) -> str | None:
     return f"{hint} {extra}" if extra else hint
 
 
+#: How DuckDB 1.5 (first line) and 2.0 (all) word a geometry value they cannot decode.
+_BAD_WKB_TEXT = re.compile(
+    r"(?:Unexpected|Skipping beyond) end of binary data at position|Unsupported geometry type in WKB"
+    r"|Unsupported geometry flag \d+ in WKB|Unexpected trailing data at position"
+    r"|inconsistent Z/M dimensions|Unexpected geometry type \d+ in a collection"
+)
+
+
+def unreadable_wkb_hint(exc: BaseException) -> str | None:
+    """What DuckDB's WKB decoding error means and where to find the row, or ``None``."""
+    # The curved-geometry error quotes DuckDB's text, but says what to do itself.
+    if not _BAD_WKB_TEXT.search(str(exc)) or "CONVERT_TO_LINEAR" in str(exc):
+        return None
+    return (
+        "A geometry value in the input is empty, damaged or of a type DuckDB cannot read. "
+        "For a Parquet input, 'gpio check spec' counts such values and names the first row."
+    )
+
+
 class ExtensionUnavailableError(GeoParquetError):
     """Raised when a required DuckDB community extension cannot be installed/loaded.
 

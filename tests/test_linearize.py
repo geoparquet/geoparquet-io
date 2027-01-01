@@ -452,6 +452,7 @@ class TestCliConvert:
         result = CliRunner().invoke(
             cli, ["convert", str(CURVED_GPKG), str(out), "--no-linearize-curves"]
         )
+        assert "gpio check spec" not in result.output
         assert result.exit_code != 0
         assert "CONVERT_TO_LINEAR" in result.output
 

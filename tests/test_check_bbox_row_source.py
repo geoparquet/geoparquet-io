@@ -1,36 +1,38 @@
-"""``check bbox`` numbers rows with a window function when a *root* column is ``file_row_number``.
-DuckDB refuses the option then, in any case, but accepts it beside a nested field of that name.
+"""The checks number a file's rows whether or not it has a column called ``file_row_number``.
+DuckDB refuses its reader option then, in any case, but accepts it beside a nested field of that name.
 """
 
+import pyarrow as pa
 import pytest
 
-from geoparquet_io.core.check_bbox_values import _row_source
+from geoparquet_io.core.check_bbox_values import check_bbox_covers_geometry
+from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
+from tests.test_check_unreadable_geometry import _GEO_V11, _wkb_point, _write_wkb_file
 
-ROOT = {"name": "schema", "type": None, "num_children": 1, "file_name": "f.parquet"}
-
-
-def _listing(*names):
-    return [ROOT, *({"name": n, "type": "INT64", "num_children": 0} for n in names)]
+NUMBERS = pa.array([7, 7, 7])
 
 
-@pytest.mark.parametrize("name", ["file_row_number", "FILE_ROW_NUMBER", "File_Row_Number"])
-def test_a_root_column_of_that_name_in_any_case_forces_the_window_function(name):
-    table, index = _row_source(_listing(name), "/tmp/f.parquet")
-    assert "file_row_number=true" not in table
-    assert index == "row_number() OVER () - 1"
+@pytest.mark.parametrize(
+    "column",
+    [
+        ("file_row_number", NUMBERS),
+        ("File_Row_Number", NUMBERS),
+        ("s", pa.StructArray.from_arrays([NUMBERS], ["file_row_number"])),
+    ],
+    ids=["same-case", "other-case", "nested"],
+)
+def test_a_users_file_row_number_column_is_just_data(tmp_path, column):
+    bounds = [{"xmin": x, "ymin": 0.0, "xmax": x, "ymax": 0.0} for x in (0.0, 1.0, 9.0)]
+    values = [_wkb_point(0.0, 0.0), _wkb_point(1.0, 0.0), _wkb_point(2.0, 0.0)]
+    extra = dict([column, ("bbox", pa.array(bounds))])
 
+    valid = _write_wkb_file(tmp_path / "valid.parquet", values, _GEO_V11, extra=extra)
+    result = validate_geoparquet(valid, validate_data=True, sample_size=0)
+    assert [c.message for c in result.checks if c.status is CheckStatus.FAILED] == []
+    report = check_bbox_covers_geometry(valid, bbox_column="bbox", quiet=True)
+    assert [example["row"] for example in report["undersized_examples"]] == [2]
 
-def test_no_such_column_uses_the_reader_row_number():
-    table, _ = _row_source(_listing("id"), "/tmp/f.parquet")
-    assert "file_row_number=true" in table
-
-
-def test_a_nested_field_of_that_name_does_not_force_it():
-    listing = [
-        ROOT,
-        {"name": "s", "type": None, "num_children": 1, "repetition_type": "OPTIONAL"},
-        {"name": "file_row_number", "type": "INT64", "num_children": 0},
-    ]
-    listing[0]["num_children"] = 1
-    table, _ = _row_source(listing, "/tmp/f.parquet")
-    assert "file_row_number=true" in table
+    broken = [*values[:2], b"not WKB"]
+    path = _write_wkb_file(tmp_path / "broken.parquet", broken, _GEO_V11, extra=extra)
+    result = validate_geoparquet(path, validate_data=True, sample_size=0)
+    assert any("first at row 2 (counting" in check.message for check in result.checks)

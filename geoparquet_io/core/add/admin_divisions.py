@@ -21,6 +21,7 @@ from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.crs_utils import (
     source_crs_string,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     SPATIAL_JOIN_BBOX_PREFILTER,
     SPATIAL_JOIN_NATIVE,
@@ -34,7 +35,6 @@ from geoparquet_io.core.duckdb_utils import (
 from geoparquet_io.core.file_utils import (
     atomic_write,
     handle_output_overwrite,
-    resolve_file_url,
 )
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
@@ -159,7 +159,7 @@ def _setup_dataset_and_columns(
     )
 
     # RAW path: it is shown in the dry-run header, and run_admin_join escapes it with sql_path.
-    input_path = resolve_file_url(input_parquet, verbose)
+    input_path = resolve_rewrite_url(input_parquet, verbose)
 
     input_geom_col = require_geometry_column(
         primary_geometry_column(input_parquet, verbose=verbose), input_parquet

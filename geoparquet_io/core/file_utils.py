@@ -677,6 +677,10 @@ def atomic_write(
             marker.close()
 
 
+#: The scratch file that holds an Arrow stream read from stdin.
+STDIN_SPOOL_PREFIX = "gpio_stdin_"
+
+
 def scratch_path(suffix: str = ".parquet", *, prefix: str = "gpio_") -> str:
     """A fresh path in the temp directory for a scratch file that outlives a block.
 
@@ -824,7 +828,7 @@ def copy_file(source_path: str, dest_path: str, verbose: bool = False) -> None:
     dest_is_remote = is_remote_url(dest_path)
 
     if not source_is_remote and not dest_is_remote:
-        with atomic_write(dest_path) as staged:
+        with atomic_write(dest_path, mode_from=source_path) as staged:
             shutil.copyfile(source_path, staged)
         return
 

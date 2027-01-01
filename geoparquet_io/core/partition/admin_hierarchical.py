@@ -22,6 +22,7 @@ from geoparquet_io.core.common import get_parquet_metadata
 from geoparquet_io.core.crs_utils import (
     source_crs_string,
 )
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     SPATIAL_JOIN_BBOX_PREFILTER,
     fetch_one,
@@ -32,7 +33,7 @@ from geoparquet_io.core.duckdb_utils import (
     sql_path,
 )
 from geoparquet_io.core.exceptions import PartitionError
-from geoparquet_io.core.file_utils import output_is_kept, resolve_file_url, unlink_released_file
+from geoparquet_io.core.file_utils import output_is_kept, unlink_released_file
 from geoparquet_io.core.geometry_detection import (
     primary_geometry_column,
     require_geometry_column,
@@ -59,7 +60,7 @@ def _get_input_file_info(input_parquet, verbose):
 
     The path stays unescaped: escape it with :func:`sql_path` at the SQL boundary.
     """
-    input_path = resolve_file_url(input_parquet, verbose)
+    input_path = resolve_rewrite_url(input_parquet, verbose)
     input_geom_col = require_geometry_column(
         primary_geometry_column(input_parquet, verbose=verbose), input_parquet
     )
@@ -356,7 +357,7 @@ def partition_by_admin_hierarchical(
     geoparquet_version: str | None = None,
     compression: str | None = None,
     compression_level: int | None = None,
-    row_group_size_mb: int | None = None,
+    row_group_size_mb: float | None = None,
     row_group_rows: int | None = None,
     memory_limit: str | None = None,
     vecorel: bool = False,

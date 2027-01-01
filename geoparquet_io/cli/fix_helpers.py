@@ -3,6 +3,7 @@
 import itertools
 import os
 import shutil
+from collections.abc import Sequence
 
 import click
 
@@ -10,15 +11,17 @@ from geoparquet_io.core.file_utils import handle_output_overwrite, is_same_file_
 from geoparquet_io.core.geo_metadata import BBOX_REWRITE_HINT
 from geoparquet_io.core.remote import is_remote_url
 
+_FILES_LISTED = 20
+
 
 class NoBackupConfirmation:
-    """The one ``--no-backup`` prompt a whole ``--fix`` run gets.
-    It is asked on the first file about to be rewritten in place, so its count is files matched.
+    """The one ``--no-backup`` prompt a whole ``--fix`` run gets, and the files it lists.
+    It is asked on the first file about to be rewritten in place, so later ones may need no fix.
     """
 
-    def __init__(self, no_backup: bool, file_count: int = 1):
+    def __init__(self, no_backup: bool, files: Sequence[str] = ()):
         self.no_backup = no_backup
-        self.file_count = file_count
+        self.files = list(files)
         self._asked = False
 
     def ensure(self, parquet_file: str, output_path: str) -> None:
@@ -29,11 +32,15 @@ class NoBackupConfirmation:
             return
 
         self._asked = True
-        target = (
-            "the original file"
-            if self.file_count == 1
-            else f"up to {self.file_count} original files under {os.path.dirname(parquet_file) or '.'}"
-        )
+        target = f"the original file {parquet_file}"
+        if len(self.files) > 1:
+            left = self.files[self.files.index(parquet_file) :]
+            target = f"up to {len(left)} original file{'s' if len(left) > 1 else ''}"
+            click.echo("\nFiles this may overwrite:")
+            for path in left[:_FILES_LISTED]:
+                click.echo(f"  - {path}")
+            if len(left) > _FILES_LISTED:
+                click.echo(f"  ... and {len(left) - _FILES_LISTED} more")
         click.confirm(f"This will overwrite {target} without backup. Continue?", abort=True)
 
 
@@ -87,64 +94,62 @@ def create_backup_if_needed(
     return None
 
 
+def failing_checks(structure: dict, spatial: object, spec) -> list[tuple[str, list[str]]]:
+    """The name and issues of each structure, spatial or spec check that does not pass."""
+    from geoparquet_io.core.check_verdict import spec_result
+
+    names = {
+        "row_groups": "Row Groups",
+        "bbox": "Bbox/Metadata",
+        "covering": "Covering",
+        "compression": "Compression",
+    }
+    results = [(names.get(key, key), result) for key, result in structure.items()]
+    results += [("Spatial Ordering", spatial), ("Spec Validation", spec_result(spec))]
+    return [
+        (name, result.get("issues", []))
+        for name, result in results
+        if isinstance(result, dict) and not result.get("passed", False)
+    ]
+
+
 def verify_fixes(
     output_path,
     check_structure_impl,
     check_spatial_impl,
+    check_spec_impl,
     random_sample_size,
     limit_rows,
     quiet: bool = False,
 ):
     """Re-run checks to verify fixes were successful; returns whether they all pass.
 
-    ``quiet`` (a multi-file run) prints one line only when issues remain.
+    ``quiet`` (a multi-file run) prints nothing: the run's summary names what still fails.
     """
     if not quiet:
         click.echo("\nRe-validating after fixes...")
         click.echo("=" * 60)
 
-    final_structure_results = check_structure_impl(output_path, verbose=False, return_results=True)
+    final_structure_results = check_structure_impl(
+        output_path, verbose=False, return_results=True, quiet=quiet
+    )
     final_spatial_result = check_spatial_impl(
-        output_path, random_sample_size, limit_rows, verbose=False, return_results=True
+        output_path, random_sample_size, limit_rows, verbose=False, return_results=True, quiet=quiet
     )
 
-    # Collect failing checks with their issues
-    failing_checks = []
-    check_names = {
-        "row_groups": "Row Groups",
-        "bbox": "Bbox/Metadata",
-        "covering": "Covering",
-        "compression": "Compression",
-    }
-
-    for check_key, result in final_structure_results.items():
-        if isinstance(result, dict) and not result.get("passed", False):
-            check_name = check_names.get(check_key, check_key)
-            issues = result.get("issues", [])
-            failing_checks.append((check_name, issues))
-
-    if isinstance(final_spatial_result, dict) and not final_spatial_result.get("passed", False):
-        issues = final_spatial_result.get("issues", [])
-        failing_checks.append(("Spatial Ordering", issues))
-
-    all_passed = len(failing_checks) == 0
+    failing = failing_checks(
+        final_structure_results, final_spatial_result, check_spec_impl(output_path)
+    )
+    all_passed = not failing
 
     if quiet:
-        if not all_passed:
-            remaining = "; ".join(name for name, _ in failing_checks)
-            click.echo(
-                click.style(
-                    f"  ⚠ {os.path.basename(output_path)}: issues remain after fixes ({remaining})",
-                    fg="yellow",
-                )
-            )
         return all_passed
 
     if all_passed:
         click.echo(click.style("\n✓ All checks passed after fixes!", fg="green", bold=True))
     else:
         click.echo(click.style("\n⚠️  Some issues remain after fixes:", fg="yellow", bold=True))
-        for check_name, issues in failing_checks:
+        for check_name, issues in failing:
             if issues:
                 for issue in issues:
                     click.echo(click.style(f"   - {check_name}: {issue}", fg="yellow"))
@@ -222,6 +227,7 @@ def apply_check_all_fixes(
     profile,
     check_structure_impl,
     check_spatial_impl,
+    check_spec_impl,
     random_sample_size,
     limit_rows,
     *,
@@ -294,6 +300,7 @@ def apply_check_all_fixes(
             output_path,
             check_structure_impl,
             check_spatial_impl,
+            check_spec_impl,
             random_sample_size,
             limit_rows,
             quiet=quiet,

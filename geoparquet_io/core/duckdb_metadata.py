@@ -1,13 +1,15 @@
 """DuckDB-based Parquet metadata extraction."""
 
 import json
+import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from geoparquet_io.core.column_selection import fold, refuse_case_twins
 from geoparquet_io.core.crs_utils import (
     _GEOARROW_EXTENSION_NAMES,
     AUTHORITY_CODE_CRS,
@@ -18,6 +20,8 @@ from geoparquet_io.core.crs_utils import (
 )
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
+    disable_geoparquet_conversion,
+    duckdb_capabilities,
     fetch_one,
     quote_identifier,
     sql_literal,
@@ -28,18 +32,32 @@ from geoparquet_io.core.exceptions import (
     FailureKind,
     GeoParquetError,
     InvalidParameterError,
+    RemoteAccessError,
     classify_failure,
     not_parquet_file_error,
 )
 from geoparquet_io.core.file_utils import (
+    STDIN_SPOOL_PREFIX,
     get_first_parquet_file,
     is_partition_path,
     resolve_file_url,
+    resolve_partition_path,
 )
 from geoparquet_io.core.geo_metadata import row_group_geometry_stats
 from geoparquet_io.core.geoarrow_compat import srid_crs_as_text
-from geoparquet_io.core.parquet_schema import root_schema_columns, root_schema_index
-from geoparquet_io.core.remote import is_remote_url, is_s3_url, needs_httpfs
+from geoparquet_io.core.parquet_schema import (
+    root_schema_columns,
+    root_schema_index,
+    schema_direct_children,
+    schema_root_offset,
+    schema_subtree_end,
+)
+from geoparquet_io.core.remote import (
+    get_remote_error_hint,
+    is_remote_url,
+    is_s3_url,
+    needs_httpfs,
+)
 
 
 def _is_local_file(path: str) -> bool:
@@ -403,6 +421,110 @@ def get_schema_info(parquet_file: str, con=None) -> list[dict]:
             connection.close()
 
 
+def input_label(parquet_file: str) -> str:
+    """How an error names an input: a spooled stdin has a scratch path the user never saw."""
+    spooled = os.path.basename(parquet_file).startswith(STDIN_SPOOL_PREFIX)
+    return "the input stream" if spooled else parquet_file
+
+
+def resolve_rewrite_url(
+    parquet_file: str,
+    verbose: bool = False,
+    *,
+    reads: Iterable[str | None] | None = None,
+    label: str | None = None,
+) -> str:
+    """``resolve_file_url`` for an input whose rows are written out again; errors say ``label``.
+    Raises if DuckDB would change a value or a name in the columns it ``reads`` (default: all).
+    """
+    import duckdb
+
+    url = resolve_file_url(parquet_file, verbose)
+    files = resolve_partition_path(url)[0] if is_partition_path(url) else url
+    con = None
+    try:
+        con, _ = _get_connection_for_file(files, load_spatial=False)
+        # A damaged ``geo`` block must not hide the columns: some commands repair it and go on.
+        disable_geoparquet_conversion(con)
+        # One row per distinct schema, so a large dataset does not list every file's columns.
+        rows = con.execute(f"""
+            SELECT DISTINCT list({{
+                'file_name': '', 'name': name, 'type': type, 'num_children': num_children,
+                'wide': duckdb_type = 'DOUBLE'
+                    AND (converted_type = 'DECIMAL' OR logical_type LIKE 'Decimal%')
+            }} ORDER BY column_id)
+            FROM parquet_schema({sql_path(files)}) GROUP BY file_name
+        """).fetchall()
+    except duckdb.Error as error:
+        if is_remote_url(url) and isinstance(error, duckdb.IOException):
+            hint = get_remote_error_hint(error, parquet_file)
+            raise RemoteAccessError(
+                parquet_file, f"Failed to read remote file. {hint}. Original error: {error}"
+            ) from error
+        if is_remote_url(url):
+            if classify_failure(error).kind is FailureKind.NOT_PARQUET:
+                raise not_parquet_file_error(parquet_file) from error
+            raise
+        return url  # The read that follows fails too, and names what is wrong with the file.
+    finally:
+        if con is not None:
+            con.close()
+    label = label or input_label(parquet_file)
+    read = None if reads is None else {fold(name) for name in reads if name}
+    wide = set()
+    for (schema,) in rows:
+        refuse_case_twins((c["name"] for c in root_schema_columns(schema)), label, reads=read)
+        for column, fields in _column_subtrees(schema):
+            if read is not None and fold(column) not in read:
+                continue
+            for index in range(len(fields)):
+                twins = [child["name"] for child in schema_direct_children(fields, index)]
+                refuse_case_twins(twins, label)
+            if any(field["wide"] for field in fields):
+                wide.add(column)
+    if wide and not duckdb_capabilities().wide_decimals:
+        raise GeoParquetError(
+            f"Cannot rewrite {label}: {', '.join(sorted(wide))} holds decimals "
+            f"with more than 38 digits, which DuckDB {duckdb_capabilities().version} reads as "
+            "wrong numbers. Store the column with 38 digits or fewer, or as text, first, or leave "
+            f"it out with 'gpio extract --exclude-cols {','.join(sorted(wide))}' and no --where, "
+            "and use that output here."
+        )
+    return url
+
+
+def wide_decimal_columns(parquet_file: str, con=None) -> dict[str, str]:
+    """The columns that are, or hold, a decimal this DuckDB would show as a wrong number.
+
+    Maps the name in the file to DuckDB's own, which differs for one of two case twins.
+    """
+    if duckdb_capabilities().wide_decimals:
+        return {}
+    connection, should_close = _get_connection_for_file(parquet_file, con, load_spatial=False)
+    try:
+        columns = list(_column_subtrees(get_schema_info(parquet_file, connection)))
+        wide = [any((f.get("precision") or 0) > 38 for f in fields) for _, fields in columns]
+        if not any(wide):
+            return {}
+        source = f"read_parquet({sql_path(_metadata_path(parquet_file))})"
+        shown = [name for name, _ in describe_query(connection, f"SELECT * FROM {source}")]
+    finally:
+        if should_close:
+            connection.close()
+    return {
+        stored: name for (stored, _), name, bad in zip(columns, shown, wide, strict=False) if bad
+    }
+
+
+def _column_subtrees(schema: list[dict]) -> Iterator[tuple[str, list[dict]]]:
+    """Each top-level column of ``schema`` with its own entry and every one nested in it."""
+    index = schema_root_offset(schema)
+    while index < len(schema):
+        end = schema_subtree_end(schema, index)
+        yield schema[index]["name"], schema[index:end]
+        index = end
+
+
 def get_column_names(parquet_file: str, con=None) -> list[str]:
     """Get list of column names from schema."""
     schema = get_schema_info(parquet_file, con)
@@ -450,7 +572,13 @@ def get_row_group_metadata(parquet_file: str, con=None) -> list[dict]:
 
     Returns list of dicts with row_group_id, path_in_schema, stats_min, stats_max, etc.
     """
-    return _parquet_metadata_rows(parquet_file, con, "SELECT * FROM {source}", load_spatial=None)
+    rows = _parquet_metadata_rows(parquet_file, con, "SELECT * FROM {source}", load_spatial=None)
+    wide = wide_decimal_columns(parquet_file, con)
+    for row in rows:
+        path = row["path_in_schema"]
+        if any(path == name or path.startswith(f"{name}, ") for name in wide):
+            row.update({key: None for key in row if key.startswith("stats_m")})
+    return rows
 
 
 def _materialize_row_group_metadata(parquet_file: str, con, table_name: str) -> None:

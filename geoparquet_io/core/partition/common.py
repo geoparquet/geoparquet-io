@@ -6,7 +6,7 @@ import shutil
 from contextlib import contextmanager
 
 from geoparquet_io.core.common import get_parquet_metadata
-from geoparquet_io.core.duckdb_metadata import get_row_count
+from geoparquet_io.core.duckdb_metadata import get_row_count, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     fetch_one,
     fetch_rows,
@@ -662,7 +662,7 @@ def partition_by_column(
     # Show remote read message
     show_remote_read_message(input_parquet, verbose)
 
-    input_url = resolve_file_url(input_parquet, verbose)
+    input_url = resolve_rewrite_url(input_parquet, verbose)
 
     # Run partition analysis unless skipped
     _run_partition_analysis(

@@ -49,6 +49,7 @@ from geoparquet_io.core.file_utils import (
     sweep_orphaned_staging_dirs,
 )
 from geoparquet_io.core.geo_metadata import QuerySource, bounds_of
+from geoparquet_io.core.geometry_detection import geometry_value_sql
 from geoparquet_io.core.logging_config import debug, info, warn
 from geoparquet_io.core.memory_limits import open_bounded_connection, scoped_write_memory_limit
 from geoparquet_io.core.overture import (
@@ -263,9 +264,9 @@ def _cache_inventory(cache_dir: Path) -> dict[str, list[Path]]:
     }
 
 
-def clear_cache(confirm: bool = False) -> dict | None:
+def clear_cache(confirm: bool = False) -> dict:
     """Clear level caches, completed object parts, and abandoned cache scratch.
-    Returns deletion stats per group; if `confirm` is False, None or {"cancelled": True}.
+    Returns deletion stats per group; if `confirm` is False, {"cancelled": True}.
     """
     if not confirm:
         return {"cancelled": True}
@@ -1284,14 +1285,18 @@ def run_admin_join(
     if (final_step is None) == (final_table is None):
         raise ValueError("run_admin_join takes final_step or final_table, not both or neither")
     admin_geom_col = dataset.get_geometry_column()
+    relation = sql_path(input_path)
+    geom, value = (
+        quote_identifier(input_geom_col),
+        geometry_value_sql(con, relation, input_geom_col),
+    )
+    if value != geom:  # Not a view: a dry run prints this SQL.
+        relation = f"(SELECT * REPLACE ({value} AS {geom}) FROM {relation})"
     extent = None
     if admin_bbox_col:
-        extent = _admin_input_extent(
-            con, sql_path(input_path), input_bbox_col, input_geom_col, source_crs
-        )
+        extent = _admin_input_extent(con, relation, input_bbox_col, input_geom_col, source_crs)
     steps = _admin_join_steps(dataset, levels)
     per_level = dataset.supports_per_level_sources()
-    relation = sql_path(input_path)
     intermediates = []
     for i, (step_levels, step_columns) in enumerate(steps):
         if per_level:

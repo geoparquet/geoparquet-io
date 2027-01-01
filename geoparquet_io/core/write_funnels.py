@@ -1914,7 +1914,7 @@ def read_stdin_to_temp_file(verbose: bool = False) -> str:
     import geoarrow.pyarrow  # noqa: F401
     import pyarrow.parquet as pq
 
-    from geoparquet_io.core.file_utils import scratch_path
+    from geoparquet_io.core.file_utils import STDIN_SPOOL_PREFIX, scratch_path
 
     if verbose:
         debug("Reading Arrow IPC stream from stdin...")
@@ -1947,7 +1947,7 @@ def read_stdin_to_temp_file(verbose: bool = False) -> str:
     writer_kwargs = without_geometry_dictionary(
         {}, scratch_schema, sanitized_carried_geo(metadata).get("columns", {})
     )
-    temp_path = scratch_path(prefix="gpio_stdin_")
+    temp_path = scratch_path(prefix=STDIN_SPOOL_PREFIX)
     try:
         with reader, pq.ParquetWriter(temp_path, scratch_schema, **writer_kwargs) as writer:
             chunks = (

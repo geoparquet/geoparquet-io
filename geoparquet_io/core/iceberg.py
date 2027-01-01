@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from geoparquet_io.core.column_selection import find_column
 from geoparquet_io.core.compression import resolve_codec
 from geoparquet_io.core.crs_utils import crs_equal, crs_of
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _install_and_load_extension,
     duckdb_capabilities,
@@ -365,6 +366,7 @@ def write_iceberg_table(
     con = get_duckdb_connection(load_httpfs=needs_httpfs(input_path))
     try:
         _require_duckdb_v2()
+        resolve_rewrite_url(input_path)
 
         geometry_column = require_geometry_column(
             primary_geometry_column(input_path, con=con), input_path

@@ -177,6 +177,7 @@
     "has_column",
     "join_column_list",
     "matching_columns",
+    "refuse_case_twins",
     "reject_blank_column_entries",
     "resolve_columns_against_schema",
     "same_column",
@@ -288,12 +289,15 @@
     "get_schema_info",
     "get_usable_column_names",
     "get_usable_columns",
+    "input_label",
     "is_geometry_column",
     "is_native_geo_column",
     "native_geo_type",
     "parse_geometry_logical_type",
     "resolve_authority_code_crs",
-    "resolve_crs_reference"
+    "resolve_crs_reference",
+    "resolve_rewrite_url",
+    "wide_decimal_columns"
   ],
   "geoparquet_io.core.duckdb_utils": [
     "DANGEROUS_SQL_KEYWORDS",
@@ -422,7 +426,8 @@
     "redact_credentials",
     "sanitize_url_for_logging",
     "status_message",
-    "unpublished_extension_hint"
+    "unpublished_extension_hint",
+    "unreadable_wkb_hint"
   ],
   "geoparquet_io.core.extract": [
     "build_column_selection",
@@ -438,6 +443,7 @@
     "refuse_cli_only_geometry_forms"
   ],
   "geoparquet_io.core.file_utils": [
+    "STDIN_SPOOL_PREFIX",
     "atomic_write",
     "copy_file",
     "get_all_parquet_files",
@@ -575,6 +581,7 @@
   ],
   "geoparquet_io.core.geometry_detection": [
     "BUILT_GEOMETRY_COLUMN",
+    "ExtendedWkb",
     "GEOGRAPHY_SOURCE_NAMES",
     "GeometryColumnNotFoundError",
     "GeometryPresence",
@@ -582,7 +589,12 @@
     "STANDARD_GEOMETRY_NAMES",
     "count_geometry_presence",
     "create_geometry_view",
+    "file_geometry_value_sql",
+    "find_extended_wkb",
+    "geometry_value_sql",
     "native_geometry_types_from_query",
+    "numbered_rows",
+    "open_stored_parquet",
     "primary_geometry_column",
     "register_geometry_column",
     "require_geometry_column",

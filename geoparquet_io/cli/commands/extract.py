@@ -25,8 +25,10 @@ from geoparquet_io.cli.decorators import (
     repair_geometry_option,
     row_group_options,
     show_sql_option,
+    spatial_filter_options,
     timeout_option,
     verbose_option,
+    where_option,
     write_strategy_option,
 )
 from geoparquet_io.core.carto import CARTO_REQUEST_TIMEOUT, STATUS_PROBE_TIMEOUT
@@ -77,24 +79,8 @@ def extract(ctx):
     "--exclude-cols",
     help="Comma-separated columns to exclude (can be used with --include-cols to exclude geometry/bbox)",
 )
-@click.option(
-    "--bbox",
-    help="Bounding box filter: xmin,ymin,xmax,ymax",
-)
-@click.option(
-    "--geometry",
-    help="Geometry filter: GeoJSON, WKT, @filepath, or - for stdin",
-)
-@click.option(
-    "--use-first-geometry",
-    is_flag=True,
-    help="Use first geometry if FeatureCollection contains multiple",
-)
-@click.option(
-    "--where",
-    help="DuckDB WHERE clause for filtering rows. Column names with special "
-    'characters need double quotes in SQL (e.g., "crop:name"). Shell escaping varies.',
-)
+@spatial_filter_options
+@where_option
 @limit_option(help="Maximum number of rows to extract.")
 @click.option(
     "--skip-count",

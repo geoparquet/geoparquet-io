@@ -24,10 +24,12 @@ from geoparquet_io.core.duckdb_metadata import (
     get_compression_info,
     get_file_metadata,
     get_row_count,
+    wide_decimal_columns,
 )
 from geoparquet_io.core.duckdb_utils import (
     _type_contains_variant,
     describe_query,
+    disable_geoparquet_conversion,
     fetch_one,
     fetch_row,
     geom_from_wkb_sql,
@@ -36,6 +38,7 @@ from geoparquet_io.core.duckdb_utils import (
     load_spatial_extension,
     quote_identifier,
     resolve_load_spatial,
+    sql_literal,
     sql_path,
 )
 from geoparquet_io.core.edges import (
@@ -461,6 +464,10 @@ def format_value_for_json(value: Any, is_geometry: bool) -> Any:
     return to_jsonable(value)
 
 
+#: Shown for a decimal that DuckDB would read as a wrong number.
+_WIDE_DECIMAL = "over 38 digits"
+
+
 def get_preview_data(
     parquet_file: str, head: int | None = None, tail: int | None = None
 ) -> tuple[pa.Table, str]:
@@ -475,6 +482,8 @@ def get_preview_data(
     # the connection and the preview below act on the same answer.
     load_spatial = resolve_load_spatial(None)
     con = get_duckdb_connection(load_spatial=load_spatial, load_httpfs=needs_httpfs(parquet_file))
+    # Read stored bytes: DuckDB's own decoding fails the whole preview on one damaged value.
+    disable_geoparquet_conversion(con)
 
     try:
         # Detect geometry columns from native Parquet types
@@ -498,13 +507,24 @@ def get_preview_data(
             c for c in geo_columns if GeometryRead.for_type(c, col_types.get(c)).kind == "geoarrow"
         }
 
+        wide_columns = set(wide_decimal_columns(parquet_file, con).values())
+
         # Build column list, converting serialized geometry columns to WKT in SQL
         column_expressions = []
         for col in all_columns:
             quoted_col = quote_identifier(col)
             if col in geo_columns and col not in native_geo_columns:
                 # Convert serialized geometry to WKT for display
-                column_expressions.append(f"ST_AsText({quoted_col}) AS {quoted_col}")
+                read = GeometryRead.for_type(col, col_types.get(col))
+                column_expressions.append(
+                    f"CASE WHEN {read.present_sql} THEN ST_AsText({read.expr}) "
+                    f"WHEN {quoted_col} IS NOT NULL THEN 'unreadable WKB' END AS {quoted_col}"
+                )
+            elif col in wide_columns:
+                column_expressions.append(
+                    f"CASE WHEN {quoted_col} IS NOT NULL THEN {sql_literal(_WIDE_DECIMAL)} END "
+                    f"AS {quoted_col}"
+                )
             elif _type_contains_variant(col_types.get(col, "")):
                 # DuckDB 1.5 cannot export VARIANT over Arrow and 2.0 exports opaque binary, so use
                 # JSON text. The CASE keeps NULL a NULL: 1.5 renders it as the text 'null'.
@@ -725,7 +745,12 @@ def get_column_statistics(
     source = sql_path(raw_url)
     con = get_duckdb_connection(load_httpfs=needs_httpfs(parquet_file))
     try:
-        return compute_column_statistics(con, source, columns_info)
+        statistics = compute_column_statistics(con, source, columns_info)
+        if columns_info:
+            wide = wide_decimal_columns(parquet_file, con)
+            for name in {*wide, *wide.values()} & statistics.keys():
+                statistics[name] = {**_UNKNOWN_STATS, "nulls": statistics[name]["nulls"]}
+        return statistics
     finally:
         con.close()
 

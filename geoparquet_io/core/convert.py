@@ -6,12 +6,14 @@ import gc
 import os
 import re
 import time
-from contextlib import ExitStack, closing, nullcontext
+from collections.abc import Collection
+from contextlib import ExitStack, closing, nullcontext, suppress
 from pathlib import Path
 
 import duckdb
 
 from geoparquet_io.core.bbox_structure import check_bbox_structure, resolve_bbox_name
+from geoparquet_io.core.check_options import DEFAULT_SPEC_SAMPLE_ROWS
 from geoparquet_io.core.column_selection import (
     find_column,
     fold,
@@ -21,6 +23,7 @@ from geoparquet_io.core.column_selection import (
 )
 from geoparquet_io.core.common import should_skip_bbox
 from geoparquet_io.core.crs_utils import (
+    CRS_ABSENT,
     _format_crs_display,
     crs_equal,
     crs_of,
@@ -30,7 +33,9 @@ from geoparquet_io.core.crs_utils import (
     normalize_projjson_crs,
     note_default_crs_normalized,
     projjson_for_label,
+    source_crs_is_unknown,
 )
+from geoparquet_io.core.duckdb_metadata import detect_native_geometry_columns, resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     _child_cursor,
     _geoarrow_coord_exprs,
@@ -86,6 +91,7 @@ from geoparquet_io.core.geometry_detection import (
     BUILT_GEOMETRY_COLUMN,
     STANDARD_GEOMETRY_NAMES,
     GeometryRead,
+    find_extended_wkb,
     primary_geometry_column,
     resolve_geometry_read,
 )
@@ -599,6 +605,12 @@ def _is_csv_file(input_file):
     """Check if input file is CSV/TSV format."""
     ext = os.path.splitext(input_file)[1].lower()
     return ext in [".csv", ".tsv", ".txt"]
+
+
+def _input_url(input_file, verbose):
+    """The RAW path or URL to read, once a Parquet input is known to survive the rewrite."""
+    resolve = resolve_rewrite_url if _is_parquet_file(input_file) else resolve_file_url
+    return resolve(input_file, verbose)
 
 
 def _is_parquet_file(input_file):
@@ -1981,7 +1993,7 @@ def read_spatial_to_arrow(
     show_remote_read_message(input_file, verbose=False)
 
     # RAW path: every SQL interpolation escapes it through sql_path.
-    input_url = resolve_file_url(input_file, verbose)
+    input_url = _input_url(input_file, verbose)
 
     # Check input file type
     is_csv = _is_csv_file(input_file)
@@ -2009,11 +2021,8 @@ def read_spatial_to_arrow(
     try:
         # A plain Parquet file with WKT or lat/lon columns reads like a CSV.
         # Detected once and handed on, so neither path re-reads the footer.
-        parquet_geom_column = (
-            _carried_geometry_name(detect_all_geometry_columns(input_file, verbose))
-            if is_parquet
-            else None
-        )
+        parquet_geometry = detect_all_geometry_columns(input_file, verbose) if is_parquet else None
+        parquet_geom_column = _carried_geometry_name(parquet_geometry)
         parquet_tabular = (
             _detect_parquet_tabular_geometry(
                 con, input_url, parquet_geom_column, wkt_column, lat_column, lon_column, verbose
@@ -2045,6 +2054,7 @@ def read_spatial_to_arrow(
                 detected_crs = normalize_projjson_crs(crs_from_file, input_file)
                 if verbose:
                     debug(f"Preserving input CRS: {_format_crs_display(detected_crs)}")
+            _warn_about_all_srids(input_file, parquet_geometry["metadata"])
         else:
             # Spatial files - detect CRS
             crs_from_file = detect_crs_from_spatial_file(input_file, con, verbose=verbose)
@@ -2516,6 +2526,60 @@ def _register_linearized_view(
     return "_gpio_linearized"
 
 
+def _srid_is(srid: int, crs) -> bool:
+    """Whether ``srid`` names ``crs``, which may have no id of its own."""
+    label = f"EPSG:{srid}"
+    if crs_equal(crs, label):
+        return True
+    try:
+        return crs_equal(crs, projjson_for_label(label))
+    except GeoParquetError:
+        return False  # Not an EPSG code.
+
+
+def _warn_about_all_srids(parquet_file: str, listed: Collection[str]) -> None:
+    """:func:`_warn_about_srids` for the ``listed`` columns and every native one."""
+    for name in dict.fromkeys([*listed, *detect_native_geometry_columns(parquet_file)]):
+        _warn_about_srids(parquet_file, name)
+
+
+def _warn_about_srids(parquet_file: str, geometry_column: str) -> None:
+    """Warn when the stored geometry values name an SRID that the output's CRS does not carry."""
+    # The rows `check spec` samples: extended WKB comes from the writer, so every row has it.
+    found = find_extended_wkb(parquet_file, geometry_column, DEFAULT_SPEC_SAMPLE_ROWS)
+    if found.unread:
+        warn(f"Could not look for SRIDs in the geometry values: {found.unread}")
+    if not found.srids:
+        return
+    unknown = source_crs_is_unknown(parquet_file, geometry_column)
+    declared = crs_of(parquet_file, geometry_column=geometry_column, quiet=True)
+    crs = None if unknown else declared or CRS_ABSENT
+    if all(_srid_is(srid, crs) or _srid_is(srid, horizontal_crs(crs)) for srid in found.srids):
+        return
+    if unknown:
+        says = "the file does not say which CRS it uses. The output does not either"
+    elif declared:
+        name = _format_crs_display(declared)
+        says = f"the file declares {name}. The output keeps {name}"
+    else:
+        says = "the file declares no other CRS than the default, OGC:CRS84. The output keeps that"
+    message = (
+        f"The values in column '{geometry_column}' name "
+        f"SRID{'s' if len(found.srids) > 1 else ''} {', '.join(map(str, found.srids))}, "
+        f"but {says} and drops the SRID."
+    )
+    # reproject relabels the primary geometry only.
+    if len(found.srids) == 1 and geometry_column == primary_geometry_column(parquet_file):
+        label = f"EPSG:{found.srids[0]}"
+        with suppress(GeoParquetError):  # Raised when it is not an EPSG code.
+            projjson_for_label(label)
+            message += (
+                " If the SRID is right, declare it on the output with 'gpio convert reproject "
+                f"OUTPUT NEW_FILE --src-crs {label} --dst-crs {label}'."
+            )
+    warn(message)
+
+
 def _determine_effective_crs(
     input_file: str,
     crs: str,
@@ -2666,7 +2730,7 @@ def convert_to_geoparquet(
 
     validate_profile_for_urls(profile, input_file, output_file)
     show_remote_read_message(input_file, verbose=False)
-    input_url = resolve_file_url(input_file, verbose)
+    input_url = _input_url(input_file, verbose)
     validate_output_path(output_file, verbose)
     # The write facade sees the staged path, so it cannot tell.
     if is_same_file_path(input_file, output_file):
@@ -2715,6 +2779,8 @@ def convert_to_geoparquet(
             verbose,
             geometry_column=_carried_geometry_name(parquet_geometry),
         )
+        if parquet_geometry and not tabular:
+            _warn_about_all_srids(input_file, parquet_geometry["metadata"])
         if force_2d:
             # Same as the Arrow path: no Z, no vertical CRS component.
             effective_crs = horizontal_crs(effective_crs)

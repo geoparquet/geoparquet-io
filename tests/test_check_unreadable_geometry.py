@@ -5,25 +5,40 @@ No command ends in a raw traceback or passes a value it did not read.
 
 from __future__ import annotations
 
+import copy
 import json
 import struct
-from unittest.mock import Mock, call
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, call, patch
 
 import duckdb
+import geoarrow.pyarrow as ga
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
+import geoparquet_io as gpio
 from geoparquet_io.cli.main import cli
+from geoparquet_io.core import geometry_detection
 from geoparquet_io.core.check_spatial_order import check_spatial_order
-from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion
+from geoparquet_io.core.convert import convert_to_geoparquet
+from geoparquet_io.core.crs_utils import projjson_for_label
+from geoparquet_io.core.duckdb_utils import disable_geoparquet_conversion, s3_config_scope
 from geoparquet_io.core.file_type import detect_geoparquet_file_type
 from geoparquet_io.core.geometry_detection import (
+    ExtendedWkb,
+    GeometryPresence,
     count_geometry_presence,
+    find_extended_wkb,
     resolve_geometry_read,
 )
-from geoparquet_io.core.validate import CheckStatus, validate_geoparquet
+from geoparquet_io.core.remote import open_url
+from geoparquet_io.core.validate import CheckStatus, _wkb_encoding_verdict, validate_geoparquet
+from tests._fake_s3 import fake_s3
 
 
 def _wkb_point(x: float, y: float) -> bytes:
@@ -37,8 +52,9 @@ _GEO_V11 = {
 }
 
 
-def _write_wkb_file(path, geoms, geo, column: str = "geometry") -> str:
-    table = pa.table({"id": pa.array(range(len(geoms))), column: pa.array(geoms, pa.binary())})
+def _write_wkb_file(path, geoms, geo, column: str = "geometry", extra=()) -> str:
+    columns = {"id": pa.array(range(len(geoms))), column: pa.array(geoms, pa.binary())}
+    table = pa.table({**columns, **dict(extra)})
     if geo is not None:
         raw = geo if isinstance(geo, bytes) else json.dumps(geo).encode()
         table = table.replace_schema_metadata({b"geo": raw})
@@ -421,3 +437,228 @@ def test_check_spatial_counts_the_unreadable_file_as_failed(missing_column_file,
     assert result.exit_code == 1
     assert "2 failed" in result.output, result.output
     assert result.output.count("Name one with --geometry-column") == 2, result.output
+
+
+def _point_z_m(order: str, z: bool, m: bool, srid: int | None, extended: bool) -> bytes:
+    """``POINT``, with Z and M, as ISO WKB or as the extended WKB that PostGIS writes."""
+    if extended:
+        kind = 1 | z << 31 | m << 30 | (srid is not None) << 29
+    else:
+        kind = 1 + 1000 * z + 2000 * m
+    prefix = struct.pack(order + "i", srid) if extended and srid is not None else b""
+    ordinates = [1.0, 2.0, *[3.0] * z, *[4.0] * m]
+    head = struct.pack(order + "BI", order == "<", kind)
+    return head + prefix + struct.pack(f"{order}{len(ordinates)}d", *ordinates)
+
+
+def _in_collection(point: bytes) -> bytes:
+    """An ISO ``GEOMETRYCOLLECTION`` that holds an empty polygon and ``point``, all with its Z/M."""
+    kind = struct.unpack("<I" if point[0] else ">I", point[1:5])[0]
+    iso = (kind & 0x0FFFFFFF) // 1000 or (kind >> 31) + 2 * (kind >> 30 & 1)
+    head = struct.pack("<BII", 1, 7 + 1000 * iso, 2)
+    return head + struct.pack(">BII", 0, 3 + 1000 * iso, 0) + point
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    st.lists(
+        st.builds(
+            _point_z_m,
+            st.sampled_from("<>"),
+            st.booleans(),
+            st.booleans(),
+            st.none() | st.integers(1, 2**31 - 1),
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=4,
+    ),
+    st.booleans(),
+    st.sampled_from(["1.1.0", "2.0.0", None]),
+)
+def test_check_spec_passes_iso_wkb_and_fails_extended_wkb(values, nested, version):
+    """Parquet requires ISO WKB. Extended WKB of a plain 2-D value is the same bytes."""
+    extended = [
+        row
+        for row, wkb in enumerate(values)
+        if struct.unpack("<I" if wkb[0] else ">I", wkb[1:5])[0] & 0xE0000000
+    ]
+    if nested:
+        values = [_in_collection(point) for point in values]
+    geo = {**_GEO_V11, "version": version, "columns": {"geometry": {"encoding": "WKB"}}}
+    geometry = pa.array([None, *values], pa.binary())
+    if version != "1.1.0":  # A Parquet GEOMETRY column, which DuckDB decodes as it reads.
+        geometry = ga.wkb().wrap_array(geometry)
+    table = pa.table({"geometry": geometry})
+    if version:
+        table = table.replace_schema_metadata({"geo": json.dumps(geo)})
+    with tempfile.TemporaryDirectory() as folder:
+        path = f"{folder}/points.parquet"
+        pq.write_table(table, path)
+        result = validate_geoparquet(path, validate_data=True, sample_size=0)
+    check = next(c for c in result.checks if c.name == "encoding_matches_data_geometry")
+    if not extended:
+        assert check.status is CheckStatus.PASSED, check.message
+    else:
+        assert check.status is CheckStatus.FAILED
+        assert f"{len(extended)} of {len(values)} geometries" in check.message
+        assert f"extended WKB (EWKB), first at row {extended[0] + 1} " in check.message
+
+
+def test_a_geoarrow_column_beside_a_native_one_is_not_taken_for_wkb(tmp_path):
+    coordinates = pa.StructArray.from_arrays([pa.array([1.0]), pa.array([2.0])], ["x", "y"])
+    columns = {
+        "geometry": ga.wkb().wrap_array(pa.array([_wkb_point(1, 2)])),
+        "center": ga.point().wrap_array(coordinates),
+    }
+    pq.write_table(pa.table(columns), tmp_path / "in.parquet")
+    result = validate_geoparquet(str(tmp_path / "in.parquet"), validate_data=True)
+    assert [c.message for c in result.checks if c.status is CheckStatus.FAILED] == []
+    assert "encoding_matches_data_geometry" in {c.name for c in result.checks}
+
+
+def test_damaged_extended_wkb_is_reported_as_unparsable_only(tmp_path):
+    values = [_point_z_m("<", True, False, 4326, True)[:-1], _wkb_point(1, 2)]
+    path = _write_wkb_file(tmp_path / "cut.parquet", values, _GEO_V11)
+    result = validate_geoparquet(path, validate_data=True)
+    check = next(c for c in result.checks if c.name == "encoding_matches_data_geometry")
+    assert (
+        check.message.startswith("1 of 2 geometries do not match") and "EWKB" not in check.message
+    )
+
+
+def test_only_the_sampled_rows_are_searched_for_extended_wkb(tmp_path):
+    values = [_wkb_point(1, 2)] * 3 + [_point_z_m("<", False, False, 4326, True)]
+    path = _write_wkb_file(tmp_path / "late.parquet", values, _GEO_V11)
+    assert find_extended_wkb(path, "geometry", 3).count == 0
+    assert find_extended_wkb(path, "geometry", 4) == ExtendedWkb(1, 3, (4326,))
+
+
+def test_convert_looks_for_srids_in_the_rows_check_spec_samples(tmp_path, caplog):
+    """The scan must cost little next to the conversion, and give its memory back."""
+    ewkb = _point_z_m("<", False, False, 32633, True)
+    for name, rows in (("early", 999), ("late", 1000)):
+        path = _write_wkb_file(
+            tmp_path / f"{name}.parquet", [_wkb_point(1, 2)] * rows + [ewkb], _GEO_V11
+        )
+        caplog.clear()
+        convert_to_geoparquet(path, str(tmp_path / "out.parquet"))
+        assert ("name SRID 32633" in caplog.text) == (name == "early")
+
+    released = Mock()
+    with patch.object(pa, "default_memory_pool", return_value=Mock(release_unused=released)):
+        find_extended_wkb(path, "geometry", 1)
+    released.assert_called_once_with()
+
+
+def test_a_remote_file_whose_bytes_cannot_be_read_says_so(monkeypatch):
+    """gs:// has no fsspec backend here, and DuckDB alone cannot answer."""
+
+    def refuse(*args, **options):
+        raise ImportError("no reader for gs://")
+
+    monkeypatch.setattr(geometry_detection, "open_url", refuse)
+    found = find_extended_wkb("gs://bucket/x.parquet", "geometry")
+    assert found == ExtendedWkb(unread="no reader for gs://")
+    check = _wkb_encoding_verdict("n", "geometry", "WKB", GeometryPresence(2, 0, 0, None), found)
+    assert check.status is CheckStatus.PASSED
+    assert "extended WKB was not looked for: no reader for gs://" in check.message
+
+
+@pytest.mark.parametrize("credentials", [True, False])
+def test_a_file_on_a_custom_s3_endpoint_is_searched_there(
+    tmp_path, isolated_aws, monkeypatch, credentials
+):
+    if credentials:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    values = [_point_z_m("<", False, False, 4326, True)]
+    data = Path(_write_wkb_file(tmp_path / "x.parquet", values, _GEO_V11)).read_bytes()
+    with (
+        fake_s3({"bkt/x.parquet": data}) as (endpoint, _),
+        s3_config_scope({"s3_endpoint": endpoint, "s3_use_ssl": False, "s3_region": "us-east-1"}),
+    ):
+        assert find_extended_wkb("s3://bkt/x.parquet", "geometry") == ExtendedWkb(1, 0, (4326,))
+
+
+def test_the_s3_options_of_a_run_reach_fsspec(monkeypatch):
+    opened = MagicMock()
+    monkeypatch.setattr("fsspec.open", opened)
+    with s3_config_scope({"profile": "p", "s3_endpoint": "h:1", "s3_region": "r"}):
+        for url in ("s3://b/x", "https://h/x"):
+            for size in (None, 5):
+                with open_url(url, s3_block_size=size):
+                    pass
+    s3 = {"profile": "p", "endpoint_url": "https://h:1", "client_kwargs": {"region_name": "r"}}
+    assert [call.kwargs for call in opened.call_args_list] == [
+        s3,
+        {**s3, "default_block_size": 5},
+        {},
+        {},
+    ]
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["listed", "native-unlisted"])
+@pytest.mark.parametrize("eager", [False, True], ids=["file", "table"])
+def test_the_relabel_command_is_offered_for_the_primary_geometry_only(
+    tmp_path, caplog, eager, native
+):
+    geo = copy.deepcopy(_GEO_V11)
+    geo["columns"]["centroid"] = {"encoding": "WKB", "geometry_types": []}
+    columns = {
+        "geometry": pa.array([_wkb_point(1, 2)]),
+        "centroid": pa.array([_point_z_m("<", False, False, 32633, True)]),
+    }
+    if native:
+        table = pa.table({name: ga.wkb().wrap_array(col) for name, col in columns.items()})
+    else:
+        table = pa.table(columns).replace_schema_metadata({"geo": json.dumps(geo)})
+    pq.write_table(table, tmp_path / "in.parquet")
+    if eager:
+        gpio.convert(str(tmp_path / "in.parquet"))
+    else:
+        convert_to_geoparquet(str(tmp_path / "in.parquet"), str(tmp_path / "out.parquet"))
+    (said,) = [r.getMessage() for r in caplog.records if "SRID" in r.getMessage()]
+    assert "'centroid' name SRID 32633" in said and "reproject" not in said
+
+
+@pytest.mark.parametrize("eager", [False, True], ids=["file", "table"])
+@pytest.mark.parametrize(
+    ("crs", "srids", "says"),
+    [
+        ("absent", [4326], None),
+        ("EPSG:32633", [32633, None], None),
+        ("EPSG:7415", [7415], None),
+        ("EPSG:7415", [28992], None),
+        ("EPSG:4979", [4979], None),
+        ("no id", [32633], None),
+        ("EPSG:32633", [999999], "name SRID 999999, but the file declares EPSG:32633"),
+        ("EPSG:32633", [4326], "name SRID 4326, but the file declares EPSG:32633"),
+        ("EPSG:32633", [3857, 32633], "name SRIDs 3857, 32633, but the file declares EPSG:32633"),
+        ("absent", [32633], "name SRID 32633, but the file declares no other CRS"),
+        (None, [32633], "name SRID 32633, but the file does not say which CRS it uses"),
+    ],
+)
+def test_convert_never_drops_an_srid_without_a_word(tmp_path, caplog, crs, srids, says, eager):
+    column = {"encoding": "WKB", "geometry_types": []}
+    if crs != "absent":
+        column["crs"] = crs and projjson_for_label("EPSG:32633" if crs == "no id" else crs)
+    if crs == "no id":
+        del column["crs"]["id"]
+    geo = {**_GEO_V11, "columns": {"geometry": column}}
+    values = [_point_z_m("<", False, False, srid, True) for srid in srids]
+    path = _write_wkb_file(tmp_path / "in.parquet", values, geo)
+    check = validate_geoparquet(path, validate_data=True)
+    named = next(c for c in check.checks if c.name == "encoding_matches_data_geometry").message
+    assert all(str(srid) in named for srid in srids if srid)
+
+    if eager:
+        gpio.convert(path)
+    else:
+        convert_to_geoparquet(path, str(tmp_path / "out.parquet"))
+    warnings = [r.getMessage() for r in caplog.records if "SRID" in r.getMessage()]
+    assert len(warnings) == (says is not None)
+    if says:
+        assert says in warnings[0]
+        hint = f"--src-crs EPSG:{srids[0]} --dst-crs EPSG:{srids[0]}"
+        assert (hint in warnings[0]) == (len(srids) == 1 and srids != [999999])

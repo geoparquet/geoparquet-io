@@ -62,7 +62,7 @@ def broken(request, monkeypatch):
         real = inspect_utils.fetch_row
 
         def failing(con, query, params=None, **kwargs):
-            if '"broken"' in query:
+            if '"broken' in query:
                 raise duckdb.BinderException("simulated stats failure")
             return real(con, query, params, **kwargs)
 

@@ -1874,10 +1874,9 @@ def test_inspect_readers_treat_a_non_object_geo_block_as_absent(tmp_path, block)
     info = extract_geo_info(path)
     assert info["has_geo_metadata"] is False
 
-    # DuckDB itself refuses to read such a file. gpio must reach that clean refusal without an
-    # AttributeError of its own.
-    with pytest.raises(duckdb.InvalidInputException):
-        get_preview_data(path, head=1)
+    # DuckDB refuses to decode the geometry of such a file, but the preview reads the stored bytes.
+    preview, _ = get_preview_data(path, head=1)
+    assert preview.num_rows == 1
 
 
 def test_prune_repoint_requires_exact_surviving_metadata_key():

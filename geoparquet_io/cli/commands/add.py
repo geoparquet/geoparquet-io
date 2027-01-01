@@ -280,10 +280,6 @@ def add_admin_divisions(
 
     # Handle --vecorel flag: force Overture dataset with country,region levels
     if vecorel:
-        if dataset != "gaul" and dataset != "overture":
-            from geoparquet_io.core.logging_config import warn as log_warn
-
-            log_warn(f"--vecorel overrides --dataset {dataset} to 'overture'")
         dataset = "overture"
         if levels:
             from geoparquet_io.core.logging_config import warn as log_warn

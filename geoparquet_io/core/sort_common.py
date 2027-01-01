@@ -7,6 +7,7 @@ import duckdb
 from geoparquet_io.core.add.bbox import prepare_streaming_bbox
 from geoparquet_io.core.bbox_structure import get_bbox_advice
 from geoparquet_io.core.common import get_parquet_metadata
+from geoparquet_io.core.duckdb_metadata import resolve_rewrite_url
 from geoparquet_io.core.duckdb_utils import (
     describe_query,
     file_relation,
@@ -18,7 +19,6 @@ from geoparquet_io.core.file_utils import (
     atomic_write,
     handle_output_overwrite,
     is_partition_path,
-    resolve_file_url,
     unlink_released_file,
 )
 from geoparquet_io.core.geo_metadata import sanitized_carried_geo
@@ -83,8 +83,9 @@ def _file_source(input_path, verbose, allow_schema_diff, *, advise):
             for suggestion in advice["suggestions"]:
                 info(f"Tip: {suggestion}")
     show_remote_read_message(input_path, verbose)
+    url = resolve_rewrite_url(input_path, verbose)
     source = (
-        file_relation(resolve_file_url(input_path, verbose))
+        file_relation(url)
         if allow_schema_diff is None
         else build_read_parquet_expr(
             input_path, allow_schema_diff=allow_schema_diff, verbose=verbose

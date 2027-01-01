@@ -673,7 +673,7 @@ class TestDirectCopyMemoryLimit:
                 "geometry", tuple(dataset_bounds(buildings, geometry_column="geometry")), 2, 2
             ),
             where=None,
-            projection="*",
+            columns=None,
             scratch=str(tmp_path),
             verbose=False,
         )
