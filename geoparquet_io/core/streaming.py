@@ -160,7 +160,9 @@ def write_arrow_stream(table: pa.Table | pa.RecordBatchReader) -> None:
                 cut_short = len(table.schema.serialize()) + batch_size
         # A reader that is already gone needs no mark, and must not hide the failure.
         with suppress(OSError):
-            sys.stdout.buffer.write(_BROKEN_STREAM * (cut_short // len(_BROKEN_STREAM) + 1))
+            # In pieces: after a MemoryError there may be no room for one more batch-sized buffer.
+            for left in range(cut_short // len(_BROKEN_STREAM) + 1, 0, -8192):
+                sys.stdout.buffer.write(_BROKEN_STREAM * min(left, 8192))
             sys.stdout.buffer.flush()
         raise
 

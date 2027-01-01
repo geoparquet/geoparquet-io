@@ -211,16 +211,18 @@ class TestArrowStreamIO:
     @example(cut=8)
     def test_a_write_cut_short_is_never_completed_by_the_mark(self, cut):
         """An interrupt inside a batch leaves ``cut`` bytes of it unwritten."""
+        size = 200_000
 
         class Interrupted(io.BytesIO):
             def write(self, data):
-                if len(data) != 1000:
+                if len(data) != size:
+                    assert len(data) <= 65536, "the mark needs as much memory as the batch"
                     return super().write(data)
-                super().write(memoryview(data)[: 1000 - cut])
+                super().write(memoryview(data)[: size - cut])
                 raise KeyboardInterrupt
 
-        schema = pa.schema([("raw", pa.binary(1000))])
-        batch = pa.record_batch([pa.array([b"x" * 1000], schema.field(0).type)], schema=schema)
+        schema = pa.schema([("raw", pa.binary(size))])
+        batch = pa.record_batch([pa.array([b"x" * size], schema.field(0).type)], schema=schema)
         output = mock.MagicMock(buffer=Interrupted())
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(sys, "stdout", output)
