@@ -16,9 +16,15 @@ import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
 
+from geoparquet_io.api.table import _calculate_bounds_from_table
 from geoparquet_io.cli.main import cli, extract
-from geoparquet_io.core.duckdb_utils import fetch_one
+from geoparquet_io.core.duckdb_utils import describe_query, fetch_one
 from tests.conftest import safe_unlink
+
+
+def _local_schema(con, table: str) -> list[tuple[str, str]]:
+    """The schema rows gpio would get for *table* if it were in BigQuery."""
+    return describe_query(con, f"SELECT * FROM {table}")
 
 
 class TestBackwardsCompatibility:
@@ -140,7 +146,9 @@ class TestNoGeometryPlainParquet:
         con.execute("CREATE TABLE test_no_geom AS SELECT 1 AS id, 'POINT(0 0)' AS geometry")
 
         # Should NOT detect "geometry" by name - only native GEOMETRY type
-        result = _detect_geometry_column_from_schema(con, "test_no_geom", table_source="local")
+        result = _detect_geometry_column_from_schema(
+            con, "test_no_geom", schema_rows=_local_schema(con, "test_no_geom")
+        )
         assert result is None
         con.close()
 
@@ -152,7 +160,9 @@ class TestNoGeometryPlainParquet:
         con.execute("INSTALL spatial; LOAD spatial")
         con.execute("CREATE TABLE test_native AS SELECT 1 AS id, ST_Point(0, 0) AS geometry")
 
-        result = _detect_geometry_column_from_schema(con, "test_native", table_source="local")
+        result = _detect_geometry_column_from_schema(
+            con, "test_native", schema_rows=_local_schema(con, "test_native")
+        )
         assert result == "geometry"
         con.close()
 
@@ -166,7 +176,10 @@ class TestNoGeometryPlainParquet:
 
         # Should return None - column exists but isn't GEOMETRY type
         result = _detect_geometry_column_from_schema(
-            con, "test_varchar", geography_column="geom", table_source="local"
+            con,
+            "test_varchar",
+            geography_column="geom",
+            schema_rows=_local_schema(con, "test_varchar"),
         )
         assert result is None
         con.close()
@@ -181,7 +194,10 @@ class TestNoGeometryPlainParquet:
 
         with pytest.raises(ValueError, match="not found"):
             _detect_geometry_column_from_schema(
-                con, "test_noexist", geography_column="geom", table_source="local"
+                con,
+                "test_noexist",
+                geography_column="geom",
+                schema_rows=_local_schema(con, "test_noexist"),
             )
         con.close()
 
@@ -247,11 +263,15 @@ class TestColumnNameResolution:
         con.execute("CREATE TABLE test_case AS SELECT 1 AS id, 'POINT(0 0)' AS Geometry")
 
         # Should resolve "geometry" to "Geometry" (actual schema spelling)
-        resolved = _resolve_column_name(con, "test_case", "geometry", table_source="local")
+        resolved = _resolve_column_name(
+            con, "test_case", "geometry", schema_rows=_local_schema(con, "test_case")
+        )
         assert resolved == "Geometry"
 
         # Should resolve "GEOMETRY" to "Geometry"
-        resolved = _resolve_column_name(con, "test_case", "GEOMETRY", table_source="local")
+        resolved = _resolve_column_name(
+            con, "test_case", "GEOMETRY", schema_rows=_local_schema(con, "test_case")
+        )
         assert resolved == "Geometry"
 
         con.close()
@@ -263,7 +283,9 @@ class TestColumnNameResolution:
         con = duckdb.connect()
         con.execute("CREATE TABLE test_missing AS SELECT 1 AS id")
 
-        resolved = _resolve_column_name(con, "test_missing", "nonexistent", table_source="local")
+        resolved = _resolve_column_name(
+            con, "test_missing", "nonexistent", schema_rows=_local_schema(con, "test_missing")
+        )
         assert resolved == "nonexistent"
 
         con.close()
@@ -589,23 +611,12 @@ class TestGeometryIdentifierQuoting:
         assert _quote_bigquery_identifier("a`b") == "`a\\`b`"
         assert _quote_bigquery_identifier("a\\b") == "`a\\\\b`"
 
-    @pytest.mark.parametrize("bad", ["", "a\x00b"])
-    def test_unquotable_bigquery_name_is_rejected(self, bad):
+    def test_unquotable_bigquery_name_is_rejected(self):
         from geoparquet_io.core.extract_bigquery import _quote_bigquery_identifier
 
-        with pytest.raises(ValueError):
-            _quote_bigquery_identifier(bad)
-
-    def test_local_schema_lookup_quotes_the_table_name(self):
-        """The table_source="local" branch interpolated the table name bare."""
-        from geoparquet_io.core.extract_bigquery import _resolve_column_name
-
-        con = duckdb.connect()
-        try:
-            con.execute('CREATE TABLE "odd ""name"" tbl" AS SELECT 1 AS Id')
-            assert _resolve_column_name(con, 'odd "name" tbl', "id", table_source="local") == "Id"
-        finally:
-            con.close()
+        for bad in ("", "a\x00b", "a\nb"):
+            with pytest.raises(ValueError):
+                _quote_bigquery_identifier(bad)
 
     def test_dry_run_server_sql_is_unchanged(self):
         """The dry-run display escapes once too, and must render identically."""
@@ -729,16 +740,6 @@ class TestColumnValidation:
 
         with pytest.raises(InvalidParameterError):
             resolve_columns_against_schema([""], ["id"], "--include-cols")
-
-    def test_schema_column_names_reads_the_table(self):
-        from geoparquet_io.core.extract_bigquery import _schema_column_names
-
-        con = duckdb.connect()
-        try:
-            con.execute("CREATE TABLE test_cols AS SELECT 1 AS id, 'x' AS Name")
-            assert _schema_column_names(con, "test_cols", table_source="local") == ["id", "Name"]
-        finally:
-            con.close()
 
     def test_schema_column_names_scans_the_remote_table(self):
         """The BigQuery branch reads through ``bigquery_scan``, not a table name."""
@@ -882,7 +883,7 @@ class TestSchemaIsReadOnce:
 
         rows = [("id", "BIGINT"), ("name", "VARCHAR"), ("geom", "GEOMETRY")]
 
-        def _spy(con, table_id=None, table_source="bigquery", relation=None, *, _reads):
+        def _spy(con, table_id=None, relation=None, *, _reads):
             _reads.append(table_id)
             return rows
 
@@ -1328,8 +1329,8 @@ class TestFacadeSizesAnMbTarget:
 # Integration tests that require BigQuery access
 @pytest.mark.network
 class TestBigQueryIntegration:
-    """Integration tests requiring BigQuery access.
-    Run them with: export BQ_TEST_TABLE=project.dataset.table
+    """Run them with: export BQ_TEST_TABLE=project.dataset.table
+    It needs a GEOGRAPHY column and 10 rows, in a project you may bill: copy a public table there.
     """
 
     @pytest.fixture
@@ -1397,6 +1398,34 @@ class TestBigQueryIntegration:
         table = Table.from_bigquery(bq_table_id, limit=5)
         assert isinstance(table, Table)
         assert table.num_rows == 5
+
+    def test_server_side_bbox(self, bq_table_id):
+        """Only the real service can show that its row filter takes a backtick-quoted name.
+        A box around one of the table's own geometries must match, and only rows that touch it.
+        """
+        from geoparquet_io.api import Table
+
+        sample = _row_bounds(Table.from_bigquery(bq_table_id, limit=10))
+        assert sample, "BQ_TEST_TABLE needs a geometry in its first rows"
+        xmin, ymin, xmax, ymax = min(sample, key=lambda box: box[2] - box[0])
+        # Padded, so a point gives a box with an area.
+        bbox = f"{xmin - 0.01},{ymin - 0.01},{xmax + 0.01},{ymax + 0.01}"
+
+        matched = Table.from_bigquery(bq_table_id, bbox=bbox, bbox_mode="server", limit=100)
+
+        assert matched.num_rows > 0
+        # Slack for the padding, and because the box's geodesic sides bow past its corners.
+        slack = 0.02 + (xmax - xmin) / 4
+        for west, south, east, north in _row_bounds(matched):
+            assert west <= xmax + slack and east >= xmin - slack
+            assert south <= ymax + slack and north >= ymin - slack
+
+
+def _row_bounds(table) -> list[tuple[float, float, float, float]]:
+    """Each row's bounds, without NULL or empty geometries and those across the antimeridian."""
+    rows = (table.table.slice(i, 1) for i in range(table.num_rows))
+    bounds = (_calculate_bounds_from_table(row, table.geometry_column) for row in rows)
+    return [box for box in bounds if box is not None and box[2] - box[0] < 180]
 
 
 def _inner_googlesql(sql: str) -> str:
@@ -2183,7 +2212,7 @@ class TestSqlReplacesTheTableSource:
 
         seen = {}
 
-        def fake_schema_rows(con, table_id=None, table_source="bigquery", relation=None):
+        def fake_schema_rows(con, table_id=None, relation=None):
             seen["table_id"] = table_id
             seen["relation"] = relation
             return [("id", "VARCHAR")]

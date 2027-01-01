@@ -12,6 +12,7 @@ from geoparquet_io.cli.decorators import (
     ErrorBoundaryGroup,
 )
 from geoparquet_io.cli.exception_handler import click_error_for
+from geoparquet_io.core.geoarrow_compat import wait_for_arrow_threads
 from geoparquet_io.core.logging_config import setup_cli_logging
 
 _GROUP_HELP = {
@@ -201,6 +202,8 @@ def _leave_process(status: int) -> NoReturn:
     """
     if os.environ.get("GPIO_INTERPRETER_EXIT") or sys.platform == "win32":
         sys.exit(status)
+    # It protects the interpreter's teardown, which this exit skips.
+    atexit.unregister(wait_for_arrow_threads)
     atexit._run_exitfuncs()
     for stream in (sys.stdout, sys.stderr):
         if stream is None:

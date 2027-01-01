@@ -54,13 +54,15 @@ _TABLE_PART_PATTERN = r"^[a-zA-Z0-9_\-]+$"
 
 
 def _quote_bigquery_identifier(name: str) -> str:
-    """Quote a RAW identifier for **BigQuery** with backticks; raises ValueError if empty or NUL.
+    """Quote a RAW identifier for **BigQuery**; ValueError if empty or with a control character.
     Never use :func:`quote_identifier` here: GoogleSQL reads ``"..."`` as a string literal.
     """
     if not name:
         raise ValueError("Cannot quote an empty BigQuery identifier")
-    if "\x00" in name:
-        raise ValueError(clean_error_text(f"BigQuery identifier contains a NUL byte: {name!r}"))
+    if re.search(r"[\x00-\x1f\x7f]", name):
+        raise ValueError(
+            clean_error_text(f"BigQuery identifier contains a control character: {name!r}")
+        )
     escaped = name.replace("\\", "\\\\").replace("`", "\\`")
     return f"`{escaped}`"
 
@@ -407,17 +409,13 @@ def _require_where_portable_to_googlesql(where: str) -> None:
 def _schema_rows(
     con: duckdb.DuckDBPyConnection,
     table_id: str | None = None,
-    table_source: str = "bigquery",
     relation: str | None = None,
 ) -> list[tuple[str, str]]:
     """Return ``(column name, column type)`` for every column, in schema order.
     ``table_id`` must come from :func:`_normalize_table_id`; ``relation`` must already be escaped.
     """
     if relation is None:
-        if table_source == "bigquery":
-            relation = f"bigquery_scan({sql_literal(table_id)})"
-        else:
-            relation = quote_identifier(table_id)
+        relation = f"bigquery_scan({sql_literal(table_id)})"
     return describe_query(con, f"SELECT * FROM {relation}")
 
 
@@ -425,14 +423,13 @@ def _detect_geometry_column_from_schema(
     con: duckdb.DuckDBPyConnection,
     table_id: str,
     geography_column: str | None = None,
-    table_source: str = "bigquery",
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> str | None:
     """Detect the native GEOMETRY-typed column, or None.
     VARCHAR columns holding WKT/GeoJSON are never detected; the user must name them.
     """
     if schema_rows is None:
-        schema_rows = _schema_rows(con, table_id, table_source)
+        schema_rows = _schema_rows(con, table_id)
 
     geometry_cols = []
     all_cols = []
@@ -467,14 +464,13 @@ def _detect_geometry_column_from_schema(
 def _schema_column_names(
     con: duckdb.DuckDBPyConnection,
     table_id: str | None = None,
-    table_source: str = "bigquery",
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> list[str]:
     """Return the table's column names, in schema order.
     A ``--sql`` relation has no table id, so it needs ``schema_rows``.
     """
     if schema_rows is None:
-        schema_rows = _schema_rows(con, table_id, table_source)
+        schema_rows = _schema_rows(con, table_id)
     return [name for name, _ in schema_rows]
 
 
@@ -497,11 +493,10 @@ def _resolve_column_name(
     con: duckdb.DuckDBPyConnection,
     table_id: str | None,
     column_name: str,
-    table_source: str = "bigquery",
     schema_rows: list[tuple[str, str]] | None = None,
 ) -> str:
     """Resolve a column name to its schema spelling, or return the input if not found."""
-    names = _schema_column_names(con, table_id, table_source, schema_rows)
+    names = _schema_column_names(con, table_id, schema_rows)
     return find_column(column_name, names) or column_name
 
 
